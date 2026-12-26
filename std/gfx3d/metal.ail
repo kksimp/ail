@@ -1402,23 +1402,11 @@ SHADERS := """
         float widen = 1.0 / (share_root * sqrt(share_root));
         float keep = share * g[o + 25] * dense;
         float fi = float(iid);
-        // GRASS_FEET, GRASS_FEET_RISE and GRASS_FEET_TALL.
-        bool stays = low_one ? fi - g[o + 25] < keep * g[o + 50] * dense && away < 3.5 : fi < keep;
-        // A blade its own place thins away, or past the ground's edge, is
-        // not drawn: its points all go to one place outside the picture.
-        if (!(stays && x < g[o + 3] && z < g[o + 3] && away < reach)) \{
-            Sward none;
-            none.pos = float4(2.0, 2.0, 2.0, 1.0);
-            none.color = float4(0.0, 0.0, 0.0, 1.0);
-            return none;
-        }
         // Whether the sky is open over the root (gfx3d.rain_bare), one texel of
-        // the map: from 84 on is gfx3d.rain_slot, at 54 Scene.snow_cover; then
-        // the snow on the blade and on the ground there (gfx3d.snow_share, no grains).
+        // the map: from 84 on is gfx3d.rain_slot, at 54 Scene.snow_cover.
         float3 ground_n = normalize(float3(-along_x, 1.0, -along_z));
         float open_sky = 1.0;
         float snowed = 0.0;
-        float white = 0.0;
         if (weathered) \{
             float tx = root.x * g[84] + g[86];
             float ty = root.z * g[85] + g[87];
@@ -1427,18 +1415,38 @@ SHADERS := """
                 open_sky = under <= map.read(uint2(uint(tx), uint(ty))) ? 1.0 : 0.0;
             }
             snowed = g[54] * open_sky;
-            if (snowed > 0.0) \{
-                float2 spot = root.xz * 0.7;
-                float held = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
-                float level_snow = snowed * 1.55 - 0.15 - held - 0.5 * max(1.0 - ground_n.y, 0.0);
-                white = saturate((ground_n.y - 0.35) / 0.45)
-                    * max(saturate(level_snow * 9.0), min(snowed * 0.8, 0.22) * 0.8);
-            }
         }
-        float snow_low = 1.0 - 0.7 * snowed;
+        float snow_low = 1.0 - 0.65 * snowed;
+        // What stays under the snow: fewer by their order, then each by its own
+        // number (gfx3d.grass_left, gfx3d.grass_snow_sent).
+        float some = 1.0 - 0.9 * snowed * snowed;
+        float own_left = 1.0;
+        if (weathered && snowed > 0.0) \{
+            float sent = min(3.0 * some, 1.0);
+            keep *= sent;
+            own_left = low_one ? 1.0 : (some / sent * 1.1 - float((a >> 8) & 255u) / 255.0) * 10.0;
+        }
+        // GRASS_FEET, GRASS_FEET_RISE and GRASS_FEET_TALL.
+        bool stays = low_one ? fi - g[o + 25] < keep * g[o + 50] * dense && away < 3.5 : fi < keep;
+        // A blade its own place thins away, or past the ground's edge, is
+        // not drawn: its points all go to one place outside the picture.
+        if (!(stays && x < g[o + 3] && z < g[o + 3] && away < reach && own_left > 0.0)) \{
+            Sward none;
+            none.pos = float4(2.0, 2.0, 2.0, 1.0);
+            none.color = float4(0.0, 0.0, 0.0, 1.0);
+            return none;
+        }
         float grow = low_one ? min((3.5 - away) / 1.5, 1.0) * 0.45 : min((keep - fi) / (keep * 0.1 + 1.0), 1.0);
-        // Snow buries the low ones first.
-        if (weathered && low_one) grow *= max(1.0 - 2.0 * snowed, 0.0);
+        // gfx3d.snow_share of the ground at the root, without its grains.
+        float white = 0.0;
+        if (weathered && snowed > 0.0) \{
+            float2 spot = root.xz * 0.7;
+            float held = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
+            float level_snow = snowed * 1.55 - 0.15 - held - 0.5 * max(1.0 - ground_n.y, 0.0);
+            white = saturate((ground_n.y - 0.35) / 0.45)
+                * max(saturate(level_snow * 9.0), min(snowed * 0.8, 0.22) * 0.8);
+        }
+        if (weathered) grow = low_one ? grow * max(1.0 - 2.0 * snowed, 0.0) : min(grow, own_left);
         float left = saturate((reach - away) / (reach * 0.2));
         // The patch (gfx3d.grass_patch): how dry and how tall around here.
         float pgx = max(x, 0.0) / 6.0;
@@ -1604,8 +1612,8 @@ SHADERS := """
         float drift = 0.0;
         if (weathered) \{
             if (graded) flakes = pow(flakes, float3(2.2, 2.2, 2.2));
-            // Far off a blade is as white as its ground (GRASS_SNOW_NEAR).
-            float whole = still ? 0.0 : smoothstep(0.25, 0.8, away / reach);
+            // Far off a blade is as white as its ground (GRASS_SNOW_FAR).
+            float whole = still ? 0.0 : smoothstep(0.0, 0.3, away / reach);
             tips = snowed * (1.0 - whole);
             drift = white * whole;
         }
@@ -1619,7 +1627,7 @@ SHADERS := """
         float seen_near = 0.35 / max(dense, 0.01);
         float thin = 1.0 - 0.35 * dry_here;
         float thick_here = g[o + 35] * share * widen * dense * high_share * thin;
-        if (weathered) thick_here *= snow_low;
+        if (weathered) thick_here *= snow_low * some;
         float deep = still ? seen_near
             : max(min(slant / sqrt(max(1.0 - slant * slant, 1.0e-6)) / max(thick_here, 1.0e-6), seen_near), 1.0e-4);
         float hidden = 1.0 - deep / seen_near;

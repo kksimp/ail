@@ -7891,16 +7891,32 @@ pub GRASS_BROKEN := 3.0
 
 ## Under full snow a blade stands this share lower, and its snow starts so far
 ## up it. The low blades at the feet are gone at the cover `GRASS_SNOW_FEET`.
-pub GRASS_SNOW_SINK := 0.7
+pub GRASS_SNOW_SINK := 0.65
 pub GRASS_SNOW_FROM := 0.3
 pub GRASS_SNOW_FEET := 0.5
 
-## From this share of `reach` to the next, where blades sink away, a whole
-## blade takes on the snow of the ground it stands on (`snow_share`), so that
-## no line shows where the blades end. A blade of three points shows its tip
+## The share of a field's blades that stand out of the snow under the cover
+## `c`: two thirds at 0.6, and one in ten at 1, so that a meadow is a white
+## field with a few tips.
+pub GRASS_SNOW_GONE := 0.9
+
+pub fn grass_left(c float) float
+    1.0 - GRASS_SNOW_GONE * c * c
+
+## Which those are: of the first `GRASS_SNOW_SENT` times as many blades of a
+## square, all that are sent, each stays by its own number. By their order
+## alone few blades would stand in rows.
+pub GRASS_SNOW_SENT := 3.0
+pub GRASS_SNOW_FADE := 0.1
+
+fn grass_snow_sent(c float) float
+    (GRASS_SNOW_SENT * grass_left(c)).min(1.0)
+
+## By this share of `reach`, and the more the nearer to it, a whole blade has
+## the snow of the ground it stands on (`snow_share`): so a meadow is as white
+## as the land past it, and no line shows where the blades end. A blade of three points shows its tip
 ## over more of it: this share of the snow gives it the others' mean.
-pub GRASS_SNOW_NEAR := 0.25
-pub GRASS_SNOW_FAR := 0.8
+pub GRASS_SNOW_FAR := 0.3
 pub GRASS_SNOW_WIDE := 0.6
 
 ## Two kinds of grass mix this many units to each side of their border.
@@ -8491,8 +8507,13 @@ pub fn Scene.grass_blade(
         ez := root.z - from.z
         sunk = field.curve * (ex * ex + ez * ez)
     share := field.share(away)
-    keep := share * field.blades().to_float() * dense
+    keep := share * field.blades().to_float() * dense * grass_snow_sent(snowed)
     mut grow := ((keep - i.to_float()) / (keep * GRASS_GROW + 1.0)).min(1.0)
+    if snowed > 0.0
+        # Its own number, of a turn's finest steps, against the share that stays.
+        stays := grass_left(snowed) / grass_snow_sent(snowed)
+        own := ((a >> 8) & 255).to_float() / 255.0
+        grow = grow.min((stays * (1.0 + GRASS_SNOW_FADE) - own) / GRASS_SNOW_FADE)
     if low_one
         past := (i - field.blades()).to_float()
         grow = ((GRASS_FEET - away) / GRASS_FEET_RISE).min(1.0) * GRASS_FEET_TALL
@@ -8660,9 +8681,7 @@ pub fn Scene.grass_blade(
     # Far off a blade is as white as its ground.
     mut whole := 0.0
     if snowed > 0.0 and eye != none
-        whole = ((away / field.reach - GRASS_SNOW_NEAR) / (GRASS_SNOW_FAR - GRASS_SNOW_NEAR))
-            .max(0.0)
-            .min(1.0)
+        whole = (away / (field.reach * GRASS_SNOW_FAR)).min(1.0)
         whole = whole * whole * (3.0 - 2.0 * whole)
     tips := snowed * (1.0 - whole)
     drift := white * whole
@@ -8700,6 +8719,7 @@ pub fn Scene.grass_blade(
             * high_share
             * (1.0 - GRASS_STRAW_THIN * dry)
             * (1.0 - GRASS_SNOW_SINK * snowed)
+            * grass_left(snowed)
         deep = (slant / (1.0 - slant * slant).max(1.0e-6).sqrt() / thick.max(1.0e-6)).min(seen)
     hidden := 1.0 - deep / seen
     close := grass_ground(
@@ -8985,9 +9005,14 @@ fn Scene.grass_part(
             )
         return
     mut tile := whole
-    keep := (field.share(away) * whole.count.to_float() * most).ceil().to_int().min(whole.count)
+    # What snow buries is not sent, but for a cover that may keep it off.
+    snowed := if self.covered() then 0.0 else self.snow_cover.max(0.0).min(1.0)
+    keep := (field.share(away) * whole.count.to_float() * most * grass_snow_sent(snowed))
+        .ceil()
+        .to_int()
+        .min(whole.count)
     tile.count = (keep - whole.first + whole.step - 1).max(0) / whole.step
-    if away < GRASS_FEET and field.feet > 0.0
+    if away < GRASS_FEET and field.feet > 0.0 and snowed < GRASS_SNOW_FEET
         # The low blades at the feet, after all of the square's.
         mut low_ones := whole
         low_ones.first = (whole.count + whole.step - 1) / whole.step * whole.step + whole.first

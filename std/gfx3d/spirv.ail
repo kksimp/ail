@@ -9169,7 +9169,7 @@ pub fn grass_vertex_words(by_place bool = false, weathered bool = false) List[in
     # gfx3d.grass_widen (Sqrt is 31).
     share_root := s.ext(31, s.float_t, [s.most(share, tiny)])
     widen := s.div(one, s.mul(share_root, s.ext(31, s.float_t, [share_root])))
-    keep := s.mul(s.mul(share, fd[25]), dense)
+    mut keep := s.mul(s.mul(share, fd[25]), dense)
     fi := s.to_f(i)
     mut feet_grow := s.mul(
         s.least(s.div(s.sub(s.f(gfx3d.GRASS_FEET), away), s.f(gfx3d.GRASS_FEET_RISE)), one),
@@ -9178,6 +9178,9 @@ pub fn grass_vertex_words(by_place bool = false, weathered bool = false) List[in
     # Snow (std.gfx3d.130) and a cover over the root (gfx3d.rain_bare), one
     # texel of the map: from 84 on the frame has gfx3d.rain_slot, at 54
     # gfx3d.Scene.snow_cover.
+    # `left` is gfx3d.grass_left, `own_left` how much of it this blade stands.
+    mut left := one
+    mut own_left := one
     mut open_sky := one
     mut snowed := zero
     mut white := zero
@@ -9216,6 +9219,22 @@ pub fn grass_vertex_words(by_place bool = false, weathered bool = false) List[in
             s.sub(one, s.mul(snowed, s.f(1.0 / gfx3d.GRASS_SNOW_FEET))),
             zero,
         ))
+        # What stays under the snow: fewer by their order, then each by its
+        # own number (gfx3d.grass_snow_sent).
+        left = s.sub(one, s.mul(s.f(gfx3d.GRASS_SNOW_GONE), s.mul(snowed, snowed)))
+        sent := s.least(s.mul(s.f(gfx3d.GRASS_SNOW_SENT), left), one)
+        keep = s.mul(keep, sent)
+        own_left = s.pick(
+            s.less(zero, snowed),
+            s.mul(
+                s.sub(
+                    s.mul(s.div(left, sent), s.f(1.0 + gfx3d.GRASS_SNOW_FADE)),
+                    s.mul(s.to_f(s.iand(s.shr(a, c8), c255)), by255),
+                ),
+                s.f(1.0 / gfx3d.GRASS_SNOW_FADE),
+            ),
+            one,
+        )
         # gfx3d.snow_share of the ground at the root, without its grains.
         up := s.part(s.unit(s.vec3(s.sub(zero, along_x), one, s.sub(zero, along_z))), 1)
         faces := s.ext(43, s.float_t, [s.mul(s.sub(up, s.f(0.35)), s.f(1.0 / 0.45)), zero, one])
@@ -9240,10 +9259,12 @@ pub fn grass_vertex_words(by_place bool = false, weathered bool = false) List[in
             s.mul(faces, s.most(s.ext(43, s.float_t, [s.mul(lies, s.f(9.0)), zero, one]), dusting)),
             zero,
         )
-    grow := s.pick(low_one, feet_grow, s.least(
+    mut grow := s.pick(low_one, feet_grow, s.least(
         s.div(s.sub(keep, fi), s.add(s.mul(keep, s.f(gfx3d.GRASS_GROW)), one)),
         one,
     ))
+    if weathered
+        grow = s.pick(low_one, grow, s.least(grow, own_left))
     out := s.ext(43, s.float_t, [
         s.div(s.sub(fd[23], away), s.mul(fd[23], s.f(gfx3d.GRASS_SINK))),
         zero,
@@ -9513,7 +9534,7 @@ pub fn grass_vertex_words(by_place bool = false, weathered bool = false) List[in
         )
         # Far off a blade is as white as its ground.
         far := s.pick(fixed, zero, s.ext(49, s.float_t, [
-            s.f(gfx3d.GRASS_SNOW_NEAR),
+            zero,
             s.f(gfx3d.GRASS_SNOW_FAR),
             s.div(away, fd[23]),
         ]))
@@ -9616,7 +9637,7 @@ pub fn grass_vertex_words(by_place bool = false, weathered bool = false) List[in
     thin := s.sub(one, s.mul(s.f(gfx3d.GRASS_STRAW_THIN), dry_here))
     mut stand := s.mul(s.mul(dense, high_share), thin)
     if weathered
-        stand = s.mul(stand, snow_low)
+        stand = s.mul(stand, s.mul(snow_low, left))
     slant := s.most(s.dot(floor, s.unit(to_eye)), zero)
     slope := s.div(slant, s.sqrt(s.most(s.sub(one, s.mul(slant, slant)), tiny)))
     deep := s.pick(fixed, seen_near, s.most(

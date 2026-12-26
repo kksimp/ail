@@ -2876,15 +2876,19 @@ without. The three renderers draw the same picture. *(ADR 1838)*
 
 Grass (std.gfx3d.95) takes the snow at each root: `c` is `snow_cover`, or 0
 where the one texel of the rain's square over the root says a cover is there
-(`rain_bare`). The blade's height is multiplied by `1 - GRASS_SNOW_SINK * c`
-(0.7), and that of the low blades at the feet by `1 - c / GRASS_SNOW_FEET`
-(0.5) as well. Its color goes to the snow's, in the light of the ground, by
+(`rain_bare`). Of the blades `grass_left(c)` = `1 - GRASS_SNOW_GONE * c * c`
+(0.9) stand out of the snow: about two thirds at 0.6 and one in ten at 1, each
+by a number of its own, so that they stand in no rows. A blade's height is
+multiplied by `1 - GRASS_SNOW_SINK * c` (0.65), and that of the low blades at
+the feet by `1 - c / GRASS_SNOW_FEET` (0.5) too.
+Its color goes to the snow's, in the light of the ground, by
 `c * smoothstep(GRASS_SNOW_FROM, 1, h)` (0.3), with `h` how far up the blade;
 a blade of three points takes `GRASS_SNOW_WIDE` (0.6) of that, and one of
 fewer than nine takes half as much of a white ground's color at its foot. From
-`GRASS_SNOW_NEAR` (0.25) to `GRASS_SNOW_FAR` (0.8) of `reach` that gives way,
-smoothly, to the ground's own `snow_share` there, its grains left out, for the whole blade, so no
-line shows where the blades end. Where the ground under grass (std.gfx3d.115)
+the camera to `GRASS_SNOW_FAR` (0.3) of `reach` that gives way, smoothly, to
+the ground's own `snow_share` there, its grains left out, for the whole blade,
+so a meadow is as white as the land past it and no line shows where the blades
+end. Where the ground under grass (std.gfx3d.115)
 is white by `s`, what grass takes from it and lays on it is multiplied by
 `1 - s` (`GroundColor.snowed`). Grass under a cover is dry too: what rain
 takes of its light (std.gfx3d.123) is none there. Only a scene with snow, or
