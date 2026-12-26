@@ -1259,16 +1259,31 @@ fn fill_triangle(
             # soak, gloss and the finishes' shine.
             mut snow := 0.0
             if snowfall > 0.0 and veil == none
-                snow = gfx3d.snow_share(
+                mut away := 0.0
+                if eye := camera.eye()
+                    away = at_world.minus(eye).length()
+                share, grain := gfx3d.snow_share(
                     snowfall,
                     at_world.x,
+                    at_world.y,
                     at_world.z,
                     lies,
                     (1.0 - normal.unit().dot(flat_normal)) * 4.0,
-                ) * open
-                if item.cutoff > 0.0 and item.layers == none
-                    snow *= gfx3d.SNOW_LEAF
+                    away: away,
+                    leaf: item.cutoff > 0.0 and item.layers == none,
+                )
+                snow = share * open
                 if snow > 0.0
+                    # It fills the joints, and its grains catch the light.
+                    held := normal.unit()
+                    rough_by := grain * open
+                    normal = gfx3d
+                        .v3(
+                            held.x + (flat_normal.x - held.x) * 0.7 * snow + rough_by,
+                            held.y + (flat_normal.y - held.y) * 0.7 * snow,
+                            held.z + (flat_normal.z - held.z) * 0.7 * snow - rough_by,
+                        )
+                        .unit()
                     left := 1.0 - snow
                     open *= left
                     if gloss < 0.0

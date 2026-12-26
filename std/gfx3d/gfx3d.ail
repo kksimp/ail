@@ -2486,24 +2486,51 @@ pub fn Instance.rain_taken(self, alpha float) float
 ## clip it, and a little blue; how much of it a cut-out holds, whose normals
 ## all say up; and the patches' size, so many a unit.
 pub SNOW_RED := 0.80
-pub SNOW_GREEN := 0.82
-pub SNOW_BLUE := 0.86
+pub SNOW_GREEN := 0.83
+pub SNOW_BLUE := 0.88
 pub SNOW_LEAF := 0.6
 pub SNOW_PATCH := 0.7
+pub SNOW_GRAIN := 16.0
 
-## How much of a place snow covers: `cover` is `Scene.snow_cover`, (`x`, `z`)
-## where it is, `up` how much its surface faces up, and `tilt` how far its
-## normal map turns it from that, 0 to 1: joints and edges fill first.
-pub fn snow_share(cover float, x float, z float, up float, tilt float) float
+## How much of a place snow covers, and the grain it gives the normal
+## (std.gfx3d.130): `cover` is `Scene.snow_cover`, (`x`, `y`, `z`) where the
+## place is, `up` how much its surface faces up, `tilt` how far its normal
+## map turns it from that, 0 to 1 (joints and edges fill first), `away` how
+## far the eye is, past which the grain fades, and `leaf` a cut-out.
+pub fn snow_share(
+    cover float,
+    x float,
+    y float,
+    z float,
+    up float,
+    tilt float,
+    away float = 0.0,
+    leaf bool = false,
+)(float, float)
     if not (cover > 0.0)
-        return 0.0
+        return (0.0, 0.0)
     faces := ((up - 0.35) / 0.45).max(0.0).min(1.0)
-    # The puddles' two sizes of noise, so that patches have a ragged edge.
+    # The puddles' two sizes of noise for the patches, and grains of a few
+    # centimetres that fray their edges and fade out before they shimmer.
     sx := x * SNOW_PATCH
     sz := z * SNOW_PATCH
-    held := 0.65 * puddle_wave(sx, sz) + 0.35 * puddle_wave(sx * 2.03 + 17.3, sz * 2.03 + 5.1)
-    level := cover.min(1.0) * (1.4 + tilt.max(0.0).min(1.0)) - 0.2 - held
-    faces * (level * 5.0).max(0.0).min(1.0)
+    wave := puddle_wave((x + y * 0.7) * SNOW_GRAIN, (z + y * 0.4) * SNOW_GRAIN)
+    fine := (wave - 0.5) * (1.5 - away / 8.0).max(0.0).min(1.0)
+    held := 0.65 * puddle_wave(sx, sz) + 0.35 * puddle_wave(
+        sx * 2.03 + 17.3,
+        sz * 2.03 + 5.1,
+    ) + 0.5 * fine
+    # A thin dusting everywhere open, which closes to patches.
+    level := cover.min(1.0) * (1.7 + tilt.max(0.0).min(1.0)) -
+        0.35 -
+        held -
+        0.5 * (1.0 - up).max(0.0)
+    patch := (level * 9.0).max(0.0).min(1.0)
+    dust := (cover * 1.2).min(0.35) * (0.8 + 0.9 * fine).max(0.0).min(1.0)
+    mut share := faces * patch.max(dust)
+    if leaf
+        share *= (SNOW_LEAF + 2.5 * fine).max(0.15).min(1.0)
+    (share, 0.5 * fine * share)
 
 ## How many times larger than the texture its patches are (std.gfx3d.66).
 pub PATCH_SPAN := 8.0
