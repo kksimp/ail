@@ -559,11 +559,14 @@ fn shade(
                             gfx3d.Tone.Clamp => 1.0
                             gfx3d.Tone.Reinhard => 2.0
                             gfx3d.Tone.Filmic => 3.0
+                            gfx3d.Tone.AgX => 4.0
+                            gfx3d.Tone.Neutral => 5.0
                     k := much * sharp
+                    was := gfx3d.untoned_color(found, exposure, tone)
                     seen = gfx3d.v3(
-                        seen.x + (gfx3d.untoned(found.x, exposure, tone) - seen.x) * k,
-                        seen.y + (gfx3d.untoned(found.y, exposure, tone) - seen.y) * k,
-                        seen.z + (gfx3d.untoned(found.z, exposure, tone) - seen.z) * k,
+                        seen.x + (was.x - seen.x) * k,
+                        seen.y + (was.y - seen.y) * k,
+                        seen.z + (was.z - seen.z) * k,
                     )
         if material
             much := if light.mirror > 0.0 then light.mirror else 1.0
@@ -601,7 +604,7 @@ fn shade(
     y := g * (lit.y + added.y + bounced.y) + mirrored.y
     z := b * (lit.z + added.z + bounced.z) + mirrored.z
     how := grade else return (byte_of(x), byte_of(y), byte_of(z))
-    (toned(x + given.x.pow(2.2), how), toned(y + given.y.pow(2.2), how), toned(z + given.z.pow(2.2), how))
+    toned(gfx3d.v3(x + given.x.pow(2.2), y + given.y.pow(2.2), z + given.z.pow(2.2)), how)
 
 ## A place of the frame before for the mirrored line: its pixel, how far the
 ## line is behind what that frame showed there (`depth_gap`), and how far
@@ -693,13 +696,22 @@ fn marched(
     much := edge * (1.0 - gfx3d.smooth_step(0.8, 1.0, high))
     (gfx3d.v3(px[spot].to_int().to_float() / 255.0, px[spot + 1].to_int().to_float() / 255.0, px[spot + 2].to_int().to_float() / 255.0), much)
 
-## A linear amount of light as the byte a graded frame shows (std.gfx3d.39).
-fn toned(light float, grade gfx3d.Grade) u8
+## A linear color as the bytes a graded frame shows (std.gfx3d.39).
+fn toned(light gfx3d.Vec3, grade gfx3d.Grade)(u8, u8, u8)
+    tone := match grade.tone
+        gfx3d.Tone.AgX => 4.0
+        gfx3d.Tone.Neutral => 5.0
+        _ => return (toned_part(light.x, grade), toned_part(light.y, grade), toned_part(light.z, grade))
+    seen := gfx3d.curved(light, grade.exposure, tone)
+    (byte_of(seen.x), byte_of(seen.y), byte_of(seen.z))
+
+## One channel of it, for the tones that fit each by itself.
+fn toned_part(light float, grade gfx3d.Grade) u8
     e := light * grade.exposure
     v := match grade.tone
         gfx3d.Tone.Clamp => e
         gfx3d.Tone.Reinhard => e / (e + 1.0)
-        gfx3d.Tone.Filmic => (e * (e * 2.51 + 0.03)) / (e * (e * 2.43 + 0.59) + 0.14)
+        _ => (e * (e * 2.51 + 0.03)) / (e * (e * 2.43 + 0.59) + 0.14)
     byte_of(v.max(0.0).min(1.0).pow(1.0 / 2.2))
 
 ## The parts of `0xRRGGBB`, each from 0 to 1.
@@ -1526,9 +1538,10 @@ fn paint_sky(
             seen := cube_smoothed(cube, 0, middle.plus(side.times(right)).plus(rise.times(up)))
             at := (y * w + x) * 4
             if grade := graded
-                px[at] = toned(seen.x.pow(2.2), grade)
-                px[at + 1] = toned(seen.y.pow(2.2), grade)
-                px[at + 2] = toned(seen.z.pow(2.2), grade)
+                r, g, b := toned(gfx3d.v3(seen.x.pow(2.2), seen.y.pow(2.2), seen.z.pow(2.2)), grade)
+                px[at] = r
+                px[at + 1] = g
+                px[at + 2] = b
             else
                 px[at] = byte_of(seen.x)
                 px[at + 1] = byte_of(seen.y)

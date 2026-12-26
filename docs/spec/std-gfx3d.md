@@ -298,6 +298,43 @@ are linear amounts. The sum is multiplied by `exposure`, fitted by `tone`
 background stays as given. Without a `grade` pictures are as before.
 *(ADR 1692)*
 
+**std.gfx3d.100** — `Tone.AgX` and `Tone.Neutral` fit the three channels
+together, so strong colored light goes to white where the tones of
+std.gfx3d.39 end in a bare primary. `curved(light, exposure, tone)` is the
+screen color of a linear one, `tone` being 4 or 5 as `Scene.graded` counts.
+With `v` the light times the exposure:
+
+- `AgX`: each channel becomes `0.8 v + s`, `s` the sum of the channels times
+  `AGX_SHARES` (sRGB's primaries moved a fifth of the way to its white); then
+  `x = clamp((log2(max(v, 1e-10)) - AGX_LOW) / AGX_STOPS, 0, 1)`, which is 10
+  powers of 2 below a grey of 0.18 to 6.5 above it; then the polynomial
+  `AGX_CURVE` of `x`; then the first step turned round and a clamp. That is
+  the screen value already: `1/2.2` is not applied.
+- `Neutral` is Khronos PBR Neutral: with `l` the least channel, at most 0.08,
+  `l - 6.25 l^2` is taken from each. Where the most of what is left, `p`, is
+  over 0.76, it becomes `n = 1 - 0.0576 / (p - 0.52)`, the color is scaled by
+  `n / p` and mixed with a grey of `n` by `1 - 1 / (0.15 (p - n) + 1)`. The
+  result is clamped and encoded as `v^(1/2.2)`. A surface color lit by a light
+  of 1 is so shown nearly as it was picked, a little darker.
+
+`untoned_color(c, exposure, tone)` turns every tone round for the mirrored
+frame (std.gfx3d.84), without the top 0.02. Everything else is as under
+std.gfx3d.39. Only shaders of a scene with one of the two hold their code
+(`EXTRA_CURVES`); the others are as before to the bit. *(ADR 1811)*
+
+```ail rules=std.gfx3d.100
+use std.gfx3d
+
+fn main()
+    lamp := gfx3d.v3(16.0, 0.3, 0.0)
+    for tone in [gfx3d.Tone.AgX, gfx3d.Tone.Neutral]
+        mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0), [], 0x000000)
+        scene.grade = gfx3d.Grade(tone: tone)
+        exposure, number := scene.graded()
+        seen := gfx3d.curved(lamp, exposure, number)
+        print("{number}: {seen.y > 0.4}")
+```
+
 **std.gfx3d.40** — `Scene.particles` are groups drawn after the items, in the
 list's order. Each `Particle` is a square of side `size` centered `at`, facing
 the camera, in its `color` and `alpha` times its group's `texture` (color and

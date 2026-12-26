@@ -755,11 +755,18 @@ pub struct Fog
 
 ## How a graded frame fits the light it adds up into what a screen shows:
 ## `Clamp` cuts off at white, `Reinhard` is `v / (1 + v)`, and `Filmic` holds
-## contrast in the middle and rolls off the bright end.
+## contrast in the middle and rolls off the bright end. Those three fit each
+## channel by itself, so a strong colored light ends in a bare primary; `AgX`
+## and `Neutral` (std.gfx3d.100) let it go to white as film does. `AgX` is soft
+## and a little pale, for scenes with very bright lights; `Neutral` shows
+## colors as they are and changes only what is nearly white, for products and
+## flat art.
 pub enum Tone
     Clamp
     Reinhard
     Filmic
+    AgX
+    Neutral
 
 ## Lighting in linear light, then tone mapping (std.gfx3d.39). A surface's color
 ## and what it gives off are decoded from screen values with a gamma of 2.2, lit,
@@ -841,7 +848,65 @@ pub fn Scene.graded(self, eye float = 1.0)(float, float)
         Tone.Clamp => 1.0
         Tone.Reinhard => 2.0
         Tone.Filmic => 3.0
+        Tone.AgX => 4.0
+        Tone.Neutral => 5.0
     (g.exposure, number)
+
+## The share of each channel that `Tone.AgX` puts into all three (std.gfx3d.100):
+## what moving the primaries of sRGB a fifth of the way to its white comes to.
+pub AGX_SHARES := [0.0424, 0.07843, 0.07917]
+
+## The curve of `Tone.AgX` as a polynomial from 0 to 1, the number for `x`
+## first: a fit, within 0.0034, of the curve `untoned_color` turns round.
+pub AGX_CURVE := [0.1241389, 0.2164146, -6.0211668, 30.6996400, -39.3536371, 15.3346104]
+
+## How bright the darkest light that `Tone.AgX` tells from black is, as a power
+## of 2, and how many powers of 2 lie from there to white: 10 below a grey of
+## 0.18 to 6.5 above it.
+pub AGX_LOW := -12.473931
+pub AGX_STOPS := 16.5
+
+## `v` with the share of `AGX_SHARES` of its channels put into all three.
+fn inset(v Vec3) Vec3
+    given := v.x * AGX_SHARES[0] + v.y * AGX_SHARES[1] + v.z * AGX_SHARES[2]
+    v3(v.x * 0.8 + given, v.y * 0.8 + given, v.z * 0.8 + given)
+
+## `inset` turned round.
+fn outset(v Vec3) Vec3
+    taken := (v.x * AGX_SHARES[0] + v.y * AGX_SHARES[1] + v.z * AGX_SHARES[2]) * 1.25
+    v3(v.x * 1.25 - taken, v.y * 1.25 - taken, v.z * 1.25 - taken)
+
+## One channel of light through the curve of `Tone.AgX`, 0 to 1.
+fn agx_curve(light float) float
+    x := ((light.max(0.0000000001).log2() - AGX_LOW) / AGX_STOPS).max(0.0).min(1.0)
+    mut sum := 0.0
+    for k in 0..6
+        sum = (sum + AGX_CURVE[5 - k]) * x
+    sum
+
+fn held(v Vec3) Vec3
+    v3(v.x.max(0.0).min(1.0), v.y.max(0.0).min(1.0), v.z.max(0.0).min(1.0))
+
+## The screen color, each channel 0 to 1, that the linear `light` comes to with
+## `Tone.AgX` (std.gfx3d.100): `tone` 4 as `Scene.graded` counts. Any `tone`
+## above 4.5 is `Tone.Neutral`.
+pub fn curved(light Vec3, exposure float, tone float) Vec3
+    v := light.times(exposure)
+    if tone < 4.5
+        # The curve gives screen values already.
+        m := inset(v)
+        return held(outset(v3(agx_curve(m.x), agx_curve(m.y), agx_curve(m.z))))
+    # Khronos PBR Neutral, https://github.com/KhronosGroup/ToneMapping. Copyright
+    # 2024 The Khronos Group Inc., Apache License 2.0; changed: with no branches.
+    low := v.x.min(v.y).min(v.z).min(0.08)
+    off := low - 6.25 * low * low
+    peak := (v.x.max(v.y).max(v.z) - off).max(0.76)
+    top := 1.0 - 0.0576 / (peak - 0.52)
+    keep := 1.0 / (0.15 * (peak - top) + 1.0)
+    much := top / peak * keep
+    white := top * (1.0 - keep) - off * much
+    out := held(v3(v.x * much + white, v.y * much + white, v.z * much + white))
+    v3(out.x.pow(1.0 / 2.2), out.y.pow(1.0 / 2.2), out.z.pow(1.0 / 2.2))
 
 ## One particle (std.gfx3d.40): a square of side `size` in the world, centered
 ## `at`, that faces the camera.
@@ -1399,6 +1464,8 @@ pub EXTRA_COVER := 16384
 pub EXTRA_CONES := 32768
 ## Many lamps, found by the cell a place is in (std.gfx3d.87).
 pub EXTRA_MANY := 65536
+## A grade with `Tone.AgX` or `Tone.Neutral` (std.gfx3d.100).
+pub EXTRA_CURVES := 8388608
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1442,6 +1509,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_PATCHES
     if self.grade != none
         out += EXTRA_GRADE
+        if self.graded().1 > 3.5
+            out += EXTRA_CURVES
     if self.fog != none
         out += EXTRA_FOG
     if self.shadow_steps() > 1
@@ -1747,7 +1816,8 @@ pub fn mirror_sharp(material bool, gloss float, rough float) float
 
 ## The light that a frame's color `c`, one channel from 0 to 1, was before the
 ## grade with this exposure and tone (`Scene.graded`) turned it into that
-## color (std.gfx3d.39); with tone 0, no grade, the color itself.
+## color (std.gfx3d.39); with tone 0, no grade, the color itself. For the tones
+## that mix the channels see `untoned_color`.
 pub fn untoned(c float, exposure float, tone float) float
     if tone < 0.5
         return c
@@ -1763,6 +1833,39 @@ pub fn untoned(c float, exposure float, tone float) float
         k := v.min(0.98)
         e = k / (1.0 - k)
     e / exposure.max(0.0001)
+
+## `untoned` of a whole color, for every tone: `curved` turned round for
+## `Tone.AgX` and `Tone.Neutral` (std.gfx3d.100), whose tops are left out.
+pub fn untoned_color(c Vec3, exposure float, tone float) Vec3
+    if tone < 3.5
+        return v3(
+            untoned(c.x, exposure, tone),
+            untoned(c.y, exposure, tone),
+            untoned(c.z, exposure, tone),
+        )
+    much := 1.0 / exposure.max(0.0001)
+    if tone < 4.5
+        m := inset(held(c))
+        v := outset(v3(agx_light(m.x), agx_light(m.y), agx_light(m.z)))
+        return v3(v.x.max(0.0) * much, v.y.max(0.0) * much, v.z.max(0.0) * much)
+    v := v3(untoned(c.x, 1.0, 1.0), untoned(c.y, 1.0, 1.0), untoned(c.z, 1.0, 1.0))
+    top := v.x.max(v.y).max(v.z).max(0.76).min(0.98)
+    peak := 0.0576 / (1.0 - top) + 0.52
+    keep := 1.0 / (0.15 * (peak - top) + 1.0)
+    white := top * (1.0 - keep)
+    k := peak / (top * keep)
+    w := v3((v.x - white) * k, (v.y - white) * k, (v.z - white) * k)
+    low := w.x.min(w.y).min(w.z).max(0.0).min(0.04)
+    off := (low / 6.25).sqrt() - low
+    v3((w.x + off).max(0.0) * much, (w.y + off).max(0.0) * much, (w.z + off).max(0.0) * much)
+
+## The light that the curve of `Tone.AgX` turned into `shown`.
+fn agx_light(shown float) float
+    off := shown.min(0.98) - 0.5
+    size := if off < 0.0 then 0.512277 else 0.551694
+    u := off.abs() / size
+    x := u / (1.0 - u * u * u).pow(1.0 / 3.0) * size * 0.5
+    2.0.pow((10.0 / 16.5 + (if off < 0.0 then 0.0 - x else x)) * AGX_STOPS + AGX_LOW)
 
 ## The surroundings shiny surfaces mirror: `reflections`, else `environment`
 ## (std.gfx3d.57).
