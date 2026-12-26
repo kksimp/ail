@@ -2352,7 +2352,8 @@ each unit of `Scene.wind`) and leans with the gusts (`Scene.gust`). A streak
 shows `RAIN_SHUTTER` (0.06) seconds of its path, `Scene.rain_width` (1.2, at
 least 1) pixels wide at any distance. It hides `RAIN_ALPHA` (0.42) of what is behind it near
 by and a quarter of that at 40 units, and none within `RAIN_NEAR` (1.3) of
-the eye. Its color is the sky's light and half the sun's, and that of the
+the eye. Each streak has a strength of its own, from 0.55 of that up, and
+comes and goes over the outer thirds of its length (`rain_along`). Its color is the sky's light and half the sun's, and that of the
 first `RAIN_LAMPS` (4) of `lamps_in_order` where it is, so that a brighter
 light for a moment is lightning. The scene's fog dims it as it does anything
 else; the rain adds no haze of its own. With `Scene.rain_cover`,

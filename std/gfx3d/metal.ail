@@ -890,7 +890,7 @@ SHADERS := """
     // Rain in the air (std.gfx3d.116): one strip of four points a streak, as
     // gfx3d.rain_drop. b is Scene.rain_block, with 1 at 63 to swap the red
     // and blue channels.
-    struct Rained \{ float4 pos [[position]]; float4 color [[flat]]; };
+    struct Rained \{ float4 pos [[position]]; float4 color [[flat]]; float along; };
     vertex Rained rain_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                          constant float* b [[buffer(0)]],
                          depth2d<float> map [[texture(0)]]) \{
@@ -906,7 +906,8 @@ SHADERS := """
         float3 at = eye - size * 0.5 + (turn - float3(floor(turn.x), floor(turn.y), floor(turn.z))) * size;
         float flat = length(at.xz - eye.xz);
         float away = length(at - eye);
-        float alpha = b[43] * saturate(away - 1.3);
+        float alpha = b[43] * (0.55 + 0.45 * (float(iid * 668265263u) / 4294967296.0));
+        alpha *= saturate(away - 1.3);
         alpha *= 1.0 - 0.75 * min(flat / (b[20] * 0.5), 1.0);
         alpha *= saturate((side * 0.5 - flat) / (side * 0.05));
         alpha *= saturate((b[39] - float(iid)) / 64.0);
@@ -936,6 +937,7 @@ SHADERS := """
         Rained o;
         o.pos = float4(0.0, 0.0, -1.0, 1.0);
         o.color = float4(0.0);
+        o.along = vid >= 2 ? 1.0 : 0.0;
         if (!(alpha > 0.0 && a.w > 0.05 && c.w > 0.05 && a.z >= 0.0 && c.z >= 0.0)) return o;
         float2 view = float2(b[22], b[23]);
         float2 one = float2(a.x / a.w + 1.0, 1.0 - a.y / a.w) * 0.5 * view;
@@ -963,7 +965,9 @@ SHADERS := """
         return o;
     }
     fragment float4 rain_f(Rained in [[stage_in]]) \{
-        return in.color;
+        float4 c = in.color;
+        c.a *= saturate(3.0 * min(in.along, 1.0 - in.along));
+        return c;
     }
     vertex float4 back_v(uint vid [[vertex_id]]) \{
         float2 q = float2((vid << 1) & 2, vid & 2);
