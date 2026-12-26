@@ -1557,6 +1557,54 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                 hair_far_changed += 1
     print("soft edges: {hair_apart} of 65536 pixels differ from the processor's {hair_apart < 2500}")
     print("soft edges change the picture close by: {hair_changed > 2000}, and no pixel far away: {hair_far_changed == 0}")
+    # Skin in shadows of the sun, with no lamp and none of the other effects,
+    # on items with no shine and no maps.
+    mut sun := game
+    sun.items = two_plain
+    for k in 0..2
+        sun.items[k].normals = none
+        sun.items[k].roughness = none
+        sun.items[k].emissive = none
+    sun.light.points = []
+    sun.light.shadows = true
+    sun.light.shadow_steps = 1
+    sun.environment = none
+    sun.sky = false
+    sun.light.ground_color = none
+    sun.light.bounce = 0.0
+    sun.light.mirror = 0.0
+    sun.wetness = 0.0
+    sun.fog = none
+    sun.grade = none
+    sun.finishes = [gfx3d.Finish(near: 0.0)]
+    mut sunny := gpu.render(sun, 256, 256)?
+    for _ in 0..24
+        sunny = gpu.render(sun, 256, 256)?
+    sun.finishes = [gfx3d.Finish(scatter: 0x804020, near: 0.0, thick: 4.0)]
+    sunny_skin := gpu.render(sun, 256, 256)?
+    sunny_there := cpu.render(sun, 256, 256)?
+    mut sunny_apart := 0
+    mut sunny_changed := 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(sunny_skin.pixel(x, y), sunny_there.pixel(x, y))
+                sunny_apart += 1
+            if sunny_skin.pixel(x, y) != sunny.pixel(x, y)
+                sunny_changed += 1
+    print("skin in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
+    # Cloth's shine there (std.gfx3d.102).
+    sun.finishes = [gfx3d.Finish(sheen: 0xffffff, sheen_rough: 0.8, near: 0.0)]
+    sunny_cloth := gpu.render(sun, 256, 256)?
+    cloth_sun := cpu.render(sun, 256, 256)?
+    sunny_apart = 0
+    sunny_changed = 0
+    for y in 0..256
+        for x in 0..256
+            if not alike(sunny_cloth.pixel(x, y), cloth_sun.pixel(x, y))
+                sunny_apart += 1
+            if sunny_cloth.pixel(x, y) != sunny.pixel(x, y)
+                sunny_changed += 1
+    print("cloth in the sun alone, with no shine and no maps: {sunny_apart} of 65536 pixels differ from the processor's {sunny_apart < 2500}, and it changes the picture {sunny_changed > 500}")
     game.finishes = []
     # And with puddles (std.gfx3d.82), whose pattern is whole-number work
     # that every renderer does alike.
