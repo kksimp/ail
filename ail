@@ -63,7 +63,7 @@ if [ -n "$on_windows" ]; then
                 done ;;
         esac
         if [ -n "$fast" ]; then
-            export AIL_ROOT="$wroot" AIL_COMPILER="$wroot/compiler" AIL="${AIL:-$wroot/ail.cmd}"
+            export AIL_ROOT="$wroot" AIL_COMPILER="$wroot/compiler" AIL="$wroot/ail.cmd"
             if [ "$fast" = check ]; then shift; exec "$wroot/.native/ail.exe" check-program --summary "$@"; fi
             if [ "$fast" = run ]; then
                 # The program's own run settings are hidden from the compiler and put back before it starts (ail.ps1).
@@ -394,8 +394,9 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
     # The CLI is stale when the compiler or std sources are not the ones it was built from: `.native/ail.src` holds a
     # checksum of every `.ail` file's contents and path, taken before the build started. File times can't say: a tree
     # switched while the CLI was building leaves the new CLI newer than sources it never read, a deleted file leaves
-    # nothing newer, and a copy that keeps times can be older than the CLI.
-    src_stamp() { (cd "$root" && find compiler std -name '*.ail' -type f -exec cksum {} + 2>/dev/null | LC_ALL=C sort -k 3 | cksum); }
+    # nothing newer, and a copy that keeps times can be older than the CLI. A hidden file (`ail test` of a compiler file
+    # writes its copy beside it as `.ail-test-...`) is no source: with it every `ail` started meanwhile built the CLI again.
+    src_stamp() { (cd "$root" && find compiler std -name '*.ail' ! -name '.*' -type f -exec cksum {} + 2>/dev/null | LC_ALL=C sort -k 3 | cksum); }
     src_now=; src_stale=
     if [ "${AIL_NATIVE_FRESH:-}" != 1 ]; then
         src_now="$(src_stamp)"
@@ -403,7 +404,7 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
             [ "$src_now" = "$(cat "$root/.native/ail.src" 2>/dev/null)" ] || src_stale=1
         elif [ -x "$native" ]; then
             # A CLI from before the checksum was kept: the file times decide once, and a CLI they pass gets its checksum.
-            if [ -n "$(find "$root/compiler" "$root/std" -name '*.ail' -newer "$native" 2>/dev/null | head -n 1)" ]; then src_stale=1
+            if [ -n "$(find "$root/compiler" "$root/std" -name '*.ail' ! -name '.*' -newer "$native" 2>/dev/null | head -n 1)" ]; then src_stale=1
             elif [ -z "$seed_moved" ] && [ "$have_stage" = "$want_stage" ]; then echo "$src_now" > "$root/.native/ail.src"; fi
         fi
     fi
@@ -417,8 +418,19 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
         if [ ! -x "$root/.native/seed" ] || [ "$(cat "$root/.native/seed.tag" 2>/dev/null)" != "$want_tag" ]; then
             if "$root/tools/release/fetch-seed.sh"; then echo "$want_tag" > "$root/.native/seed.tag"; else rm -f "$root/.native/seed"; fi
         fi
+        # The CLI's own build reads this checkout's compiler/ and none of the settings of the command it is built for: with
+        # `AIL_COMPILER` from another checkout the seed took its runtime from there, and `run --trace` gave a CLI that traces.
+        own_build() {
+            (
+                unset AIL_INSTRUMENT AIL_INSTRUMENT_SITES AIL_INSTRUMENT_OUT AIL_SANITIZE AIL_TRACE_JSON AIL_TRACE_LIMIT \
+                    AIL_RECORD AIL_REPLAY AIL_SEED AIL_SCHEDULE AIL_DETERMINISTIC AIL_PARALLEL AIL_ACCEL AIL_ACCEL_DENY AIL_PERF_EXPLAIN \
+                    AIL_MAX_STEPS AIL_MAX_MEMORY_MB AIL_TIMEOUT_MS AIL_GC_STATS AIL_GC_VERIFY AIL_LEAK
+                export AIL_ROOT="$root" AIL_COMPILER="$root/compiler"
+                exec "$@"
+            )
+        }
         if [ -x "$root/.native/seed" ]; then
-            if AIL_ROOT="$root" "$root/.native/seed" build "$root/compiler/main.ail" -o "$stage1.new" 2>"$log"; then
+            if own_build "$root/.native/seed" build "$root/compiler/main.ail" -o "$stage1.new" 2>"$log"; then
                 mv "$stage1.new" "$stage1"
             elif [ "$want_stage" = 2 ] && [ "$have_stage" = 2 ] && [ -x "$native" ]; then
                 # The tree uses what the seed can't build yet: the stage 2 already here builds the next one.
@@ -432,7 +444,7 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
         rm -f "$stage1.new"
         if [ "$want_stage" = 2 ]; then
             # Stage 1 builds stage 2 from the same tree.
-            AIL_ROOT="$root" AIL_COMPILER="$root/compiler" "$stage1" build "$root/compiler/main.ail" -o "$native.new" 2>"$log" || { cat "$log" >&2; rm -f "$native.new" "$stage1"; die "stage 1 couldn't build stage 2 of the native CLI (\`AIL_USE_SEED=1\` keeps stage 1)"; }
+            own_build "$stage1" build "$root/compiler/main.ail" -o "$native.new" 2>"$log" || { cat "$log" >&2; rm -f "$native.new" "$stage1"; die "stage 1 couldn't build stage 2 of the native CLI (\`AIL_USE_SEED=1\` keeps stage 1)"; }
             rm -f "$stage1"
         else
             mv "$stage1" "$native.new"

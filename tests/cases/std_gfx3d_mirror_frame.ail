@@ -1,0 +1,95 @@
+## Reflections of the scene (std.gfx3d.84): with `Scene.mirror_frame` a
+## smooth, shiny surface shows what the frame before showed along the
+## mirrored line of sight. The first frame has none to mirror, and a scene
+## without it is drawn as before.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## How many pixels of the two pictures differ.
+fn apart(a image.Image, b image.Image) int
+    mut count := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if a.pixel(x, y) != b.pixel(x, y)
+                count += 1
+    count
+
+## How many pixels of the lower half are clearly red.
+fn red_below(a image.Image) int
+    mut count := 0
+    for y in a.height / 2..a.height
+        for x in 0..a.width
+            p := a.pixel(x, y)
+            if ((p >> 24) & 255) > ((p >> 16) & 255) + 12
+                count += 1
+    count
+
+fn main() ! render.RenderError
+    print("a dull surface mirrors none of it {gfx3d.mirror_sharp(false, 32.0, 0.0) == 0.0}, a polished one all {gfx3d.mirror_sharp(false, 300.0, 0.0) == 1.0}")
+    print("a smooth material all {gfx3d.mirror_sharp(true, 0.0, 0.05) == 1.0}, a rough one none {gfx3d.mirror_sharp(true, 0.0, 0.5) == 0.0}")
+    print("no grade leaves a color {gfx3d.untoned(0.25, 1.0, 0.0) == 0.25}")
+    # Reinhard with exposure 2: light 0.5 shows as 0.5 to the power 1 / 2.2.
+    back := gfx3d.untoned((0.5).pow(1.0 / 2.2), 2.0, 2.0)
+    print("a graded color gives its light back {(back - 0.5).abs() < 0.001}")
+    mut r := render.software()
+    ground := r.add_mesh(gfx3d.box(40.0, 0.2, 40.0))
+    wall := r.add_mesh(gfx3d.box(3.0, 3.0, 0.3))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.5, 6.0), gfx3d.v3(0.0, 0.8, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [
+            gfx3d.Instance(
+                mesh: ground,
+                at: gfx3d.v3(0.0, -0.1, 0.0),
+                color: 0x303030,
+                shine: 0.9,
+                gloss: 400.0,
+            ),
+            gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 1.5, -2.0), color: 0xff2010),
+        ],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.3, -0.8, -0.5),
+        ambient: 0.6,
+        diffuse: 0.5,
+        mirror: 1.0,
+    )
+    print("off: block {scene.mirror_block(cam.view_proj, 96, 96) == none}, extras {scene.lit_extras()}")
+    plain := r.render(scene, 96, 96)?
+    scene.mirror_frame = gfx3d.MirrorFrame()
+    print("on: extras {scene.lit_extras()}, no block without a frame {scene.mirror_block(none, 96, 96) == none}")
+    block := scene.mirror_block(cam.view_proj, 96, 96) else []
+    print("block {block.len()} numbers, reach {block[16]}, thick {block[17]}, size {block[18]} {block[19]}")
+    mut fresh := render.software()
+    _ := fresh.add_mesh(gfx3d.box(40.0, 0.2, 40.0))
+    _ := fresh.add_mesh(gfx3d.box(3.0, 3.0, 0.3))
+    first := fresh.render(scene, 96, 96)?
+    print("the first frame has nothing to mirror {apart(plain, first) == 0}")
+    second := fresh.render(scene, 96, 96)?
+    print("the second shows the wall in the floor {red_below(second) > red_below(first) + 100}")
+    third := fresh.render(scene, 96, 96)?
+    print("and the picture settles {apart(second, third) < 200}")
+    # A cut: the frame before is another place.
+    scene.mirror_frame = gfx3d.MirrorFrame(cut: true)
+    print("a cut mirrors nothing {apart(plain, fresh.render(scene, 96, 96)?) == 0}")
+    scene.mirror_frame = gfx3d.MirrorFrame()
+    print("the frame after a cut does {red_below(fresh.render(scene, 96, 96)?) > red_below(first) + 100}")
+    # A frame of another size has none before it.
+    small := fresh.render(scene, 64, 64)?
+    scene.mirror_frame = none
+    print("another size starts again {apart(small, fresh.render(scene, 64, 64)?) == 0}")
+    # A dull floor mirrors nothing of the frame.
+    scene.items[0].gloss = 24.0
+    dull := fresh.render(scene, 96, 96)?
+    scene.mirror_frame = gfx3d.MirrorFrame()
+    _ := fresh.render(scene, 96, 96)?
+    print("a dull floor is as without {apart(dull, fresh.render(scene, 96, 96)?) == 0}")
+    # A line that leaves the frame finds nothing: a short reach ends before
+    # the wall.
+    scene.items[0].gloss = 400.0
+    scene.mirror_frame = gfx3d.MirrorFrame(reach: 0.2)
+    _ := fresh.render(scene, 96, 96)?
+    print("a short reach stops before the wall {red_below(fresh.render(scene, 96, 96)?) < red_below(second) - 100}")

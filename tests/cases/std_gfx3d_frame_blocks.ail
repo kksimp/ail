@@ -1,0 +1,45 @@
+## A frame on a graphics card takes no `std.mem` block (#3316): each block is a
+## mapping of its own, so about 40 of them a frame were 35 page faults a frame
+## on Vulkan. Counted where the system says how many faults the process had
+## (Linux); a host with no card, or no count, has nothing to compare.
+
+use std.fs
+use std.gfx3d
+use std.gfx3d.render
+
+## Page faults of this process so far, 0 where the system keeps no such file.
+fn faults() int
+    text := fs.read_text("/proc/self/stat") else ""
+    cut := text.split(" ")
+    if cut.len() < 10
+        return 0
+    cut[9].to_int() else 0
+
+fn main() ! render.RenderError
+    mut r := render.open_gpu() else _
+        print(true)
+        return
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut items := List[gfx3d.Instance]()
+    for i in 0..20
+        items.push(gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(i.to_float() * 0.3 - 3.0, 0.0, -6.0),
+            color: 0x808080,
+        ))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 0.0, -1.0), 50.0, 1.0)
+    scene := gfx3d.scene(cam, items, 0x204060)
+    mut before := 0
+    mut after := 0
+    unsafe
+        block := mem.alloc(64 * 64 * 4, 0.to_u8())
+        # The first frames make the targets and look the card's functions up.
+        for _ in 0..30
+            r.render_to(scene, 64, 64, block)?
+        before = faults()
+        for _ in 0..100
+            r.render_to(scene, 64, 64, block)?
+        after = faults()
+        mem.free(block)
+    # Measured with a software card: 3,500 faults in the 100 frames before, 250 after.
+    print(after - before < 1500)

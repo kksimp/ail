@@ -1,0 +1,54 @@
+## own.val.1: a list made of stored elements (`reversed`, `take`, a map's `values`) is a value of its own as an argument too, also when
+## the function changes those elements through a `ref`.
+struct Row
+    marks List[int]
+    name str
+
+struct Book
+    rows List[Row]
+    by_name Map[str, Row]
+
+fn mark(mut rows List[Row])
+    rows[0].marks.push(9)
+
+fn change(b ref Book) int
+    mark(mut b.rows)
+    b.by_name["a"].marks.push(9)
+    0
+
+fn after(b ref Book, rows List[Row])
+    _ := change(b)
+    print("{rows[0].marks}")
+
+fn Book.after(self, b ref Book, rows List[Row])
+    _ := change(b)
+    print("{self.rows.len()} {rows[0].marks}")
+
+fn maybe(b ref Book, rows List[Row]?)
+    _ := change(b)
+    print("{(rows else [])[0].marks}")
+
+fn book() Book
+    Book(rows: [Row(marks: [1], name: "a")], by_name: {"a": Row(marks: [1], name: "a")})
+
+fn main()
+    after(ref book(), [Row(marks: [1], name: "b")])
+    a := ref book()
+    after(a, a.rows.reversed())
+    b := ref book()
+    after(b, b.rows.take(5))
+    c := ref book()
+    after(c, c.by_name.values())
+    d := ref book()
+    after(d, d.rows.take(3).reversed().take(1))
+    e := ref book()
+    after(e, if e.rows.len() > 0 then e.rows.reversed() else [])
+    f := ref book()
+    book().after(f, f.rows.reversed())
+    g := ref book()
+    maybe(g, g.rows.reversed())
+    h := ref book()
+    twice := |rows List[Row]| rows[0].marks.len() * 10 + change(h) + rows[0].marks.len()
+    print("{twice(h.rows.reversed())}")
+    # What the function wrote is in the book.
+    print("{a.rows[0].marks} {c.by_name["a"].marks}")

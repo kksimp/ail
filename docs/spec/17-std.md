@@ -482,6 +482,35 @@ fn main() !
     fs.will_need(w, 0, w.len())
     print(fs.prefault(w, 0, w.len()))         # the whole file is in memory now
 ```
+
+**std.fs.59** — *(experimental)* `hold(view bytes, at int, n int) ! IoError` and `evict(view bytes, at int, n int)`
+choose which parts of a mapped file stay in memory, for a program that reads more of the file, over and over, than fits.
+`hold` keeps the pages of the range in memory until `evict` or `unmap`: locked as `fs.lock` (`std.fs.43`) does, and
+where the system refuses that (the limit on locked memory, 8 MB for most accounts on Linux) as a copy of the program's
+own at the same place in the view, which counts as the program's memory and does not show later changes to the file. It
+fails when neither can be had: `fs.lock`'s error, on Windows always kind `other`, and for a `fs.map_shared` view where
+the lock is refused. `evict` takes the pages of the range out of memory now, held and locked ones too, where `fs.drop`
+leaves them in the system's file cache: Linux (`madvise` with `MADV_PAGEOUT`, 5.4 and later) puts them out of that cache
+when this account owns the file or may write it and no other program has it mapped; otherwise, and on macOS and Windows,
+it is `fs.unlock` and `fs.drop`. The range is clipped and widened to whole pages as in `std.fs.42`, so `evict` of a range
+that ends inside a held page evicts that page. A page used again is read from the file again. Neither changes what the
+view holds; an empty range, and bytes that are not a view, do nothing. *(ADR 1763, provisional)*
+
+```ail norun rules=std.fs.59
+use std.fs
+
+fn main() !
+    w := fs.map("model.bin")?                 # larger than memory, read from end to end again and again
+    part := w.len() / 2
+    fs.hold(w, 0, part)?                      # this half stays
+    mut at := part
+    while at < w.len()
+        fs.will_need(w, at + 1048576, 1048576)
+        print(w[at])
+        fs.evict(w, at, 1048576)              # done with it: its memory is for the pages asked for
+        at += 1048576
+```
+
 **std.fs.45** — `fd_open(path str, mode int) int ! IoError` opens `path` and returns a descriptor the program
 must `fd_close`; it is the primitive under `std.file`, which a program normally uses instead. `mode` 0 opens for
 reading, 1 creates the file or empties it, 2 creates it if missing and writes in place (nothing is emptied), 3 creates
@@ -2161,6 +2190,20 @@ fn main()
     print(os.swap_used() >= 0)             # true
 ```
 
+**std.os.10** — `memory_available() int` is the memory in bytes that programs can
+still take without anything being swapped, as the system reports it: free memory and
+the file pages it can let go (`MemAvailable` on Linux; free, file-backed and purgeable
+pages on macOS; `ullAvailPhys` on Windows), or 0 when it gives none. It changes from
+call to call, and as `memory` it is the machine's, not what a limit on the process
+leaves. Needs the `env` capability. *(ADR 1763)*
+
+```ail rules=std.os.10
+use std.os
+
+fn main()
+    print(os.memory_available() <= os.memory())  # true
+```
+
 ## Counting: `Map[K, int]`
 
 **std.count.1** — `m[k] += 1` adds one to the count at `k`, and starts the count
@@ -2199,6 +2242,30 @@ fn c_length(text str) int
         n := strlen(p)
         mem.free(p)
         n
+```
+
+**std.mem.2** — `mem.copy(dst *u8, src List[u8])` copies the bytes of `src`
+to `dst`, read where the list keeps them: one copy and no new value. It
+copies exactly `src.len()` bytes. That `dst` has room for them is the
+caller's promise; the call is an unsafe operation (`unsafe.op.1`). An empty
+`src` copies nothing and looks at no pointer, so `dst` may then be null or
+the end of a block. Otherwise a null `dst` traps (`unsafe.ptr.4`), and so
+does a copy that would run past the end of a block that `std.mem` allocated
+or into one that was freed (`unsafe.ptr.5-6`); nothing is copied then. The
+list is not changed and need not outlive the call. *(ADR 1769)*
+
+```ail rules=std.mem.2
+use std.mem
+
+fn main()
+    mut record := List[u8]()
+    record.push_u32_le(7)
+    record.push_f32_le(1.5)
+    unsafe
+        block := mem.alloc(8, 0.to_u8())
+        mem.copy(block, record)
+        print(block.read())               # 7
+        mem.free(block)
 ```
 
 ## Network: `std.net`
@@ -6617,9 +6684,12 @@ with `args` (a `Json` object) as the arguments. It returns the reply's
 **std.mcp.6** — A line from the server that is not JSON, has no `id` or has an
 `id` other than the pending request's is skipped, so notifications and log
 lines don't disturb a call; an `id` that is not a whole number (text, a
-fraction, `1e300`) is another id. A reply with an `error` member fails with kind
-`Rpc`; the message is the server's text and `(code N)`, with `N` 0 when the
-code is not a whole number. Nothing a server sends traps the client. *(ADR 1091)*
+fraction, `1e300`) is another id. A request the server makes while the client
+waits is answered, whatever its `id`: `ping` with an empty result, any other
+with error -32601, since the client offers no capabilities. A reply with an
+`error` member fails with kind `Rpc`; the message is the server's text and
+`(code N)`, with `N` 0 when the code is not a whole number. Nothing a server
+sends traps the client. *(ADR 1091)*
 
 **std.mcp.7** — `McpError` is an error with `kind McpKind` and `message str`
 (ADR 1068). `enum McpKind` has the variants `Start`, `Rpc`, `Tool` and
@@ -6634,8 +6704,8 @@ server wrote to its standard error joined with ` | `, when there are any.
 *(ADR 1091)*
 
 **std.mcp.8** — `c.close()` takes the client with `move` and closes the server's
-standard input; a server that does not end then is killed when the program
-ends (`std.proc.7`), not before. *(ADR 1091)*
+standard input, waits up to 2 seconds for the server to end, and then kills it
+(`std.proc.7`), so no server is left after `close`. *(ADR 1091)*
 
 ```ail norun rules=std.mcp.1,std.mcp.2,std.mcp.3,std.mcp.4,std.mcp.5,std.mcp.6,std.mcp.7,std.mcp.8
 use std.mcp

@@ -32,6 +32,11 @@
 //     and the constants move up by one
 //   MX_FMT 0: MLX 4-bit (above). 8: GGUF Q8_0, rows of `cols / 32` blocks of 34 bytes (d, a half; 32 i8 weights), weight =
 //     d * q, rounded once to half; buffers 1 and 2 and the constants `group` and `sfmt` are unused (kksimp/ail#2901)
+//     2, 3, 4, 5, 6: GGUF Q2_K to Q6_K. 40, 41, 50, 51: Q4_0, Q4_1, Q5_0, Q5_1. 16, 17: F16 and BF16. The layouts and the weights are
+//     gemmb.h's (Q4_K's and Q6_K's also gemmf.h's), rounded once to half; a thread makes 16 weights a step (MX_BN * MX_BK
+//     2048), all of one scale. `cols` a multiple of the format's block.
+//     With MX_GLU the GGUF formats read the gate's rows from buffer 0 and the up product's from buffer 1 (two matrices of
+//     `rows` rows, as a GGUF file has them).
 // The step's loops are unrolled in full: on the M2 at 64 64 32 hmma nopf the products of a Q8_0 layer take 18.5 ms instead of
 // 19.6, and a pass of 64 tokens of a 4B MLX 4-bit model about 268 ms instead of 281, with the same outputs.
 #include <metal_stdlib>
@@ -83,8 +88,50 @@ using namespace metal;
 #ifndef MX_FMT
 #define MX_FMT 0
 #endif
-#if MX_FMT != 0 && MX_FMT != 8
-#error "MX_FMT is 0 (MLX 4-bit) or 8 (Q8_0)"
+// `MX_G` 1: a GGUF format of 16 weights a thread a step; `MX_BLK` bytes a block of `MX_BLKN` weights
+#if MX_FMT == 0 || MX_FMT == 8
+#define MX_G 0
+#else
+#define MX_G 1
+#if MX_BN * MX_BK != 2048
+#error "a GGUF format takes 16 weights a thread a step"
+#endif
+#endif
+#if MX_FMT == 2
+#define MX_BLK 84
+#define MX_BLKN 256
+#elif MX_FMT == 3
+#define MX_BLK 110
+#define MX_BLKN 256
+#elif MX_FMT == 4
+#define MX_BLK 144
+#define MX_BLKN 256
+#elif MX_FMT == 5
+#define MX_BLK 176
+#define MX_BLKN 256
+#elif MX_FMT == 6
+#define MX_BLK 210
+#define MX_BLKN 256
+#elif MX_FMT == 8
+#define MX_BLK 34
+#define MX_BLKN 32
+#elif MX_FMT == 16 || MX_FMT == 17
+#define MX_BLK 64
+#define MX_BLKN 32
+#elif MX_FMT == 40
+#define MX_BLK 18
+#define MX_BLKN 32
+#elif MX_FMT == 41
+#define MX_BLK 20
+#define MX_BLKN 32
+#elif MX_FMT == 50
+#define MX_BLK 22
+#define MX_BLKN 32
+#elif MX_FMT == 51
+#define MX_BLK 24
+#define MX_BLKN 32
+#elif MX_FMT != 0
+#error "MX_FMT is 0 (MLX 4-bit) or a GGUF format: 2 to 6, 8, 16, 17, 40, 41, 50, 51"
 #endif
 #define MX_WN (4 / MX_WM)
 #if MX_WM != 1 && MX_WM != 2 && MX_WM != 4
@@ -202,7 +249,111 @@ static inline float mx_scale(ushort h, int sfmt) {
 // The loads of the step at column `k0` into registers: this thread's activations (`u`) and weights (`wv`, with the
 // scale `s` and bias `b` of their group; zeros for a row past `rows`). Q8_0: the thread's `2 * MX_WB` weights from column
 // `k0 + 2 * lb` (inside one block: that count is 8, 16 or 32 and its start a multiple of it) and their block's scale `s`.
-#if MX_FMT == 8
+#if MX_G
+// What a thread keeps of its 16 weights between the load and the store: `wv` their bytes (nibbles or 2-bit parts, `sh` the
+// shift), `wh` the bytes with their upper bits (`hs` the shift; Q5_0 and Q5_1: `hs` the 16 bits), and scale `s` and minimum `b`.
+#define MX_WV 4
+#define MX_HALF(p) float(*(device const half *)(p))
+#define MX_B16(v, p)                                                                                                           \
+    do {                                                                                                                       \
+        for (int k = 0; k < 4; k++) v[k] = uchar4(*(device const packed_uchar4 *)((p) + 4 * k));                               \
+    } while (0)
+#if MX_FMT == 4 || MX_FMT == 5
+// Q4_K's and Q5_K's 16 bytes of scales are read once a block and kept in `hd`
+#define MX_GLOAD                                                                                                               \
+    if (i < MX_BK) hd = *(device const uint4 *)blk;                                                                            \
+    uint z = uint(j & 3) * 8u;                                                                                                 \
+    uint sj = j < 4 ? (hd.y >> z) & 63u : ((hd.w >> z) & 15u) | (((hd.y >> (z + 6u)) & 3u) << 4);                              \
+    uint mj = j < 4 ? (hd.z >> z) & 63u : ((hd.w >> (z + 4u)) & 15u) | (((hd.z >> (z + 6u)) & 3u) << 4);                       \
+    s = float(as_type<half>(ushort(hd.x & 0xFFFFu))) * float(sj);                                                              \
+    b = -(float(as_type<half>(ushort(hd.x >> 16))) * float(mj));                                                               \
+    sh = 4 * (j & 1);                                                                                                          \
+    MX_B16(wv, blk + (MX_FMT == 4 ? 16 : 48) + 32 * (j / 2) + 16 * hh);                                                        \
+    if (MX_FMT == 5) {                                                                                                         \
+        hs = j;                                                                                                                \
+        MX_B16(wh, blk + 16 + 16 * hh);                                                                                        \
+    }
+#elif MX_FMT == 6
+#define MX_GLOAD                                                                                                               \
+    s = MX_HALF(blk + 208) * float(*(device const char *)(blk + 192 + 2 * j + hh));                                            \
+    sh = 4 * (j % 4 / 2);                                                                                                      \
+    hs = 2 * (j % 4);                                                                                                          \
+    MX_B16(wv, blk + 64 * (j / 4) + 32 * (j % 2) + 16 * hh);                                                                   \
+    MX_B16(wh, blk + 128 + 32 * (j / 4) + 16 * hh);
+#elif MX_FMT == 3
+#define MX_GLOAD                                                                                                               \
+    int l = 2 * j + hh;                                                                                                        \
+    int sl = (int(blk[96 + l % 8]) >> (l < 8 ? 0 : 4)) & 15;                                                                   \
+    s = MX_HALF(blk + 108) * float((sl | (((int(blk[104 + l % 4]) >> (2 * (l / 4))) & 3) << 4)) - 32);                         \
+    sh = 2 * (j % 4);                                                                                                          \
+    hs = j;                                                                                                                    \
+    MX_B16(wv, blk + 32 + 32 * (j / 4) + 16 * hh);                                                                             \
+    MX_B16(wh, blk + 16 * hh);
+#elif MX_FMT == 2
+#define MX_GLOAD                                                                                                               \
+    int sm = int(blk[2 * j + hh]);                                                                                             \
+    s = MX_HALF(blk + 80) * float(sm & 15);                                                                                    \
+    b = -(MX_HALF(blk + 82) * float(sm >> 4));                                                                                 \
+    sh = 2 * (j % 4);                                                                                                          \
+    MX_B16(wv, blk + 16 + 32 * (j / 4) + 16 * hh);
+#elif MX_FMT == 16 || MX_FMT == 17
+#define MX_GLOAD                                                                                                               \
+    MX_B16(wv, blk + 32 * hh);                                                                                                 \
+    MX_B16(wh, blk + 32 * hh + 16);
+#elif MX_FMT == 40 || MX_FMT == 41
+#define MX_GLOAD                                                                                                               \
+    s = MX_HALF(blk);                                                                                                          \
+    if (MX_FMT == 41) b = MX_HALF(blk + 2);                                                                                    \
+    sh = 4 * hh;                                                                                                               \
+    MX_B16(wv, blk + MX_BLK - 16);
+#else
+#define MX_GLOAD                                                                                                               \
+    s = MX_HALF(blk);                                                                                                          \
+    if (MX_FMT == 51) b = MX_HALF(blk + 2);                                                                                    \
+    sh = 4 * hh;                                                                                                               \
+    hs = int(*(device const ushort *)(blk + MX_BLK - 20 + 2 * hh));                                                            \
+    MX_B16(wv, blk + MX_BLK - 16);
+#endif
+#define MX_WEIGHTS(k0)                                                                                                         \
+    do {                                                                                                                       \
+        int c = (k0) + 2 * lb, i = c % MX_BLKN, j = i / 32, hh = i % 32 / 16;                                                  \
+        device const uchar *blk = wp + c / MX_BLKN * MX_BLK;                                                                   \
+        (void)j;                                                                                                               \
+        MX_GLOAD                                                                                                               \
+    } while (0)
+#if MX_FMT == 16 || MX_FMT == 17
+// four numbers from 8 bytes
+static inline half4 mx_half(uchar4 lo, uchar4 hi) {
+    ushort2 a = as_type<ushort2>(lo), z = as_type<ushort2>(hi);
+#if MX_FMT == 16
+    return half4(as_type<half>(a.x), as_type<half>(a.y), as_type<half>(z.x), as_type<half>(z.y));
+#else
+    return half4(float4(as_type<float>(uint(a.x) << 16), as_type<float>(uint(a.y) << 16), as_type<float>(uint(z.x) << 16),
+                        as_type<float>(uint(z.y) << 16)));
+#endif
+}
+#endif
+// weights 4 k .. 4 k + 3 of the thread's 16, before the scale and the minimum
+static inline float4 mx_val(uchar4 v, uchar4 h, int sh, int hs, int k) {
+#if MX_FMT == 4 || MX_FMT == 41
+    return float4((v >> uchar4(sh)) & uchar4(15));
+#elif MX_FMT == 40
+    return float4((v >> uchar4(sh)) & uchar4(15)) - 8.0f;
+#elif MX_FMT == 2
+    return float4((v >> uchar4(sh)) & uchar4(3));
+#elif MX_FMT == 5
+    return float4((v >> uchar4(sh)) & uchar4(15)) + 16.0f * float4((h >> uchar4(hs)) & uchar4(1));
+#elif MX_FMT == 6
+    return float4((v >> uchar4(sh)) & uchar4(15)) + 16.0f * float4((h >> uchar4(hs)) & uchar4(3)) - 32.0f;
+#elif MX_FMT == 3
+    return float4((v >> uchar4(sh)) & uchar4(3)) + 4.0f * float4((h >> uchar4(hs)) & uchar4(1)) - 4.0f;
+#else
+    float4 top = float4((hs >> (4 * k)) & 1, (hs >> (4 * k + 1)) & 1, (hs >> (4 * k + 2)) & 1, (hs >> (4 * k + 3)) & 1);
+    float4 q = float4((v >> uchar4(sh)) & uchar4(15)) + 16.0f * top;
+    return MX_FMT == 50 ? q - 16.0f : q;
+#endif
+}
+#elif MX_FMT == 8
 #define MX_WV (MX_WB / 2)
 #define MX_WEIGHTS(k0)                                                                                                         \
     do {                                                                                                                       \
@@ -277,16 +428,21 @@ kernel void gemm_mx(
     int lr = int(tid) / MX_TPR;
     int lb = (int(tid) % MX_TPR) * MX_WB;
 #if MX_GLU
-    // the tile's rows 0 .. MX_BN / 2 are gate rows r0 .., the rest the up rows rows + r0 ..
+    // the tile's rows 0 .. MX_BN / 2 are gate rows r0 .., the rest the up rows: rows + r0 .., or r0 .. of buffer 1 (GGUF)
     int lo = lr % (MX_BN / 2);
     bool row_in = r0 + lo < rows;
+#if MX_FMT == 0
     int row = (row_in ? r0 + lo : rows - 1) + (lr / (MX_BN / 2)) * rows;
+#else
+    int row = row_in ? r0 + lo : rows - 1;
+    if (lr >= MX_BN / 2) w = (device const uchar *)sc;
+#endif
 #else
     bool row_in = r0 + lr < rows;
     int row = row_in ? r0 + lr : rows - 1;
 #endif
-#if MX_FMT == 8
-    device const uchar *wp = w + ulong(row) * ulong(cols / 32 * 34);
+#if MX_FMT != 0
+    device const uchar *wp = w + ulong(row) * ulong(cols / MX_BLKN * MX_BLK);
 #else
     device const uchar *wp = w + ulong(row) * ulong(cols / 2) + ulong(lb);
     device const ushort *scp = sc + ulong(row) * ulong(groups);
@@ -303,7 +459,14 @@ kernel void gemm_mx(
     for (int i = 0; i < MX_TM; i++)
         for (int j = 0; j < MX_TN; j++) acc[i][j] = simdgroup_float8x8(0.0f);
     float4 u[MX_NX];
-#if MX_FMT == 8
+#if MX_G
+    uchar4 wv[4], wh[4];
+    uint4 hd = uint4(0u);
+    float s = 0.0f, b = 0.0f;
+    int sh = 0, hs = 0;
+    for (int k = 0; k < 4; k++) wh[k] = uchar4(0);
+    (void)hd;
+#elif MX_FMT == 8
     char4 wv[MX_WV];
     float s = 0.0f;
 #else
@@ -329,7 +492,16 @@ kernel void gemm_mx(
             *(threadgroup MX_XT4 *)(xb + e / (MX_BK / 4) * MX_LD + e % (MX_BK / 4) * 4) = MX_XT4(u[q]);
         }
         threadgroup half *wr = wb + lr * MX_LD + 2 * lb;
-#if MX_FMT == 8
+#if MX_FMT == 16 || MX_FMT == 17
+        *(threadgroup half4 *)wr = row_in ? mx_half(wv[0], wv[1]) : half4(half(0.0f));
+        *(threadgroup half4 *)(wr + 4) = row_in ? mx_half(wv[2], wv[3]) : half4(half(0.0f));
+        *(threadgroup half4 *)(wr + 8) = row_in ? mx_half(wh[0], wh[1]) : half4(half(0.0f));
+        *(threadgroup half4 *)(wr + 12) = row_in ? mx_half(wh[2], wh[3]) : half4(half(0.0f));
+#elif MX_G
+        MX_UNROLL
+        for (int k = 0; k < 4; k++)
+            *(threadgroup half4 *)(wr + 4 * k) = row_in ? half4(fma(float4(s), mx_val(wv[k], wh[k], sh, hs, k), float4(b))) : half4(half(0.0f));
+#elif MX_FMT == 8
         MX_UNROLL
         for (int k = 0; k < MX_WV; k++) *(threadgroup half4 *)(wr + 4 * k) = half4(float4(wv[k]) * s);
 #else

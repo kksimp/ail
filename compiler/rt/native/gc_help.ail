@@ -85,7 +85,7 @@ fn gch_win_entry() int
     gch_main(idx)
     0
 
-## Helper `idx`: sleep until a mark starts, help until it is done. The collector waits for `H_MIN`
+## Helper `idx`: sleep until a mark or a sweep starts, help until it is done. The collector waits for `H_MIN`
 ## to reach 0 before it goes on, so a helper that wakes late finds the phase
 ## over and sleeps again.
 fn gch_main(idx int)
@@ -99,8 +99,11 @@ fn gch_main(idx int)
             continue
         seen = s
         atomic_add(m + 8 * H_MIN, 1)
-        if atomic_load(global(GC_REQ)) == 2 and atomic_load(m + 8 * H_MDONE) == 0
+        g := atomic_load(global(GC_REQ))
+        if g == 2 and atomic_load(m + 8 * H_MDONE) == 0
             gc_par_work_on(b + G_ST + G_STEP * idx)
+        elif g == 3
+            gc_sweep_work()
         atomic_add(m + 8 * H_MIN, -1)
 
 ## The helpers' block, starting them when the program has earned them; 0 for none.
@@ -145,6 +148,35 @@ fn gch_mark() bool
     atomic_add(b + G_SEQ, 1)
     futex_wake_raw(b + G_SEQ, 2147483647)
     gc_par_work_on(b + G_ST)
+    atomic_store(global(GC_REQ), was)
+    while atomic_load(m + 8 * H_MIN) != 0
+        gcp_yield()
+    true
+
+## Whether this collection has helpers: its sweep is then theirs too, at once
+## (ADR 1762), and not left to the allocator (gc_lazy.ail).
+fn gch_on() bool
+    hs(H_GCH) > 0 and hs(26) == 0 and hs(H_GCMODE) == 0 and hs(H_TOP) - hs(H_BASE) >= GCP_MIN_HEAP
+
+## Sweep the `top_i` pages with the helpers, in the ranges and with the
+## results blocks of the pool's parallel sweep (ADR 1529, `gc_sweep_work`);
+## false leaves the sweep to the collector.
+fn gch_sweep(top_i int) bool
+    if not gch_on()
+        return false
+    b := hs(H_GCH)
+    m := heap_state()
+    was := atomic_load(global(GC_REQ))
+    for k in 0..GS_CHUNKS
+        _ := gc_sweep_block(k)
+    atomic_store(m + 8 * H_GSNEXT, 0)
+    atomic_store(m + 8 * H_GSDONE, 0)
+    atomic_store(global(GC_REQ), 3)
+    atomic_add(b + G_SEQ, 1)
+    futex_wake_raw(b + G_SEQ, 2147483647)
+    gc_sweep_work()
+    while atomic_load(m + 8 * H_GSDONE) < GS_CHUNKS
+        gcp_yield()
     atomic_store(global(GC_REQ), was)
     while atomic_load(m + 8 * H_MIN) != 0
         gcp_yield()
