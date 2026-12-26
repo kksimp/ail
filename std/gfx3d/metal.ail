@@ -1022,10 +1022,30 @@ SHADERS := """
         // under water, extra.z 1 over its size.
         float puddle = 0.0;
         float pool = 1.0;
+        // The ground under grass (std.gfx3d.115); a veil is not ground. By
+        // its share it holds no water, as a leaf holds none.
+        Lawn under_grass;
+        under_grass.own = float3(1.0, 1.0, 1.0);
+        under_grass.laid = float3(0.0, 0.0, 0.0);
+        under_grass.share = 0.0;
+        if ((fx_set & 4194304) != 0 && veil == 0) under_grass = lawn_kept(in.world, lawn, land);
+        float leafy = leaf ? 1.0 : under_grass.share;
+        // How much of the wetness the item takes (gfx3d.rain_taken).
+        float take_code = 1.0;
+        float take_alpha = 1.0;
+        if ((fx_set & 512) != 0 && veil == 0) \{
+            int code = int((in.color.w - floor(in.color.w)) * 64.0 + 0.5);
+            take_code = float(31 - (code & 31)) / 31.0;
+            if (code >= 32) take_alpha = saturate(sampled.a * 2.0 - 1.0);
+        }
         // Under a cover the rain does not reach (std.gfx3d.85,
         // gfx3d.rain_open): rain is gfx3d.rain_slot.
         float open = 1.0;
-        if ((fx_set & 16896) == 16896 && veil == 0 && f.rain[2].w > 0.0) \{
+        // Read only where water can stay: nothing of it shows where the
+        // item takes no rain, nor where nothing faces up.
+        bool pooled = (fx_set & 2560) == 2560 && !leaf && lies > 0.95;
+        if ((fx_set & 16896) == 16896 && veil == 0 && f.rain[2].w > 0.0
+            && take_code * take_alpha > 0.0 && (n.y > 0.0 || pooled)) \{
             float rx = in.world.x * f.rain[0].x + f.rain[0].z;
             float rz = in.world.z * f.rain[0].y + f.rain[0].w;
             if (rx >= f.rain[1].x + 6.0 && rx <= f.rain[1].z - 5.0
@@ -1044,23 +1064,13 @@ SHADERS := """
                 open = clear * 0.25;
             }
         }
-        // The ground under grass (std.gfx3d.115); a veil is not ground. By
-        // its share it holds no water, as a leaf holds none.
-        Lawn under_grass;
-        under_grass.own = float3(1.0, 1.0, 1.0);
-        under_grass.laid = float3(0.0, 0.0, 0.0);
-        under_grass.share = 0.0;
-        if ((fx_set & 4194304) != 0 && veil == 0) under_grass = lawn_kept(in.world, lawn, land);
-        float leafy = leaf ? 1.0 : under_grass.share;
-        // How much of the wetness the item takes (gfx3d.rain_taken).
-        if ((fx_set & 512) != 0 && veil == 0) \{
-            int code = int((in.color.w - floor(in.color.w)) * 64.0 + 0.5);
-            open *= float(31 - (code & 31)) / 31.0;
-            if (code >= 32) open *= saturate(sampled.a * 2.0 - 1.0);
-        }
+        open *= take_code;
+        open *= take_alpha;
         if ((fx_set & 2560) == 2560 && veil == 0) \{
             float2 spot = in.world.xz * f.extra.z;
-            float wave = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
+            float wave = 0.0;
+            if (!leaf && lies > 0.95 && open > 0.0 && leafy < 1.0)
+                wave = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
             // gfx3d.puddle_from.
             float rest = 1.0 - saturate(f.extra.y);
             float rest4 = rest * rest * rest * rest;
