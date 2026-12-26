@@ -715,8 +715,9 @@ straight towards it; `light.shaft_light` is that times the sun's color,
 first `w` by `h` frame of `scene` would make on a GPU: the frame's target,
 the passes over the frame that its effects need (std.gfx3d.45, .46, .59, .62)
 and the shaders for the set of effects it uses, so that a game makes them
-while it loads and no frame waits for them. Only the scene's settings count,
-not its items; the software renderer has nothing to make. Without it nothing
+while it loads and no frame waits for them. The scene's settings count, and
+of its items the effects they use (std.gfx3d.81, .89) and whether any has a
+pose, not where they are; the software renderer has nothing to make. Without it nothing
 is lost but time: a GPU that builds its shaders for each set of effects keeps
 one set with every effect from the first frame with lamps or shadows, draws
 the first frames of a new set with that, the same picture, and makes the
@@ -2328,8 +2329,15 @@ that what faces the light is lit as without; 0 where `c <= -w[j]`; and
 `(c + w[j])^2 / (4 * w[j])` between. `w` is the scatter as three numbers
 from 0 to 1, times the finish's share of the place and times `finish_share`
 there (`Scene.scatter_at`). With red furthest, skin turns red where light
-gives way to shadow; about `0x99402a` suits it. A scatter near 0 is the
-plain picture. Far away `w` is 0 and the surface is the plain material to
+gives way to shadow; `0x7a3320` is a good start (`0x99402a` is strong on a
+face wholly in shade, `0x591f0f` faint). The red is a band and not a line:
+at the edge a channel gets a quarter of its `w`, halfway along its reach a
+quarter of that, and it ends where `c` is `-w`, with red `0x7a` 29 degrees
+past the edge. On a head lit from the side that band is much of the shaded
+part in sight, so the whole of it looks warmer; what faces further away,
+and a shadow cast on the lit side, get none, and the light that comes from
+all around is not colored. A smaller red makes the band narrower and
+weaker together. A scatter near 0 is the plain picture. Far away `w` is 0 and the surface is the plain material to
 the bit. The highlight, the sky's light and what an item lets `through` are
 as before. The wrapped light is shadowed as the light's shadow map says,
 with the place asked about moved towards the light by `Finish.thick` metres
@@ -2411,6 +2419,41 @@ fn main()
     print(gfx3d.fringe_share(hair, 0.25, 0.5, 400.0))
     print(gfx3d.fringe_share(hair, 0.25, 0.5, 40.0))
     print(gfx3d.fringe_share(hair, 0.75, 0.5, 400.0))
+```
+
+**std.gfx3d.117** — A draw does without the effects in `SPARABLE`, today
+`EXTRA_FINISH`, when none of its items shows them. `Scene.spared(items,
+placed, height)` says which: a finish (std.gfx3d.89) does not show on an item
+that names none the scene holds, nor on one whose box, at its point nearest
+the eye (`Places.away`), has `Scene.detail_at` under half of `near`, for a
+picture `height` pixels tall. An item with a `near` of 0 or less never spares
+it. On a GPU such a draw takes shaders without the code of those effects, so
+that a thing far away costs what one with no finish does; the picture is the
+same. A draw holds all items with one mesh and the same pictures
+(std.gfx3d.25) and is never split for this: one of them close by gives all of
+them the whole shaders. The number of draws does not change. `Run.spares`
+holds the answer for each draw of a plan made with a `height`, and
+`Run.fringed` whether some item of it has a soft edge to draw
+(std.gfx3d.113). `renderer.prepare` (std.gfx3d.63) makes the shaders with and
+without, and those of the soft edges, so that none is made when a thing comes
+closer. *(ADR 1824)*
+
+```ail rules=std.gfx3d.117
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 0.0), gfx3d.v3(0.0, 0.0, -1.0), 90.0, 1.0)
+    near := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, -5.0), color: 0xffffff, finish: 0)
+    mut far := near
+    far.at = gfx3d.v3(0.0, 0.0, -20.0)
+    mut scene := gfx3d.scene(cam, [near, far], 0)
+    # Nothing of it shows under 50 pixels a metre: here from 10 metres on.
+    scene.finishes = [gfx3d.Finish(scatter: 0x7a3320, near: 100.0)]
+    half := gfx3d.v3(0.5, 0.5, 0.5)
+    placed := scene.placed([(half.times(-1.0), half)], [false])
+    print(scene.spared([0], placed, 1000.0) != 0)
+    print(scene.spared([1], placed, 1000.0) != 0)
+    print(scene.spared([0, 1], placed, 1000.0) != 0)
 ```
 
 ```ail rules=std.gfx3d.88

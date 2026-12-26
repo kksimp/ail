@@ -1464,6 +1464,11 @@ pub EXTRA_MANY := 65536
 ## Some item has a finish (std.gfx3d.89).
 pub EXTRA_FINISH := 131072
 
+## The effects a single draw can do without though the scene has them
+## (std.gfx3d.117, `Scene.spared`). A renderer has one more set of shaders for
+## a scene with any of these, without all of them.
+pub SPARABLE := EXTRA_FINISH
+
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
 pub ITEMS_LIT := 1
@@ -1872,7 +1877,9 @@ pub fn Scene.sky_run(self, square int, mut plan Plan) Instance?
         if self.items[plan.main[i].item].alpha < 1.0
             at = i
             break
-    plan.main.insert(at, Run(item: -1, first: first, count: 1))
+    # The sky wears no finish (std.gfx3d.117).
+    spares := if self.finishes.len() > 0 then EXTRA_FINISH else 0
+    plan.main.insert(at, Run(item: -1, first: first, count: 1, spares: spares))
     item
 
 pub fn scene(cam Camera, items List[Instance], background int) Scene
@@ -2337,7 +2344,7 @@ pub struct Finish
     ## Skin (std.gfx3d.92): how far the light of the sun and the lamps
     ## wraps past the edge of its shadow, a color `0xRRGGBB` with each
     ## channel from 0 (not at all) to 255 (all the way round). Skin wants
-    ## red furthest, about `0x99402a`. 0 for none.
+    ## red furthest, about `0x7a3320` to start with. 0 for none.
     pub scatter int = 0
     ## About how thick what wears the finish is, in metres: light that
     ## wraps past the edge of a shadow is not kept off by what casts
@@ -2577,6 +2584,58 @@ pub fn Scene.finish_block(self) List[float]
 ## `Scene.detail_at` in a picture `height` pixels tall.
 pub fn Scene.detail_scale(self, height float) float
     self.quality.max(0.0) * height * self.camera.zoom() * 0.5
+
+## Which of the `SPARABLE` effects a draw of `items` does without
+## (std.gfx3d.117), added up: `EXTRA_FINISH` when the scene has finishes and
+## none of the items shows any of its own in a picture `height` pixels tall,
+## since it names none or the nearest point of its box in `placed` is so far
+## that `finish_share` is 0. The items may be drawn by shaders without these
+## effects, from records that `put_spared` has been over, and look the same.
+pub fn Scene.spared(self, items List[int], placed Places, height float) int
+    if self.finishes.len() == 0
+        return 0
+    most := self.finishes.len().min(MAX_FINISHES)
+    scale := self.detail_scale(height) * 1.001
+    mut eye := none
+    mut asked := false
+    for q in 0..items.len()
+        n := items[q]
+        if self.items[n].finish == none and self.items[n].finish_over == none
+            continue
+        # The pixels a metre at which the first of its finishes begins.
+        mut least := 1.0e30
+        if k := finish_held(self.items[n].finish, most)
+            least = self.finishes[k].near * 0.5
+        if k := finish_held(self.items[n].finish_over, most)
+            least = least.min(self.finishes[k].near * 0.5)
+        if least >= 1.0e30
+            continue
+        if not asked
+            asked = true
+            eye = self.camera.eye()
+        # A `near` of 0 or less is full at any distance. The little more is
+        # for the shaders' smaller floats.
+        if least <= 0.0
+            return 0
+        if at := eye
+            if self.detail_scale(height) * 1.001 >= least * placed.away(n, at).max(DETAIL_NEAREST)
+                return 0
+    EXTRA_FINISH
+
+## Takes the finishes out of the `count` records from number `first` that
+## `put_instance` wrote of `items`: their fourth float is then a material's
+## metal or another item's shine alone, as shaders without `EXTRA_FINISH`
+## read it.
+fn Scene.put_spared(self, items List[int], first int, mut records List[u8])
+    for q in 0..items.len()
+        n := items[q]
+        if self.items[n].finish == none and self.items[n].finish_over == none
+            continue
+        held := if self.items[n].material() then self.items[n].metalled() else self.items[n].shine.max(0.0)
+        records.set_f32_le(
+            (first + q) * INSTANCE_BYTES + TURNED_BYTES + 16,
+            finish_code(held, none, none),
+        )
 
 ## Whether the item has a finish that the scene holds.
 pub fn Scene.finished(self, item Instance) bool
@@ -2999,6 +3058,11 @@ pub struct Run
     pub count int
     ## Whether the draw bends its mesh by the joint matrices.
     pub bends bool = false
+    ## The effects of `SPARABLE` that none of its items shows (std.gfx3d.117):
+    ## shaders without them draw it.
+    pub spares int = 0
+    ## Whether some of its items has a soft edge to draw (std.gfx3d.113).
+    pub fringed bool = false
 
 ## The draws of one frame and the instance records they read.
 pub struct Plan
@@ -3129,6 +3193,7 @@ pub fn Scene.plan_kept(
     casters List[int],
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
+    height float = 0.0,
 ) Plan
     mut plan := Plan(map: [], main: [], records: [], joints: [])
     self.plan_kept_into(
@@ -3140,12 +3205,17 @@ pub fn Scene.plan_kept(
         casters,
         ordered: ordered,
         lamps_held: lamps_held,
+        height: height,
     )
     plan
 
 ## `plan_kept` into `plan`, whose lists a renderer keeps from frame to frame
 ## too: the records of a large scene are megabytes, and a new list for them
 ## every frame is what the collector then has to clear away.
+##
+## With the picture's `height` in pixels each run of `main` says what it
+## `spares` (std.gfx3d.117) and whether it is `fringed`; without it none
+## spares anything and none is fringed.
 pub fn Scene.plan_kept_into(
     self,
     mut plan Plan,
@@ -3156,6 +3226,7 @@ pub fn Scene.plan_kept_into(
     casters List[int],
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
+    height float = 0.0,
 )
     count := self.items.len()
     if held.known.len() != count or held.turned.len() != count * TURNED_BYTES / 8
@@ -3219,15 +3290,30 @@ pub fn Scene.plan_kept_into(
                 plan.lamps.push(runs)
     else
         plan.records.reserve(seen.len() * INSTANCE_BYTES)
+    worn := height > 0.0 and self.finishes.len() > 0
+    edged := worn and self.fringes()
     for batch in self.batches(seen, joints: joints)
-        plan.main.push(self.run_kept(
+        mut run := self.run_kept(
             batch,
             joints,
             mut plan.records,
             mut plan.joints,
             mut starts,
             mut held,
-        ))
+        )
+        if worn
+            run.spares = self.spared(batch.items, held, height)
+            if (run.spares & EXTRA_FINISH) != 0
+                self.put_spared(batch.items, run.first, mut plan.records)
+            elif edged
+                for q in 0..batch.items.len()
+                    if self.fringe_of(batch.items[q]) > 0.0 and not self.fringe_gone(
+                        batch.items[q],
+                        height,
+                    )
+                        run.fringed = true
+                        break
+        plan.main.push(run)
 
 fn Scene.run_kept(
     self,
@@ -4093,6 +4179,27 @@ fn Places.near(self, n int, p Vec3, reach float) bool
         + (self.at[k + 6] * self.at[k + 6] + self.at[k + 7] * self.at[k + 7] + self.at[k + 8] * self.at[k + 8]).sqrt()
         + (self.at[k + 9] * self.at[k + 9] + self.at[k + 10] * self.at[k + 10] + self.at[k + 11] * self.at[k + 11]).sqrt()
     d2.sqrt() <= reach + spare
+
+## How far `p` is from item `n`'s box, 0 inside it.
+pub fn Places.away(self, n int, p Vec3) float
+    k := n * PLACE_FLOATS + 9
+    dx := p.x - self.at[k]
+    dy := p.y - self.at[k + 1]
+    dz := p.z - self.at[k + 2]
+    # The box's edges stand square to each other: along each what is within
+    # the box is taken off. An edge of no length takes nothing off.
+    mut left := dx * dx + dy * dy + dz * dz
+    for e in 1..4
+        x := self.at[k + e * 3]
+        y := self.at[k + e * 3 + 1]
+        z := self.at[k + e * 3 + 2]
+        half := (x * x + y * y + z * z).sqrt()
+        if half <= 0.0
+            continue
+        along := (dx * x + dy * y + dz * z).abs() / half
+        out := (along - half).max(0.0)
+        left -= along * along - out * out
+    left.max(0.0).sqrt()
 
 ## The least and the most of `d.dot(p)` over the points `p` of item `n`'s box,
 ## as `Span.along` gives.

@@ -743,12 +743,18 @@ pub struct Vulkan
     ## a mesh that does not bend and one that does.
     fringe_pipes List[int] = []
     fringe_mask int = -1
-    ## The height in pixels of the picture being drawn.
-    fringe_tall float = 0.0
     ## The set for the items with no cut-off (std.gfx3d.25) in a scene that has
     ## cut-outs: the same effects, and a shader that throws no pixel away. -1
     ## for the pipelines made with the shading.
     lit_bare int = -1
+    ## The same two for the draws that spare effects (`gfx3d.Run.spares`,
+    ## std.gfx3d.117): the sets without `gfx3d.SPARABLE`. `lean` is whether
+    ## the scene has any of those effects and both sets are whole.
+    lean bool = false
+    lean_now int = -1
+    lean_bare int = -1
+    ## `cut_color` for such draws, 0 when they take `cut_color`.
+    cut_lean int = 0
     ## The cut-outs' depth pass (std.gfx3d.25): its pipeline, the pipeline that
     ## colors after it and the effects that one was made for,
     ## 0 and -1 before a frame needed them. `cut_first` is -1 to choose by the
@@ -1708,6 +1714,9 @@ fn Vulkan.slow_report(mut self, meshes_before int)
         self.lit_sets[self.lit_now].drawn = true
     if self.lit_bare >= 0
         self.lit_sets[self.lit_bare].drawn = true
+    for at in [self.lean_now, self.lean_bare]
+        if at >= 0
+            self.lit_sets[at].drawn = true
     self.slow_cast_was = self.slow_cast
     self.slow_squares_was = self.slow_squares
     self.slow_end = time.mono_ns()
@@ -1725,6 +1734,9 @@ fn Vulkan.slow_effects(self) str
         first = true
     if self.lit_bare >= 0 and not self.lit_sets[self.lit_bare].drawn
         first = true
+    for at in [self.lean_now, self.lean_bare]
+        if at >= 0 and not self.lit_sets[at].drawn
+            first = true
     mut line := "effects {mask} (the frame before {self.slow_mask}), first frame drawn with their pipelines {first}, sets of effects {self.lit_sets.len()}, pipelines of effects made {self.slow_pipes}, lamps casting {self.slow_cast} (before {self.slow_cast_was}), squares of the sun's shadow map {self.slow_squares} (before {self.slow_squares_was})"
     if t := self.timings
         line = "{line}, gpu {t.gpu_ms else 0.0:.2}: shadows {t.shadows_ms else 0.0:.2}, opaque {t.opaque_ms else 0.0:.2}, see-through {t.see_through_ms else 0.0:.2}, copy {t.copy_ms else 0.0:.2}"
@@ -2880,8 +2892,9 @@ fn Vulkan.squares_of(
     )
 
 ## Writes the instance records of a frame and says what to draw: for the shadow
-## map every opaque item, for the picture those the camera can see.
-fn Vulkan.plan(mut self, scene gfx3d.Scene, meshes List[gfx3d.Mesh]) ! VulkanError
+## map every opaque item, for the picture, `tall` pixels high, those the camera
+## can see.
+fn Vulkan.plan(mut self, scene gfx3d.Scene, meshes List[gfx3d.Mesh], tall int) ! VulkanError
     self.fill_order(scene)
     self.seen.clear()
     self.places.seen_into(mut self.seen, self.order, scene.camera.sight())
@@ -2902,6 +2915,7 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene, meshes List[gfx3d.Mesh]) ! VulkanErr
         self.jointed,
         casters,
         ordered: self.lamps_now,
+        height: tall.to_float(),
     )
     # The sky is a draw of its own, not an item of the scene (std.gfx3d.56).
     self.sky = none
@@ -3515,6 +3529,10 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
     mask := scene.lit_extras(uses: self.uses_now)
     self.lit_now = -1
     self.lit_bare = -1
+    self.lean = false
+    self.lean_now = -1
+    self.lean_bare = -1
+    self.cut_lean = 0
     if mask == 0
         return
     at := self.lit_set(mask)
@@ -3529,17 +3547,59 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
         self.lit_now = at
         self.lit_bare = bare
         if bare_mask != mask and mask != self.cut_color_mask
-            self.cut_ready_for(mask)?
+            self.cut_color = self.cut_ready_for(mask)?
+            self.cut_color_mask = mask
+        elif (mask & gfx3d.SPARABLE) != 0
+            self.choose_lean(mask)?
         return
     full := self.lit_set(LIT_FULL)
     _ := self.build_lit(full, 1000000)?
     self.lit_now = full
     self.lit_bare = full
 
+## Chooses the pipelines for the draws of a scene with the effects `mask`
+## that spare some (std.gfx3d.117): the same sets without `gfx3d.SPARABLE`,
+## made one pipeline a frame. Until they are whole such draws take the
+## others', which draw the same picture.
+fn Vulkan.choose_lean(mut self, mask int) ! VulkanError
+    lean := mask - (mask & gfx3d.SPARABLE)
+    bare := lean - (lean & gfx3d.EXTRA_CUTOUTS)
+    mut now := -1
+    mut now_bare := -1
+    if lean != 0
+        now = self.lit_set(lean)
+        if not self.build_lit(now, 1)?
+            return
+        now_bare = now
+    if bare != lean
+        now_bare = -1
+        if bare != 0
+            now_bare = self.lit_set(bare)
+            if not self.build_lit(now_bare, 1)?
+                return
+        self.cut_lean = self.cut_ready_for(lean)?
+    self.lean_now = now
+    self.lean_bare = now_bare
+    self.lean = true
+
+## Makes every pipeline of the lamps for the set of effects `mask`: the set,
+## the one for items with no cut-off, and what draws cut-outs behind their own
+## depth. Gives the color pipeline of the last, 0 without cut-outs.
+fn Vulkan.make_lit(mut self, mask int) int ! VulkanError
+    if mask != 0
+        _ := self.build_lit(self.lit_set(mask), 1000000)?
+    bare := mask - (mask & gfx3d.EXTRA_CUTOUTS)
+    if bare == mask
+        return 0
+    if bare != 0
+        _ := self.build_lit(self.lit_set(bare), 1000000)?
+    self.cut_ready_for(mask)?
+
 ## The pipelines that draw cut-outs behind their own depth, for the set of
 ## effects `mask`: the two of the depth once, and one of the color for each
 ## set, kept, so that a set met again or prepared ahead makes none in play.
-fn Vulkan.cut_ready_for(mut self, mask int) ! VulkanError
+## Gives the one of the color.
+fn Vulkan.cut_ready_for(mut self, mask int) int ! VulkanError
     made := self.shading()?
     if self.cut_depth == 0
         self.slow_pipes += 1
@@ -3565,9 +3625,7 @@ fn Vulkan.cut_ready_for(mut self, mask int) ! VulkanError
         )?
     for k in 0..self.cut_kept.len()
         if self.cut_kept[k].mask == mask
-            self.cut_color = self.cut_kept[k].pipes[0]
-            self.cut_color_mask = mask
-            return
+            return self.cut_kept[k].pipes[0]
     self.slow_pipes += 1
     color := make_pipeline(
         self.device,
@@ -3580,8 +3638,7 @@ fn Vulkan.cut_ready_for(mut self, mask int) ! VulkanError
         extras: mask,
     )?
     self.cut_kept.push(LitSet(mask: mask, pipes: [color]))
-    self.cut_color = color
-    self.cut_color_mask = mask
+    color
 
 ## Makes now everything a `w` by `h` frame of `scene` would make at its first
 ## frame: the target, the passes over the frame and the lamps' pipelines for
@@ -3595,12 +3652,16 @@ pub fn Vulkan.prepare(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
     if mask != 0 or scene.needs_lamps() or scene.light.shadows
         _ := self.build_lit(self.lit_set(LIT_FULL), 1000000)?
     if mask != 0
-        _ := self.build_lit(self.lit_set(mask), 1000000)?
-        bare := mask - (mask & gfx3d.EXTRA_CUTOUTS)
-        if bare != mask
-            if bare != 0
-                _ := self.build_lit(self.lit_set(bare), 1000000)?
-            self.cut_ready_for(mask)?
+        color := self.make_lit(mask)?
+        if color != 0
+            self.cut_color = color
+            self.cut_color_mask = mask
+        # And for the draws that spare effects (std.gfx3d.117).
+        spared := mask & gfx3d.SPARABLE
+        if spared != 0
+            _ := self.make_lit(mask - spared)?
+        if scene.fringes()
+            self.fringe_ready(mask)?
 
 ## Writes the frame's block.
 fn Vulkan.set_lamps(
@@ -4015,6 +4076,11 @@ fn Vulkan.record(
     # The same two for an item with no cut-off.
     mut solid_bare := solid
     mut glass_bare := glass
+    # And the four for a draw that spares effects (std.gfx3d.117).
+    mut solid_lean := solid
+    mut glass_lean := glass
+    mut solid_lean_bare := solid
+    mut glass_lean_bare := glass
     mut layout := self.layout
     sets := rec(8)
     picture := rec(8)
@@ -4033,6 +4099,16 @@ fn Vulkan.record(
         else
             solid_bare = solid
             glass_bare = glass
+        solid_lean = made.lit_pipeline
+        glass_lean = made.lit_clear_pipeline
+        solid_lean_bare = solid_lean
+        glass_lean_bare = glass_lean
+        if self.lean and self.lean_now >= 0
+            solid_lean = self.lit_sets[self.lean_now].pipes[0]
+            glass_lean = self.lit_sets[self.lean_now].pipes[1]
+        if self.lean and self.lean_bare >= 0
+            solid_lean_bare = self.lit_sets[self.lean_bare].pipes[0]
+            glass_lean_bare = self.lit_sets[self.lean_bare].pipes[1]
         layout = made.layout
         i64_at(sets, 0, made.set)
     cb := self.command
@@ -4267,12 +4343,20 @@ fn Vulkan.record(
                     or item_backdrop
                     or item_cutoff > 0.0
                     or item_layers != ABSENT
+                    or (scene.finishes.len() > 0 and (run.spares & gfx3d.EXTRA_FINISH) == 0)
                     or ((item_normals != ABSENT or item_roughness != ABSENT or item_emissive != ABSENT) and not (glow_only and item_emissive != ABSENT))
             # A cut-out is drawn by the shaders that throw pixels away.
-            now := if item_cutoff > 0.0 then self.lit_now else self.lit_bare
+            mut now := if item_cutoff > 0.0 then self.lit_now else self.lit_bare
             mut chosen := if item_alpha < 1.0 then glass_bare else solid_bare
             if item_cutoff > 0.0
                 chosen = if item_alpha < 1.0 then glass else solid
+            # None of its items shows what these effects do.
+            spares := lamps and self.lean and run.spares != 0
+            if spares
+                now = if item_cutoff > 0.0 then self.lean_now else self.lean_bare
+                chosen = if item_alpha < 1.0 then glass_lean_bare else solid_lean_bare
+                if item_cutoff > 0.0
+                    chosen = if item_alpha < 1.0 then glass_lean else solid_lean
             if made := shade
                 if run.bends
                     chosen = made.bent[(if lit then 4 else 2) + (if item_alpha < 1.0 then 1 else 0)]
@@ -4294,7 +4378,7 @@ fn Vulkan.record(
                     if now >= 0
                         chosen = self.lit_sets[now].pipes[5 + 4 * at + which]
             if rear >= 0
-                chosen = self.cut_color
+                chosen = if spares and self.cut_lean != 0 then self.cut_lean else self.cut_color
             if item_veiled and self.veil_pipes.len() == 2
                 chosen = self.veil_pipes[(if run.bends then 1 else 0)]
             if chosen != current
@@ -4389,10 +4473,7 @@ fn Vulkan.record(
             mut depths := List[float]()
             for k in 0..self.planned.main.len()
                 named := self.planned.main[k].item
-                if named < 0 or scene.fringe_of(named) <= 0.0
-                    continue
-                # One item alone that is too far for any of it.
-                if self.planned.main[k].count == 1 and scene.fringe_gone(named, self.fringe_tall)
+                if named < 0 or not self.planned.main[k].fringed
                     continue
                 far := scene.camera.depth_of(scene.items[named].at)
                 mut to := edges.len()
@@ -4611,13 +4692,12 @@ pub fn Vulkan.draw(
     self.lamps_now = scene.lamps_in_order()
     self.uses_now = scene.item_uses()
     self.mark()
-    self.plan(scene, meshes)?
+    self.plan(scene, meshes, h)?
     c3 := time.mono_ns()
     self.mark()
     self.choose_lit(scene)?
     if scene.fringes()
         self.fringe_ready(if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else LIT_FULL)?
-        self.fringe_tall = h.to_float()
     self.mark()
     self.cut_ready(scene)?
     self.mark()
@@ -6886,12 +6966,11 @@ pub fn Vulkan.present(
     self.lamps_now = scene.lamps_in_order()
     self.uses_now = scene.item_uses()
     self.mark()
-    self.plan(scene, meshes)?
+    self.plan(scene, meshes, win.h)?
     self.mark()
     self.choose_lit(scene)?
     if scene.fringes()
         self.fringe_ready(if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else LIT_FULL)?
-        self.fringe_tall = win.h.to_float()
     self.mark()
     self.cut_ready(scene)?
     self.mark()

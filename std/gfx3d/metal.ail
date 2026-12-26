@@ -1789,6 +1789,10 @@ pub struct Metal
     ## and the set this frame draws with, -1 for the pipelines above.
     lit_sets List[LitSet] = []
     lit_now int = -1
+    ## The same for the draws that spare effects (`gfx3d.Run.spares`,
+    ## std.gfx3d.117): the set without `gfx3d.SPARABLE`, -1 when the scene has
+    ## none of those or the set is not whole.
+    lean_now int = -1
     ## What ambient occlusion needs (std.gfx3d.45): the pipelines that write
     ## the depths, the shares and the frame times the shares, made for the
     ## first frame that asks, and the two pictures between them, of the
@@ -3518,12 +3522,22 @@ fn Metal.build_lit(mut self, at int, most int) bool ! MetalError
 ## every effect, which draw the same picture.
 fn Metal.choose_lit(mut self, scene gfx3d.Scene) ! MetalError
     self.lit_now = -1
+    self.lean_now = -1
     mask := scene.lit_extras() & FX_TOLD
-    if mask == FX_TOLD or not self.sets
+    if not self.sets
         return
-    at := self.lit_set(mask)
-    if self.build_lit(at, 1)?
+    if mask != FX_TOLD
+        at := self.lit_set(mask)
+        if not self.build_lit(at, 1)?
+            return
         self.lit_now = at
+    spared := mask & gfx3d.SPARABLE
+    if spared != 0
+        # Then those of the draws that spare effects (std.gfx3d.117), which
+        # draw the same picture with the others until these are whole.
+        lean := self.lit_set(mask - spared)
+        if self.build_lit(lean, 1)?
+            self.lean_now = lean
 
 ## Makes now what the first `w` by `h` frame of `scene` would make: the
 ## frame's pictures and the mesh pipelines for the set of effects it uses, so
@@ -3533,8 +3547,18 @@ pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
         return MetalError(why: "a picture needs a positive size")
     self.resize(w, h)?
     mask := scene.lit_extras() & FX_TOLD
-    if mask != FX_TOLD
+    for item in scene.items
+        if item.pose.len() > 0
+            self.bent_ready()?
+            break
+    if self.sets and mask != FX_TOLD
         _ := self.build_lit(self.lit_set(mask), 1000000)?
+    # And for the draws that spare effects (std.gfx3d.117).
+    spared := mask & gfx3d.SPARABLE
+    if self.sets and spared != 0
+        _ := self.build_lit(self.lit_set(mask - spared), 1000000)?
+    if scene.fringes()
+        self.fringe_ready(if self.sets and mask != FX_TOLD then mask else FX_FULL)?
 
 ## The source of the mesh shaders in which the shader with `code` gives the
 ## surface its color.
@@ -3629,6 +3653,19 @@ fn shader_body(code List[int]) str
 fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
     if joints.len() == 0
         return
+    self.bent_ready()?
+    if joints.len() > self.bone_bytes
+        if self.bones != 0
+            msg0(self.bones, "release")
+        self.bone_bytes = joints.len() * 2
+        self.bones = msg2(self.device, "newBufferWithLength:options:", self.bone_bytes, 0)
+        if self.bones == 0
+            self.bone_bytes = 0
+            return MetalError(why: "std.gfx3d.26: cannot make the joint buffer")
+    copy_bytes(msg0(self.bones, "contents"), joints)
+
+## Makes the pipelines of every effect for meshes that bend, once.
+fn Metal.bent_ready(mut self) ! MetalError
     if self.bent_pso == 0
         self.bent_pso = pipeline(
             self.device,
@@ -3652,15 +3689,6 @@ fn Metal.hold_bones(mut self, joints List[u8]) ! MetalError
         )
         self.bent_map_pso = depth_pipeline(self.device, self.library, false, bends: true)?
         self.bent_map_cut_pso = depth_pipeline(self.device, self.library, true, bends: true)?
-    if joints.len() > self.bone_bytes
-        if self.bones != 0
-            msg0(self.bones, "release")
-        self.bone_bytes = joints.len() * 2
-        self.bones = msg2(self.device, "newBufferWithLength:options:", self.bone_bytes, 0)
-        if self.bones == 0
-            self.bone_bytes = 0
-            return MetalError(why: "std.gfx3d.26: cannot make the joint buffer")
-    copy_bytes(msg0(self.bones, "contents"), joints)
 
 ## Encodes the pass that draws the shadow map of `scene` into `command`.
 fn Metal.encode_map(
@@ -4696,6 +4724,7 @@ fn Metal.run(
         casters,
         ordered: self.lamps_now,
         lamps_held: lamps_held,
+        height: h.to_float(),
     )
     c2 := time.mono_ns()
     self.hold_records(plan.records)?
@@ -4805,8 +4834,11 @@ fn Metal.run(
             veiled := scene.items[run.item].veil != none and at_veil < self.veil_psos.len()
             if veiled
                 chosen = self.veil_psos[at_veil]
-            if self.lit_now >= 0
-                # The same pipeline of the set built for this scene's effects.
+            # The set built for this scene's effects, or without those that
+            # none of the draw's items shows (std.gfx3d.117).
+            lit := if run.spares != 0 and self.lean_now >= 0 then self.lean_now else self.lit_now
+            if lit >= 0
+                # The same pipeline of that set.
                 mut slot := (if run.bends then 4 else 0)
                     + (if veiled then 3 elif blending then 2 elif whole then 1 else 0)
                 if not veiled
@@ -4816,9 +4848,8 @@ fn Metal.run(
                                 + 4 * at
                                 + (if run.bends then 2 else 0)
                                 + (if blending then 1 else 0)
-                if slot < self.lit_sets[self.lit_now].pipes.len()
-                    and self.lit_sets[self.lit_now].pipes[slot] != 0
-                    chosen = self.lit_sets[self.lit_now].pipes[slot]
+                if slot < self.lit_sets[lit].pipes.len() and self.lit_sets[lit].pipes[slot] != 0
+                    chosen = self.lit_sets[lit].pipes[slot]
             if blending and veiled != unculled
                 unculled = veiled
                 msg1(enc, "setCullMode:", if veiled then 0 else 2)
@@ -4905,10 +4936,7 @@ fn Metal.run(
             mut depths := List[float]()
             for k in 0..plan.main.len()
                 named := plan.main[k].item
-                if named < 0 or scene.fringe_of(named) <= 0.0
-                    continue
-                # One item alone that is too far for any of it.
-                if plan.main[k].count == 1 and scene.fringe_gone(named, h.to_float())
+                if named < 0 or not plan.main[k].fringed
                     continue
                 far := scene.camera.depth_of(scene.items[named].at)
                 mut to := edges.len()
