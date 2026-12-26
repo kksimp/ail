@@ -3,14 +3,18 @@
 ## VIEW is how far the camera stands from the meadow's middle (5, 30, 100).
 ## Words: `none` (no grass), `wind`, `shadows` (with posts and a slab that cast them), `fog`, `graded`,
 ## `densityN`, `reachN`, `thinN` (thinned again from N m on), `pointsN` (9, 5 or 3), `walk` (120 frames walking,
-## prints the largest change between frames), `save` (writes grass-VIEW.png).
+## prints the largest change between frames), `save` (writes grass-VIEW.png), `tuftsN` (0 to 1), `ahead` (Metal:
+## 240 frames into shared surfaces, each recorded while the card draws the one before, as a game in a window
+## does; prints the middle frame's time on the clock).
 ## Prints the blades and points sent and the frame's times.
 use std.env
 use std.fs
 use std.gfx3d
+use std.gfx3d.metal
 use std.gfx3d.render
 use std.image
 use std.image.png
+use std.time
 
 ## The side of the meadow and the points of its ground along a side.
 SIDE := 256.0
@@ -80,6 +84,7 @@ fn main() !
     mut grassy := true
     mut walk := false
     mut save := false
+    mut ahead := false
     for word in words
         if word == "none"
             grassy = false
@@ -95,6 +100,8 @@ fn main() !
             walk = true
         elif word == "save"
             save = true
+        elif word == "ahead"
+            ahead = true
         elif v := number(word, "density")
             field.density = v
         elif v := number(word, "reach")
@@ -103,6 +110,8 @@ fn main() !
             field.points = v.to_int()
         elif v := number(word, "detail")
             field.detail = v
+        elif v := number(word, "tufts")
+            field.tufts = v
         elif v := number(word, "thin")
             field.thin_from = v
     scene.light = light
@@ -126,6 +135,34 @@ fn main() !
             at: gfx3d.v3(mid + 2.0, hill(mid, mid) + 4.0, mid - 8.0),
             color: 0x8a8a8a,
         ))
+    if ahead
+        mut targets := List[metal.Shared]()
+        for _ in 0..3
+            if target := r.shared(w, h)
+                targets.push(target)
+        if targets.len() < 3
+            print("grass: no shared surfaces on {r.backend()}")
+            return
+        eye := gfx3d.v3(mid, hill(mid, mid - view) + 1.7, mid - view)
+        scene.camera = gfx3d.camera(
+            eye,
+            gfx3d.v3(mid, hill(mid, mid) + 0.3, mid),
+            60.0,
+            w.to_float() / h.to_float(),
+        )
+        if grassy
+            scene.params = scene.grass_floor(field)
+        mut spans := List[int]()
+        for f in 0..240
+            scene.time = f.to_float() / 60.0
+            start := time.mono_ns()
+            r.render_shared(scene, w, h, targets[f % 3], ahead: true)?
+            if f >= 20
+                spans.push(time.mono_ns() - start)
+        spans.sort()
+        print("grass: view {view} m, {w} x {h}, backend {r.backend()}")
+        print("grass: frame on the clock: middle {spans[spans.len() / 2].to_float() / 1000000.0} ms, slowest tenth from {spans[spans.len() * 9 / 10].to_float() / 1000000.0} ms")
+        return
     frames := if walk then 120 else 8
     mut before := List[u8]()
     mut most := 0.0

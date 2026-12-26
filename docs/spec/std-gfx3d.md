@@ -2343,6 +2343,11 @@ and named by the handle that returns: `gfx3d.ground(heights, across, size,
 cover:)` is a square of `size` units with `across` heights along a side, row
 by row from its corner, and `cover`, a picture stretched over it, whose
 colour tints the blades and whose alpha scales their height (0 grows none).
+`renderer.set_ground(handle, ground)` puts another ground in its place under
+the same handle, for land a program reshapes, and
+`renderer.release_ground(handle)` lets it go: a field that still names it
+has no blades, and the handle is not given again. Both are safe while the
+GPU still draws the frame before.
 `ground.height_at(x, z)` is the height between the four heights around a
 place, and the slopes along x and z. The field's `at` is where the ground's
 corner stands. The ground is cut into squares of `GRASS_TILE` (8) units, and
@@ -2351,12 +2356,18 @@ a square holds `Grass.blades()` blades, `density` a square unit and at most
 ground, tx, tz, i)`: its place is `grass_place(grass_seed(tx, tz), i)`,
 65536ths of the square, moved by `grass_shift`, up to 0.35 of the blades'
 spacing each way, so that they stand in no rows, and `grass_hash` gives its height (0.6 to 1.4 of
-`height`), turn, lean, shade and flutter. These are sums on whole numbers
+`height`), turn, lean, shade and flutter. With `tufts` (0 to 1, 0.6
+unless the field says otherwise) blades gather: `grass_tuft(x, z)` is the
+middle of the tuft a place belongs to, the nearest of one middle anywhere in
+each cell of `GRASS_TUFT` (0.32) units, looked for in the four cells around
+the place, and a number of its own; a blade stands `tufts` times half the
+way to it, is up to `tufts` times 0.6 taller or shorter by that number, and
+leans out from the middle by `GRASS_SPLAY` times `tufts` a unit. These are sums on whole numbers
 under 2^20, which every renderer works alike, so the same place grows the
 same blade whatever the camera, and squares meet without a seam. With `d`
 from the camera to the root, the field draws the share `min(1, near / d)` of
-its blades (`Grass.share`; with `thin_from`, times `min(1, thin_from / d)`
-as well), the lowest numbers first, each wider by one over that share, so
+its blades (`Grass.share`; from `thin_from` units on, 25 unless the field
+says otherwise and 0 for never, times `min(1, thin_from / d)` as well), the lowest numbers first, each wider by one over that share, so
 the ground stays as covered; the last tenth of them (`GRASS_GROW`) rise from
 nothing as the camera nears, and over the last fifth of `reach`
 (`GRASS_SINK`) blades sink into the ground and take the colour `far`. Past
@@ -2385,18 +2396,32 @@ follows it, blades turn towards the colour `dry` by its square, and one
 blade in 32 is dry anywhere. The wind leans it by `sway` times the gust at its root
 (`Scene.gust`, std.gfx3d.42) and flutters it. Its light is worked out once
 a point (`scene.grass_shown`): the sun on its face, the share `through` of
-it from behind, mixed towards the ground's own light as the blade is
-further off, the sky's and the ground's light, the sun's shadow at its root
+it from behind (and, the wider a thinned blade is, more of the mean of
+that over every turn a blade may have, which is what the many it stands for
+would show), half of it the ground's own light and all of it as the blade
+sinks, the sky's and the ground's light, the sun's shadow at its root
 where the renderer has one, the grade (std.gfx3d.39) and fog
 (std.gfx3d.38). `Grass.glow` adds to the scene's ambient light for the
-field as an item's `glow` does. `scene.grass_tiles(grounds)` is the squares a renderer
+field as an item's `glow` does. The mean colour of a patch of grass is the
+same at any distance: a look along the ground sees only tips, and a look
+down sees roots and ground between them, so each blade is evened.
+`Grass.thick()` is how many blades a level look meets in a unit of height
+(blades a square unit times width, height and `GRASS_CROSS`, 0.8), the
+look sees the tangent of its slant to the ground over that deep into a
+blade's height, and `grass_seen(deep)` is what it then sees: the share of
+the fall from tip colour to root colour and the share of the ground. To
+every point of a blade is added the mean seen at `GRASS_SEEN` (0.35 of the
+height, a look at grass a few steps off) less the mean seen at its own
+slant (`Blade.even`), nothing where the look is steeper than that, and
+none of it once the blade has sunk into the ground. `scene.grass_tiles(grounds)` is the squares a renderer
 draws: those within `reach` that may be in the picture, each with the
 blades its nearest place keeps and with 9 points within `GRASS_CLOSE` (12)
 units, 5 within `GRASS_MID` (40) and 3 beyond, less where `Grass.points` or
 `detail` says so. `Timings.blades` and `blade_points` count what was sent
 (`grass_sent`). A GPU makes each blade in its vertex shader from the frame's
 floats (`scene.grass_block`) and the grounds' words (`ground_words`), one
-draw a square, solid, before the scene's items. At most `GRASS_FIELDS` (20)
+draw a square (on Metal one indexed list of triangles; on Vulkan a strip an
+instance, or the indexed list with `AIL_3D_GRASS_DRAW=indexed`), solid, before the scene's items. At most `GRASS_FIELDS` (20)
 fields are drawn. Blades are thinner than a pixel, so the renderers agree
 in the mean colour of a block of pixels and not pixel by pixel. *(ADR 1807)*
 

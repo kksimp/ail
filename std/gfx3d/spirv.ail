@@ -7116,13 +7116,17 @@ pub fn grass_vertex_words() List[int]
     tiny := s.f(1.0e-6)
     s.b(54, [s.void_t, entry, 0, s.fn_t])
     s.b(248, [s.id()])
-    k := s.e(61, s.int_t, [vertex])
-    i := s.e(61, s.int_t, [instance])
     tile := s.e(61, s.v4, [s.e(65, push_v4, [push, c1])])
     more := s.e(61, s.v4, [s.e(65, push_v4, [push, s.i(2)])])
     seed := s.to_i(s.part(tile, 2))
     o := s.to_i(s.part(tile, 3))
     points := s.to_i(s.part(more, 0))
+    # The blade and its point: a strip an instance, or all of a square's
+    # blades as one indexed list, where the vertex's number counts on from
+    # blade to blade. SDiv is 135, SMod 139.
+    nth := s.iadd(s.imul(s.e(61, s.int_t, [instance]), points), s.e(61, s.int_t, [vertex]))
+    k := s.e(139, s.int_t, [nth, points])
+    i := s.e(135, s.int_t, [nth, points])
     # Float `n` of the frame's part, and of the field's.
     mut fr := List[int]()
     for n in 16..49
@@ -7136,7 +7140,7 @@ pub fn grass_vertex_words() List[int]
     for n in 112..160
         sl.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.i(n)])]))
     mut fd := List[int]()
-    for n in 0..35
+    for n in 0..37
         fd.push(s.e(61, s.float_t, [s.e(65, float_ptr, [frame, c0, s.iadd(o, s.i(n))])]))
     hk := [s.i(0xFFFFF), s.i(1597), s.i(51749), s.i(7), s.i(1213), s.i(3571), s.i(9), s.i(1933)]
     low16 := s.i(0xFFFF)
@@ -7156,8 +7160,46 @@ pub fn grass_vertex_words() List[int]
     shift_k := s.mul(s.f(0.7), fd[34])
     shift_x := s.mul(s.sub(s.mul(s.to_f(s.iand(c3, c1023)), by1023), half), shift_k)
     shift_z := s.mul(s.sub(s.mul(s.to_f(s.iand(s.shr(c3, s.i(10)), c1023)), by1023), half), shift_k)
-    x := s.add(s.mul(s.add(s.part(tile, 0), s.mul(s.to_f(u), per)), side_len), shift_x)
-    z := s.add(s.mul(s.add(s.part(tile, 1), s.mul(s.to_f(v), per)), side_len), shift_z)
+    spread_x := s.add(s.mul(s.add(s.part(tile, 0), s.mul(s.to_f(u), per)), side_len), shift_x)
+    spread_z := s.add(s.mul(s.add(s.part(tile, 1), s.mul(s.to_f(v), per)), side_len), shift_z)
+    # Tufts (gfx3d.grass_tuft): half the way to the nearest middle of the
+    # four cells around the place.
+    by_tuft := s.f(1.0 / gfx3d.GRASS_TUFT)
+    tuft_side := s.f(gfx3d.GRASS_TUFT)
+    by1024 := s.f(1.0 / 1024.0)
+    tcx := s.to_i(s.floor(s.sub(s.mul(spread_x, by_tuft), half)))
+    tcz := s.to_i(s.floor(s.sub(s.mul(spread_z, by_tuft), half)))
+    mut tuft_x := spread_x
+    mut tuft_z := spread_z
+    mut tuft_r := half
+    mut tuft_least := s.f(1.0e9)
+    for n in 0..4
+        tgx := s.iadd(tcx, s.i(n % 2))
+        tgz := s.iadd(tcz, s.i(n / 2))
+        th := s.hash(
+            s.iadd(s.iand(s.iadd(tgx, c8), c1023), s.imul(
+                s.iand(s.iadd(tgz, c8), c1023),
+                s.i(1024),
+            )),
+            hk,
+        )
+        mx := s.mul(s.add(s.to_f(tgx), s.mul(s.to_f(s.iand(th, c1023)), by1024)), tuft_side)
+        mz := s.mul(
+            s.add(s.to_f(tgz), s.mul(s.to_f(s.iand(s.shr(th, s.i(10)), c1023)), by1024)),
+            tuft_side,
+        )
+        dx := s.sub(mx, spread_x)
+        dz := s.sub(mz, spread_z)
+        td := s.add(s.mul(dx, dx), s.mul(dz, dz))
+        nearer := s.less(td, tuft_least)
+        mixed := s.e(198, s.int_t, [s.shr(th, s.i(5)), s.shr(th, s.i(13))])
+        tuft_least = s.pick(nearer, td, tuft_least)
+        tuft_x = s.pick(nearer, mx, tuft_x)
+        tuft_z = s.pick(nearer, mz, tuft_z)
+        tuft_r = s.pick(nearer, s.mul(s.to_f(s.iand(mixed, s.i(255))), s.f(1.0 / 255.0)), tuft_r)
+    tuft_pull := s.mul(half, fd[36])
+    x := s.add(spread_x, s.mul(s.sub(tuft_x, spread_x), tuft_pull))
+    z := s.add(spread_z, s.mul(s.sub(tuft_z, spread_z), tuft_pull))
     by255 := s.f(1.0 / 255.0)
     turn_k := s.f(6.283185307179586 / 4096.0)
     tall_r := s.mul(s.to_f(s.iand(a, c255)), by255)
@@ -7273,7 +7315,10 @@ pub fn grass_vertex_words() List[int]
             s.mul(s.mul(fd[10], s.add(s.f(0.6), s.mul(s.f(0.8), tall_r))), s.mul(grow, out)),
             tints[3],
         ),
-        s.add(one, s.mul(fd[26], s.sub(patch_tall, half))),
+        s.mul(s.add(one, s.mul(fd[26], s.sub(patch_tall, half))), s.add(one, s.mul(fd[36], s.sub(
+            s.mul(tuft_r, s.f(1.2)),
+            s.f(0.6),
+        )))),
     )
     alive := s.e(167, s.bool_t, [
         s.e(167, s.bool_t, [s.less(fi, keep), s.less(x, fd[3])]),
@@ -7299,8 +7344,15 @@ pub fn grass_vertex_words() List[int]
         s.mul(s.mul(s.f(0.08), fd[19]), whole_wind),
         s.sin(s.add(s.mul(fr[3], s.f(6.0)), phase)),
     )
-    bx := s.sub(s.sub(s.mul(wx, shove), s.mul(sn, flutter)), s.mul(sn, bend))
-    bz := s.add(s.add(s.mul(wz, shove), s.mul(cs, flutter)), s.mul(cs, bend))
+    splay := s.mul(s.f(gfx3d.GRASS_SPLAY), fd[36])
+    bx := s.add(s.mul(s.sub(x, tuft_x), splay), s.sub(
+        s.sub(s.mul(wx, shove), s.mul(sn, flutter)),
+        s.mul(sn, bend),
+    ))
+    bz := s.add(s.mul(s.sub(z, tuft_z), splay), s.add(
+        s.add(s.mul(wz, shove), s.mul(cs, flutter)),
+        s.mul(cs, bend),
+    ))
     lean := s.unit(s.vec3(bx, one, bz))
     # Light for the whole blade.
     mut face := s.unit(s.ext(68, s.v3, [side, lean]))
@@ -7308,10 +7360,15 @@ pub fn grass_vertex_words() List[int]
     face = s.scaled(face, s.pick(turned, s.f(-1.0), one))
     to_sun := s.vec3(fr[8], fr[9], fr[10])
     c := s.dot(face, to_sun)
-    own := s.pick(s.less(zero, c), c, s.mul(s.sub(zero, c), fd[15]))
+    own_one := s.pick(s.less(zero, c), c, s.mul(s.sub(zero, c), fd[15]))
+    # Half the sun's light is the ground's; the rest the blade's own, and
+    # for a wider blade that stands for many, the mean of the many.
+    sun_x := fr[8]
+    sun_z := fr[10]
+    level_sun := s.sqrt(s.add(s.mul(sun_x, sun_x), s.mul(sun_z, sun_z)))
     floor := s.unit(s.vec3(s.sub(zero, along_x), one, s.sub(zero, along_z)))
     flat := s.most(s.dot(floor, to_sun), zero)
-    m := s.sub(one, s.mul(s.mul(half, share), out))
+    m := s.sub(one, s.mul(half, out))
     # The sun's shadow at the root (std.gfx3d.14, .43): one texel of the map,
     # of the first square the root lies in, as the air reads it.
     rx := s.part(root, 0)
@@ -7375,6 +7432,15 @@ pub fn grass_vertex_words() List[int]
         s.mul(s.f(0.0015), chosen[8]),
     )
     sunlit := s.pick(s.e(167, s.bool_t, [shadowed, s.less(caster, root_depth)]), zero, one)
+    with_eye := s.pick(fixed, zero, s.div(
+        s.add(s.mul(sun_x, s.part(to_eye, 0)), s.mul(sun_z, s.part(to_eye, 2))),
+        s.sqrt(s.most(level_away, s.f(1.0e-12))),
+    ))
+    many := s.mul(
+        s.add(s.add(level_sun, with_eye), s.mul(fd[15], s.sub(level_sun, with_eye))),
+        s.f(1.0 / 3.141592653589793),
+    )
+    own := s.add(many, s.mul(s.sub(own_one, many), share))
     lambert := s.mul(s.mul(s.add(s.mul(own, s.sub(one, m)), s.mul(flat, m)), fr[11]), sunlit)
     down := s.sub(half, s.mul(half, s.part(floor, 1)))
     lit := s.vadd(
@@ -7418,6 +7484,37 @@ pub fn grass_vertex_words() List[int]
         s.sub(s.f(3.0), s.mul(s.f(2.0), floor_near)),
     ))
     foot := s.scaled(lit_floor, floor_kept)
+    # The same mean color at any distance (gfx3d.grass_seen): what the eye
+    # sees of the grass at its slant, against a look from close by.
+    seen_near := s.f(gfx3d.GRASS_SEEN)
+    slant := s.most(s.dot(floor, s.unit(to_eye)), zero)
+    slope := s.div(slant, s.sqrt(s.most(s.sub(one, s.mul(slant, slant)), tiny)))
+    deep := s.pick(fixed, seen_near, s.most(
+        s.least(s.div(slope, s.most(fd[35], tiny)), seen_near),
+        s.f(1.0e-4),
+    ))
+    hidden := s.sub(one, s.div(deep, seen_near))
+    far_ground := s.exp(s.div(s.f(-1.0), deep))
+    far_fall := s.sub(deep, s.mul(deep, far_ground))
+    near_ground_v := (0.0 - 1.0 / gfx3d.GRASS_SEEN).exp()
+    near_ground := s.f(near_ground_v)
+    near_fall := s.f(gfx3d.GRASS_SEEN - gfx3d.GRASS_SEEN * near_ground_v)
+    tip_lit := s.vmul(high, lit)
+    root_lit := s.vmul(low, lit)
+    at_camera := s.vadd(foot, s.scaled(
+        s.vsub(s.scaled(foot, s.div(s.sub(one, fd[27]), s.most(floor_kept, tiny))), foot),
+        hidden,
+    ))
+    even := s.scaled(
+        s.vsub(
+            s.vadd(
+                s.scaled(s.vsub(root_lit, tip_lit), s.sub(near_fall, far_fall)),
+                s.scaled(s.vsub(at_camera, root_lit), near_ground),
+            ),
+            s.scaled(s.vsub(foot, root_lit), far_ground),
+        ),
+        out,
+    )
     # This point of the blade.
     c2 := s.i(2)
     pairs := s.to_f(s.e(135, s.int_t, [s.iadd(points, s.i(-1)), c2]))
@@ -7437,7 +7534,7 @@ pub fn grass_vertex_words() List[int]
     stands := s.vmix(root, place, s.pick(s.less(zero, tall), one, zero))
     shown := s.vec3(s.part(stands, 0), s.sub(s.part(stands, 1), sunk), s.part(stands, 2))
     at_foot := s.most(s.sub(one, s.mul(s.f(4.0), t)), zero)
-    color := s.vmix(s.vmul(s.vmix(low, high, t), lit), foot, at_foot)
+    color := s.vadd(s.vmix(s.vmul(s.vmix(low, high, t), lit), foot, at_foot), even)
     # The grade (std.gfx3d.39): exposure, the tone's curve, then the screen's
     # gamma; without one the light as it is.
     e := s.scaled(color, fr[15])

@@ -384,6 +384,29 @@ pub fn Renderer.add_ground(mut self, ground gfx3d.Ground) int
     self.grounds.push(ground)
     self.grounds.len() - 1
 
+## Puts `ground` in the place of the one `handle` names: the fields that name
+## it grow on the new one from the next frame on, and the old one is let go
+## once no frame under way reads it (std.gfx3d.95). For land a program
+## reshapes: making a ground anew is cheap, and `add_ground` each time would
+## keep every old one. Nothing for a handle `add_ground` did not give.
+pub fn Renderer.set_ground(mut self, handle int, ground gfx3d.Ground)
+    if handle < 0 or handle >= self.grounds.len()
+        return
+    if gpu := self.gpu
+        mut device := gpu
+        device.set_ground(handle, ground)
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        other.set_ground(handle, ground)
+        self.vk = other
+    self.grounds[handle] = ground
+
+## Lets go of the ground `handle` names: its heights and cover are freed and
+## a field that still names it has no blades. The handle is not given again.
+pub fn Renderer.release_ground(mut self, handle int)
+    self.set_ground(handle, gfx3d.no_ground())
+
 ## Replaces the picture of the texture `handle`, on the GPU too; its anisotropy
 ## stays (std.gfx3d.30).
 pub fn Renderer.update_texture(mut self, handle int, img image.Image) ! RenderError

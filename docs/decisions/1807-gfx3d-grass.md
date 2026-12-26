@@ -58,6 +58,35 @@ Grass in Ghost of Tsushima"), written from the talk; no code is ported.
   `dry`), from the same hashes; a few blades are dry anywhere.
 - **The wind is the scene's gust** (`Scene.gust`, ADR 1809), so grass,
   swaying items and cloth lean together.
+- **On Metal a square's blades are one indexed list of triangles, not an
+  instance a blade.** On an M2 at 1920 by 1080, 480,000 blades as strips of
+  9, 5 and 3 points, an instance each, took 12.7 ms; the same blades as one
+  list of triangles a square 2.6 ms, and as one indexed list 1.2 ms, where
+  the same strips with none of the blade's sums took 3.6 ms. The chip pays
+  for each tiny instance, not for the sums or the pixels. An RTX 3070 draws
+  the strips in 1 ms at 2560 by 1440; Vulkan keeps them, with the indexed
+  list behind `AIL_3D_GRASS_DRAW=indexed` until both are timed there.
+- **Thinned once more from 25 units on (`thin_from`)**: a blade under a
+  pixel wide is worth less than its cost, and the picture holds.
+- **The mean colour of a patch does not change with distance.** Without
+  this a meadow turned brighter and yellower from 15 units on (The Living
+  Chronicle's trial: 146, 142, 74 against 127, 120, 73 for the ground at
+  25): a look along the ground sees only the lit tips. What a look at a
+  given slant sees is worked out (`grass_seen`: the eye gets `tan(slant) /
+  Grass.thick()` of a blade's height deep, thinning leaves that as it is),
+  and each blade is shifted by the difference to a look from close by. A
+  patch then stays within about 5 levels from 5 to 50 units, where it rose
+  by 30. `GRASS_SEEN` and `GRASS_CROSS` were fitted to rendered patches at
+  densities 100, 300 and 600. A wide far blade also takes the mean light of
+  the blades it stands for, not the ground's light, which was brighter.
+- **Tufts (`Grass.tufts`)**: blades pulled half the way to the nearest of
+  one random middle in each cell of 0.32 units, a height a tuft, leaning
+  out; after The Living Chronicle's trial, where evenly spread blades read
+  as sprouting seed. The middle is looked for in the four cells around the
+  place, not nine: four hashes a point, and the few places where a fifth
+  cell's middle is nearer do not show.
+- **A ground can be replaced under its handle or released**
+  (`set_ground`, `release_ground`), for land a game reshapes.
 - **Room is kept in the frame's floats for eight places that push blades
   aside** (feet, wheels); they are not read yet.
 
@@ -72,6 +101,12 @@ Grass in Ghost of Tsushima"), written from the talk; no code is ported.
 - Renderers agree in the mean colour of a block, not pixel by pixel.
 
 ## Rejected alternatives
+
+- **Fading the blades' colours to the ground's with distance.** It hides
+  the brighter far band only where the ground happens to have the patch's
+  mean colour, and a trial of it still measured 17 levels off at 25 units.
+- **Tufts on a plain grid, or one tuft a square.** A grid shows as rows far
+  off (seen in the trial); one a square is no tuft.
 
 - **Tufts as swaying items with cut-out pictures.** The CPU and record cost
   above, and several layers of pixels thrown away by the cut-off.

@@ -709,6 +709,7 @@ pub struct Vulkan
     ## any; the grounds by handle; and the squares of the frame being drawn.
     lawn Lawn? = none
     grounds List[gfx3d.Ground] = []
+    land_stale bool = false
     lawn_tiles List[gfx3d.GrassTile] = []
     beams Beams? = none
     other_beams Beams? = none
@@ -1470,10 +1471,21 @@ struct Lawn
     starts List[int]
     ## The buffer bound as the sun's shadow map.
     shaded int
+    ## For a square drawn as one indexed list (`AIL_3D_GRASS_DRAW=indexed`):
+    ## the pipeline, or 0 for strips, and the index buffers of blades of 9,
+    ## 5 and 3 points with how many blades each holds.
+    listed int
+    index List[Block?]
+    indexed List[int]
 
 ## The pipeline of grass: a strip a blade, no vertex input, solid, seen from
 ## both sides, tested against the depth and writing it.
-fn make_grass_pipeline(device int, layout int, render_pass int) int ! VulkanError
+fn make_grass_pipeline(
+    device int,
+    layout int,
+    render_pass int,
+    listed bool = false,
+) int ! VulkanError
     vs := shader(device, spirv.grass_vertex_words())?
     fs_module := shader(device, spirv.grass_fragment_words())?
     name := c_text("main")
@@ -1487,7 +1499,7 @@ fn make_grass_pipeline(device int, layout int, render_pass int) int ! VulkanErro
     vertex_input := info(19, 48)
     assembly := info(20, 32)
     # TRIANGLE_STRIP is 4.
-    u32_at(assembly, 20, 4)
+    u32_at(assembly, 20, if listed then 3 else 4)
     viewport := info(22, 48)
     u32_at(viewport, 20, 1)
     u32_at(viewport, 32, 1)
@@ -1614,12 +1626,26 @@ fn Vulkan.make_lawn(self) Lawn ! VulkanError
         held: -1,
         starts: [],
         shaded: 0,
+        listed: if (env.get("AIL_3D_GRASS_DRAW") else "") == "indexed" then make_grass_pipeline(
+            self.device,
+            layout,
+            self.render_pass,
+            listed: true,
+        )? else 0,
+        index: [none, none, none],
+        indexed: [0, 0, 0],
     )
 
 ## Keeps a ground for grass and returns its handle (std.gfx3d.95).
 pub fn Vulkan.add_ground(mut self, ground gfx3d.Ground) int
     self.grounds.push(ground)
     self.grounds.len() - 1
+
+## Puts `ground` in the place of the one `handle` names; the buffer of the
+## grounds is made anew at the next frame with grass.
+pub fn Vulkan.set_ground(mut self, handle int, ground gfx3d.Ground)
+    self.grounds[handle] = ground
+    self.land_stale = true
 
 ## Picks the frame's squares of grass and copies what their shader reads to
 ## buffers of the GPU: the grounds when one was added, the frame's block
@@ -1638,9 +1664,12 @@ fn Vulkan.hold_grass(
     if self.lawn_tiles.len() == 0
         return
     mut lawn := self.lawn else self.make_lawn()?
-    if lawn.held != self.grounds.len()
+    if lawn.held != self.grounds.len() or self.land_stale
+        self.land_stale = false
         words, starts := gfx3d.ground_words(self.grounds)
         if old := lawn.land
+            # The frame under way may still read the old one (std.gfx3d.64).
+            self.idle()?
             unsafe
                 vkDestroyBuffer(self.device, old.buffer, 0)
                 vkFreeMemory(self.device, old.memory, 0)
@@ -1689,6 +1718,30 @@ fn Vulkan.hold_grass(
         frame := block(self.device, self.physical, lawn.frame_bytes, 0x20)?
         self.bind_storage(lawn.set, 0, frame.buffer, lawn.frame_bytes)
         lawn.frame = frame
+    if lawn.listed != 0
+        for tile in self.lawn_tiles
+            slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
+            if tile.count > lawn.indexed[slot]
+                # The triangles of a strip of `points`, blade after blade.
+                most := (tile.count * 2).min(gfx3d.GRASS_MOST)
+                mut corners := List[u8]()
+                corners.reserve(most * (tile.points - 2) * 12)
+                for blade in 0..most
+                    for j in 0..tile.points - 2
+                        first := blade * tile.points + j
+                        corners.push_u32_le(first)
+                        corners.push_u32_le(first + 1)
+                        corners.push_u32_le(first + 2)
+                if old := lawn.index[slot]
+                    self.idle()?
+                    unsafe
+                        vkDestroyBuffer(self.device, old.buffer, 0)
+                        vkFreeMemory(self.device, old.memory, 0)
+                # INDEX_BUFFER is 0x40.
+                made := block(self.device, self.physical, corners.len(), 0x40)?
+                copy_bytes(made.map, corners)
+                lawn.index[slot] = made
+                lawn.indexed[slot] = most
     if held := lawn.frame
         copy_bytes(held.map, packed)
     self.lawn = lawn
@@ -1707,8 +1760,9 @@ fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
     sets := rec(8)
     i64_at(sets, 0, lawn.set)
     mut points := 0
+    mut bound := -1
     unsafe
-        vkCmdBindPipeline(cb, 0, lawn.pipeline)
+        vkCmdBindPipeline(cb, 0, if lawn.listed != 0 then lawn.listed else lawn.pipeline)
         vkCmdBindDescriptorSets(cb, 0, lawn.layout, 0, 1, sets, 0, 0)
         for tile in self.lawn_tiles
             f32_at(push, 64, tile.tx.to_float())
@@ -1721,7 +1775,16 @@ fn Vulkan.record_grass(self, scene gfx3d.Scene, to_clip List[float])(int, int)
             )
             f32_at(push, 80, tile.points.to_float())
             vkCmdPushConstants(cb, lawn.layout, 0x11, 0, 128, push)
-            vkCmdDraw(cb, tile.points, tile.count, 0, 0)
+            if lawn.listed != 0
+                slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
+                if slot != bound
+                    if held := lawn.index[slot]
+                        # VK_INDEX_TYPE_UINT32 is 1.
+                        vkCmdBindIndexBuffer(cb, held.buffer, 0, 1)
+                    bound = slot
+                vkCmdDrawIndexed(cb, tile.count * (tile.points - 2) * 3, 1, 0, 0, 0)
+            else
+                vkCmdDraw(cb, tile.points, tile.count, 0, 0)
             points += tile.points * tile.count
     release(push)
     release(sets)

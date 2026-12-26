@@ -6316,6 +6316,10 @@ pub struct Ground
     pub highs List[float]
     pub bare List[bool]
 
+## A ground that was released: nothing grows on it and it holds nothing.
+pub fn no_ground() Ground
+    Ground(heights: [], across: 0, size: 0.0, cover: none, tiles: 0, lows: [], highs: [], bare: [])
+
 ## The ground of a field of grass: `heights` holds `across * across` heights,
 ## at least 2 by 2, over a square of side `size`.
 pub fn ground(heights List[float], across int, size float, cover image.Image? = none) Ground
@@ -6426,7 +6430,12 @@ pub struct Grass
     ## From this far off the blades are thinned once more, by `thin_from`
     ## over the distance, and widened to match: a blade under a pixel wide
     ## is worth less than its cost. 0 thins by `near` alone.
-    pub thin_from float = 0.0
+    pub thin_from float = 25.0
+    ## How much the blades gather in tufts, 0 to 1: at 1 each stands half
+    ## the way to the middle of the nearest tuft (one in a cell of
+    ## `GRASS_TUFT`), a tuft is up to 0.6 taller or shorter than the rest,
+    ## and its blades lean out. 0 spreads the blades evenly.
+    pub tufts float = 0.6
     ## Light of its own, added to the scene's ambient light as an item's
     ## `glow` is (std.gfx3d.3): what the ground and plants beside it carry.
     pub glow float = 0.0
@@ -6499,6 +6508,9 @@ pub struct Blade
     pub high Vec3
     pub lit Vec3
     pub foot Vec3
+    ## Added to what is shown of every point, so that a patch of grass has
+    ## the same mean color at any distance (`grass_seen`).
+    pub even Vec3
     pub taken float
     ## How far below `root` the blade is drawn, in a world drawn curved
     ## (`Grass.curve`): its light, shadow and haze are those of `root`.
@@ -6554,6 +6566,83 @@ pub fn grass_patch(x float, z float)(float, float)
 pub fn grass_floor_light(floor float, away float, ends float) float
     near := (1.0 - away / ends.max(0.001)).max(0.0).min(1.0)
     1.0 - floor * near * near * (3.0 - 2.0 * near)
+
+## The side of the cells tufts stand in, one anywhere in each, and how far
+## a blade leans out for each unit it stands from its tuft's middle.
+pub GRASS_TUFT := 0.32
+pub GRASS_SPLAY := 3.5
+
+## The tuft a blade at `(x, z)` of its field belongs to: its middle and a
+## number from 0 to 1 of its own. The nearest of the four cells around the
+## place, which is the nearest of all but for a few places between tufts.
+pub fn grass_tuft(x float, z float)(float, float, float)
+    cx := (x / GRASS_TUFT - 0.5).floor().to_int()
+    cz := (z / GRASS_TUFT - 0.5).floor().to_int()
+    mut best_x := x
+    mut best_z := z
+    mut best_r := 0.5
+    mut least := 1.0e9
+    for n in 0..4
+        gx := cx + n % 2
+        gz := cz + n / 2
+        h := grass_hash(((gx + 8) & 1023) + ((gz + 8) & 1023) * 1024)
+        mx := (gx.to_float() + (h & 1023).to_float() / 1024.0) * GRASS_TUFT
+        mz := (gz.to_float() + ((h >> 10) & 1023).to_float() / 1024.0) * GRASS_TUFT
+        d := (mx - x) * (mx - x) + (mz - z) * (mz - z)
+        if d < least
+            least = d
+            best_x = mx
+            best_z = mz
+            best_r = (((h >> 5) ^ (h >> 13)) & 255).to_float() / 255.0
+    (best_x, best_z, best_r)
+
+## How deep into the grass the eye sees where the mean color of a patch is
+## taken from, as a share of a blade's height: a look down at grass a few
+## steps off.
+pub GRASS_SEEN := 0.35
+
+## How much of a blade's face is in the way of a level look, of its width
+## times its height: its taper, and its turn about the upright.
+pub GRASS_CROSS := 0.8
+
+## How much grass a level look meets in a unit of height, as a number of
+## blades one behind the other: the blades on a unit of ground times a
+## blade's width, its height and `GRASS_CROSS`. Thinning leaves it as it is.
+pub fn Grass.thick(self) float
+    self.blades().to_float() / (GRASS_TILE * GRASS_TILE) * self.width * self.height * GRASS_CROSS
+
+## What an eye sees of grass when it sees `deep` of a blade's height into it
+## (the tangent of its look's slant over `Grass.thick`): the shares of the
+## tip's color, of the fall from tip to root, and of the ground, as
+## `(fall, ground)`; the mean is `tip - (tip - root) * fall + (ground -
+## root) * ground_share`. The nearer the horizon the look, the less deep it
+## sees, and only tips show.
+pub fn grass_seen(deep float)(float, float)
+    d := deep.max(1.0e-4)
+    ground := (0.0 - 1.0 / d).exp()
+    (d - d * ground, ground)
+
+## What to add to one channel of every point of a blade so that the mean
+## seen at `far` equals the mean seen at `near` (both from `grass_seen`):
+## `tip` and `root` are the lit colors, `foot` the ground's as it is here,
+## keeping `kept` of its light, and `dark` what it keeps at the camera.
+## `hidden` is the share of the ground's change the grass hides.
+fn grass_even(
+    tip float,
+    root float,
+    foot float,
+    kept float,
+    dark float,
+    hidden float,
+    near (float, float),
+    far (float, float),
+) float
+    near_fall, near_ground := near
+    far_fall, far_ground := far
+    at_camera := foot + (foot * dark / kept.max(1.0e-6) - foot) * hidden
+    there := tip - (tip - root) * far_fall + (foot - root) * far_ground
+    wanted := tip - (tip - root) * near_fall + (at_camera - root) * near_ground
+    wanted - there
 
 ## The color of a blade's low part: `root`, which is as dark as it is for
 ## a ground the grass darkens (`floor` 0.5 or more), and half the way to
@@ -6613,8 +6702,13 @@ pub fn Scene.grass_blade(
     b := grass_hash(a + 0x2B3C5)
     shift_x, shift_z := grass_shift(b)
     spacing := GRASS_TILE / (field.blades().max(1).to_float()).sqrt()
-    x := (tx.to_float() + u.to_float() / 65536.0) * GRASS_TILE + shift_x * spacing
-    z := (tz.to_float() + v.to_float() / 65536.0) * GRASS_TILE + shift_z * spacing
+    spread_x := (tx.to_float() + u.to_float() / 65536.0) * GRASS_TILE + shift_x * spacing
+    spread_z := (tz.to_float() + v.to_float() / 65536.0) * GRASS_TILE + shift_z * spacing
+    # Tufts: half the way to the middle of the nearest one.
+    tufts := field.tufts.max(0.0).min(1.0)
+    tuft_x, tuft_z, tuft_r := grass_tuft(spread_x, spread_z)
+    x := spread_x + (tuft_x - spread_x) * 0.5 * tufts
+    z := spread_z + (tuft_z - spread_z) * 0.5 * tufts
     if x >= ground.size or z >= ground.size
         return none
     tall_r := (a & 255).to_float() / 255.0
@@ -6648,11 +6742,13 @@ pub fn Scene.grass_blade(
         * out
         * grows
         * (1.0 + patchy * (patch_tall - 0.5))
+        * (1.0 + tufts * (tuft_r * 1.2 - 0.6))
     if tall <= 0.0
         return none
     side := v3(turn.cos(), 0.0, turn.sin())
-    mut bx := 0.0 - turn.sin() * (0.15 + 0.5 * lean_r)
-    mut bz := turn.cos() * (0.15 + 0.5 * lean_r)
+    # A tuft's blades lean out from its middle.
+    mut bx := (x - tuft_x) * GRASS_SPLAY * tufts - turn.sin() * (0.15 + 0.5 * lean_r)
+    mut bz := (z - tuft_z) * GRASS_SPLAY * tufts + turn.cos() * (0.15 + 0.5 * lean_r)
     if w := self.wind
         push := field.sway * self.gust(root)
         flutter := 0.08 * field.sway * w.length() * (self.time * 6.0 + phase).sin()
@@ -6671,8 +6767,21 @@ pub fn Scene.grass_blade(
     floor := v3(0.0 - along_x, 1.0, 0.0 - along_z).unit()
     flat := floor.dot(to_sun).max(0.0)
     # A blade sinking at the end of `reach` takes all of the ground's light.
-    m := 1.0 - 0.5 * share * out
-    lambert := (own * (1.0 - m) + flat * m) * self.light.diffuse * shadow
+    # Half the sun's light is the ground's, all of it where the blade sinks
+    # at the end of `reach`; the rest is the blade's own, and for the wider
+    # blades that stand for many, the mean of the many: a face turned to
+    # the eye at any angle about the upright.
+    m := 1.0 - 0.5 * out
+    level_sun := (to_sun.x * to_sun.x + to_sun.z * to_sun.z).sqrt()
+    mut with_eye := 0.0
+    if from := eye
+        ex := from.x - root.x
+        ez := from.z - root.z
+        with_eye = (to_sun.x * ex + to_sun.z * ez) / (ex * ex + ez * ez).max(1.0e-12).sqrt()
+    through := field.through.max(0.0).min(1.0)
+    many := ((level_sun + with_eye) + through * (level_sun - with_eye)) / 3.141592653589793
+    blade_sun := many + (own - many) * share
+    lambert := (blade_sun * (1.0 - m) + flat * m) * self.light.diffuse * shadow
     level_light := flat * self.light.diffuse * shadow
     sun := grass_rgb(self.light.sun_color, false)
     sky := grass_rgb(self.light.ambient_color, false)
@@ -6723,6 +6832,49 @@ pub fn Scene.grass_blade(
         (high_c.y + (sink.y - high_c.y) * (1.0 - out)) * tint.y,
         (high_c.z + (sink.z - high_c.z) * (1.0 - out)) * tint.z,
     )
+    # The same mean color at any distance (`grass_seen`).
+    mut deep := GRASS_SEEN
+    if from := eye
+        slant := floor.dot(from.minus(root).unit()).max(0.0)
+        deep = (slant / (1.0 - slant * slant).max(1.0e-6).sqrt() / field.thick().max(1.0e-6)).min(GRASS_SEEN)
+    hidden := 1.0 - deep / GRASS_SEEN
+    dark := 1.0 - field.floor.max(0.0).min(1.0)
+    from_far := grass_seen(deep)
+    from_near := grass_seen(GRASS_SEEN)
+    mut even := v3(0.0, 0.0, 0.0)
+    if hidden > 0.0
+        even = v3(
+            grass_even(
+                high.x * lit.x,
+                low.x * lit.x,
+                foot.x,
+                kept,
+                dark,
+                hidden,
+                from_near,
+                from_far,
+            ),
+            grass_even(
+                high.y * lit.y,
+                low.y * lit.y,
+                foot.y,
+                kept,
+                dark,
+                hidden,
+                from_near,
+                from_far,
+            ),
+            grass_even(
+                high.z * lit.z,
+                low.z * lit.z,
+                foot.z,
+                kept,
+                dark,
+                hidden,
+                from_near,
+                from_far,
+            ),
+        ).times(out)
     mut taken := 0.0
     if fog := self.fog
         if from := eye
@@ -6739,6 +6891,7 @@ pub fn Scene.grass_blade(
         high: high,
         lit: lit,
         foot: foot,
+        even: even,
         taken: taken,
         sunk: sunk,
     )
@@ -6762,9 +6915,9 @@ pub fn Scene.grass_shown(self, blade Blade, t float, eye float = 1.0) Vec3
     cr := (blade.low.x + (blade.high.x - blade.low.x) * t) * blade.lit.x
     cg := (blade.low.y + (blade.high.y - blade.low.y) * t) * blade.lit.y
     cb := (blade.low.z + (blade.high.z - blade.low.z) * t) * blade.lit.z
-    r := grass_toned(cr + (blade.foot.x - cr) * w, grade)
-    g := grass_toned(cg + (blade.foot.y - cg) * w, grade)
-    b := grass_toned(cb + (blade.foot.z - cb) * w, grade)
+    r := grass_toned(cr + (blade.foot.x - cr) * w + blade.even.x, grade)
+    g := grass_toned(cg + (blade.foot.y - cg) * w + blade.even.y, grade)
+    b := grass_toned(cb + (blade.foot.z - cb) * w + blade.even.z, grade)
     fog := self.fog else return v3(r, g, b)
     haze := grass_rgb(fog.color, false)
     v3(
@@ -6793,6 +6946,8 @@ pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
     eye := self.camera.eye()
     for f, field in self.grass.enumerate()
         if f >= GRASS_FIELDS or field.ground < 0 or field.ground >= grounds.len()
+            continue
+        if grounds[field.ground].tiles == 0
             continue
         ground := grounds[field.ground]
         blades := field.blades()
@@ -6854,7 +7009,7 @@ pub fn grass_sent(tiles List[GrassTile])(int, int)
 
 ## The floats of the frame's part of `Scene.grass_block` and of each field's.
 pub GRASS_FRAME_FLOATS := 160
-pub GRASS_FIELD_FLOATS := 36
+pub GRASS_FIELD_FLOATS := 40
 
 ## Every ground as the 32-bit words a GPU's blade shader reads, and where
 ## each ground's words start: its heights as floats, row by row, then its
@@ -6962,6 +7117,8 @@ pub fn Scene.grass_block(
         if field.ground < 0 or field.ground >= grounds.len()
             continue
         ground := grounds[field.ground]
+        if ground.tiles == 0
+            continue
         out[o] = field.at.x
         out[o + 1] = field.at.y
         out[o + 2] = field.at.z
@@ -6999,6 +7156,8 @@ pub fn Scene.grass_block(
         out[o + 32] = if field.thin_from > 0.0 then field.thin_from else 1.0e30
         # The ambient light's gain from `glow`, and the blades' spacing.
         out[o + 33] = 1.0 + field.glow / self.light.ambient.max(1.0e-6)
+        out[o + 35] = field.thick()
+        out[o + 36] = field.tufts.max(0.0).min(1.0)
         out[o + 34] = GRASS_TILE / (field.blades().max(1).to_float()).sqrt()
         dry := grass_rgb(field.dry, linear)
         out[o + 28] = dry.x
