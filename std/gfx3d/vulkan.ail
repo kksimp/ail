@@ -632,6 +632,11 @@ pub struct Vulkan
     ## since a lit shader's set names it from the frame's start.
     deep_new int = 0
     veil_pipes List[int] = []
+    ## The same two with water's code (std.gfx3d.120), made in the first frame
+    ## that has such a veil.
+    water_pipes List[int] = []
+    ## The view at binding 11: the clouds' picture (std.gfx3d.124).
+    cloud_view int = 0
     ## The frame before, for a scene that mirrors it (std.gfx3d.84): its
     ## image, memory and view, its size, the camera matrix it was drawn
     ## with, and the view at binding 8.
@@ -2989,6 +2994,8 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
         self.sky_view = 0
     if old[2] == self.back_view
         self.back_view = 0
+    if old[2] == self.cloud_view
+        self.cloud_view = 0
     size := tex.levels[0]
     # A picture of the same size is written into the image there is (std.gfx3d.30),
     # once no frame is under way (`begin`).
@@ -3749,6 +3756,23 @@ fn Vulkan.bind_storage(self, set int, binding int, buffer int, size int)
     release(write)
     release(buffer_info)
 
+## Points binding `binding` of `set` at the picture `view`, which repeats.
+fn Vulkan.bind_view(self, set int, binding int, view int)
+    image_info := rec(24)
+    i64_at(image_info, 0, self.samplers[0])
+    i64_at(image_info, 8, view)
+    u32_at(image_info, 16, 5)
+    write := info(35, 64)
+    i64_at(write, 16, set)
+    u32_at(write, 24, binding)
+    u32_at(write, 32, 1)
+    u32_at(write, 36, 1)
+    i64_at(write, 40, image_info)
+    unsafe
+        vkUpdateDescriptorSets(self.device, 1, write, 0, 0)
+    release(write)
+    release(image_info)
+
 ## Makes what shadows and lamps need, and the set with every effect.
 fn Vulkan.make_shade(mut self) Shade ! VulkanError
     size := gfx3d.SHADOW_SIZE
@@ -3780,9 +3804,14 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     # Binding 8 is the frame before, for mirroring it (std.gfx3d.84).
     # Binding 9, the light probes (std.gfx3d.94), for both stages (0x11).
     # Binding 10, the probes' picture, for the fragment stage.
+    # Binding 11 is the clouds' picture (std.gfx3d.124).
     # Bindings 12 and 13 are the grass's floats and the grounds' words, for the
     # ground under grass (std.gfx3d.115).
-    bindings := rec(11 * 24)
+    bindings := rec(12 * 24)
+    u32_at(bindings, 264, 11)
+    u32_at(bindings, 268, 1)
+    u32_at(bindings, 272, 1)
+    u32_at(bindings, 276, 0x10)
     u32_at(bindings, 192, 10)
     u32_at(bindings, 196, 1)
     u32_at(bindings, 200, 1)
@@ -3828,7 +3857,7 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     u32_at(bindings, 56, 1)
     u32_at(bindings, 60, 1)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 11)
+    u32_at(set_info, 20, 12)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -3841,7 +3870,7 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     u32_at(pool_size, 0, 7)
     u32_at(pool_size, 4, 6)
     u32_at(pool_size, 8, 1)
-    u32_at(pool_size, 12, 5)
+    u32_at(pool_size, 12, 6)
     pool_info := info(33, 40)
     u32_at(pool_info, 20, 1)
     u32_at(pool_info, 24, 2)
@@ -4009,7 +4038,7 @@ fn lit_want(
 ## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
 ## color and start, density and falloff, down to the three vectors of the
 ## shafts of light and the eight of the veils.
-LAMP_BYTES := 2736
+LAMP_BYTES := 3008
 
 ## After them, `gfx3d.many_block` (std.gfx3d.87).
 MANY_BYTES := gfx3d.MANY_FOURS * 16
@@ -4076,6 +4105,9 @@ LIT_FULL := gfx3d.EXTRA_LAWN
     + gfx3d.EXTRA_CONTACT
     + gfx3d.EXTRA_PROBES
     + gfx3d.EXTRA_FINISH
+    + gfx3d.EXTRA_CURVES
+    + gfx3d.EXTRA_DITHER
+    + gfx3d.EXTRA_CLOUDS
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Vulkan.lit_set(mut self, mask int) int
@@ -4321,9 +4353,13 @@ fn Vulkan.fringe_ready(mut self, mask int) ! VulkanError
 ## effects it uses once they are all made, one a frame; until then those of
 ## the full set, which draw the same picture.
 fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
-    mask := scene.lit_extras(uses: self.uses_now)
+    used := scene.lit_extras(uses: self.uses_now)
+    # Only the veils' shaders hold water's code (std.gfx3d.120).
+    mask := used - (used & gfx3d.EXTRA_WATER)
     self.lit_now = -1
     self.lit_bare = -1
+    if mask != used
+        self.water_ready()?
     if mask == 0
         return
     at := self.lit_set(mask)
@@ -4462,6 +4498,27 @@ fn Vulkan.passes_ready(mut self, scene gfx3d.Scene, target Target) ! VulkanError
             self.glass_pass = make_flat_pass(self.device, 37, 1, 6, 6)?
         self.overlay_ready(self.glass_pass)?
 
+## Makes the veils' pipelines that hold water's code (std.gfx3d.120).
+fn Vulkan.water_ready(mut self) ! VulkanError
+    if self.water_pipes.len() == 2
+        return
+    made := self.shading()?
+    self.water_pipes = []
+    for bends in [false, true]
+        self.water_pipes.push(
+            make_pipeline(
+                self.device,
+                made.layout,
+                self.render_pass,
+                Kind.Veil,
+                true,
+                lit: true,
+                bends: bends,
+                glows: self.glows,
+                extras: LIT_FULL + gfx3d.EXTRA_WATER,
+            )?,
+        )
+
 ## Makes now everything the first `w` by `h` frames of `scene` would make: the
 ## target, the passes over the frame, the particles' pipelines and the lamps'
 ## for the effects it uses.
@@ -4475,7 +4532,10 @@ pub fn Vulkan.prepare(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
     self.passes_ready(scene, target)?
     if scene.particles.len() > 0
         _ := self.sparks_ready()?
-    mask := scene.lit_extras()
+    used := scene.lit_extras()
+    mask := used - (used & gfx3d.EXTRA_WATER)
+    if mask != used
+        self.water_ready()?
     bends := scene.items.any(|item| item.pose.len() > 0)
     if mask != 0 or scene.needs_lamps() or scene.light.shadows or bends
         _ := self.build_lit(self.lit_set(LIT_FULL), 1000000, true)?
@@ -4600,6 +4660,25 @@ fn Vulkan.set_lamps(
     mirror := scene.mirror_block(before, self.glass_w, self.glass_h) else [0.0 for _ in 0..24]
     for i, v in mirror.enumerate()
         f32_at(at, 1680 + i * 4, v)
+    # Water (std.gfx3d.120), with the camera this frame is drawn with.
+    if t := self.target
+        for i, v in scene
+            .water_block(scene.shaken(self.smooth_count, t.w, t.h), t.w, t.h)
+            .enumerate()
+            f32_at(at, 2736 + i * 4, v)
+    # Clouds (std.gfx3d.124) and their picture at binding 11, any without.
+    mut cloud := if self.held.len() > 0 then self.held[0][2] else 0
+    mut cloudy := false
+    if c := scene.clouds
+        if c.picture >= 0 and c.picture + 1 < self.held.len()
+            if self.held[c.picture + 1][8] == 1
+                cloudy = scene.clouded()
+                cloud = self.held[c.picture + 1][2]
+    for i, v in scene.cloud_block(ready: cloudy).enumerate()
+        f32_at(at, 2960 + i * 4, v)
+    if cloud != self.cloud_view and cloud != 0
+        self.bind_view(made.set, 11, cloud)
+        self.cloud_view = cloud
     mut shown := if self.held.len() > 0 then self.held[0][2] else 0
     if self.glass.len() == 3
         shown = self.glass[2]
@@ -4947,6 +5026,7 @@ fn Vulkan.record(
         i64_at(sets, 0, made.set)
     cb := self.command
     mut current := solid
+    watery := scene.watery() and self.water_pipes.len() == 2
     # The shares of light still to apply, after the solid items (std.gfx3d.45).
     creases := if parts := post then parts.creases else none
     beams := if parts := post then parts.beams else none
@@ -5226,6 +5306,7 @@ fn Vulkan.record(
                 and scene.light.bounce <= 0.0
                 and scene.wetness <= 0.0
                 and not lawned
+                and not scene.clouded()
                 glow_only := not run.bends
                     and item_alpha >= 1.0
                     and item_normals == ABSENT
@@ -5269,6 +5350,8 @@ fn Vulkan.record(
                 chosen = self.cut_color
             if item_veiled and self.veil_pipes.len() == 2
                 chosen = self.veil_pipes[(if run.bends then 1 else 0)]
+                if watery
+                    chosen = self.water_pipes[(if run.bends then 1 else 0)]
             if chosen != current
                 current = chosen
                 vkCmdBindPipeline(cb, 0, current)

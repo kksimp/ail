@@ -1139,11 +1139,18 @@ pub struct Fog
 
 ## How a graded frame fits the light it adds up into what a screen shows:
 ## `Clamp` cuts off at white, `Reinhard` is `v / (1 + v)`, and `Filmic` holds
-## contrast in the middle and rolls off the bright end.
+## contrast in the middle and rolls off the bright end. Those three fit each
+## channel by itself, so a strong colored light ends in a bare primary; `AgX`
+## and `Neutral` (std.gfx3d.100) let it go to white as film does. `AgX` is soft
+## and a little pale, for scenes with very bright lights; `Neutral` shows
+## colors as they are and changes only what is nearly white, for products and
+## flat art.
 pub enum Tone
     Clamp
     Reinhard
     Filmic
+    AgX
+    Neutral
 
 ## Lighting in linear light, then tone mapping (std.gfx3d.39). A surface's color
 ## and what it gives off are decoded from screen values with a gamma of 2.2, lit,
@@ -1156,6 +1163,10 @@ pub struct Grade
     ## The exposure follows how bright the frames come out, as an eye does
     ## (std.gfx3d.77).
     pub adapt Adapt? = none
+    ## Breaks up the bands that a slow change from one color to another shows,
+    ## as in fog, a dark sky or a wall far from its lamp: the last rounding
+    ## goes up or down by a fine pattern (std.gfx3d.101).
+    pub dither bool = false
 
 ## Eye adapting (std.gfx3d.77): a renderer measures each frame it draws
 ## (`metered`) and multiplies the exposure of the next by its `eye`, which
@@ -1214,10 +1225,11 @@ pub fn Scene.eyed(self, eye float) Grade?
     g := self.grade else return none
     if g.adapt == none
         return g
-    Grade(exposure: g.exposure * eye, tone: g.tone, adapt: g.adapt)
+    Grade(exposure: g.exposure * eye, tone: g.tone, adapt: g.adapt, dither: g.dither)
 
 ## `exposure` and the number of `tone`, as a GPU's frame block takes them: the
-## number is 0 for no grade. The exposure is times `eye` when the grade adapts
+## number is 0 for no grade, and a quarter more when the grade dithers
+## (std.gfx3d.101). The exposure is times `eye` when the grade adapts
 ## (std.gfx3d.77).
 pub fn Scene.graded(self, eye float = 1.0)(float, float)
     g := self.eyed(eye) else return (1.0, 0.0)
@@ -1225,7 +1237,73 @@ pub fn Scene.graded(self, eye float = 1.0)(float, float)
         Tone.Clamp => 1.0
         Tone.Reinhard => 2.0
         Tone.Filmic => 3.0
-    (g.exposure, number)
+        Tone.AgX => 4.0
+        Tone.Neutral => 5.0
+    (g.exposure, if g.dither then number + 0.25 else number)
+
+## What is added to a color of 0 to 255 at the pixel `x`, `y` before it is cut
+## to a whole number, from 0 to 1 (std.gfx3d.101): interleaved gradient noise,
+## whose mean over any few pixels is close to a half.
+pub fn grain(x int, y int) float
+    sum := 0.06711056 * x.to_float() + 0.00583715 * y.to_float()
+    wide := 52.9829189 * (sum - sum.floor())
+    wide - wide.floor()
+
+## The share of each channel that `Tone.AgX` puts into all three (std.gfx3d.100):
+## what moving the primaries of sRGB a fifth of the way to its white comes to.
+pub AGX_SHARES := [0.0424, 0.07843, 0.07917]
+
+## The curve of `Tone.AgX` as a polynomial from 0 to 1, the number for `x`
+## first: a fit, within 0.0034, of the curve `untoned_color` turns round.
+pub AGX_CURVE := [0.1241389, 0.2164146, -6.0211668, 30.6996400, -39.3536371, 15.3346104]
+
+## How bright the darkest light that `Tone.AgX` tells from black is, as a power
+## of 2, and how many powers of 2 lie from there to white: 10 below a grey of
+## 0.18 to 6.5 above it.
+pub AGX_LOW := -12.473931
+pub AGX_STOPS := 16.5
+
+## `v` with the share of `AGX_SHARES` of its channels put into all three.
+fn inset(v Vec3) Vec3
+    given := v.x * AGX_SHARES[0] + v.y * AGX_SHARES[1] + v.z * AGX_SHARES[2]
+    v3(v.x * 0.8 + given, v.y * 0.8 + given, v.z * 0.8 + given)
+
+## `inset` turned round.
+fn outset(v Vec3) Vec3
+    taken := (v.x * AGX_SHARES[0] + v.y * AGX_SHARES[1] + v.z * AGX_SHARES[2]) * 1.25
+    v3(v.x * 1.25 - taken, v.y * 1.25 - taken, v.z * 1.25 - taken)
+
+## One channel of light through the curve of `Tone.AgX`, 0 to 1.
+fn agx_curve(light float) float
+    x := ((light.max(0.0000000001).log2() - AGX_LOW) / AGX_STOPS).max(0.0).min(1.0)
+    mut sum := 0.0
+    for k in 0..6
+        sum = (sum + AGX_CURVE[5 - k]) * x
+    sum
+
+fn held(v Vec3) Vec3
+    v3(v.x.max(0.0).min(1.0), v.y.max(0.0).min(1.0), v.z.max(0.0).min(1.0))
+
+## The screen color, each channel 0 to 1, that the linear `light` comes to with
+## `Tone.AgX` (std.gfx3d.100): `tone` 4 as `Scene.graded` counts. Any `tone`
+## above 4.5 is `Tone.Neutral`.
+pub fn curved(light Vec3, exposure float, tone float) Vec3
+    v := light.times(exposure)
+    if tone < 4.5
+        # The curve gives screen values already.
+        m := inset(v)
+        return held(outset(v3(agx_curve(m.x), agx_curve(m.y), agx_curve(m.z))))
+    # Khronos PBR Neutral, https://github.com/KhronosGroup/ToneMapping. Copyright
+    # 2024 The Khronos Group Inc., Apache License 2.0; changed: with no branches.
+    low := v.x.min(v.y).min(v.z).min(0.08)
+    off := low - 6.25 * low * low
+    peak := (v.x.max(v.y).max(v.z) - off).max(0.76)
+    top := 1.0 - 0.0576 / (peak - 0.52)
+    keep := 1.0 / (0.15 * (peak - top) + 1.0)
+    much := top / peak * keep
+    white := top * (1.0 - keep) - off * much
+    out := held(v3(v.x * much + white, v.y * much + white, v.z * much + white))
+    v3(out.x.pow(1.0 / 2.2), out.y.pow(1.0 / 2.2), out.z.pow(1.0 / 2.2))
 
 ## One particle (std.gfx3d.40): a square of side `size` in the world, centered
 ## `at`, that faces the camera.
@@ -1394,6 +1472,9 @@ pub struct Scene
     ## Grass as blades over squares of ground (std.gfx3d.95). Empty, a
     ## renderer does nothing for it.
     pub grass List[Grass] = []
+    ## Clouds that drift over the land and take the sun from what is under
+    ## them (std.gfx3d.124).
+    pub clouds Clouds? = none
 
 ## The line of sight through each place of the view (std.gfx3d.56): through
 ## `x`, `y`, each from -1 at the left and bottom to 1, it is the first plus `x`
@@ -1814,6 +1895,16 @@ pub EXTRA_LAWN := 4194304
 ## Some item has a finish (std.gfx3d.89).
 pub EXTRA_FINISH := 131072
 
+## A grade with `Tone.AgX` or `Tone.Neutral` (std.gfx3d.100).
+pub EXTRA_CURVES := 8388608
+## A grade that dithers (std.gfx3d.101).
+pub EXTRA_DITHER := 1048576
+## Water with foam, a wind of its own or the frame mirrored (std.gfx3d.120).
+## Only the shader of the veils holds its code.
+pub EXTRA_WATER := 33554432
+## Clouds that take the sun (std.gfx3d.124).
+pub EXTRA_CLOUDS := 67108864
+
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
 pub ITEMS_LIT := 1
@@ -1860,6 +1951,10 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_PATCHES
     if self.grade != none
         out += EXTRA_GRADE
+        if self.graded().1 > 3.5
+            out += EXTRA_CURVES
+        if (self.grade else Grade()).dither
+            out += EXTRA_DITHER
     if self.fog != none
         out += EXTRA_FOG
     if self.shadow_steps() > 1
@@ -1893,7 +1988,19 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_LAWN
     if (found & ITEMS_FINISH) != 0
         out += EXTRA_FINISH
+    if self.watery()
+        out += EXTRA_WATER
+    if self.clouded()
+        out += EXTRA_CLOUDS
     out
+
+## Whether a veil is water in one of the ways of std.gfx3d.120.
+pub fn Scene.watery(self) bool
+    for k in 0..self.veils.len().min(MAX_VEILS)
+        v := self.veils[k]
+        if v.foam > 0.0 or v.by_wind or (v.mirror and self.mirror_frame != none)
+            return true
+    false
 
 # ---- Many lamps (std.gfx3d.87) ----
 
@@ -2127,6 +2234,17 @@ pub struct MirrorFrame
 ## stretch where it goes behind a surface is halved (std.gfx3d.84).
 pub MIRROR_STEPS := 12
 pub MIRROR_HALVES := 4
+## The same for water (std.gfx3d.120), whose pixels all ask at the same places:
+## its ripples would break up a pattern between them into specks.
+pub WATER_STEPS := 24
+## Fewer where the line is short in the picture: at least 4, and one for each
+## 1 / 90 of the picture's height.
+pub WATER_FEWEST := 4
+pub WATER_SPACING := 90.0
+## Water looked down at mirrors little: the frame fades out between these
+## cosines to its normal, and is not asked for above the second.
+pub WATER_LEVEL := 0.45
+pub WATER_DOWN := 0.6
 ## A place counts once the line is this many pixels of the frame above the
 ## surface it left, a pixel being `1 / h` of the distance.
 pub MIRROR_CLEAR := 2.0
@@ -2237,7 +2355,8 @@ pub fn mirror_sharp(material bool, gloss float, rough float) float
 
 ## The light that a frame's color `c`, one channel from 0 to 1, was before the
 ## grade with this exposure and tone (`Scene.graded`) turned it into that
-## color (std.gfx3d.39); with tone 0, no grade, the color itself.
+## color (std.gfx3d.39); with tone 0, no grade, the color itself. For the tones
+## that mix the channels see `untoned_color`.
 pub fn untoned(c float, exposure float, tone float) float
     if tone < 0.5
         return c
@@ -2253,6 +2372,39 @@ pub fn untoned(c float, exposure float, tone float) float
         k := v.min(0.98)
         e = k / (1.0 - k)
     e / exposure.max(0.0001)
+
+## `untoned` of a whole color, for every tone: `curved` turned round for
+## `Tone.AgX` and `Tone.Neutral` (std.gfx3d.100), whose tops are left out.
+pub fn untoned_color(c Vec3, exposure float, tone float) Vec3
+    if tone < 3.5
+        return v3(
+            untoned(c.x, exposure, tone),
+            untoned(c.y, exposure, tone),
+            untoned(c.z, exposure, tone),
+        )
+    much := 1.0 / exposure.max(0.0001)
+    if tone < 4.5
+        m := inset(held(c))
+        v := outset(v3(agx_light(m.x), agx_light(m.y), agx_light(m.z)))
+        return v3(v.x.max(0.0) * much, v.y.max(0.0) * much, v.z.max(0.0) * much)
+    v := v3(untoned(c.x, 1.0, 1.0), untoned(c.y, 1.0, 1.0), untoned(c.z, 1.0, 1.0))
+    top := v.x.max(v.y).max(v.z).max(0.76).min(0.98)
+    peak := 0.0576 / (1.0 - top) + 0.52
+    keep := 1.0 / (0.15 * (peak - top) + 1.0)
+    white := top * (1.0 - keep)
+    k := peak / (top * keep)
+    w := v3((v.x - white) * k, (v.y - white) * k, (v.z - white) * k)
+    low := w.x.min(w.y).min(w.z).max(0.0).min(0.04)
+    off := (low / 6.25).sqrt() - low
+    v3((w.x + off).max(0.0) * much, (w.y + off).max(0.0) * much, (w.z + off).max(0.0) * much)
+
+## The light that the curve of `Tone.AgX` turned into `shown`.
+fn agx_light(shown float) float
+    off := shown.min(0.98) - 0.5
+    size := if off < 0.0 then 0.512277 else 0.551694
+    u := off.abs() / size
+    x := u / (1.0 - u * u * u).pow(1.0 / 3.0) * size * 0.5
+    2.0.pow((10.0 / 16.5 + (if off < 0.0 then 0.0 - x else x)) * AGX_STOPS + AGX_LOW)
 
 ## The surroundings shiny surfaces mirror: `reflections`, else `environment`
 ## (std.gfx3d.57).
@@ -2521,6 +2673,7 @@ pub fn Scene.needs_lamps(self, uses int? = none) bool
         or self.fog != none
         or self.grade != none
         or self.lawned()
+        or self.clouded()
         or ((uses else self.item_uses()) & ITEMS_LIT) != 0
 
 ## How an item that names it is drawn soft and see-through (std.gfx3d.68).
@@ -2548,6 +2701,15 @@ pub struct Veil
     pub span float = 4.0
     ## How fast the ripples run with `Scene.time`.
     pub speed float = 1.0
+    ## Water (std.gfx3d.120) shows what the frame around it shows, the houses
+    ## and trees on its shore, in place of the sky; needs `Scene.mirror_frame`.
+    pub mirror bool = false
+    ## White foam lies on it where it is less deep than this, in shreds that
+    ## close up towards the shore.
+    pub foam float = 0.0
+    ## The ripples run with `Scene.wind`, as steep as it blows at each place
+    ## (`Scene.gust`) times `waves`; none without wind.
+    pub by_wind bool = false
 
 ## The four ripples of water (std.gfx3d.69): each a direction over the
 ## ground, how many crests it has in a `span`, how fast it runs and its share
@@ -2569,6 +2731,80 @@ pub fn ripple(x float, z float, time float, span float, speed float)(float, floa
         sx += c * part * dx
         sz += c * part * dz
     (sx, sz)
+
+## The same four ripples run by a wind towards the unit direction (`ux`, `uz`)
+## over the ground (std.gfx3d.120): all of them go downwind.
+pub fn wind_ripple(
+    x float,
+    z float,
+    time float,
+    span float,
+    speed float,
+    ux float,
+    uz float,
+)(float, float)
+    ax := 0.0 - (x * ux + z * uz)
+    az := x * uz - z * ux
+    mut sx := 0.0
+    mut sz := 0.0
+    for dx, dz, crests, rate, part in RIPPLES
+        clock := time * speed * (if dx < 0.0 then 0.0 - rate else rate)
+        c := ((ax * dx + az * dz) * crests * 6.2832 / span.max(0.001) + clock).cos()
+        sx += c * part * dx
+        sz += c * part * dz
+    (sz * uz - sx * ux, 0.0 - sx * uz - sz * ux)
+
+## What moves the ripples of a veil with `by_wind` (std.gfx3d.120): the unit
+## direction the wind blows over the ground, the steady and the changing part
+## of its strength, and `Gusts`' ripple and clock. Zeros without wind.
+pub fn Scene.water_wind(self)(float, float, float, float, float, float)
+    w := self.wind else return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    hard := (w.x * w.x + w.z * w.z).sqrt()
+    if hard < 1.0e-6
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    ripple, steady, share := self.gusting().parts()
+    turn := 6.283185307179586
+    clock := self.time * self.gusting().speed
+    (w.x / hard, w.z / hard, hard * steady, hard * share, ripple, clock - turn * (clock / turn).floor())
+
+## The foam on water (std.gfx3d.120) at (`x`, `z`): the share of the pixel it
+## covers where the water is `depth` deep, for a veil whose `foam` is `reach`.
+## `spread` is how far away the place is over how steeply it is seen, by which
+## threads too thin for a pixel are drawn wider and fainter.
+pub fn foam_share(reach float, depth float, x float, z float, time float, spread float = 0.0) float
+    if reach <= 0.0
+        return 0.0
+    out := (depth.max(0.0) / reach).min(1.0)
+    drift := time * FOAM_DRIFT
+    # Threads run where two patterns that drift past each other are alike:
+    # thinner and fainter the deeper the water, and broken where both are low.
+    # The edge is white in patches, with holes where the two are apart.
+    one := puddle_wave(x * FOAM_FINE + drift, z * FOAM_FINE)
+    two := puddle_wave(x * FOAM_FINE * 1.4 - drift, z * FOAM_FINE * 1.4 + drift)
+    apart := (one - two).abs()
+    high := (one + two) * 0.5
+    left := 1.0 - out
+    own := (FOAM_THREAD * left * left).max(0.0001)
+    wide := own + FOAM_SPREAD * spread
+    threads := (1.0 - smooth_step(0.0, 1.0, apart / wide)) * own / wide * smooth_step(
+        0.3,
+        0.7,
+        high,
+    ) * left * 0.8
+    edge := (1.0 - smooth_step(0.0, 0.2, out + (0.5 - high) * 0.5))
+        * (1.0 - 0.7 * smooth_step(0.0, 0.4, apart))
+    edge.max(threads) * (1.0 - smooth_step(0.6, 1.0, out)) * FOAM_THICK
+
+## How many squares of foam's pattern lie in a unit of the world, how many it
+## drifts in a second, how wide its threads are at the shore, how much of what
+## lies under them they hide, how fast they widen with `spread`, and how white
+## they are.
+pub FOAM_FINE := 3.0
+pub FOAM_DRIFT := 0.25
+pub FOAM_THREAD := 0.34
+pub FOAM_THICK := 0.75
+pub FOAM_SPREAD := 0.001
+pub FOAM_WHITE := 0.85
 
 ## The normal `n` of water with ripples `waves` steep (std.gfx3d.69).
 pub fn rippled(n Vec3, slope (float, float), waves float) Vec3
@@ -2623,11 +2859,11 @@ pub fn Scene.veiled(self) bool
 ## Whether a veil that is drawn fades where it meets a surface, so that the
 ## frame's depths have to be kept to be read.
 pub fn Scene.veils_meet(self) bool
-    if not self.veils.any(|v| v.meet > 0.0 or v.deep > 0.0)
+    if not self.veils.any(|v| v.meet > 0.0 or v.deep > 0.0 or v.foam > 0.0)
         return false
     for n in 0..self.items.len()
         if v := self.veil_of(n)
-            if v.meet > 0.0 or v.deep > 0.0
+            if v.meet > 0.0 or v.deep > 0.0 or v.foam > 0.0
                 return true
     false
 
@@ -2662,10 +2898,21 @@ pub fn depth_gap(curve (float, float), z float, behind float) float
 
 ## The share of itself a veil shows (std.gfx3d.68) with `gap` between it and
 ## the surface behind and `dist` from the eye.
-pub fn veil_share(v Veil, gap float, dist float, glancing float = 0.0) float
-    mut k := 1.0
+## `own` is what the item's alpha and its texture's leave of it, and `foam`
+## how much of it is foam (`foam_share`), which hides what lies behind.
+pub fn veil_share(
+    v Veil,
+    gap float,
+    dist float,
+    glancing float = 0.0,
+    own float = 1.0,
+    foam float = 0.0,
+) float
+    mut k := own
     if v.deep > 0.0
-        k = 1.0 - (0.0 - gap.max(0.0) / v.deep).exp() * (1.0 - glancing)
+        k = k * (1.0 - (0.0 - gap.max(0.0) / v.deep).exp() * (1.0 - glancing))
+    if foam > 0.0
+        k = 1.0 - (1.0 - k) * (1.0 - foam)
     if v.meet > 0.0
         k = k * (gap / v.meet).max(0.0).min(1.0)
     if v.near > 0.0
@@ -2700,10 +2947,153 @@ pub fn Scene.veil_block(self) List[float]
         out[37 + k * 4] = v.waves
         out[38 + k * 4] = v.span.max(0.001)
         out[39 + k * 4] = v.speed
+    # The gusts' ripple and clock (std.gfx3d.120), in floats no veil uses.
+    _, _, _, _, ripple, clock := self.water_wind()
+    out[33] = ripple
+    out[35] = clock
+    out
+
+## The 56 floats a GPU's frame block holds for water (std.gfx3d.120): the
+## first four of `water_wind`; for each slot 1 to 7 the veil's `foam`, then 1
+## for `mirror` and 1 for `by_wind`; and `mirror_block` of the camera matrix
+## `now` that this frame, `w` by `h`, is drawn with.
+pub fn Scene.water_block(self, now Mat4, w int, h int) List[float]
+    ux, uz, steady, share, _, _ := self.water_wind()
+    mut out := [ux, uz, steady, share]
+    known := self.camera.depth_curve().0 != 0.0
+    for k in 0..7
+        if k < self.veils.len().min(MAX_VEILS)
+            v := self.veils[k]
+            out.extend([
+                if known then v.foam.max(0.0) else 0.0,
+                if v.mirror then 1.0 else 0.0,
+                if v.by_wind then 1.0 else 0.0,
+                0.0,
+            ])
+        else
+            out.extend([0.0, 0.0, 0.0, 0.0])
+    out.extend(self.mirror_block(now, w, h) else [0.0 for _ in 0..24])
     out
 
 ## How many times larger than the texture its patches are (std.gfx3d.66).
 pub PATCH_SPAN := 8.0
+
+# ---- The shadows of clouds (std.gfx3d.124) ----
+
+## The clouds over a scene, by the shadow they throw (std.gfx3d.124).
+pub struct Clouds
+    ## The clouds' pattern: the handle of a texture made by
+    ## `gfx3d.cloud_picture`, or of any picture that repeats, whose red says
+    ## where cloud comes first.
+    pub picture int
+    ## The share of the land under cloud, 0 to 1.
+    pub cover float = 0.5
+    ## The share of the sun that the middle of a cloud takes, 0 to 1.
+    pub shadow float = 0.5
+    ## How soft a cloud's edge is: the share of the pattern it lies over.
+    pub soft float = 0.45
+    ## How far apart the pattern repeats.
+    pub size float = 800.0
+    ## How high the clouds lie. Nothing above them is in their shadow.
+    pub height float = 500.0
+    ## How many times faster than `Scene.wind` they drift.
+    pub speed float = 1.0
+    ## How far they have been moved besides: for a wind that changes, set
+    ## `speed` to 0 and add the way they went to this in each frame.
+    pub moved Vec3? = none
+
+## The least height of the sun, as the sine of its angle, by which the shadow
+## of a cloud is laid out: a lower one would throw it over the horizon.
+CLOUD_LOW := 0.1
+
+## Whether clouds take some of the scene's sun (std.gfx3d.124).
+pub fn Scene.clouded(self) bool
+    c := self.clouds else return false
+    c.shadow > 0.0 and c.cover > 0.0 and c.size > 0.0 and self.light.dir.y < 0.0
+
+## The clouds as the renderers take them, twelve numbers (std.gfx3d.124): the
+## first two fours give the place (u, v) of the picture over a point `p` of
+## the scene as `p.x * x + p.y * y + p.z * z + w`, along the sun's way down
+## to it; then the values of the picture where cloud starts and where it is
+## whole, how much of the sun that takes, and the clouds' height. Zeros without
+## clouds or when the picture is not there (`ready`).
+pub fn Scene.cloud_block(self, ready bool = true) List[float]
+    c := self.clouds else return [0.0 for _ in 0..12]
+    if not ready or not self.clouded()
+        return [0.0 for _ in 0..12]
+    down := self.light.dir.unit()
+    steep := (0.0 - down.y).max(CLOUD_LOW)
+    wind := self.wind else v3(0.0, 0.0, 0.0)
+    way := self.time * c.speed
+    moved := c.moved else v3(0.0, 0.0, 0.0)
+    # From the point up against the sun's way to the clouds' height.
+    u := 0.0 - down.x / steep * c.height - wind.x * way - moved.x
+    v := 0.0 - down.z / steep * c.height - wind.z * way - moved.z
+    per := 1.0 / c.size
+    soft := c.soft.max(0.001).min(1.0)
+    first := (1.0 - c.cover.min(1.0)) * (1.0 + soft) - soft
+    [
+        per,
+        down.x / steep * per,
+        0.0,
+        u * per - (u * per).floor(),
+        0.0,
+        down.z / steep * per,
+        per,
+        v * per - (v * per).floor(),
+        first,
+        first + soft,
+        c.shadow.min(1.0),
+        c.height,
+    ]
+
+## A picture of clouds for `Clouds.picture`, `side` by `side` pixels
+## (std.gfx3d.124): lumps of five sizes that go on across its edges. Each of
+## its greys is as common as the next, so that the share `cover` of it lies
+## above `1 - cover`. The same `seed` gives the same clouds.
+pub fn cloud_picture(seed int = 1, side int = 256) image.Image
+    requires side >= 16 and side <= TEXTURE_SIZE
+    mut sums := List[float]()
+    for y in 0..side
+        for x in 0..side
+            mut sum := 0.0
+            mut lumps := 4
+            mut weight := 0.5161
+            for k in 0..5
+                sum += cloud_lump(x, y, side, lumps, seed + k * 17) * weight
+                lumps = lumps * 2
+                weight = weight * 0.5
+            sums.push(sum)
+    # How many pixels lie under each of 4096 values: a pixel's rank is its grey.
+    mut under := [0 for _ in 0..4097]
+    for s in sums
+        under[(s * 4095.0).to_int().max(0).min(4095) + 1] += 1
+    for k in 1..4097
+        under[k] += under[k - 1]
+    whole := side * side
+    mut out := List[u8]()
+    for s in sums
+        k := (s * 4095.0).to_int().max(0).min(4095)
+        grey := ((under[k] + under[k + 1]) * 255 / (2 * whole)).to_u8()
+        out.extend([grey, grey, grey, 255.to_u8()])
+    image.Image(width: side, height: side, pixels: bytes.from_list(out))
+
+## Smooth noise from 0 to 1 at the pixel `x`, `y` of a picture with `lumps`
+## lumps across that go on at its edges.
+fn cloud_lump(x int, y int, side int, lumps int, seed int) float
+    cx := x * lumps / side
+    cy := y * lumps / side
+    fx := (x * lumps % side).to_float() / side.to_float()
+    fy := (y * lumps % side).to_float() / side.to_float()
+    sx := fx * fx * (3.0 - 2.0 * fx)
+    sy := fy * fy * (3.0 - 2.0 * fy)
+    nx := (cx + 1) % lumps
+    ny := (cy + 1) % lumps
+    a := sky_speck(cx, cy, seed)
+    b := sky_speck(nx, cy, seed)
+    c := sky_speck(cx, ny, seed)
+    d := sky_speck(nx, ny, seed)
+    (a + (b - a) * sx) * (1.0 - sy) + (c + (d - c) * sx) * sy
 
 ## `patches` as the renderers take it: one of 256 steps from 0 to 1, and 0
 ## for an item with no texture of its own to take them from.

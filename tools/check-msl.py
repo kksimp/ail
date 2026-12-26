@@ -55,12 +55,13 @@ float3 dfdx(float3); float3 dfdy(float3); float2 dfdx(float2); float2 dfdy(float
 float max(float, float); float min(float, float); int clamp(int, int, int);
 float sign(float); float saturate(float); float fwidth(float); float pow(float, float); float exp(float); float exp2(float); float smoothstep(float, float, float);
 float3 saturate(float3);
-float3 pow(float3, float3);
+float3 pow(float3, float3); float3 log2(float3); float3 exp2(float3); float3 abs(float3); float3 min(float3, float3);
+float3 select(float3, float3, int3);
 float mix(float, float, float); float3 mix(float3, float3, float);
 // What a shader's own function may call (std.gfx3d.41).
 template <class T> T as_type(uint);
 float sin(float); float cos(float); float tan(float); float atan(float); float acos(float); float sqrt(float); float abs(float);
-float floor(float); float ceil(float); float log(float); float log2(float); float atan2(float, float);
+float floor(float); float2 floor(float2); float fract(float); float ceil(float); float log(float); float log2(float); float atan2(float, float);
 float2 floor(float2); float3 floor(float3); float2 abs(float2); float3 abs(float3);
 float2 min(float2, float2); float2 max(float2, float2); float3 min(float3, float3);
 float2 select(float2, float2, int2); float3 select(float3, float3, int3);
@@ -85,7 +86,7 @@ def prepared(body, line, path):
     body = body.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
     body = re.sub(r"\b(float[234]|uint2)\(", r"make_\1(", body)
     # A function constant has its value from the pipeline: any value will do here.
-    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= 6815743;", body)
+    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= 116916223;", body)
     return f'#line {line} "{path}"\n{body}\n'
 
 
