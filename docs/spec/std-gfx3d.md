@@ -985,7 +985,8 @@ between 0 and 1, never under `-SHARPEN_LIMIT` (0.1875), times `sharpen`; so
 it sharpens less where contrast is already high. Alpha is not changed.
 `Look.sharpen`, 0 by default and at most 1, sharpens the finished frame with
 that pass on every renderer, after the look's other parts and before a
-window's overlay; a look that only sharpens makes no grading pass.
+window's overlay; a look that only sharpens makes no grading pass. About
+0.3 suits a frame that is not enlarged: near 1, thin things get light rims.
 `scene.sharpen_now(enlarged)` is the look's `sharpen`, or `ENLARGE_SHARPEN`
 (0.87) for a frame these passes enlarged when the look has none, else 0. A
 frame that is neither enlarged nor sharpened has no pass and is not changed.
