@@ -5,19 +5,24 @@
 ## heap's top, in address order, so `heap_pages_try` picks the lowest run that
 ## fits without walking the page table. The table is the truth; the index is
 ## built from it by one walk when it is needed after a sweep, and kept in step
-## as runs are taken. With more runs than it holds, the index is off until the
-## next sweep and the page table is walked as before.
+## as runs are taken: a run taken whole stays listed with no pages. A bound on
+## the runs of each block of `HR_BLK` entries lets a search step over the
+## blocks where none fits. With more runs than it holds, the index is off
+## until the next sweep and the page table is walked as before.
 
 # Words of the heap state block.
 HR_PTR := 490
 HR_N := 491
 ## 0 not built, 1 current, 2 too many runs: use the page table.
 HR_OK := 492
-## Runs the index holds, two words each (first page, pages).
-HR_CAP := 4096
+## Runs the index holds, two words each (first page, pages), then a word a
+## block: no run of the block has more pages. A heap of 2 GB with blocks of
+## many ages kept beside short-lived ones had over 4,096.
+HR_CAP := 65536
+HR_BLK := 64
 
 fn hr_init()
-    p := heap_reserve(HR_CAP * 16)
+    p := heap_reserve(HR_CAP * 16 + HR_CAP / HR_BLK * 8)
     if p < 0
         fail(1, 0, 0)
     hset(HR_PTR, p)
@@ -26,13 +31,29 @@ fn hr_init()
 fn hr_invalidate()
     hset(HR_OK, 0)
 
+## The bound of block `b`.
+fn hr_max(b int) int
+    hs(HR_PTR) + HR_CAP * 16 + 8 * b
+
+## List a run at the end of the `n` there are; whether it fits.
+fn hr_add(n int, start int, run int) bool
+    if n == HR_CAP
+        hset(HR_OK, 2)
+        return false
+    r := hs(HR_PTR)
+    store64(r + 16 * n, start)
+    store64(r + 16 * n + 8, run)
+    m := hr_max(n / HR_BLK)
+    if n % HR_BLK == 0 or load64(m) < run
+        store64(m, run)
+    true
+
 ## Walk the page table and list the free runs. A span is stepped over by its
 ## first page's count, as `heap_pages_try` does.
 fn hr_build()
     base := hs(H_BASE)
     pt := hs(H_PAGES)
     top_i := (hs(H_TOP) - base) / PAGE
-    r := hs(HR_PTR)
     mut n := 0
     mut i := 0
     mut start := 0
@@ -46,20 +67,14 @@ fn hr_build()
             i += 1
         else
             if run > 0
-                if n == HR_CAP
-                    hset(HR_OK, 2)
+                if not hr_add(n, start, run)
                     return
-                store64(r + 16 * n, start)
-                store64(r + 16 * n + 8, run)
                 n += 1
                 run = 0
             i += if t.bit_and(255) == 2 then t.shr(8) else 1
     if run > 0
-        if n == HR_CAP
-            hset(HR_OK, 2)
+        if not hr_add(n, start, run)
             return
-        store64(r + 16 * n, start)
-        store64(r + 16 * n + 8, run)
         n += 1
     hset(HR_N, n)
     hset(HR_OK, 1)
@@ -70,56 +85,61 @@ fn hr_ready() bool
         hr_build()
     hs(HR_OK) == 1
 
-fn hr_drop(k int)
+## The entry of the lowest run of `np` pages or more, or -1. A block searched
+## in vain gets its bound anew.
+fn hr_find(np int) int
     r := hs(HR_PTR)
     n := hs(HR_N)
-    mut j := k
-    while j + 1 < n
-        store64(r + 16 * j, load64(r + 16 * (j + 1)))
-        store64(r + 16 * j + 8, load64(r + 16 * (j + 1) + 8))
-        j += 1
-    hset(HR_N, n - 1)
+    mut b := 0
+    while b * HR_BLK < n
+        if load64(hr_max(b)) >= np
+            mut most := 0
+            mut k := b * HR_BLK
+            end := if n < k + HR_BLK then n else k + HR_BLK
+            while k < end
+                len := load64(r + 16 * k + 8)
+                if len >= np
+                    return k
+                if len > most
+                    most = len
+                k += 1
+            store64(hr_max(b), most)
+        b += 1
+    0 - 1
+
+## Take the first `np` pages of entry `k`, which has as many or more; the first page.
+fn hr_cut(k int, np int) int
+    e := hs(HR_PTR) + 16 * k
+    s := load64(e)
+    store64(e, s + np)
+    store64(e + 8, load64(e + 8) - np)
+    s
 
 ## The first page of the lowest run of `np` pages or more, taken off the
 ## index, or -1 when none is long enough.
 fn hr_take(np int) int
-    r := hs(HR_PTR)
-    n := hs(HR_N)
-    for k in 0..n
-        len := load64(r + 16 * k + 8)
-        if len >= np
-            s := load64(r + 16 * k)
-            if len == np
-                hr_drop(k)
-            else
-                store64(r + 16 * k, s + np)
-                store64(r + 16 * k + 8, len - np)
-            return s
-    0 - 1
+    k := hr_find(np)
+    if k < 0
+        return k
+    hr_cut(k, np)
 
 ## The first page of the lowest run of `least` pages or more, at most `most` of them taken off
 ## the index, as `first * 256 + pages`, or -1 when none is long enough (`most` below 256).
 fn hr_take_upto(least int, most int) int
-    r := hs(HR_PTR)
-    n := hs(HR_N)
-    for k in 0..n
-        len := load64(r + 16 * k + 8)
-        if len >= least
-            s := load64(r + 16 * k)
-            take := len.min(most)
-            if len == take
-                hr_drop(k)
-            else
-                store64(r + 16 * k, s + take)
-                store64(r + 16 * k + 8, len - take)
-            return s * 256 + take
-    0 - 1
+    k := hr_find(least)
+    if k < 0
+        return k
+    take := load64(hs(HR_PTR) + 16 * k + 8).min(most)
+    hr_cut(k, take) * 256 + take
 
 ## The pages of the run that ends at the heap's top (`top_i` pages), taken off
 ## the index: they and the new pages after them make one run. 0 when none.
 fn hr_take_tail(top_i int) int
     r := hs(HR_PTR)
-    n := hs(HR_N)
+    mut n := hs(HR_N)
+    while n > 0 and load64(r + 16 * (n - 1) + 8) == 0
+        n -= 1
+    hset(HR_N, n)
     if n == 0
         return 0
     s := load64(r + 16 * (n - 1))
@@ -136,32 +156,55 @@ fn hr_use(a int, b int)
         return
     r := hs(HR_PTR)
     n := hs(HR_N)
-    for k in 0..n
-        s := load64(r + 16 * k)
-        len := load64(r + 16 * k + 8)
-        if s <= a and a < s + len
-            e := if b < s + len then b else s + len
-            # Pages [s, a) stay, pages [e, s + len) stay.
-            before := a - s
-            after := s + len - e
-            if before > 0 and after > 0
-                if n == HR_CAP
-                    hset(HR_OK, 0)
-                    return
-                j := n
-                while j > k + 1
-                    store64(r + 16 * j, load64(r + 16 * (j - 1)))
-                    store64(r + 16 * j + 8, load64(r + 16 * (j - 1) + 8))
-                    j -= 1
-                store64(r + 16 * k + 8, before)
-                store64(r + 16 * (k + 1), e)
-                store64(r + 16 * (k + 1) + 8, after)
-                hset(HR_N, n + 1)
-            elif before > 0
-                store64(r + 16 * k + 8, before)
-            elif after > 0
-                store64(r + 16 * k, e)
-                store64(r + 16 * k + 8, after)
-            else
-                hr_drop(k)
-            return
+    # The last entry that starts at `a` or before it.
+    mut lo := 0
+    mut hi := n
+    while lo < hi
+        mid := (lo + hi) / 2
+        if load64(r + 16 * mid) <= a
+            lo = mid + 1
+        else
+            hi = mid
+    # An empty entry starts where its run ended, which may be `a`.
+    mut k := lo - 1
+    while k >= 0 and load64(r + 16 * k + 8) == 0
+        k -= 1
+    if k < 0
+        return
+    s := load64(r + 16 * k)
+    len := load64(r + 16 * k + 8)
+    if a >= s + len
+        return
+    e := if b < s + len then b else s + len
+    # Pages [s, a) stay, pages [e, s + len) stay.
+    before := a - s
+    after := s + len - e
+    if before == 0
+        store64(r + 16 * k, e)
+        store64(r + 16 * k + 8, after)
+        return
+    if after == 0
+        store64(r + 16 * k + 8, before)
+        return
+    # The entries behind move one on, up to the first empty one.
+    mut j := k + 1
+    while j < n and load64(r + 16 * j + 8) != 0
+        j += 1
+    if j == HR_CAP
+        hset(HR_OK, 0)
+        return
+    if j == n
+        hset(HR_N, n + 1)
+    last := j / HR_BLK
+    while j > k + 1
+        store64(r + 16 * j, load64(r + 16 * (j - 1)))
+        store64(r + 16 * j + 8, load64(r + 16 * (j - 1) + 8))
+        j -= 1
+    store64(r + 16 * k + 8, before)
+    store64(r + 16 * (k + 1), e)
+    store64(r + 16 * (k + 1) + 8, after)
+    # Any run may now be in these blocks: the next search bounds them anew.
+    mut m := k / HR_BLK
+    while m <= last
+        store64(hr_max(m), hs(H_LIMIT))
+        m += 1

@@ -1,6 +1,8 @@
 ## An MCP server that misbehaves (std.mcp.3, std.mcp.6, std.mcp.7), for tests/cases/std_mcp_hostile.ail.
 ## The first argument picks how: `pages` always names a next page of tools, `noise` answers
-## `tools/list` with log lines for ever, `ids` sends replies whose id or error code is no whole number.
+## `tools/list` with log lines for ever and reads no more of its input, `ids` sends replies whose id or error code is no whole number.
+## A second argument names a file that takes the server's process id.
+use std.proc
 use std.time
 
 fn jm(key str, value Json) JsonMember
@@ -12,8 +14,11 @@ fn reply(id Json, result Json)
 fn tools(name str) Json
     Json.Arr([Json.Obj([jm("name", Json.Str(name))])])
 
-fn main()
-    mode := env.args().first() else ""
+fn main() !
+    args := env.args()
+    mode := args.first() else ""
+    if at := args.get(1)
+        fs.write_text(at, "{proc.pid()}")?
     mut page := 0
     while true
         line := io.read_line() else break

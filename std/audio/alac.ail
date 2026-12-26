@@ -39,7 +39,7 @@ fn config(b bytes) Config ! audio.AudioError
         return bad("{cfg.channels} channels can't be read, only mono and stereo")
     if cfg.bits != 16 and cfg.bits != 20 and cfg.bits != 24 and cfg.bits != 32
         return bad("{cfg.bits}-bit sound can't be read")
-    if cfg.frame < 1 or cfg.frame > 65536 or cfg.rate < 1 or cfg.kb < 1 or cfg.kb > 24
+    if cfg.frame < 1 or cfg.frame > 65536 or cfg.rate < 1 or cfg.kb > 24
         return bad("a bad configuration")
     cfg
 
@@ -233,6 +233,9 @@ fn element(mut b Bits, cfg Config, chans int) List[List[int]] ! audio.AudioError
             for c in 0..chans
                 out[c].push(b.signed(cfg.bits))
         return out
+    # FFmpeg writes 0 at its fastest level, where every packet is uncoded.
+    if cfg.kb < 1
+        return bad("a bad configuration")
     bits := cfg.bits - low + chans - 1
     mix_bits := b.take(8)
     mix := b.signed(8)

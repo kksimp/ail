@@ -84,6 +84,16 @@ fn Bin.length(self, at int)(int, int) ! PlistError
         return bad("length out of range")
     (uint_be(self.data, at + 2, w), at + 2 + w)
 
+# A 16-byte integer from its high and low halves. Apple writes an unsigned 64-bit
+# number past 2^63 this way, with a zero high half.
+fn wide_int(high int, low int) float
+    if high == (if low < 0 then -1 else 0)
+        return low.to_float()
+    unsigned := if low < 0 then low.to_float() + TWO_64 else low.to_float()
+    high.to_float() * TWO_64 + unsigned
+
+TWO_64 := 18446744073709551616.0
+
 fn Bin.refs(self, at int, k int) List[int] ! PlistError
     if at + k * self.ref_size > self.data.len()
         return bad("references out of range")
@@ -120,9 +130,10 @@ fn Bin.object(mut self, idx int, depth int) Json ! PlistError
             w := 1.shl(low)
             if w > 16 or at + 1 + w > d.len()
                 return bad("integer out of range")
-            # 16-byte integers: the low 8 bytes
-            if w >= 8
-                return Json.Num(d.i64_be(at + 1 + w - 8).to_float())
+            if w == 16
+                return Json.Num(wide_int(d.i64_be(at + 1), d.i64_be(at + 9)))
+            if w == 8
+                return Json.Num(d.i64_be(at + 1).to_float())
             return Json.Num(uint_be(d, at + 1, w).to_float())
         2 =>
             w := 1.shl(low)
@@ -206,7 +217,9 @@ fn utf16be(d bytes, at int, k int) str
 pub fn parse_xml(text str) Json ! PlistError
     # std.xml refuses a DOCTYPE (std.xml.6); a plist's names only the plist DTD
     mut body := text
-    if at := body.find("<!DOCTYPE")
+    # Only the one before the root: a string may hold a page of HTML.
+    start := body.find("<plist") else body.len()
+    if at := body.slice(0, start).find("<!DOCTYPE")
         end := body.slice(at, body.len()).find(">") else return bad("unclosed DOCTYPE")
         body = "{body.slice(0, at)}{body.slice(at + end + 1, body.len())}"
     root := xml.parse(body) else err
@@ -217,6 +230,25 @@ pub fn parse_xml(text str) Json ! PlistError
     if kids.len() != 1
         return bad("a plist holds one value, not {kids.len()}")
     xml_value(kids[0], 0)
+
+# An `<integer>`: decimal with an optional sign, or `0x` and hex digits, as Apple's
+# reader takes them; a `float`, since the number may be an unsigned 64-bit one.
+fn integer(t str) float?
+    if v := t.to_int()
+        return v.to_float()
+    low := t.to_lower()
+    hex := low.starts_with("0x")
+    digits := low.strip_prefix("0x") else (low.strip_prefix("+") else low.strip_prefix("-") else low)
+    if digits == "" or digits.len() > 40
+        return none
+    base := if hex then 16 else 10
+    mut v := 0.0
+    for c in digits.chars()
+        d := "0123456789abcdef".find(c.to_str()) else return none
+        if d >= base
+            return none
+        v = v * base.to_float() + d.to_float()
+    if low.starts_with("-") then -v else v
 
 fn xml_value(n xml.Node, depth int) Json ! PlistError
     if depth > 512
@@ -244,15 +276,17 @@ fn xml_value(n xml.Node, depth int) Json ! PlistError
             return Json.Arr(items)
         "string" => return Json.Str(n.text())
         "integer" =>
-            v := n.text().trim().to_int() else return bad("bad integer {n.text()}")
-            return Json.Num(v.to_float())
+            v := integer(n.text().trim()) else return bad("bad integer {n.text()}")
+            return Json.Num(v)
         "real" =>
             v := n.text().trim().to_float() else return bad("bad real {n.text()}")
             return Json.Num(v)
         "true" => return Json.Bool(true)
         "false" => return Json.Bool(false)
         "date" => return Json.Str(n.text().trim())
-        "data" => return Json.Str(n.text().replace("\n", "").replace("\t", "").replace(" ", ""))
+        "data" => return Json.Str(
+            n.text().replace("\n", "").replace("\r", "").replace("\t", "").replace(" ", ""),
+        )
         _ => return bad("unknown element <{n.name()}>")
 
 @test fn reads_a_binary_plist()

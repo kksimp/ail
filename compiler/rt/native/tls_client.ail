@@ -455,16 +455,22 @@ fn tc_bye(o int)
 TC_BATCH := 4
 # Room a record needs beside its bytes: its head, an explicit nonce, the type, the tag and the nonce.
 TC_ROOM := 64
+# A write this long or longer is sealed in a buffer the thread keeps (net_buf.ail); a shorter one in a block of its size.
+TC_KEPT := 8192
 
 ## `tc_write_record` holding the write lock.
 fn tc_write_record_locked(o int, ty int, p int, n int) int
+    if n < TC_KEPT
+        return tc_write_records(o, ty, p, n, alloc_raw(n + TC_ROOM, KIND_BYTES))
+    out := nbuf_take()
+    r := tc_write_records(o, ty, p, n, out)
+    nbuf_give(out)
+    r
+
+## The records of the `n` bytes at `p`, made at `out`, which serves every batch: one is wholly sent
+## before the next is made.
+fn tc_write_records(o int, ty int, p int, n int, out int) int
     st := load64(o + NET_TLS)
-    each := 16384 + TC_ROOM
-    # One buffer serves every record: a batch is wholly sent before the next one is made.
-    out := alloc_raw(
-        if n > 16384 * TC_BATCH then each * TC_BATCH else n + TC_ROOM * (n / 16384 + 1),
-        KIND_BYTES,
-    )
     mut done := 0
     mut first := true
     while first or done < n

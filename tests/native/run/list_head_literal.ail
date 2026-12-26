@@ -1,0 +1,115 @@
+## A list literal that fills a struct field kept in place is built with no list
+## object of its own (native.sroa.6, ADR 1766): what a program sees is the same.
+struct Leaf
+    id int
+    kids List[int]
+    tags List[str]
+    ws List[float]
+    on List[bool]
+
+struct Tree
+    name str
+    leaves List[Leaf]
+    first Leaf
+    rows List[List[int]]
+
+## A text made after some garbage, so that a collection can come between two
+## elements of a literal.
+fn tag(i int) str
+    mut junk := List[str]()
+    for k in 0..200
+        junk.push("junk {i} {k}")
+    "t{i}/{junk.len()}"
+
+fn noisy(i int) int
+    print("element {i}")
+    i
+
+error enum Even
+    Is(n int) "even {n}"
+
+fn odd(i int) int ! Even
+    if i % 2 == 0
+        return Is(i)
+    i
+
+fn half(i int) Leaf ! Even
+    Leaf(id: noisy(i), kids: [noisy(i + 1), odd(i)?, noisy(i + 2)], tags: [tag(i)], ws: [], on: [])
+
+fn pick(i int) Leaf?
+    if i < 0
+        return none
+    Leaf(id: i, kids: [i, i + 1], tags: ["m"], ws: [0.25], on: [false])
+
+fn main()
+    # In a pushed struct, in a loop, with collections in between.
+    mut leaves := List[Leaf]()
+    for i in 0..3000
+        leaves.push(Leaf(
+            id: i,
+            kids: [i, i + 1, i + 2],
+            tags: [tag(i), "b", tag(i + 1)],
+            ws: [1.5, i.to_float()],
+            on: [true, false],
+        ))
+    mut sum := 0
+    for l in leaves
+        sum += l.kids[0]
+            + l.kids[2]
+            + l.tags.len()
+            + l.tags[2].len()
+            + l.ws[1].to_int()
+            + l.on.len()
+    print("{leaves.len()} {sum} {leaves[2999].kids} {leaves[2999].tags} {leaves[7].ws} {leaves[7].on}")
+
+    # Empty literals, and a list that grows past its literal's room.
+    mut e := Leaf(id: 0, kids: [], tags: [], ws: [], on: [])
+    print("{e.kids.len()} {e.tags.len()} {e.ws.len()}")
+    for i in 0..40
+        e.kids.push(i)
+        e.tags.push("x{i}")
+        e.ws.push(0.5)
+    mut one := Leaf(id: 1, kids: [7], tags: ["only"], ws: [2.5], on: [])
+    for i in 0..40
+        one.kids.push(i)
+        one.tags.push("y{i}")
+    print("{e.kids.len()} {e.tags[39]} {e.ws.len()} {one.kids.len()} {one.kids[0]} {one.tags[0]} {one.tags[40]}")
+
+    # A copy stays independent of the struct the literal filled.
+    mut c := one
+    c.kids.push(99)
+    c.tags[0] = "changed"
+    print("{one.kids.len()} {c.kids.len()} {one.tags[0]} {c.tags[0]}")
+
+    # Nested struct literals, lists of lists, and an assignment to the field.
+    mut t := Tree(
+        name: "root",
+        leaves: [Leaf(id: 1, kids: [1, 2], tags: ["a"], ws: [], on: []), Leaf(
+            id: 2,
+            kids: [],
+            tags: [tag(2), tag(3)],
+            ws: [3.5],
+            on: [true],
+        )],
+        first: Leaf(id: 3, kids: [9, 8, 7], tags: ["f", tag(4)], ws: [], on: []),
+        rows: [[1], [2, 3], []],
+    )
+    t.first.kids = [4, 5]
+    t.leaves[0].tags = [tag(5), "z"]
+    t.rows.push([6])
+    print("{t.leaves[0].kids} {t.leaves[0].tags} {t.leaves[1].tags} {t.first.kids} {t.first.tags} {t.rows}")
+
+    # In a map and in an optional.
+    mut by := Map[str, Leaf]()
+    for i in 0..50
+        by["k{i}"] = Leaf(id: i, kids: [i, i * 2], tags: [tag(i)], ws: [], on: [])
+    maybe := pick(5)
+    if m := maybe
+        print("{(by.get("k49") else e).kids} {(by.get("k7") else e).tags} {m.kids} {m.tags} {m.ws} {m.on}")
+
+    # The elements are evaluated in their order, and an error halfway leaves at once.
+    for i in 3..5
+        if l := half(i)
+            print("{l.id} {l.kids} {l.tags}")
+        else err
+            print("error: {err}")

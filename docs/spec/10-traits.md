@@ -56,7 +56,8 @@ Associated functions see no members by bare name. *(ADR 0141, ADR 1081)*
 **trait.method.7** — A parameter or local of a method may have the name of a
 field of its receiver: from its declaration to the end of its block the bare
 name means the local, and `self.x` the field. It may share a method's name,
-since a method is only reached through a call. A bare call whose name is both
+since a method is only reached through a call; a local that holds a function is
+called the same way (`type.fn.3`), so it hides the method too. A bare call whose name is both
 a method of the receiver and a top-level or prelude function is a
 compile-time error; the help suggests `self.f()` or renaming.
 *(ADR 0141, ADR 0044, ADR 1121)*

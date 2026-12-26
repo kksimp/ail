@@ -59,10 +59,11 @@ pub struct Viewport
     attached bool
     overlay_gen str
     overlay_due int
-    ## With it, a frame waits for the host to draw the ops that came with it,
-    ## so that what is drawn over a frame is that frame's and not the one
-    ## before's (std.gfx3d.54): `show` asks, and the program calls `show` again
-    ## when `overlay_ready()`.
+    ## With it, what is drawn over a frame is that frame's (std.gfx3d.54). On
+    ## Linux and Windows `show` asks the host to draw the ops first, and the
+    ## program calls `show` again when `overlay_ready()`; on macOS a frame is
+    ## not given to the GPU ahead (std.gfx3d.64), which would put it a frame
+    ## behind its ops.
     pub overlay_first bool = false
     ## Whether the host has answered the frame's question, and the number that
     ## tells the host which ops are the frame's: `node` adds it as a clear
@@ -437,7 +438,12 @@ pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
         target := self.targets[self.next]
         # Once a surface is on screen, a frame can be under way while the
         # program goes on (std.gfx3d.64): the host's next answer shows it.
-        early := self.ahead and self.on_screen != "" and self.targets.len() >= 3
+        # Not with ops that must be this frame's: they would be drawn over the
+        # frame before (std.gfx3d.54).
+        early := self.ahead
+            and not self.overlay_first
+            and self.on_screen != ""
+            and self.targets.len() >= 3
         if early and self.deep and self.flying != "" and not self.waiting
             if "{target.id}" != self.flying and "{target.id}" != self.on_screen
                 # Two frames under way: this one is recorded while the GPU

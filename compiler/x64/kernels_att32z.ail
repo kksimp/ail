@@ -1,0 +1,365 @@
+## `rt.vec_att32z(blk)` on x86-64 with AVX-512 (`rt.zmm_ok`, type.bytes.65): `rt.vec_att32` (kernels_att32.ail: its words of
+## `blk`, registers and stack) with the passes over a block's rows in 512-bit registers, bit for bit. A row's 16 scores and
+## its 16 weights are one register, so each pass has room for more rows at once:
+## - `zscores_pass`: up to 12 rows, a register each, a feature's 16 keys fused into all of them. A row's chain of fused
+##   multiply-adds is four cycles a step, so with two chains a cycle it takes eight rows to fill it.
+## - `zrow_softmax`: a row at a time, the operations of `row_softmax`.
+## - `zoutputs_pass`: 4 or 2 rows with the same positions, 64 or 128 outputs of each, then what is left a row at a time.
+## The cache is widened and turned by position in 256 bits as before; singles' values are read where they are.
+## Stack, past `rt.vec_att32`'s: 208 the block's values, 216 the bytes from one position's to the next.
+use codegen
+
+fn is_att32z_kernel(name str) bool
+    name == "rt.vec_att32z"
+
+fn zps(mut a Asm, op int, d int, x int, y int)
+    a.zrr(1, 0, op, d, x, y)
+
+## `y` the first single of the table's entry `k`, in every lane.
+fn zps_k(mut a Asm, op int, d int, x int, k int)
+    a.zrm(1, 0, op, d, x, kt(k), 4, true)
+
+## `kernels_att32.ail`'s `exp32` on sixteen singles.
+fn zexp32(mut a Asm, x int, f int, r int, t int, y int)
+    zps_k(mut a, 89, f, x, 0)
+    zps_k(mut a, 88, f, f, 1)
+    a.zfloorps(f, f)
+    zps_k(mut a, 89, t, f, 2)
+    zps(mut a, 92, r, x, t)
+    zps_k(mut a, 89, t, f, 3)
+    zps(mut a, 92, r, r, t)
+    zps(mut a, 89, t, r, r)
+    zps_k(mut a, 89, y, r, 4)
+    for k in 5..10
+        zps_k(mut a, 88, y, y, k)
+        if k < 9
+            zps(mut a, 89, y, y, r)
+    zps(mut a, 89, y, y, t)
+    zps(mut a, 88, y, y, r)
+    zps_k(mut a, 88, y, y, 10)
+    a.zcvtps2dq(f, f)
+    a.zpaddd_b(f, f, kt(12))
+    a.zpslld_i(f, f, 23)
+    zps(mut a, 89, y, y, f)
+    # Lanes below -87 are 0.0: kept where not less (predicate 5).
+    a.zcmpps_b(1, x, kt(11), 5)
+    a.zmovaps_kz(x, y, 1)
+
+## `kernels_att32.ail`'s `tanh32` on sixteen singles: zmm6 holds the sign bit, zmm0 to zmm5 scratch.
+fn ztanh32(mut a Asm, y int)
+    a.zpord(0, 6, y)
+    zps(mut a, 88, 0, 0, 0)
+    zexp32(mut a, 0, 1, 2, 3, 4)
+    a.zbcastd_m(2, kt(10))
+    zps(mut a, 92, 1, 2, 0)
+    zps(mut a, 88, 2, 2, 0)
+    zps(mut a, 94, 1, 1, 2)
+    a.zpandd(0, 6, y)
+    a.zpord(1, 1, 0)
+    zps_k(mut a, 89, y, 1, 17)
+
+## `scores_pass` in groups of up to 12 rows. rax, rcx, rdx, rbp, r10 to r12 are free.
+fn zscores_pass(mut a Asm)
+    a.alu_rr("xor", 9, 9)
+    l_find := a.label()
+    l_found := a.label()
+    l_end := a.label()
+    a.bind(l_find)
+    a.alu_rm("cmp", 9, at(RDI, 8))
+    a.jcc(CC_AE, l_end)
+    a.mov_rm(RCX, at(RDI, 24))
+    a.mov_rm(RCX, at_index(RCX, 9, 8, 0))
+    a.mov_rr(RAX, 8)
+    a.shift_ri("shl", RAX, 4)
+    a.alu_rr("cmp", RCX, RAX)
+    a.jcc(CC_G, l_found)
+    a.alu_ri("add", 9, 1)
+    a.jmp(l_find)
+    a.bind(l_found)
+    for n in [12, 8, 6, 4, 3, 2, 1]
+        l_g := a.label()
+        l_g_end := a.label()
+        a.bind(l_g)
+        a.mov_rm(RAX, at(RDI, 8))
+        a.alu_rr("sub", RAX, 9)
+        a.alu_ri("cmp", RAX, n)
+        a.jcc(CC_L, l_g_end)
+        zscores_group(mut a, n)
+        a.alu_ri("add", 9, n)
+        a.jmp(l_g)
+        a.bind(l_g_end)
+    a.bind(l_end)
+
+## `scores_group` of rows r9..r9 + n (n at most 12): row `i`'s scores in zmm`16 + i`, stored at r15 + 64 * row.
+fn zscores_group(mut a Asm, n int)
+    for i in 0..n
+        a.zpxord(16 + i, 16 + i, 16 + i)
+    # A pointer to the query of every third row.
+    ps3 := [RAX, R11x(), RDX, RBP]
+    np := (n + 2) / 3
+    a.mov_rr(RAX, 9)
+    a.imul_rr(RAX, RSI)
+    a.alu_rm("add", RAX, at(RDI, 88))
+    if np > 1
+        a.lea(R10x(), at_index(RSI, RSI, 2, 0))
+        for p in 1..np
+            a.lea(ps3[p], at_index(ps3[p - 1], R10x(), 1, 0))
+    a.mov_rm(R10x(), at(RDI, 152))
+    a.mov_rm(RCX, at(RDI, 16))
+    l_d := a.label()
+    a.bind(l_d)
+    # Four features a turn (`hd` is a multiple of 16).
+    for u in 0..4
+        a.zload(u, at(R10x(), 64 * u))
+        for i in 0..n
+            b := ps3[i / 3]
+            m := if i % 3 == 0 then at(b, 4 * u) else at_index(b, RSI, i % 3, 4 * u)
+            a.zfmadd231ps_b(16 + i, u, m)
+    for p in 0..np
+        a.alu_ri("add", ps3[p], 16)
+    a.alu_ri("add", R10x(), 256)
+    a.alu_ri("sub", RCX, 4)
+    a.jcc(CC_NE, l_d)
+    for i in 0..n
+        zps_k(mut a, 89, 16 + i, 16 + i, 16)
+    l_nc := a.label()
+    a.alu_mi("cmp", at(RDI, 160), 0)
+    a.jcc(CC_E, l_nc)
+    a.zbcastd_m(6, kt(18))
+    for i in 0..n
+        ztanh32(mut a, 16 + i)
+    a.bind(l_nc)
+    # ALiBi: `fma(a, p, s)`, `p` the position 16 * r8 + lane.
+    l_na := a.label()
+    a.alu_mi("cmp", at(RDI, 200), 0)
+    a.jcc(CC_E, l_na)
+    a.mov_rr(RCX, 8)
+    a.shift_ri("shl", RCX, 4)
+    a.vex_rr(2, 1, 1, 42, 5, 5, RCX)
+    a.zbcastd(5, 5)
+    a.zrm(1, 0, 88, 5, 5, kt(14), 64, false)
+    for i in 0..n
+        a.zfmadd231ps_b(16 + i, 5, kt(19))
+    a.bind(l_na)
+    # Minus infinity past each row's count and below its window's start `lo`; most rows have neither in the block.
+    a.zbcastd_m(4, kt(13))
+    a.zload(3, kt(14))
+    a.mov_rm(RDX, at(RDI, 24))
+    a.lea(RDX, at_index(RDX, 9, 8, 0))
+    a.mov_rr(RAX, 9)
+    a.shift_ri("shl", RAX, 6)
+    a.alu_rr("add", RAX, 15)
+    a.mov_rr(RBP, 8)
+    a.shift_ri("shl", RBP, 4)
+    for i in 0..n
+        l_mask := a.label()
+        l_store := a.label()
+        a.mov_rm(RCX, at(RDX, 8 * i))
+        a.alu_rr("sub", RCX, RBP)
+        a.mov_rr(R10x(), RCX)
+        a.alu_rm("sub", R10x(), at(RDI, 184))
+        a.alu_ri("cmp", RCX, 16)
+        a.jcc(CC_L, l_mask)
+        a.alu_ri("cmp", R10x(), 0)
+        a.jcc(CC_LE, l_store)
+        a.bind(l_mask)
+        a.vex_rr(2, 1, 1, 42, 0, 0, RCX)
+        a.zbcastd(0, 0)
+        a.vex_rr(2, 1, 1, 42, 1, 1, R10x())
+        a.zbcastd(1, 1)
+        # Taken where the lane is not below the count (2: count <= lane) or below `lo` (1: lane < lo).
+        a.zcmpps(1, 0, 3, 2)
+        a.zmovaps_k(16 + i, 4, 1)
+        a.zcmpps(1, 3, 1, 1)
+        a.zmovaps_k(16 + i, 4, 1)
+        a.bind(l_store)
+        a.zstore(at(RAX, 64 * i), 16 + i)
+
+## `row_softmax` with the row's 16 scores in one register.
+fn zrow_softmax(mut a Asm)
+    a.zload(16, at(15, 0))
+    # The block's largest score into xmm4, the row's m into xmm5.
+    a.vmovups_rm(0, at(15, 0))
+    a.vex256_rm(0, 1, 95, 4, 0, at(15, 32))
+    a.vextractf128_hi(5, 4)
+    a.vex_rr(0, 1, 0, 95, 4, 4, 5)
+    a.vex_rr(0, 1, 0, 18, 5, 5, 4)
+    a.vex_rr(0, 1, 0, 95, 4, 4, 5)
+    a.vex_rr(2, 1, 0, 22, 5, 0, 4)
+    a.vex_rr(2, 1, 0, 95, 4, 4, 5)
+    a.mov_rm(RAX, at(RDI, 120))
+    a.lea(RAX, at_index(RAX, 9, 4, 0))
+    a.mov_rm(RDX, at(RDI, 128))
+    a.lea(RDX, at_index(RDX, 9, 4, 0))
+    a.vmovss_rm(5, at(RAX, 0))
+    l_same := a.label()
+    a.vex_rr(0, 1, 0, 46, 4, 0, 5)
+    a.jcc(CC_BE, l_same)
+    # A larger m: l and the outputs times exp32(m - m'), then m = m'.
+    a.vmovss_mr(at(RAX, 0), 4)
+    a.vss_rrr("fsub", 6, 5, 4)
+    a.zbcastd(6, 6)
+    zexp32(mut a, 6, 0, 1, 2, 3)
+    a.vmovss_rm(7, at(RDX, 0))
+    a.vss_rrr("fmul", 7, 7, 6)
+    a.vmovss_mr(at(RDX, 0), 7)
+    a.alu_rr("xor", RCX, RCX)
+    l_cf := a.label()
+    a.bind(l_cf)
+    a.zrm(1, 0, 89, 7, 6, at_index(12, RCX, 1, 0), 64, false)
+    a.zstore(at_index(12, RCX, 1, 0), 7)
+    a.alu_ri("add", RCX, 64)
+    a.alu_rr("cmp", RCX, RSI)
+    a.jcc(CC_B, l_cf)
+    a.bind(l_same)
+    # The weights exp32(s - m), stored for the outputs; their tree added to l.
+    a.zrm(1, 0, 92, 0, 16, at(RAX, 0), 4, true)
+    zexp32(mut a, 0, 1, 2, 3, 4)
+    a.zstore(at(15, 0), 0)
+    a.zhigh(1, 0)
+    tree16(mut a, 0, 1, 2)
+    a.vmovss_rm(1, at(RDX, 0))
+    a.vss_rrr("fadd", 1, 1, 0)
+    a.vmovss_mr(at(RDX, 0), 1)
+
+## The outputs of the rows that reach block r8: 4 rows together, then 2, where they take the same positions of the block,
+## else a row alone. Each row fuses in the values by its weights in position order, so the grouping changes no bit.
+fn zoutputs_pass(mut a Asm)
+    a.alu_rr("xor", 9, 9)
+    l_row := a.label()
+    l_next := a.label()
+    l_end := a.label()
+    a.bind(l_row)
+    a.alu_rm("cmp", 9, at(RDI, 8))
+    a.jcc(CC_AE, l_end)
+    zrow_count(mut a, RCX, 0)
+    a.alu_ri("cmp", RCX, 0)
+    a.jcc(CC_LE, l_next)
+    a.alu_ri("cmp", R10x(), 16)
+    a.jcc(CC_GE, l_next)
+    a.mov_ri(RAX, 16)
+    a.alu_rr("cmp", RCX, RAX)
+    a.cmov_rr(CC_G, RCX, RAX)
+    a.mov_mr(at(RSP, 192), RCX)
+    for n in [4, 2]
+        # The counts do not decrease from row to row, so the last row's says it for all.
+        l_no := a.label()
+        a.mov_rm(RAX, at(RDI, 8))
+        a.alu_rr("sub", RAX, 9)
+        a.alu_ri("cmp", RAX, n)
+        a.jcc(CC_L, l_no)
+        zrow_count(mut a, RAX, n - 1)
+        a.alu_ri("cmp", R10x(), 16)
+        a.jcc(CC_GE, l_no)
+        a.mov_ri(RDX, 16)
+        a.alu_rr("cmp", RAX, RDX)
+        a.cmov_rr(CC_G, RAX, RDX)
+        a.alu_rr("cmp", RAX, RCX)
+        a.jcc(CC_NE, l_no)
+        zoutputs(mut a, n)
+        a.alu_ri("add", 9, n)
+        a.jmp(l_row)
+        a.bind(l_no)
+    zoutputs(mut a, 1)
+    a.bind(l_next)
+    a.alu_ri("add", 9, 1)
+    a.jmp(l_row)
+    a.bind(l_end)
+
+## Row r9 + `i`'s count of positions from block r8's first on into `c`, and its window's start in the block into r10.
+fn zrow_count(mut a Asm, c int, i int)
+    a.mov_rm(c, at(RDI, 24))
+    a.mov_rm(c, at_index(c, 9, 8, 8 * i))
+    a.mov_rr(R10x(), 8)
+    a.shift_ri("shl", R10x(), 4)
+    a.alu_rr("sub", c, R10x())
+    a.mov_rr(R10x(), c)
+    a.alu_rm("sub", R10x(), at(RDI, 184))
+
+## The outputs of rows r9..r9 + n over the block's first `[rsp + 192]` positions. r12 and rbp the outputs of the first and
+## the third row, rcx the bytes of outputs left, r11 the weights, r10 the position, rax its values, rdx their stride.
+fn zoutputs(mut a Asm, n int)
+    a.mov_rr(12, 9)
+    a.imul_rr(12, RSI)
+    a.alu_rm("add", 12, at(RDI, 96))
+    if n > 2
+        a.lea(RBP, at_index(12, RSI, 2, 0))
+    a.mov_rr(R11x(), 9)
+    a.shift_ri("shl", R11x(), 6)
+    a.alu_rr("add", R11x(), 15)
+    a.mov_rm(RDX, at(RSP, 216))
+    a.mov_rr(RCX, RSI)
+    outs := [at(12, 0), at_index(12, RSI, 1, 0), at(RBP, 0), at_index(RBP, RSI, 1, 0)]
+    runs := match n
+        4 => [4, 2, 1]
+        2 => [8, 4, 2, 1]
+        _ => [16, 8, 4, 2, 1]
+    for w in runs
+        l_run := a.label()
+        l_run_end := a.label()
+        a.bind(l_run)
+        a.alu_ri("cmp", RCX, 64 * w)
+        a.jcc(CC_L, l_run_end)
+        for r in 0..n
+            for k in 0..w
+                a.zload(16 + r * w + k, zoff(outs[r], 64 * k))
+        a.mov_rm(RAX, at(RSP, 208))
+        a.alu_rr("add", RAX, RSI)
+        a.alu_rr("sub", RAX, RCX)
+        a.alu_rr("xor", R10x(), R10x())
+        l_t := a.label()
+        a.bind(l_t)
+        if n == 1
+            a.zbcastd_m(0, at_index(R11x(), R10x(), 4, 0))
+            for k in 0..w
+                a.zfmadd231ps_m(16 + k, 0, at(RAX, 64 * k))
+        else
+            for k in 0..w
+                a.zload(k, at(RAX, 64 * k))
+            for r in 0..n
+                for k in 0..w
+                    a.zfmadd231ps_b(16 + r * w + k, k, at_index(R11x(), R10x(), 4, 64 * r))
+        a.alu_rr("add", RAX, RDX)
+        a.alu_ri("add", R10x(), 1)
+        a.alu_rm("cmp", R10x(), at(RSP, 192))
+        a.jcc(CC_L, l_t)
+        for r in 0..n
+            for k in 0..w
+                a.zstore(zoff(outs[r], 64 * k), 16 + r * w + k)
+        a.alu_ri("add", 12, 64 * w)
+        if n > 2
+            a.alu_ri("add", RBP, 64 * w)
+        a.alu_ri("sub", RCX, 64 * w)
+        a.jmp(l_run)
+        a.bind(l_run_end)
+
+## `m`, `d` bytes on.
+fn zoff(m Mem, d int) Mem
+    if m.index < 0 then at(m.base, m.disp + d) else at_index(m.base, m.index, m.scale, m.disp + d)
+
+## `finish_rows`: each output `o / l`, widened to doubles at blk[80].
+fn zfinish_rows(mut a Asm)
+    a.mov_rm(RAX, at(RDI, 96))
+    a.mov_rm(RDX, at(RDI, 80))
+    a.mov_rm(R10x(), at(RDI, 128))
+    a.mov_rm(9, at(RDI, 8))
+    l_r := a.label()
+    a.bind(l_r)
+    a.zbcastd_m(2, at(R10x(), 0))
+    a.mov_rr(RCX, RSI)
+    l_i := a.label()
+    a.bind(l_i)
+    a.zload(0, at(RAX, 0))
+    zps(mut a, 94, 0, 0, 2)
+    a.zhigh(1, 0)
+    a.z_widen(0, 0)
+    a.z_widen(1, 1)
+    a.zstore(at(RDX, 0), 0)
+    a.zstore(at(RDX, 64), 1)
+    a.alu_ri("add", RAX, 64)
+    a.alu_ri("add", RDX, 128)
+    a.alu_ri("sub", RCX, 64)
+    a.jcc(CC_NE, l_i)
+    a.alu_ri("add", R10x(), 4)
+    a.alu_ri("sub", 9, 1)
+    a.jcc(CC_NE, l_r)

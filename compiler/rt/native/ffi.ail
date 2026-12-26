@@ -80,6 +80,22 @@ fn mem_cstr(s str) int
     store8(q + n, 0)
     q
 
+## `mem.copy` (std.mem.2): the `n` bytes of the `List[u8]` `xs` to `dst`, from
+## where the list keeps them. 0 when done, else what `memtab_check` says of
+## the `n` bytes at `dst`, or 3 for a null pointer; nothing is copied then.
+## The collector does not move a list, and `xs` is the caller's argument, so
+## its bytes stay for the copy.
+fn mem_copy_list(dst int, xs List[int], n int) int
+    if n <= 0
+        return 0
+    if dst < 4096
+        return 3
+    st := memtab_check(dst, n)
+    if st != 0
+        return st
+    copy_big(dst, load64(list_addr(xs) + 16), n)
+    0
+
 ## `mem.from_cstr`: the string up to the first NUL.
 fn mem_from_cstr(a int) str
     n := ffi_strlen(a)

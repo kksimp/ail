@@ -505,6 +505,7 @@ fn lower_unoptimized(
     if r := rt
         l.lower_rt(r)
         l.gc_mode_pick(r)
+        l.ffi_threads_pick(r)
         l.stamp_problems()
     if l.problems.len() > 0
         mut order := [k for k in 0..l.problems.len()]
@@ -1899,6 +1900,8 @@ fn Lower.lower_value(mut self, e ast.Expr, want Ty?) Val?
 ## an `int` literal stand for a `float` (type.num.10), and is `unit` for an
 ## expression statement. `none` after a problem.
 fn Lower.lower_expr(mut self, e ast.Expr, want Ty?) Val?
+    if inner := literal_want(e, want)
+        return self.lower_expr(e, inner)
     match e
         Int(text, pos) => lower_int_lit(text, pos, want)
         Float(x, _) => float_lit(x, want)
@@ -2537,7 +2540,7 @@ fn Lower.lower_method(
     for a in args
         if a.label != none or a.mutable
             return self.unsupported(npos, "this method call")
-        mut arg_want := str_arg_want(r.ty, name)
+        mut arg_want := str_arg_want(r.ty, name, vs.len())
         if e := r.ty.elem()
             arg_want = list_arg_want(r.ty, e, name, vs.len())
             if name == "join"
