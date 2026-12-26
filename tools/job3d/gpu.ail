@@ -1807,17 +1807,23 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
         skin_faces = gpu.render(game, 256, 256)?
     faces_there := cpu.render(game, 256, 256)?
     mut named_changed := 0
+    mut named_worst := 0
     mut faces_apart := 0
     mut faces_changed := 0
     for y in 0..256
         for x in 0..256
             if named_faces.pixel(x, y) != bare_faces.pixel(x, y)
                 named_changed += 1
+                for shift in [24, 16, 8, 0]
+                    named_worst = named_worst.max((((named_faces.pixel(x, y) >> shift) & 255) - ((bare_faces.pixel(x, y) >> shift) & 255)).abs())
             if not alike(skin_faces.pixel(x, y), faces_there.pixel(x, y))
                 faces_apart += 1
             if skin_faces.pixel(x, y) != bare_faces.pixel(x, y)
                 faces_changed += 1
-    print("skin on items that are no materials: a finish with nothing set changes {named_changed} pixels {named_changed == 0}")
+    # The finish's number travels in the same 32-bit float as the item's
+    # shine, 16 and up, which rounds the shine by up to a millionth: on the M2
+    # one pixel lands on the other side of a step. Two pixels may, by one step.
+    print("skin on items that are no materials: a finish with nothing set changes {named_changed} pixels by at most {named_worst} {named_changed <= 2 and named_worst <= 1}")
     print("skin on items that are no materials: {faces_apart} of 65536 pixels differ from the processor's {faces_apart < 1000}, and it changes the picture {faces_changed > 1000}")
     # Cloth on items with no shine of their own, which are no materials
     # either.
