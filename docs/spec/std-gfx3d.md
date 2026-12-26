@@ -820,16 +820,16 @@ the passes over the frame that its effects need (std.gfx3d.45, .46, .59, .62,
 effects it uses, so that a game makes them while it loads and no frame waits
 for them. The items count by their kinds, not their number or places: a scene
 with cut-outs, patches, materials, veils, a posed mesh or particles in play is
-prepared with one of each. Shaders for posed meshes are made for a set of
-effects only when a scene that uses it has a posed mesh. The software renderer
+prepared with one of each, and an item of a kind it was not told of is drawn
+as in a new set, below. The software renderer
 has nothing to make. Without it nothing
 is lost but time: a GPU that builds its shaders for each set of effects keeps
 one set with every effect from the first frame with lamps or shadows, draws
-the first frames of a new set with that, the same picture, and makes the
-set's own a shader a frame. `renderer.pipelines_made()` gives how many
+the first frames of a new set with that, the same picture, and makes those of
+the set's own that its items need a shader a frame. `renderer.pipelines_made()` gives how many
 pipelines the GPU's driver was asked for so far and the milliseconds they
 took added up (0 on the CPU), so a program sees whether a frame waited for
-one; on Vulkan `prepare` makes several at once and waits less than that sum;
+one; `prepare` makes several at once, and on Vulkan waits less than that sum;
 with `AIL_3D_LATE_WARN=1`, a frame after the first `prepare` that had to make
 one names its effects on standard error, once for each set of them;
 on Vulkan `AIL_3D_COLD=N` changes the shaders' bytes and nothing else, so that

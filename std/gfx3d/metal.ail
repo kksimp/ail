@@ -72,12 +72,48 @@ SHADERS := """
     struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world;
                float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; float3 tint;
                float3 ambient [[flat]]; float3 sun [[flat]]; };
-    // The effects this copy of the mesh shader is built with, added up as
-    // gfx3d.EXTRA_* (Scene.lit_extras): a scene without one runs no code of it.
-    constant int fx_set [[function_constant(0)]];
     // 1 in the copy of grass_v for fields whose ground has a growth picture
     // (std.gfx3d.132), 0 in the other, which has no code for one.
     constant int by_place [[function_constant(1)]];
+    // gfx3d.AGX_SHARES, gfx3d.curved and gfx3d.untoned_color (std.gfx3d.100).
+    // The second curve is Khronos PBR Neutral, Copyright 2024 The Khronos
+    // Group Inc., Apache License 2.0, changed: with no branches.
+    static float3 curved(float3 v, float tone) \{
+        const float3 shares = float3(0.0424, 0.07843, 0.07917);
+        if (tone < 4.5) \{
+            float3 x = log2(max(v * 0.8 + dot(v, shares), float3(0.0000000001)));
+            x = saturate((x + 12.473931) / 16.5);
+            float3 y = ((((((15.3346104 * x - 39.3536371) * x + 30.69964) * x - 6.0211668) * x
+                          + 0.2164146) * x) + 0.1241389) * x;
+            return saturate(y * 1.25 - dot(y, shares * 1.25));
+        }
+        float low = min(min(min(v.x, v.y), v.z), 0.08);
+        float off = low - 6.25 * low * low;
+        float peak = max(max(max(v.x, v.y), v.z) - off, 0.76);
+        float top = 1.0 - 0.0576 / (peak - 0.52);
+        float keep = 1.0 / (0.15 * (peak - top) + 1.0);
+        float much = top / peak * keep;
+        return pow(saturate(v * much + (top * (1.0 - keep) - off * much)), float3(1.0 / 2.2));
+    }
+    // Red, green and blue of four pixels, mixed by u and v, each 0 to 1.
+    static float3 grass_between(uint a, uint b, uint c, uint d, float u, float v) \{
+        float3 p = float3(float(a & 255u), float((a >> 8) & 255u), float((a >> 16) & 255u));
+        float3 q = float3(float(b & 255u), float((b >> 8) & 255u), float((b >> 16) & 255u));
+        float3 r = float3(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u));
+        float3 s = float3(float(d & 255u), float((d >> 8) & 255u), float((d >> 16) & 255u));
+        float3 near_c = p + (q - p) * u;
+        float3 far_c = r + (s - r) * u;
+        return (near_c + (far_c - near_c) * v) * (1.0 / 255.0);
+    }
+    // gfx3d.GroundColor.over: what lies on the ground takes the brightness
+    // of its lit color, not the color.
+    static float3 lawn_over(float3 lit, float3 own, float3 laid) \{
+        return lit * own + laid * (0.2126 * lit.x + 0.7152 * lit.y + 0.0722 * lit.z);
+    }
+    /*MESH*/
+    // The effects this copy of the mesh shader is built with, added up as
+    // gfx3d.EXTRA_* (Scene.lit_extras): a scene without one runs no code of it.
+    constant int fx_set [[function_constant(0)]];
     static float3 rgb_of(float packed) \{
         uint c = uint(packed);
         return float3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0;
@@ -400,26 +436,7 @@ SHADERS := """
     static float grain(float2 at) \{
         return (fract(52.9829189 * fract(dot(floor(at), float2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
     }
-    // gfx3d.AGX_SHARES, gfx3d.curved and gfx3d.untoned_color (std.gfx3d.100).
-    // The second curve is Khronos PBR Neutral, Copyright 2024 The Khronos
-    // Group Inc., Apache License 2.0, changed: with no branches.
-    static float3 curved(float3 v, float tone) \{
-        const float3 shares = float3(0.0424, 0.07843, 0.07917);
-        if (tone < 4.5) \{
-            float3 x = log2(max(v * 0.8 + dot(v, shares), float3(0.0000000001)));
-            x = saturate((x + 12.473931) / 16.5);
-            float3 y = ((((((15.3346104 * x - 39.3536371) * x + 30.69964) * x - 6.0211668) * x
-                          + 0.2164146) * x) + 0.1241389) * x;
-            return saturate(y * 1.25 - dot(y, shares * 1.25));
-        }
-        float low = min(min(min(v.x, v.y), v.z), 0.08);
-        float off = low - 6.25 * low * low;
-        float peak = max(max(max(v.x, v.y), v.z) - off, 0.76);
-        float top = 1.0 - 0.0576 / (peak - 0.52);
-        float keep = 1.0 / (0.15 * (peak - top) + 1.0);
-        float much = top / peak * keep;
-        return pow(saturate(v * much + (top * (1.0 - keep) - off * much)), float3(1.0 / 2.2));
-    }
+    // Back again (gfx3d.untoned_color).
     static float3 uncurved(float3 c, float exposure, float tone) \{
         const float3 shares = float3(0.0424, 0.07843, 0.07917);
         float3 out;
@@ -680,22 +697,7 @@ SHADERS := """
     // (std.gfx3d.115): gfx3d.grass_under of its place. g is
     // gfx3d.Scene.grass_block, land the grounds' words. w is how much of the
     // place is the field's ground (gfx3d.grass_lawn).
-    // Red, green and blue of four pixels, mixed by u and v, each 0 to 1.
-    static float3 grass_between(uint a, uint b, uint c, uint d, float u, float v) \{
-        float3 p = float3(float(a & 255u), float((a >> 8) & 255u), float((a >> 16) & 255u));
-        float3 q = float3(float(b & 255u), float((b >> 8) & 255u), float((b >> 16) & 255u));
-        float3 r = float3(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u));
-        float3 s = float3(float(d & 255u), float((d >> 8) & 255u), float((d >> 16) & 255u));
-        float3 near_c = p + (q - p) * u;
-        float3 far_c = r + (s - r) * u;
-        return (near_c + (far_c - near_c) * v) * (1.0 / 255.0);
-    }
-    // gfx3d.GroundColor.over: what lies on the ground takes the brightness
-    // of its lit color, not the color.
     struct Lawn \{ float3 own; float3 laid; float share; };
-    static float3 lawn_over(float3 lit, float3 own, float3 laid) \{
-        return lit * own + laid * (0.2126 * lit.x + 0.7152 * lit.y + 0.0722 * lit.z);
-    }
     static Lawn lawn_kept(float3 p, device const float* g, device const uint* land) \{
         Lawn ones;
         ones.own = float3(1.0, 1.0, 1.0);
@@ -3084,19 +3086,32 @@ FX_FULL := 131071
     + gfx3d.EXTRA_CLOUDS
     + gfx3d.EXTRA_STRAND
     + gfx3d.EXTRA_RELIEF
+
 FX_TOLD := FX_FULL - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
-## its code. `Metal.prepare` makes a set whole; else one pipeline a frame is
-## made from the first frame that asks, and the frame draws with the
-## pipelines of every effect until the set is whole.
+## its code. Each is made when `Metal.prepare` or a frame first has an item
+## for it. One that a new set still lacks is stood in for by that of the set
+## with every effect, which draws the same picture, and a frame makes one.
 struct LitSet
     mask int
-    ## Solid with cut-outs, solid whole, see-through, veil; the same four for
-    ## meshes that bend; then four for each shader as `Metal.painted` has
-    ## them. 0 where one is not made yet.
+    ## By `lit_slot`: with cut-outs, solid whole, see-through, veil; the same
+    ## four for meshes that bend; then four for each shader: solid,
+    ## see-through and the two for meshes that bend. 0 where one is not made.
     pipes List[int]
+
+## Where in a `LitSet` the pipeline of `item` stands, with `shaders` known.
+fn lit_slot(item gfx3d.Instance, bends bool, shaders int) int
+    clear := item.clear()
+    side := if bends then 4 else 0
+    if item.veil != none
+        return side + 3
+    if at := item.shader
+        if at < shaders
+            return 8 + 4 * at + (if bends then 2 else 0) + (if clear then 1 else 0)
+    # A solid item with no cut-off throws no pixel away.
+    side + (if clear then 2 elif item.cutoff <= 0.0 and item.fade == 0.0 then 1 else 0)
 
 ## The device, the pipelines, the textures of the last size drawn and the
 ## meshes uploaded so far.
@@ -3112,34 +3127,28 @@ pub struct Metal
     pictures_late bool = false
     device int
     queue int
-    mesh_pso int
-    ## The solid items with no cut-off: `mesh_f` without its discard, and its
-    ## pipeline for meshes that bend, 0 before the first bent frame.
-    whole_pso int
-    bent_whole_pso int = 0
     ## The pipelines of the soft edges of cut-outs (std.gfx3d.113), made for
     ## the first frame that draws one: for the effects `fringe_mask`, a mesh
-    ## that does not bend and one that does.
+    ## that does not bend and one that does, and the library of their shader.
     fringe_psos List[int] = []
     fringe_mask int = -1
-    clear_pso int
+    fringe_lib int = 0
     back_pso int
     depth int
     clear_depth int
     ## For an item that takes no shade of the corners, drawn once more
     ## (std.gfx3d.112): where it is as near as the depth, which is not written.
     bare_depth int
+    ## The shaders of the meshes and the shadow map, those of the solid items
+    ## with no cut-off, and the others.
     library int
+    whole int
+    passes int
     ## The shadow map and its pipeline, made for the first frame with shadows.
     map_pso int
     map_cut_pso int
-    ## The pipelines for meshes that bend (std.gfx3d.26): solid, see-through,
-    ## the shadow map's, and its one for cut-outs; 0 before the first bent frame.
-    bent_pso int
-    bent_clear_pso int
-    ## The pipelines of the veils (std.gfx3d.68), plain and, once a mesh bends,
-    ## bent.
-    veil_psos List[int] = []
+    ## The same two for meshes that bend (std.gfx3d.26), 0 before the first
+    ## bent frame.
     bent_map_pso int
     bent_map_cut_pso int
     map int
@@ -3195,15 +3204,12 @@ pub struct Metal
     pub timings gfx3d.Timings?
     ## What leaves out the items hidden behind solid boxes (std.gfx3d.78).
     pub hider gfx3d.Hider
-    ## Each shader's pipelines (std.gfx3d.41): solid, see-through, then the
-    ## same two for meshes that bend.
-    painted List[List[int]] = []
-    ## Each shader's library, for the pipelines of other sets of effects.
+    ## Each shader's library (std.gfx3d.41): the mesh shaders with its function.
     paint_libs List[int] = []
-    ## The mesh pipelines built with fewer effects than all (see `LitSet`),
-    ## and the set this frame draws with, -1 for the pipelines above.
+    ## The mesh pipelines (see `LitSet`), the set with every effect first, and
+    ## the set this frame draws with.
     lit_sets List[LitSet] = []
-    lit_now int = -1
+    lit_now int = 0
     ## What ambient occlusion needs (std.gfx3d.45): the pipelines that write
     ## the depths, the shares and the frame times the shares, made for the
     ## first frame that asks, and the two pictures between them, of the
@@ -3441,6 +3447,9 @@ OBJC_NAMES := Atomic(0)
 PIPES := Atomic(0)
 PIPES_NS := Atomic(0)
 
+## Which pipeline of a list `make_pipelines` refuses, 0 for none.
+PIPE_FAIL := Atomic(0)
+
 fn pipe_made(began int)
     PIPES.add(1)
     PIPES_NS.add(time.mono_ns() - began)
@@ -3629,31 +3638,32 @@ fn error_text(err int) str
     unsafe
         mem.from_cstr(ptr_of(utf))
 
-## The Metal source the renderer compiles: `SHADERS` with one more fragment
-## function, `mesh_whole_f`, which is `mesh_f` (the text between the marks
-## `/*SHADE*/` and `/*SHADED*/`) without the line that throws a pixel away. A
-## shader that may do so makes a GPU shade a pixel before it knows whether
-## something nearer hides it, so the solid items with no cut-off
-## (std.gfx3d.25) are drawn by this one.
+## The part of `SHADERS` the mesh and shadow map pipelines need: all up to
+## the mark `/*SHADED*/`. A game's own shader is put into it.
 pub fn library_source() str
-    from := SHADERS.find("/*SHADE*/") else 0
     to := SHADERS.find("/*SHADED*/") else 0
-    assert(to > from)
-    whole := SHADERS
-        .slice(from, to)
-        .replace("fragment float4 mesh_f(", "fragment float4 mesh_whole_f(")
+    assert(to > 0)
+    SHADERS.slice(0, to)
+
+## The same part with a mesh shader that throws no pixel away, for the solid
+## items with no cut-off (std.gfx3d.25): one that may do so makes a GPU shade a
+## pixel before it knows whether something nearer hides it. A library of its
+## own, so that it is compiled beside the other and not after it.
+pub fn whole_source() str
+    library_source()
         .replace("if (hole) discard_fragment();", "")
         .replace(
             "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
             "bool hole = false;",
         )
-    # `mesh_fringe_f`, the soft edge of a cut-out (std.gfx3d.113): the pixels
-    # its cutoff leaves out, each as see-through as its alpha is under the
-    # cutoff, and the pixels of its edge, of whose samples the first draw
-    # left some. A pixel all inside is thrown away, and not lit.
-    fringe := SHADERS
-        .slice(from, to)
-        .replace("fragment float4 mesh_f(", "fragment float4 mesh_fringe_f(")
+
+## The same part with the shader of the soft edge of a cut-out
+## (std.gfx3d.113): the pixels its cutoff leaves out, each as see-through as
+## its alpha is under the cutoff, and the pixels of its edge, of whose samples
+## the first draw left some. A pixel all inside is thrown away, and not lit.
+## Compiled for the first frame that draws one.
+pub fn fringe_source() str
+    library_source()
         .replace(
             "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
             "bool hole = cut <= 0.0 || inside >= 1.0;",
@@ -3666,55 +3676,146 @@ pub fn library_source() str
             "return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);",
             "return float4(done, edge_share);",
         )
-    # `mesh_whole_f` stays last: a test reads from it to the end.
-    "{SHADERS}\n{fringe}\n{whole}"
 
-## The mesh shader `name` of `library` with the code of `effects` alone: the
-## value of its function constant `fx_set`, or of constant `at`.
+## The other part, compiled beside it: the background, the particles and the
+## passes over the frame, after the structures both use (up to `/*MESH*/`).
+pub fn passes_source() str
+    shared := SHADERS.find("/*MESH*/") else 0
+    from := SHADERS.find("/*SHADED*/") else 0
+    assert(shared > 0 and from > shared)
+    "{SHADERS.slice(0, shared)}\n{SHADERS.slice(from, SHADERS.len())}"
+
+## The most of Metal's compilations asked for at once.
+AT_ONCE := 8
+
+## The answers of `targets[i]` to the message `name` with the numbers
+## `given[i]`, all asked at once on the threads of an `NSOperationQueue`; the
+## caller waits. For the calls that compile, which may come from any thread
+## and work on one core each. The queue calls Metal itself, so that no task of
+## the program changes threads inside an autorelease pool.
+fn at_once(targets List[int], name str, given List[List[int]]) List[int]
+    if targets.len() == 1
+        one := given[0]
+        return [msg4(
+            targets[0],
+            name,
+            one[0],
+            if one.len() > 1 then one[1] else 0,
+            if one.len() > 2 then one[2] else 0,
+            0,
+        )]
+    queue := msg0(class_of("NSOperationQueue"), "new")
+    msg1(queue, "setMaxConcurrentOperationCount:", AT_ONCE)
+    # NSQualityOfServiceUserInitiated: someone waits for it.
+    msg1(queue, "setQualityOfService:", 25)
+    mut calls := List[int]()
+    mut answers := List[int]()
+    unsafe
+        word := mem.alloc(1, 0)
+        at := address(mem.cast(word, 0.to_u8()))
+        for i in 0..targets.len()
+            shape := msg1(targets[i], "methodSignatureForSelector:", sel(name))
+            call := msg0(
+                msg1(class_of("NSInvocation"), "invocationWithMethodSignature:", shape),
+                "retain",
+            )
+            msg1(call, "setTarget:", targets[i])
+            msg1(call, "setSelector:", sel(name))
+            for k in 0..given[i].len()
+                # The receiver and the selector are arguments 0 and 1.
+                word.write(given[i][k])
+                msg2(call, "setArgument:atIndex:", at, k + 2)
+            work := msg1(
+                msg0(class_of("NSInvocationOperation"), "alloc"),
+                "initWithInvocation:",
+                call,
+            )
+            msg1(queue, "addOperation:", work)
+            msg0(work, "release")
+            calls.push(call)
+        msg0(queue, "waitUntilAllOperationsAreFinished")
+        for call in calls
+            word.write(0)
+            msg1(call, "getReturnValue:", at)
+            answers.push(word.read())
+            msg0(call, "release")
+        mem.free(word)
+    msg0(queue, "release")
+    answers
+
+## Asks `target` for `name` with `args` and the address of an error after
+## them: what it answers, or what the error says when that is 0.
+fn or_error(target int, name str, args List[int])(int, str)
+    unsafe
+        err := mem.alloc(1, 0)
+        err.write(0)
+        at := address(mem.cast(err, 0.to_u8()))
+        made := if args.len() == 1 then msg2(target, name, args[0], at) else msg3(
+            target,
+            name,
+            args[0],
+            args[1],
+            at,
+        )
+        why := if made == 0 then error_text(err.read()) else ""
+        mem.free(err)
+        (made, why)
+
+## The libraries of `sources`, compiled at once; `rule` is the rule an error
+## names.
+fn libraries(device int, sources List[str], rule str) List[int] ! MetalError
+    texts := [ns_string(source) for source in sources]
+    made := at_once(
+        [device for _ in sources],
+        "newLibraryWithSource:options:error:",
+        [[text, 0, 0] for text in texts],
+    )
+    for i in 0..made.len()
+        if made[i] == 0
+            # Again, for what is wrong with it.
+            _, why := or_error(device, "newLibraryWithSource:options:error:", [texts[i], 0])
+            return MetalError(why: "{rule}: {why}")
+    made
+
+## What a mesh pipeline is for: items with cut-outs, solid items without,
+## see-through ones and veils.
+enum Part
+    Cut
+    Whole
+    Clear
+    Veil
+    ## The soft edges of cut-outs.
+    Fringe
+
+## A mesh pipeline to make: the library its shaders are in, what it is for,
+## whether its meshes bend, and the effects its shader has code for.
+struct Want
+    library int
+    part Part
+    bends bool
+    effects int
+
+## The values of a shader's function constants with `value` for constant `at`.
 ## MTLDataTypeInt is 29.
-fn mesh_function(library int, name str, effects int, at int = 0) int
+fn constant_values(value int, at int) int
     values := msg0(class_of("MTLFunctionConstantValues"), "new")
     unsafe
         held := mem.alloc(1, 0)
-        held.write(effects)
+        held.write(value)
         msg3(values, "setConstantValue:type:atIndex:", address(mem.cast(held, 0.to_u8())), 29, at)
-        made := msg3(
-            library,
-            "newFunctionWithName:constantValues:error:",
-            ns_string(name),
-            values,
-            0,
-        )
         mem.free(held)
-        msg0(values, "release")
-        made
+    values
 
-fn pipeline(
-    device int,
-    library int,
-    vertex str,
-    fragment str,
-    blend bool,
-    covered bool = false,
-    whole bool = false,
-    veil bool = false,
-    effects int = 267911167,
-    fringe bool = false,
-) int ! MetalError
+## The shader `name` of `library` with `value` for its function constant `at`.
+fn constant_function(library int, name str, value int, at int) int
+    values := constant_values(value, at)
+    made := msg3(library, "newFunctionWithName:constantValues:error:", ns_string(name), values, 0)
+    msg0(values, "release")
+    made
+
+## The description of the pipeline of `want`, whose fragment function is `ff`.
+fn mesh_description(want Want, vf int, ff int) int
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
-    vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
-    # Only a veil's shader holds water's code (std.gfx3d.120).
-    held := if veil
-        or (effects & gfx3d.EXTRA_WATER) == 0 then effects else effects - gfx3d.EXTRA_WATER
-    ff := if fragment == "mesh_f"
-        or fragment == "mesh_whole_f"
-        or fragment == "mesh_fringe_f" then mesh_function(library, fragment, held) else msg1(
-            library,
-            "newFunctionWithName:",
-            ns_string(fragment),
-        )
-    if desc == 0 or vf == 0 or ff == 0
-        return MetalError(why: "std.gfx3d.8: cannot load the shader `{vertex}`")
     msg1(desc, "setVertexFunction:", vf)
     msg1(desc, "setFragmentFunction:", ff)
     msg1(desc, "setRasterSampleCount:", 4)
@@ -3722,24 +3823,16 @@ fn pipeline(
     # MTLPixelFormatDepth32Float is 252.
     msg1(first, "setPixelFormat:", PIXEL_FORMAT)
     msg1(desc, "setDepthAttachmentPixelFormat:", 252)
-    if covered
+    if want.part == Part.Cut
         # The alpha a solid item's shader writes chooses how many samples are
         # drawn (std.gfx3d.47) and is not the frame's: red 8, green 4, blue 2.
         msg1(desc, "setAlphaToCoverageEnabled:", 1)
         msg1(first, "setWriteMask:", 14)
-    if whole
+    elif want.part == Part.Whole
         # No samples to choose: every one is drawn, and the alpha is still not
         # the frame's.
         msg1(first, "setWriteMask:", 14)
-    if blend
-        msg1(first, "setBlendingEnabled:", 1)
-        # MTLBlendFactor: one 1, source alpha 4, one minus source alpha 5.
-        # A veil's shader has multiplied its color already (std.gfx3d.68).
-        msg1(first, "setSourceRGBBlendFactor:", if veil then 1 else 4)
-        msg1(first, "setDestinationRGBBlendFactor:", 5)
-        msg1(first, "setSourceAlphaBlendFactor:", 1)
-        msg1(first, "setDestinationAlphaBlendFactor:", 5)
-    if fringe
+    elif want.part == Part.Fringe
         # By the alpha the shader writes over what is behind (std.gfx3d.113);
         # the frame's alpha stays: zero 0 of the new, one 1 of the old.
         msg1(first, "setBlendingEnabled:", 1)
@@ -3747,25 +3840,97 @@ fn pipeline(
         msg1(first, "setDestinationRGBBlendFactor:", 5)
         msg1(first, "setSourceAlphaBlendFactor:", 0)
         msg1(first, "setDestinationAlphaBlendFactor:", 1)
-    unsafe
-        err := mem.alloc(1, 0)
-        err.write(0)
-        began := time.mono_ns()
-        pso := msg2(
-            device,
+    else
+        msg1(first, "setBlendingEnabled:", 1)
+        # MTLBlendFactor: one 1, source alpha 4, one minus source alpha 5.
+        # A veil's shader has multiplied its color already (std.gfx3d.68).
+        msg1(first, "setSourceRGBBlendFactor:", if want.part == Part.Veil then 1 else 4)
+        msg1(first, "setDestinationRGBBlendFactor:", 5)
+        msg1(first, "setSourceAlphaBlendFactor:", 1)
+        msg1(first, "setDestinationAlphaBlendFactor:", 5)
+    desc
+
+## The pipelines of `wants`, in their order, several made at once: first their
+## shaders with the code of just their effects, each once, then the pipelines.
+## When one fails the others are released. For a test, `AIL_3D_PIPE_FAIL=N`,
+## read by `open`, refuses the Nth of each list.
+fn make_pipelines(device int, wants List[Want]) List[int] ! MetalError
+    if wants.len() == 0
+        return List[int]()
+    began := time.mono_ns()
+    # `wants[i]` has the shader `shader_of[i]` of `owners`.
+    mut shader_of := List[int]()
+    mut first_with := List[int]()
+    for i in 0..wants.len()
+        mut found := -1
+        for k in 0..first_with.len()
+            other := wants[first_with[k]]
+            if other.library == wants[i].library and other.effects == wants[i].effects
+                found = k
+        if found < 0
+            found = first_with.len()
+            first_with.push(i)
+        shader_of.push(found)
+    owners := [wants[i].library for i in first_with]
+    values := [constant_values(wants[i].effects, 0) for i in first_with]
+    name := ns_string("mesh_f")
+    shaders := at_once(
+        owners,
+        "newFunctionWithName:constantValues:error:",
+        [[name, value, 0] for value in values],
+    )
+    mut why := ""
+    for i in 0..shaders.len()
+        if shaders[i] == 0 and why == ""
+            _, told := or_error(
+                owners[i],
+                "newFunctionWithName:constantValues:error:",
+                [name, values[i]],
+            )
+            why = "std.gfx3d.8: cannot load the shader `mesh_f`: {told}"
+    for value in values
+        msg0(value, "release")
+    mut pipes := [0 for _ in wants]
+    if why == ""
+        mut descs := List[int]()
+        for i in 0..wants.len()
+            vf := msg1(
+                wants[i].library,
+                "newFunctionWithName:",
+                ns_string(if wants[i].bends then "mesh_bent_v" else "mesh_v"),
+            )
+            descs.push(mesh_description(wants[i], vf, shaders[shader_of[i]]))
+            msg0(vf, "release")
+        pipes = at_once(
+            [device for _ in descs],
             "newRenderPipelineStateWithDescriptor:error:",
-            desc,
-            address(mem.cast(err, 0.to_u8())),
+            [[desc, 0] for desc in descs],
         )
-        pipe_made(began)
-        why := if pso == 0 then error_text(err.read()) else ""
-        mem.free(err)
-        msg0(desc, "release")
-        msg0(vf, "release")
-        msg0(ff, "release")
-        if pso == 0
-            return MetalError(why: "std.gfx3d.8: {why}")
-        pso
+        fail := PIPE_FAIL.load()
+        if fail > 0 and fail <= pipes.len()
+            msg0(pipes[fail - 1], "release")
+            pipes[fail - 1] = 0
+            why = "std.gfx3d.63: AIL_3D_PIPE_FAIL={fail} refused pipeline {fail} of {pipes.len()}"
+        for i in 0..pipes.len()
+            if pipes[i] == 0 and why == ""
+                _, told := or_error(
+                    device,
+                    "newRenderPipelineStateWithDescriptor:error:",
+                    [descs[i]],
+                )
+                why = "std.gfx3d.8: {told}"
+        for desc in descs
+            msg0(desc, "release")
+    for shader in shaders
+        # A message to nothing, 0, does nothing.
+        msg0(shader, "release")
+    if why != ""
+        for pipe in pipes
+            msg0(pipe, "release")
+        return MetalError(why: why)
+    PIPES.add(pipes.len())
+    PIPES_NS.add(time.mono_ns() - began)
+    pipes
 
 ## The pipeline of rain (std.gfx3d.116), blended over what is behind.
 fn rain_pipeline(device int, library int) int ! MetalError
@@ -3825,7 +3990,7 @@ fn blended_pipeline(
 ## The pipeline of grass: solid, of four samples, with the depth.
 fn grass_pipeline(device int, library int, by_place bool = false) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
-    vf := mesh_function(library, "grass_v", if by_place then 1 else 0, at: 1)
+    vf := constant_function(library, "grass_v", if by_place then 1 else 0, 1)
     ff := msg1(library, "newFunctionWithName:", ns_string("grass_f"))
     if desc == 0 or vf == 0 or ff == 0
         return MetalError(why: "std.gfx3d.8: cannot load the shader `grass_v`")
@@ -3901,9 +4066,9 @@ fn Metal.encode_grass(
     if tiles.len() == 0
         return 0
     if self.grass_pso == 0
-        self.grass_pso = grass_pipeline(self.device, self.library)?
+        self.grass_pso = grass_pipeline(self.device, self.passes)?
     if self.grass_placed == 0 and self.grounds.any(|g| g.growth != none)
-        self.grass_placed = grass_pipeline(self.device, self.library, by_place: true)?
+        self.grass_placed = grass_pipeline(self.device, self.passes, by_place: true)?
     self.hold_land()?
     shadows := scene.light.shadows and self.map != 0
     if not shadows and self.lawn_blank == 0
@@ -4009,8 +4174,8 @@ fn Metal.encode_grass(
 ## Makes the particles' pipelines when first needed.
 fn Metal.sparks_ready(mut self) ! MetalError
     if self.flake_over == 0
-        self.flake_over = particle_pipeline(self.device, self.library, false)?
-        self.flake_add = particle_pipeline(self.device, self.library, true)?
+        self.flake_over = particle_pipeline(self.device, self.passes, false)?
+        self.flake_add = particle_pipeline(self.device, self.passes, true)?
 
 ## Copies the frame's particle records to a buffer the GPU reads.
 fn Metal.hold_sparks(mut self, records List[u8]) ! MetalError
@@ -4082,26 +4247,15 @@ pub fn open() Metal ! MetalError
     if device == 0
         return MetalError(why: "std.gfx3d.8: no Metal device")
     queue := msg0(device, "newCommandQueue")
-    mut library := 0
-    unsafe
-        err := mem.alloc(1, 0)
-        err.write(0)
-        library = msg3(
-            device,
-            "newLibraryWithSource:options:error:",
-            ns_string(library_source()),
-            0,
-            address(mem.cast(err, 0.to_u8())),
-        )
-        why := if library == 0 then error_text(err.read()) else ""
-        mem.free(err)
-        if library == 0
-            return MetalError(why: "std.gfx3d.8: {why}")
-    mesh_pso := pipeline(device, library, "mesh_v", "mesh_f", false, covered: true)?
-    whole_pso := pipeline(device, library, "mesh_v", "mesh_whole_f", false, whole: true)?
-    clear_pso := pipeline(device, library, "mesh_v", "mesh_f", true)?
-    veil_pso := pipeline(device, library, "mesh_v", "mesh_f", true, veil: true)?
-    back_pso := pipeline(device, library, "back_v", "back_f", false)?
+    # Without it Metal compiles on fewer cores. Since macOS 13.3.
+    if (msg1(device, "respondsToSelector:", sel("setShouldMaximizeConcurrentCompilation:")) & 255)
+        != 0
+        msg1(device, "setShouldMaximizeConcurrentCompilation:", 1)
+    PIPE_FAIL.store((env.get("AIL_3D_PIPE_FAIL") else "").to_int() else 0)
+    made := libraries(device, [library_source(), whole_source(), passes_source()], "std.gfx3d.8")?
+    library := made[0]
+    passes := made[2]
+    back_pso := flat_pipeline(device, passes, "back_f", PIXEL_FORMAT, 4, 0, main: true)?
     depth_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
     # MTLCompareFunctionLess is 1.
     msg1(depth_desc, "setDepthCompareFunction:", 1)
@@ -4117,14 +4271,14 @@ pub fn open() Metal ! MetalError
     Metal(
         device: device,
         queue: queue,
-        mesh_pso: mesh_pso,
-        whole_pso: whole_pso,
-        clear_pso: clear_pso,
         back_pso: back_pso,
         depth: depth,
         clear_depth: clear_depth,
         bare_depth: bare_depth,
         library: library,
+        whole: made[1],
+        passes: passes,
+        lit_sets: [LitSet(mask: FX_FULL, pipes: [])],
         flake_over: 0,
         flake_add: 0,
         flakes: 0,
@@ -4133,9 +4287,6 @@ pub fn open() Metal ! MetalError
         flake_bytes: 0,
         map_pso: 0,
         map_cut_pso: 0,
-        bent_pso: 0,
-        bent_clear_pso: 0,
-        veil_psos: [veil_pso],
         bent_map_pso: 0,
         bent_map_cut_pso: 0,
         map: 0,
@@ -5103,49 +5254,36 @@ fn Metal.hold_records(mut self, records List[u8]) ! MetalError
         return
     copy_bytes(msg0(self.instances, "contents"), records)
 
-## Builds the pipelines of the shader with `code` (std.gfx3d.41): the mesh
-## shaders with the shader's function in them.
+## Compiles the shader with `code` (std.gfx3d.41), the mesh shaders with its
+## function in them, and makes its pipelines with every effect for meshes that
+## do not bend.
 pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
-    mut library := 0
     unsafe
-        err := mem.alloc(1, 0)
-        err.write(0)
-        library = msg3(
-            self.device,
-            "newLibraryWithSource:options:error:",
-            ns_string(shader_source(code)),
-            0,
-            address(mem.cast(err, 0.to_u8())),
-        )
-        why := if library == 0 then error_text(err.read()) else ""
-        mem.free(err)
-        if library == 0
-            return MetalError(why: "std.gfx3d.41: {why}")
-    self.paint_libs.push(library)
-    self.painted.push([
-        pipeline(self.device, library, "mesh_v", "mesh_f", false, covered: true)?,
-        pipeline(self.device, library, "mesh_v", "mesh_f", true)?,
-        pipeline(self.device, library, "mesh_bent_v", "mesh_f", false, covered: true)?,
-        pipeline(self.device, library, "mesh_bent_v", "mesh_f", true)?,
-    ])
+        held := objc_autoreleasePoolPush()
+        self.shader_added(code) else err
+            objc_autoreleasePoolPop(held)
+            return err
+        objc_autoreleasePoolPop(held)
+
+fn Metal.shader_added(mut self, code List[int]) ! MetalError
+    made := libraries(self.device, [shader_source(code)], "std.gfx3d.41")?
+    self.paint_libs.push(made[0])
+    first := 8 + 4 * (self.paint_libs.len() - 1)
+    self.build_lit([(0, first), (0, first + 1)]) else err
+        _ := self.paint_libs.pop()
+        msg0(made[0], "release")
+        return err
 
 ## Makes `fringe_psos` for the effects `mask`.
 fn Metal.fringe_ready(mut self, mask int) ! MetalError
     if self.fringe_mask == mask and self.fringe_psos.len() == 2
         return
-    self.fringe_psos.clear()
-    for vertex in ["mesh_v", "mesh_bent_v"]
-        self.fringe_psos.push(
-            pipeline(
-                self.device,
-                self.library,
-                vertex,
-                "mesh_fringe_f",
-                false,
-                effects: mask,
-                fringe: true,
-            )?,
-        )
+    if self.fringe_lib == 0
+        self.fringe_lib = libraries(self.device, [fringe_source()], "std.gfx3d.113")?[0]
+    self.fringe_psos = make_pipelines(self.device, [
+        Want(library: self.fringe_lib, part: Part.Fringe, bends: bends, effects: dry(mask))
+        for bends in [false, true]
+    ])?
     self.fringe_mask = mask
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
@@ -5156,81 +5294,76 @@ fn Metal.lit_set(mut self, mask int) int
     self.lit_sets.push(LitSet(mask: mask, pipes: []))
     self.lit_sets.len() - 1
 
-## The pipeline at `slot` of a `LitSet` of `mask`.
-fn Metal.lit_pipe(self, mask int, slot int) int ! MetalError
+## The effects `mask` without water: only a veil's shader holds its code
+## (std.gfx3d.120).
+fn dry(mask int) int
+    mask - (mask & gfx3d.EXTRA_WATER)
+
+## What the pipeline at `slot` of a `LitSet` of `mask` is made of.
+fn Metal.lit_want(self, mask int, slot int) Want
+    part := slot % 4
     if slot < 8
-        vertex := if slot >= 4 then "mesh_bent_v" else "mesh_v"
-        part := slot % 4
-        if part == 0
-            return pipeline(
-                self.device,
-                self.library,
-                vertex,
-                "mesh_f",
-                false,
-                covered: true,
-                effects: mask,
-            )
-        if part == 1
-            return pipeline(
-                self.device,
-                self.library,
-                vertex,
-                "mesh_whole_f",
-                false,
-                whole: true,
-                effects: mask,
-            )
-        return pipeline(
-            self.device,
-            self.library,
-            vertex,
-            "mesh_f",
-            true,
-            veil: part == 3,
-            effects: mask,
+        return Want(
+            library: if part == 1 then self.whole else self.library,
+            part: [Part.Cut, Part.Whole, Part.Clear, Part.Veil][part],
+            bends: slot >= 4,
+            effects: if part == 3 then mask else dry(mask),
         )
-    part := (slot - 8) % 4
-    pipeline(
-        self.device,
-        self.paint_libs[(slot - 8) / 4],
-        if part >= 2 then "mesh_bent_v" else "mesh_v",
-        "mesh_f",
-        part % 2 == 1,
-        covered: part % 2 == 0,
-        effects: mask,
+    Want(
+        library: self.paint_libs[(slot - 8) / 4],
+        part: if part % 2 == 1 then Part.Clear else Part.Cut,
+        bends: part >= 2,
+        effects: dry(mask),
     )
 
-## Makes up to `most` of the pipelines the set `at` still lacks, and says
-## whether it is whole. Those for meshes that bend wait for the first bent
-## frame, as the pipelines of every effect do.
-fn Metal.build_lit(mut self, at int, most int) bool ! MetalError
-    mask := self.lit_sets[at].mask
-    total := 8 + 4 * self.paint_libs.len()
-    while self.lit_sets[at].pipes.len() < total
-        self.lit_sets[at].pipes.push(0)
-    mut left := most
-    for n in 0..total
-        if self.lit_sets[at].pipes[n] != 0 or (n >= 4 and n < 8 and self.bent_pso == 0)
-            continue
-        if left <= 0
-            return false
-        made := self.lit_pipe(mask, n)?
-        self.lit_sets[at].pipes[n] = made
-        left -= 1
-    true
+## Whether the set `at` lacks the pipeline at `slot`.
+fn Metal.lit_lacks(self, at int, slot int) bool
+    slot >= self.lit_sets[at].pipes.len() or self.lit_sets[at].pipes[slot] == 0
 
-## Chooses the mesh pipelines for `scene`: those with the code of just the
-## effects it uses once they are all made, one a frame; until then those of
-## every effect, which draw the same picture.
-fn Metal.choose_lit(mut self, scene gfx3d.Scene) ! MetalError
-    self.lit_now = -1
+## Makes the pipelines `wanted`, each a set and a slot in it, at once.
+fn Metal.build_lit(mut self, wanted List[(int, int)]) ! MetalError
+    mut wants := List[Want]()
+    for one in wanted
+        wants.push(self.lit_want(self.lit_sets[one.0].mask, one.1))
+    pipes := make_pipelines(self.device, wants)?
+    for i, one in wanted.enumerate()
+        at, slot := one
+        while self.lit_sets[at].pipes.len() <= slot
+            self.lit_sets[at].pipes.push(0)
+        self.lit_sets[at].pipes[slot] = pipes[i]
+
+## Chooses the set of pipelines for a frame of `scene` with the kinds of item
+## in `slots`, and makes those that no set can stand in for: a kind's in the
+## set with every effect, its first time, and with it the one of this set.
+## With `all` nothing is left to stand in for; else one that is still lacking
+## is made.
+fn Metal.choose_lit(mut self, scene gfx3d.Scene, slots List[int], all bool) ! MetalError
     mask := scene.lit_extras() & FX_TOLD
-    if mask == FX_TOLD or not self.sets
-        return
-    at := self.lit_set(mask)
-    if self.build_lit(at, 1)?
-        self.lit_now = at
+    at := if mask == FX_TOLD or not self.sets then 0 else self.lit_set(mask)
+    self.lit_now = at
+    mut wanted := List[(int, int)]()
+    # The four that any scene may ask for next are made the first time.
+    for slot in 0..4
+        if self.lit_lacks(0, slot)
+            wanted.push((0, slot))
+    for slot in slots
+        new := self.lit_lacks(0, slot)
+        if new and slot >= 4
+            wanted.push((0, slot))
+        if at != 0 and (new or all) and self.lit_lacks(at, slot)
+            wanted.push((at, slot))
+    if at != 0 and wanted.len() == 0
+        for slot in slots
+            if wanted.len() == 0 and self.lit_lacks(at, slot)
+                wanted.push((at, slot))
+    if wanted.len() > 0
+        self.build_lit(wanted)?
+
+## The pipeline this frame draws the kind of item at `slot` with.
+fn Metal.lit_pipe(self, slot int) int
+    if self.lit_lacks(self.lit_now, slot)
+        return self.lit_sets[0].pipes[slot]
+    self.lit_sets[self.lit_now].pipes[slot]
 
 ## Makes the passes over the frame that `run` would make for `scene`, when
 ## they are not there yet.
@@ -5273,21 +5406,31 @@ fn Metal.passes_ready(mut self, scene gfx3d.Scene) ! MetalError
 pub fn Metal.prepare(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
     if w <= 0 or h <= 0
         return MetalError(why: "a picture needs a positive size")
+    unsafe
+        held := objc_autoreleasePoolPush()
+        self.all_ready(scene, w, h) else err
+            objc_autoreleasePoolPop(held)
+            return err
+        objc_autoreleasePoolPop(held)
+
+fn Metal.all_ready(mut self, scene gfx3d.Scene, w int, h int) ! MetalError
     self.resize(w, h)?
     if scene.light.shadows
         self.map_ready(self.keeps_lamps and scene.lamp_shadows() > 0)?
     if scene.items.any(|item| item.pose.len() > 0)
-        # Before the set: it holds pipelines for bent meshes only after these.
         self.bent_ready()?
     if scene.particles.len() > 0
         self.sparks_ready()?
     self.passes_ready(scene)?
     if scene.rain > 0.0 and self.shower == 0
-        self.shower = rain_pipeline(self.device, self.library)?
-        self.ringer = blended_pipeline(self.device, self.library, "splash_v", "splash_f", false)?
-    mask := scene.lit_extras() & FX_TOLD
-    if mask != FX_TOLD
-        _ := self.build_lit(self.lit_set(mask), 1000000)?
+        self.shower = rain_pipeline(self.device, self.passes)?
+        self.ringer = blended_pipeline(self.device, self.passes, "splash_v", "splash_f", false)?
+    mut slots := List[int]()
+    for k in 0..scene.items.len()
+        slot := lit_slot(scene.items[k], scene.items[k].pose.len() > 0, self.paint_libs.len())
+        if not slots.contains(slot)
+            slots.push(slot)
+    self.choose_lit(scene, slots, true)?
 
 ## The source of the mesh shaders in which the shader with `code` gives the
 ## surface its color.
@@ -5295,7 +5438,7 @@ pub fn shader_source(code List[int]) str
     head := "static float3 shade(float2 uv, float3 at, float3 normal, float3 color,"
     function := "{head} float4 knobs, float4 more) \{ {shader_body(code)} }"
     paint := "base = max(shade(in.uv, in.world, n, base, f.knobs, f.more), float3(0.0));"
-    SHADERS.replace("/*SHADE*/", function).replace("/*PAINT*/", paint)
+    library_source().replace("/*SHADE*/", function).replace("/*PAINT*/", paint)
 
 ## The statements of a shader's function, one for each operation.
 fn shader_body(code List[int]) str
@@ -5377,29 +5520,9 @@ fn shader_body(code List[int]) str
     lines.push("return float3(v{code[at]}, v{code[at + 1]}, v{code[at + 2]});")
     lines.join(" ")
 
-## Makes the pipelines for bent meshes when first needed.
+## Makes the shadow map's pipelines for bent meshes when first needed.
 fn Metal.bent_ready(mut self) ! MetalError
-    if self.bent_pso == 0
-        self.bent_pso = pipeline(
-            self.device,
-            self.library,
-            "mesh_bent_v",
-            "mesh_f",
-            false,
-            covered: true,
-        )?
-        self.bent_clear_pso = pipeline(self.device, self.library, "mesh_bent_v", "mesh_f", true)?
-        self.bent_whole_pso = pipeline(
-            self.device,
-            self.library,
-            "mesh_bent_v",
-            "mesh_whole_f",
-            false,
-            whole: true,
-        )?
-        self.veil_psos.push(
-            pipeline(self.device, self.library, "mesh_bent_v", "mesh_f", true, veil: true)?,
-        )
+    if self.bent_map_pso == 0
         self.bent_map_pso = depth_pipeline(self.device, self.library, false, bends: true)?
         self.bent_map_cut_pso = depth_pipeline(self.device, self.library, true, bends: true)?
 
@@ -5426,7 +5549,7 @@ fn Metal.map_ready(mut self, held bool) ! MetalError
         self.map_pso = depth_pipeline(self.device, self.library, false)?
         self.map_cut_pso = depth_pipeline(self.device, self.library, true)?
     if held and self.wipe_pso == 0
-        self.wipe_pso = depth_pipeline(self.device, self.library, false, wipe: true)?
+        self.wipe_pso = depth_pipeline(self.device, self.passes, false, wipe: true)?
         wipe_desc := msg0(class_of("MTLDepthStencilDescriptor"), "new")
         # MTLCompareFunctionAlways is 7.
         msg1(wipe_desc, "setDepthCompareFunction:", 7)
@@ -5625,17 +5748,9 @@ fn Metal.hold_creases(mut self, half bool = false) ! MetalError
     if self.crease_psos.len() == 0
         # MTLPixelFormatR32Float is 55, MTLPixelFormatR8Unorm 10.
         self.crease_psos = [
-            flat_pipeline(self.device, self.library, "crease_depth_f", 55, 1, 0)?,
-            flat_pipeline(self.device, self.library, "crease_f", 10, 1, 0)?,
-            flat_pipeline(
-                self.device,
-                self.library,
-                "crease_mix_f",
-                PIXEL_FORMAT,
-                4,
-                1,
-                main: true,
-            )?,
+            flat_pipeline(self.device, self.passes, "crease_depth_f", 55, 1, 0)?,
+            flat_pipeline(self.device, self.passes, "crease_f", 10, 1, 0)?,
+            flat_pipeline(self.device, self.passes, "crease_mix_f", PIXEL_FORMAT, 4, 1, main: true)?,
         ]
     if self.deep == 0
         self.deep = texture(self.device, 55, self.w, self.h, 1, read: true)
@@ -5660,8 +5775,8 @@ fn Metal.hold_air(mut self) ! MetalError
     if self.air_psos.len() == 0
         # MTLPixelFormatRGBA16Float is 115: the light and how far the line goes.
         self.air_psos = [
-            flat_pipeline(self.device, self.library, "air_f", 115, 1, 0)?,
-            flat_pipeline(self.device, self.library, "air_add_f", PIXEL_FORMAT, 4, 2, main: true)?,
+            flat_pipeline(self.device, self.passes, "air_f", 115, 1, 0)?,
+            flat_pipeline(self.device, self.passes, "air_add_f", PIXEL_FORMAT, 4, 2, main: true)?,
         ]
     if self.air == 0
         qw := (self.w + gfx3d.SHAFT_SHRINK - 1) / gfx3d.SHAFT_SHRINK
@@ -5676,11 +5791,11 @@ fn Metal.hold_air(mut self) ! MetalError
 fn Metal.hold_haze(mut self, marched bool = false) ! MetalError
     if self.haze_psos.len() == 0
         self.haze_psos = [
-            flat_pipeline(self.device, self.library, "halo_f", 115, 1, 0)?,
-            flat_pipeline(self.device, self.library, "halo_add_f", PIXEL_FORMAT, 4, 2, main: true)?,
+            flat_pipeline(self.device, self.passes, "halo_f", 115, 1, 0)?,
+            flat_pipeline(self.device, self.passes, "halo_add_f", PIXEL_FORMAT, 4, 2, main: true)?,
         ]
     if marched and self.haze_psos.len() == 2
-        self.haze_psos.push(flat_pipeline(self.device, self.library, "halo_march_f", 115, 1, 0)?)
+        self.haze_psos.push(flat_pipeline(self.device, self.passes, "halo_march_f", 115, 1, 0)?)
     if self.haze == 0
         qw := (self.w + gfx3d.SHAFT_SHRINK - 1) / gfx3d.SHAFT_SHRINK
         qh := (self.h + gfx3d.SHAFT_SHRINK - 1) / gfx3d.SHAFT_SHRINK
@@ -5691,7 +5806,7 @@ fn Metal.hold_haze(mut self, marched bool = false) ! MetalError
 ## Makes what eye adapting needs (std.gfx3d.77).
 fn Metal.hold_meter(mut self) ! MetalError
     if self.meter_pso == 0
-        self.meter_pso = flat_pipeline(self.device, self.library, "meter_f", PIXEL_FORMAT, 1, 0)?
+        self.meter_pso = flat_pipeline(self.device, self.passes, "meter_f", PIXEL_FORMAT, 1, 0)?
     if self.meter == 0
         self.meter = texture(self.device, PIXEL_FORMAT, gfx3d.METER, gfx3d.METER, 1, read: true)
         if self.meter == 0
@@ -5756,7 +5871,7 @@ fn Metal.read_meter(mut self, how gfx3d.Adapt, swap bool)
 ## Makes what colour grading needs and the frame does not have yet.
 fn Metal.hold_look(mut self) ! MetalError
     if self.look_pso == 0
-        self.look_pso = flat_pipeline(self.device, self.library, "look_f", PIXEL_FORMAT, 1, 0)?
+        self.look_pso = flat_pipeline(self.device, self.passes, "look_f", PIXEL_FORMAT, 1, 0)?
     if self.graded == 0
         self.graded = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
         if self.graded == 0
@@ -5791,14 +5906,7 @@ fn Metal.encode_look(self, command int, block List[float], frame int, swap bool)
 ## back, and with `tw` a `tw` by `th` picture for an enlarged one.
 fn Metal.hold_sharpen(mut self, own bool, tw int, th int) ! MetalError
     if self.sharpen_pso == 0
-        self.sharpen_pso = flat_pipeline(
-            self.device,
-            self.library,
-            "sharpen_f",
-            PIXEL_FORMAT,
-            1,
-            0,
-        )?
+        self.sharpen_pso = flat_pipeline(self.device, self.passes, "sharpen_f", PIXEL_FORMAT, 1, 0)?
     if own and self.sharp == 0
         self.sharp = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
         if self.sharp == 0
@@ -5835,7 +5943,7 @@ fn Metal.encode_whole(self, command int, pso int, values List[float], from int, 
 ## Makes what depth of field needs and the frame does not have yet.
 fn Metal.hold_focus(mut self) ! MetalError
     if self.focus_pso == 0
-        self.focus_pso = flat_pipeline(self.device, self.library, "focus_f", PIXEL_FORMAT, 1, 0)?
+        self.focus_pso = flat_pipeline(self.device, self.passes, "focus_f", PIXEL_FORMAT, 1, 0)?
     if self.lensed == 0
         self.lensed = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
         if self.lensed == 0
@@ -5870,7 +5978,7 @@ fn Metal.encode_focus(mut self, command int, block List[float])
 ## Makes what motion blur needs and the frame does not have yet.
 fn Metal.hold_motion(mut self) ! MetalError
     if self.motion_pso == 0
-        self.motion_pso = flat_pipeline(self.device, self.library, "motion_f", PIXEL_FORMAT, 1, 0)?
+        self.motion_pso = flat_pipeline(self.device, self.passes, "motion_f", PIXEL_FORMAT, 1, 0)?
     if self.streaks == 0
         self.streaks = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
         if self.streaks == 0
@@ -5902,7 +6010,7 @@ fn Metal.encode_motion(self, command int, block List[float], frame int, deep int
 ## Makes what smoothing over frames needs and the frame does not have yet.
 fn Metal.hold_settle(mut self) ! MetalError
     if self.settle_pso == 0
-        self.settle_pso = flat_pipeline(self.device, self.library, "settle_f", PIXEL_FORMAT, 1, 0)?
+        self.settle_pso = flat_pipeline(self.device, self.passes, "settle_f", PIXEL_FORMAT, 1, 0)?
     if self.kept.len() == 0
         one := texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
         two := texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
@@ -6349,9 +6457,9 @@ fn Metal.hold_glow(mut self) ! MetalError
     if self.glow_psos.len() == 0
         # MTLPixelFormatRGBA16Float is 115: a faint glow keeps its steps.
         self.glow_psos = [
-            flat_pipeline(self.device, self.library, "glow_bright_f", 115, 1, 0)?,
-            flat_pipeline(self.device, self.library, "glow_blur_f", 115, 1, 0)?,
-            flat_pipeline(self.device, self.library, "glow_add_f", PIXEL_FORMAT, 1, 2)?,
+            flat_pipeline(self.device, self.passes, "glow_bright_f", 115, 1, 0)?,
+            flat_pipeline(self.device, self.passes, "glow_blur_f", 115, 1, 0)?,
+            flat_pipeline(self.device, self.passes, "glow_add_f", PIXEL_FORMAT, 1, 2)?,
         ]
     if self.glows.len() == 0
         qw := (self.w + gfx3d.BLOOM_SHRINK - 1) / gfx3d.BLOOM_SHRINK
@@ -6555,14 +6663,7 @@ fn Metal.run(
     if keen > 0.0 or plain
         self.hold_sharpen(target == 0, if enlarge or plain then tw else 0, th)?
     if plain and self.enlarge_pso == 0
-        self.enlarge_pso = flat_pipeline(
-            self.device,
-            self.library,
-            "enlarge_f",
-            PIXEL_FORMAT,
-            1,
-            0,
-        )?
+        self.enlarge_pso = flat_pipeline(self.device, self.passes, "enlarge_f", PIXEL_FORMAT, 1, 0)?
     # Eye adapting (std.gfx3d.77) samples the frame there.
     adapt := scene.adapting()
     self.eye_used = 1.0
@@ -6726,14 +6827,19 @@ fn Metal.run(
     c2 := time.mono_ns()
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
-    self.choose_lit(scene)?
+    mut kinds := List[int]()
+    for q in 0..plan.main.len()
+        slot := lit_slot(scene.items[plan.main[q].item], plan.main[q].bends, self.paint_libs.len())
+        if not kinds.contains(slot)
+            kinds.push(slot)
+    self.choose_lit(scene, kinds, false)?
     if scene.fringes()
-        self.fringe_ready(if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else FX_FULL)?
+        self.fringe_ready(self.lit_sets[self.lit_now].mask)?
     records, groups := scene.sparks()
     self.hold_sparks(records)?
     if scene.rain_drops() > 0 and self.shower == 0
-        self.shower = rain_pipeline(self.device, self.library)?
-        self.ringer = blended_pipeline(self.device, self.library, "splash_v", "splash_f", false)?
+        self.shower = rain_pipeline(self.device, self.passes)?
+        self.ringer = blended_pipeline(self.device, self.passes, "splash_v", "splash_f", false)?
     c3 := time.mono_ns()
     # Which squares are drawn this frame, the others read as they were.
     squares = scene.turn_squares(
@@ -6790,10 +6896,9 @@ fn Metal.run(
         elif self.lawn_blades != 0
             self.lawn_blades = 0
             self.lawn_points = 0
-        msg1(enc, "setRenderPipelineState:", self.mesh_pso)
         mut blending := false
         mut unculled := false
-        mut current := self.mesh_pso
+        mut current := 0
         # The frame's block differs between draws only by the item's alpha, so
         # it is written and handed over when that changes or a new encoder
         # starts, not for every draw.
@@ -6879,39 +6984,17 @@ fn Metal.run(
                 msg1(enc, "setDepthStencilState:", self.clear_depth)
                 # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
-            # A solid item with no cut-off throws no pixel away.
-            whole := not blending
-                and scene.items[run.item].cutoff <= 0.0
-                and scene.items[run.item].fade == 0.0
-            mut chosen := if blending then self.clear_pso elif whole then self.whole_pso else self.mesh_pso
-            if run.bends
-                chosen = if blending then self.bent_clear_pso elif whole then self.bent_whole_pso else self.bent_pso
-                if bound.skin != on
-                    bound.skin = on
-                    send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
-                    send3(enc, self.hot.buffer, self.bones, 0, 7)
-            if at := scene.items[run.item].shader
-                if at < self.painted.len()
-                    chosen = self.painted[at][(if run.bends then 2 else 0) + (if blending then 1 else 0)]
+            if run.bends and bound.skin != on
+                bound.skin = on
+                send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
+                send3(enc, self.hot.buffer, self.bones, 0, 7)
+            chosen := self.lit_pipe(lit_slot(
+                scene.items[run.item],
+                run.bends,
+                self.paint_libs.len(),
+            ))
             # A veil shows both sides (std.gfx3d.68): cull none is 0.
-            at_veil := if run.bends then 1 else 0
-            veiled := scene.items[run.item].veil != none and at_veil < self.veil_psos.len()
-            if veiled
-                chosen = self.veil_psos[at_veil]
-            if self.lit_now >= 0
-                # The same pipeline of the set built for this scene's effects.
-                mut slot := (if run.bends then 4 else 0)
-                    + (if veiled then 3 elif blending then 2 elif whole then 1 else 0)
-                if not veiled
-                    if at := scene.items[run.item].shader
-                        if at < self.painted.len()
-                            slot = 8
-                                + 4 * at
-                                + (if run.bends then 2 else 0)
-                                + (if blending then 1 else 0)
-                if slot < self.lit_sets[self.lit_now].pipes.len()
-                    and self.lit_sets[self.lit_now].pipes[slot] != 0
-                    chosen = self.lit_sets[self.lit_now].pipes[slot]
+            veiled := scene.items[run.item].veil != none
             if blending and veiled != unculled
                 unculled = veiled
                 msg1(enc, "setCullMode:", if veiled then 0 else 2)

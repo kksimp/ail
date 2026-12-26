@@ -43,14 +43,24 @@ one machine the last picture is the same.
 | M2, warm, each set given to `prepare` | 57 in 5.0 ms | 1 | 15.8 ms | 8.0 ms |
 | M2, warm | 9 in 3.0 ms | 48 | 19.0 ms | 8.0 ms |
 
-- A cold M2 run with the sets prepared has not been timed: `AIL_3D_COLD` did not make the Mac's store miss.
+- A true first run on the M2 (2026-12-26, the shaders' text changed so that the Mac's store misses) waited 2.6 to 3.0 s
+  with the sets prepared: 1.0 to 1.3 s to open the GPU and add one shader, 1.7 s for 51 pipelines, one after the other.
+  The second run took 0.06 s in all: macOS keeps both the compiled source and the pipelines itself, so a store of the
+  program's own would gain nothing on a later run and cannot help the first.
+- So on Metal, too, only the pipelines the items need are made, up to 8 at once (`at_once`, on an `NSOperationQueue`),
+  and less source is compiled: the meshes' part and the passes' part apart and at once, a game's shader with only the
+  first, and the mesh shader of the solid items, which throws no pixel away, is a library compiled beside the one of
+  the cut-outs. One shader for both with a function constant was as fast (4K, 115 cut-outs: 3.83 ms between frames
+  either way) and opened no sooner. That first run now waits 0.88 s: 0.4 s to open and 0.48 s for 25 pipelines. With nothing prepared a change costs 3 frames, not 8.
 - The one pipeline made after the first frame on the M2 empties a single square of the shadow map. It is first needed
   in the second frame in which a lamp casts shadows, when the squares of the first are kept (std.gfx3d.58). `prepare`
   makes it since, and also what it left to the first frame before: the shadow map's own on Metal, and on both
   backends those for posed meshes, particles, depth of field, smoothing, motion blur and colour grading.
-- 8 of the 19 pipelines Vulkan makes for a set of effects are for posed meshes. They are made only for a scene that has
-  one, as on Metal: 99 pipelines for the walk's sets instead of 147. A posed mesh nobody prepared is drawn with the set
-  of every effect, the same picture, while its own are made one a frame.
+- A set of effects has a pipeline for each kind of item, on Vulkan: solid, see-through, layered, posed, with a shader of
+  the game's own, each with the cut-outs' code and without. Only those the scene's items need are made: 57 for the
+  walk's sets, where all of them were 147. An item of a kind nobody prepared is drawn with the set of every effect, the
+  same picture, and the next frame makes its own. Unprepared, a change of the walk costs 3 or 4 frames that make one
+  each, where 9 frames made 11 (counted with the cloud's software driver).
 - What a cold RTX 3070 waits for (2026-12-26) is its driver, at about 8 us a word of pixel shader: 20 to 105 ms for a
   set's own, 170 to 200 ms for one with every effect. It pays again for the same pixel shader with another blend or
   depth state, and not for one that differs only in its vertex shader. Those for posed meshes were therefore free one
