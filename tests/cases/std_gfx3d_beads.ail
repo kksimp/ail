@@ -1,0 +1,109 @@
+## Drops of rain that stand on an item (std.gfx3d.127): where they are, how
+## they go with the distance and the water, and that nothing changes without.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn near_to(a float, b float) bool
+    (a - b).abs() < 1.0e-6
+
+## How much of the picture is under a drop, over 100 by 100 squares' places.
+fn covered(step float, amount float) float
+    mut sum := 0.0
+    for y in 0..100
+        for x in 0..100
+            _, _, under := gfx3d.bead_slope(
+                x.to_float() * 0.13,
+                y.to_float() * 0.13 - 6.0,
+                step,
+                amount,
+            )
+            sum += under
+    sum / 10000.0
+
+fn apart(a image.Image, b image.Image) int
+    mut n := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if a.pixel(x, y) != b.pixel(x, y)
+                n += 1
+    n
+
+fn main() ! render.RenderError
+    # The drops: a place under one is turned away from its middle, and the
+    # field is the same each time it is asked.
+    first := gfx3d.bead_slope(3.4, 7.7, 0.0, 1.0)
+    print("asked twice the same {first == gfx3d.bead_slope(3.4, 7.7, 0.0, 1.0)}")
+    mut steepest := 0.0
+    mut most := 0.0
+    for y in 0..200
+        for x in 0..200
+            su, sv, under := gfx3d.bead_slope(
+                x.to_float() * 0.031 - 3.0,
+                y.to_float() * 0.031 - 3.0,
+                0.0,
+                1.0,
+            )
+            steepest = steepest.max((su * su + sv * sv).sqrt())
+            most = most.max(under)
+            assert(under >= 0.0 and under <= 1.0)
+    print("no steeper than an edge or two {steepest < gfx3d.BEAD_STEEP * 2.0}, whole {near_to(most, 1.0)}")
+    # More water, more drops; none at all without; gone when small.
+    full := covered(0.0, 1.0)
+    half := covered(0.0, 0.5)
+    print("covered: much {full > 0.15 and full < 0.5}, less with half the water {half < full * 0.8 and half > 0.0}, dry {covered(0.0, 0.0)}, far {covered(0.25, 1.0)}, fading {covered(0.17, 1.0) < full * 0.8}")
+    print("rough: near {near_to(gfx3d.bead_rough(0.0), gfx3d.MATERIAL_SMOOTHEST)}, far {gfx3d.bead_rough(1.0)}; gloss {gfx3d.bead_gloss(gfx3d.MATERIAL_SMOOTHEST) == gfx3d.WET_POOL} {gfx3d.bead_gloss(1.0)}")
+    print("held: on top {near_to(gfx3d.bead_hold(1.0), 1.0)}, on a wall {near_to(gfx3d.bead_hold(0.0), 1.0)}, under it {near_to(gfx3d.bead_hold(-1.0), 0.15)}")
+    # Whose: the finish and the one over it, parted by the picture's red.
+    table := [gfx3d.Finish(beads: 40.0, near: 100.0), gfx3d.Finish(beads: 90.0, near: 0.0)]
+    mut item := gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0x902030,
+        rough: 0.3,
+        finish: 0,
+        finish_over: 1,
+    )
+    print("by red {gfx3d.beads_in(table, item, 0.0, 200.0)} {gfx3d.beads_in(table, item, 0.5, 200.0)} {gfx3d.beads_in(table, item, 1.0, 200.0)}, further off {gfx3d.beads_in(table, item, 0.0, 50.0)}")
+    camera := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    mut scene := gfx3d.scene(camera, [item], 0x203040)
+    scene.finishes = [gfx3d.Finish(beads: 40.0), gfx3d.Finish(beads: -3.0)]
+    print("for the shaders {scene.bead_block()}")
+    # Pictures: a wall that faces the eye, with a lamp beside it.
+    mut r := render.software()
+    mut flat := gfx3d.box(2.0, 2.0, 0.2)
+    wall := r.add_mesh(flat)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.6, -0.5, -0.6).unit(),
+        ambient: 0.3,
+        diffuse: 0.6,
+        mirror: 0.5,
+    )
+    scene.items = [gfx3d.Instance(
+        mesh: wall,
+        at: gfx3d.v3(0.0, -1.0, 0.0),
+        color: 0x902030,
+        rough: 0.3,
+        finish: 0,
+    )]
+    mut shots := List[image.Image]()
+    for wetness in [0.0, 1.0]
+        for beads in [0.0, 8.0]
+            for near in [0.0, 1.0e9]
+                scene.wetness = wetness
+                scene.finishes = [gfx3d.Finish(beads: beads, near: near)]
+                shots.push(r.render(scene, 128, 128)?)
+    print("dry: the same with drops {apart(shots[0], shots[2]) == 0 and apart(shots[1], shots[3]) == 0}")
+    print("wet: drops show {apart(shots[4], shots[6]) > 1000}, in the far form none {apart(shots[5], shots[7]) == 0}")
+    # So many that each would be under two pixels: none.
+    scene.finishes = [gfx3d.Finish(beads: 40.0, near: 0.0)]
+    print("too small to see: none {apart(r.render(scene, 128, 128)?, shots[4]) == 0}")
+    scene.finishes = [gfx3d.Finish(beads: 8.0, near: 0.0)]
+    scene.items[0].rain_take = 0.0
+    print("takes no rain: dry {apart(r.render(scene, 128, 128)?, shots[0]) == 0}")
+    # The drops follow the item: moved with its camera it looks the same.
+    scene.items[0].rain_take = 1.0
+    scene.light.shadows = false
+    scene.items[0].at = gfx3d.v3(16.0, -1.0, 0.0)
+    scene.camera = gfx3d.camera(gfx3d.v3(16.0, 0.0, 4.0), gfx3d.v3(16.0, 0.0, 0.0), 40.0, 1.0)
+    print("moved: they go with it {apart(r.render(scene, 128, 128)?, shots[6]) < 20}")

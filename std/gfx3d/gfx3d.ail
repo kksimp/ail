@@ -2590,6 +2590,12 @@ pub struct Finish
     ## side, darker, with a broad soft highlight and no mirror of water. Cloth
     ## wants about 0.8. Unlike the rest of a finish it shows at any distance.
     pub soak float = 0.0
+    ## Rain (std.gfx3d.127): how many drops of water stand side by side
+    ## across the item's picture, 0 for none. They stand on every side of
+    ## what water runs off, a car's paint or glass, thinly where it faces
+    ## down, and follow the item. About the picture's width on the item in
+    ## metres over 0.008 to start with: 150 for a picture 1.2 metres wide.
+    pub beads float = 0.0
 
 pub MAX_FINISHES := 8
 
@@ -2881,6 +2887,92 @@ pub fn Scene.finish_block(self) List[float]
             out[o + 10] = (finish.sheen % 256).to_float() / 255.0
             out[o + 11] = sheen_nap(finish.sheen_rough)
     out
+
+## What the shaders read of the finishes' `beads` (std.gfx3d.127), one float
+## for each of `MAX_FINISHES`, no less than 0.
+pub fn Scene.bead_block(self) List[float]
+    mut out := [0.0 for _ in 0..MAX_FINISHES]
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        out[i] = self.finishes[i].beads.max(0.0)
+    out
+
+## How many drops stand across the picture of `item` at a place, and how
+## much of the rain its finish there leaves in them, 0 to 1 (std.gfx3d.127):
+## of the item's finishes as `skin_in` has them.
+pub fn beads_in(table List[Finish], item Instance, red float, pixels float)(float, float)
+    most := table.len().min(MAX_FINISHES)
+    low, high := finish_mask(red)
+    if n := finish_held(item.finish, most)
+        if low > 0.0
+            return (table[n].beads.max(0.0), low * finish_share(pixels, table[n].near))
+    if n := finish_held(item.finish_over, most)
+        if high > 0.0
+            return (table[n].beads.max(0.0), high * finish_share(pixels, table[n].near))
+    (0.0, 0.0)
+
+## How much of `beads_in` stands where the surface's own normal has the
+## height `up`: little where it faces down, for drops fall off there.
+pub fn bead_hold(up float) float
+    0.15 + 0.85 * smooth_step(-0.9, -0.2, up)
+
+## How steep the edge of a drop is: how far it turns the surface's normal,
+## in lengths of that normal. And how much smaller the second layer's squares
+## are.
+pub BEAD_STEEP := 1.4
+pub BEAD_FINER := 1.7
+
+## How rough a drop counts as when the place on the picture times `beads`
+## moves by `step` from a pixel to the next: smooth water up close, and the
+## smaller it is on the screen the rougher, for its normal turns further
+## within a pixel, and a mirror that small would only glitter.
+pub fn bead_rough(step float) float
+    (MATERIAL_SMOOTHEST + 8.0 * step).min(0.7)
+
+## `bead_rough` as the gloss of an item that is no material.
+pub fn bead_gloss(rough float) float
+    twice := rough * rough
+    (2.0 / (twice * twice) - 2.0).min(WET_POOL)
+
+## The drops at `(u, v)` of an item's picture times `Finish.beads`
+## (std.gfx3d.127): how far they turn the normal towards growing u and
+## growing v, and how much of the place is under one, 0 to 1. `amount` is how
+## much water there is, 0 to 1, and `step` how far `(u, v)` moves from one
+## pixel to the next: a drop is gone before it is under two pixels wide. Two
+## layers of squares with at most a drop in each, by `puddle_hash`.
+pub fn bead_slope(u float, v float, step float, amount float)(float, float, float)
+    mut su := 0.0
+    mut sv := 0.0
+    mut under := 0.0
+    for layer in 0..2
+        scale := if layer == 0 then 1.0 else BEAD_FINER
+        keeps := 1.0 - smooth_step(0.125, 0.25, step * scale)
+        # Each layer turned its own way, so that no rows show.
+        cos := if layer == 0 then 0.96 else 0.6
+        sin := if layer == 0 then 0.28 else -0.8
+        qu := (u * cos - v * sin) * scale + 3.7 * layer.to_float()
+        qv := (u * sin + v * cos) * scale + 1.3 * layer.to_float()
+        cu := qu.floor()
+        cv := qv.floor()
+        iu := cu.to_int() + 64 * layer
+        iv := cv.to_int()
+        # Drops grow with the water, the squares' one after another.
+        grown := ((amount - 0.75 * puddle_hash(iu + 37, iv + 91)) * 4.0).max(0.0).min(1.0)
+        a := puddle_hash(iu + 5, iv + 11)
+        b := puddle_hash(iu + 23, iv + 47)
+        # From a quarter of a square across to nine tenths of one.
+        whole := 0.13 + 0.32 * a * b
+        du := qu - cu - whole - (1.0 - 2.0 * whole) * a
+        dv := qv - cv - whole - (1.0 - 2.0 * whole) * b
+        wide := (whole * grown).max(0.001)
+        far := (du * du + dv * dv) / (wide * wide)
+        inside := (1.0 - far).max(0.0)
+        # A smaller drop does not stand on a larger one.
+        much := keeps * (1.0 - under)
+        turn := BEAD_STEEP * (1.0 - far * far).max(0.0) * much / wide
+        su += (du * cos + dv * sin) * turn
+        sv += (dv * cos - du * sin) * turn
+        under += (inside * 4.0).min(1.0) * much
+    (su, sv, under)
 
 ## What a shader divides by the distance from the eye to have
 ## `Scene.detail_at` in a picture `height` pixels tall.

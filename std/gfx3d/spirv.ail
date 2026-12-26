@@ -685,6 +685,8 @@ fn mesh_fragment(
         lamps.many = (extras & gfx3d.EXTRA_MANY) != 0
         lamps.finishes = (extras & gfx3d.EXTRA_FINISH) != 0
         lamps.strands = lamps.finishes and (extras & gfx3d.EXTRA_STRAND) != 0
+        # Drops stand where the rain wets a finish (std.gfx3d.127).
+        lamps.beads = lamps.finishes and (extras & gfx3d.EXTRA_WET) != 0 and not veiled
         lamps.finish_at = lamps.cones_at + (if lamps.cones then 1 else 0)
         lamps.many_at = lamps.finish_at + (if lamps.finishes then 1 else 0)
         # Rings are in puddles and on water.
@@ -791,14 +793,15 @@ fn mesh_fragment(
         m.op(71, [lamps.cones_t, 6, 16])
         m.op(72, [lamps.frame_t, cones_member(lamps, veiled), 35, 1824])
     if lamps.finishes
-        # Twenty-five vectors of the block: `Scene.finish_block`, and one
-        # with what gives the pixels a metre covers and `gfx3d.sunk_scale`.
+        # Twenty-seven vectors of the block: `Scene.finish_block`, one with
+        # what gives the pixels a metre covers and `gfx3d.sunk_scale`, and
+        # the two of `Scene.bead_block`.
         m.op(71, [lamps.finish_t, 6, 16])
         m.op(72, [lamps.frame_t, lamps.finish_at, 35, 2336])
     if lamps.many
         # The rest of the block, in fours of floats: `gfx3d.many_block`.
         m.op(71, [lamps.many_t, 6, 16])
-        m.op(72, [lamps.frame_t, lamps.many_at, 35, 2736])
+        m.op(72, [lamps.frame_t, lamps.many_at, 35, 2768])
     if lit
         decorate_lamps(mut m, lamps)
         # The normal and roughness maps: binding 0 of sets 2 and 3.
@@ -905,6 +908,10 @@ fn mesh_fragment(
             m.op(59, [lamps.f_v3, lamps.glass_rgb, 7])
             m.op(59, [lamps.f_float, lamps.glass_much, 7])
         m.op(59, [lamps.f_int, lamps.i, 7])
+        if lamps.beads
+            m.op(59, [lamps.f_v3, lamps.bead_n, 7])
+            m.op(59, [lamps.f_float, lamps.bead_under, 7])
+            m.op(59, [lamps.f_float, lamps.bead_rough, 7])
         for id in lamps.cast
             m.op(59, [lamps.f_float, id, 7])
     n := emit(mut m, 61, b.v3, [in_n])
@@ -1048,7 +1055,7 @@ fn mesh_fragment(
                 emit(mut m, 81, b.float_t, [texel, 0]),
                 b.zero,
             ])
-            wide, some, thick, shiny, napped, soft_edge, combed, combs := skin_wrap(
+            wide, some, thick, shiny, napped, soft_edge, combed, combs, count, much := skin_wrap(
                 mut m,
                 b,
                 d,
@@ -1058,6 +1065,8 @@ fn mesh_fragment(
                 red,
             )
             lamps.fringe = soft_edge
+            lamps.bead_count = count
+            lamps.bead_much = much
             lamps.wrap = wide
             lamps.wraps = some
             lamps.sunk = thick
@@ -1270,6 +1279,19 @@ fn mesh_fragment(
                 straight,
                 thrice(mut m, b, lamps.puddle),
             ])])
+        if takes and lamps.beads
+            unit = beads_on(
+                mut m,
+                b,
+                d,
+                lamps,
+                glsl,
+                unit,
+                emit(mut m, 61, v2, [in_uv]),
+                v2,
+                level,
+                if lamps.cover then lamps.open else taken,
+            )
     if lit and mirrors
         # Rain (std.gfx3d.49, gfx3d.soaked): the block's flags.w is the wetness.
         flags := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])])
@@ -1445,6 +1467,29 @@ fn mesh_fragment(
                     b.float_t,
                     [coarse, lamps.puddle],
                 )])
+        if takes and lamps.beads
+            # A drop shines as a puddle does, and is as smooth as its size on
+            # the screen lets it be (gfx3d.bead_gloss). FMin is 37.
+            under := emit(mut m, 61, b.float_t, [lamps.bead_under])
+            q := emit(mut m, 61, b.float_t, [lamps.bead_rough])
+            lacks := larger(mut m, b, glsl, less(mut m, b, lamps.beadc[25], shine), b.zero)
+            shine = more(mut m, b, shine, times(mut m, b, lacks, under))
+            q2 := times(mut m, b, q, q)
+            power := less(
+                mut m,
+                b,
+                emit(mut m, 136, b.float_t, [lamps.beadc[18], times(mut m, b, q2, q2)]),
+                lamps.beadc[18],
+            )
+            glossy := emit(mut m, 12, b.float_t, [glsl, 37, power, lamps.beadc[24]])
+            gloss = more(mut m, b, gloss, times(mut m, b, less(mut m, b, glossy, gloss), under))
+            if lamps.material
+                lamps.mat_rough = more(mut m, b, lamps.mat_rough, times(
+                    mut m,
+                    b,
+                    less(mut m, b, q, lamps.mat_rough),
+                    under,
+                ))
         if veiled
             # Water's ripples turn its normal (std.gfx3d.69, gfx3d.ripple).
             # GLSL.std.450 Cos is 14.
@@ -2421,9 +2466,22 @@ struct Lamps
     finc List[int] = []
     ## How far towards a light the fragment is moved, for each unit that it
     ## faces away, before the light's shadow map is asked (gfx3d.skin_in);
-    ## and the whole numbers 24 and 25.
+    ## and the whole numbers 24, 25 and 27.
     sunk int = 0
     fini List[int] = []
+    ## Drops of rain (std.gfx3d.127): whether the shader has them, how many
+    ## stand across the picture here and how much of the finish they are on
+    ## is here (gfx3d.beads_in), three variables with the normal they turn,
+    ## how much of the place is under one and gfx3d.bead_rough, and their
+    ## constants.
+    beads bool = false
+    bead_count int = 0
+    bead_much int = 0
+    bead_n int = 0
+    bead_under int = 0
+    bead_rough int = 0
+    beadc List[int] = []
+    beadi List[int] = []
     ## Cloth's shine at the fragment (std.gfx3d.102, gfx3d.sheen_in): its
     ## color, a vector, and its nap.
     sheen int = 0
@@ -2595,7 +2653,12 @@ fn lamp_ids(mut m Module) Lamps
         strandc: [m.id() for _ in 0..8],
         way_off: m.id(),
         way_least: m.id(),
-        fini: [m.id() for _ in 0..2],
+        fini: [m.id() for _ in 0..3],
+        beadc: [m.id() for _ in 0..26],
+        beadi: [m.id() for _ in 0..7],
+        bead_n: m.id(),
+        bead_under: m.id(),
+        bead_rough: m.id(),
         manyc: [m.id() for _ in 0..5],
         coverc: [m.id() for _ in 0..2],
         ringi: [m.id() for _ in 0..8],
@@ -2690,10 +2753,11 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         m.op(28, [l.cones_t, b.v4, l.count])
         members.push(l.cones_t)
     if l.finishes
-        # After those: at 2336, three vectors for each finish and one more.
+        # After those: at 2336, three vectors for each finish and three more.
         m.op(43, [b.int_t, l.fini[0], 24])
         m.op(43, [b.int_t, l.fini[1], 25])
-        m.op(28, [l.finish_t, b.v4, l.fini[1]])
+        m.op(43, [b.int_t, l.fini[2], 27])
+        m.op(28, [l.finish_t, b.v4, l.fini[2]])
         members.push(l.finish_t)
         # gfx3d.finish_mask's 0.4765 and 0.5235, and gfx3d.DETAIL_NEAREST.
         m.op(43, [b.float_t, l.finc[0], float_bits32(0.5 - gfx3d.FINISH_PLAIN)])
@@ -2726,7 +2790,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
             ].enumerate()
                 m.op(43, [b.float_t, l.strandc[k], float_bits32(v)])
     if l.many
-        # Last: at 2736, as many fours as the buffer holds. OpTypeRuntimeArray
+        # Last: at 2768, as many fours as the buffer holds. OpTypeRuntimeArray
         # is 29.
         m.op(29, [l.many_t, b.v4])
         members.push(l.many_t)
@@ -2752,7 +2816,39 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
             m.op(43, [b.float_t, l.ringc[k], float_bits32(v)])
         for k, v in [64, 37, 91, 17, 5, 11, 23, 47].enumerate()
             m.op(43, [b.int_t, l.ringi[k], v])
-    if l.puddles or l.rings
+    if l.beads
+        for k, v in [
+            0.15,
+            0.85,
+            -0.9,
+            -0.2,
+            gfx3d.BEAD_STEEP,
+            gfx3d.BEAD_FINER,
+            0.25,
+            0.125,
+            3.7,
+            1.3,
+            0.96,
+            0.28,
+            0.6,
+            -0.8,
+            0.75,
+            4.0,
+            0.13,
+            0.32,
+            2.0,
+            0.001,
+            gfx3d.MATERIAL_SMOOTHEST,
+            8.0,
+            0.7,
+            1.0e-20,
+            gfx3d.WET_POOL,
+            gfx3d.PUDDLE_SHINE,
+        ].enumerate()
+            m.op(43, [b.float_t, l.beadc[k], float_bits32(v)])
+        for k, v in [37, 91, 5, 11, 23, 47, 64].enumerate()
+            m.op(43, [b.int_t, l.beadi[k], v])
+    if l.puddles or l.rings or l.beads
         for k, v in [
             0.65,
             0.35,
@@ -3324,7 +3420,7 @@ fn skin_wrap(
     glsl int,
     whole int,
     red int,
-)(int, int, int, int, int, int, int, int)
+)(int, int, int, int, int, int, int, int, int, int)
     both := emit(mut m, 110, b.int_t, [whole])
     first := emit(mut m, 130, b.int_t, [emit(mut m, 199, b.int_t, [both, l.nth[15]]), b.c1])
     over := emit(mut m, 130, b.int_t, [emit(mut m, 195, b.int_t, [both, b.c4]), b.c1])
@@ -3370,6 +3466,8 @@ fn skin_wrap(
     mut fringe := b.zero
     mut combed := b.zero
     mut combs := b.zero
+    mut count := b.zero
+    mut bead_much := b.zero
     for pass in 0..2
         which := if pass == 0 then first else over
         share := if pass == 0 then low else high
@@ -3398,6 +3496,19 @@ fn skin_wrap(
             emit(mut m, 133, b.float_t, [share, close]),
             b.zero,
         ])
+        if l.beads
+            # gfx3d.beads_in: never both finishes are at a place.
+            # OpVectorExtractDynamic is 77.
+            held := emit(mut m, 12, b.int_t, [glsl, 45, which, b.c0, l.nth[7]])
+            four := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+                l.frame,
+                l.nth[l.finish_at],
+                emit(mut m, 128, b.int_t, [l.fini[1], emit(mut m, 195, b.int_t, [held, b.c2])]),
+            ])])
+            its := emit(mut m, 77, b.float_t, [four, emit(mut m, 199, b.int_t, [held, l.nth[3]])])
+            here := emit(mut m, 186, d.bool_t, [much, b.zero])
+            count = emit(mut m, 169, b.float_t, [here, its, count])
+            bead_much = emit(mut m, 129, b.float_t, [bead_much, much])
         if pass == 0
             # The soft edge of a cut-out (std.gfx3d.113, gfx3d.fringe_share):
             # the first finish's `fringe` by how close the place is.
@@ -3457,7 +3568,7 @@ fn skin_wrap(
         b.float_t,
         [glsl, 40, emit(mut m, 81, b.float_t, [sum, 1]), emit(mut m, 81, b.float_t, [sum, 2])],
     )])
-    (sum, emit(mut m, 169, b.float_t, [emit(mut m, 186, d.bool_t, [widest, b.zero]), b.one, b.zero]), sunk, sheen, emit(mut m, 136, b.float_t, [naps, emit(mut m, 12, b.float_t, [glsl, 40, shares, l.tiny])]), fringe, combed, combs)
+    (sum, emit(mut m, 169, b.float_t, [emit(mut m, 186, d.bool_t, [widest, b.zero]), b.one, b.zero]), sunk, sheen, emit(mut m, 136, b.float_t, [naps, emit(mut m, 12, b.float_t, [glsl, 40, shares, l.tiny])]), fringe, combed, combs, count, bead_much)
 
 ## Sets `l.strand`, the way strands run at the fragment (std.gfx3d.119): down
 ## the picture, square to the normal; where the picture runs nowhere nothing
@@ -4088,6 +4199,239 @@ fn ring_slope(mut m Module, b Base, l Lamps, glsl int, x int, z int, time int, p
         sx = emit(mut m, 129, b.float_t, [sx, emit(mut m, 133, b.float_t, [dx, k])])
         sz = emit(mut m, 129, b.float_t, [sz, emit(mut m, 133, b.float_t, [dz, k])])
     (sx, sz)
+
+## `x + y`, `x - y`, `x * y`, the larger of both, and `x` kept from 0 to 1.
+fn more(mut m Module, b Base, x int, y int) int
+    emit(mut m, 129, b.float_t, [x, y])
+
+fn less(mut m Module, b Base, x int, y int) int
+    emit(mut m, 131, b.float_t, [x, y])
+
+fn times(mut m Module, b Base, x int, y int) int
+    emit(mut m, 133, b.float_t, [x, y])
+
+fn larger(mut m Module, b Base, glsl int, x int, y int) int
+    emit(mut m, 12, b.float_t, [glsl, 40, x, y])
+
+fn within(mut m Module, b Base, glsl int, x int) int
+    emit(mut m, 12, b.float_t, [glsl, 43, x, b.zero, b.one])
+
+## The normal `unit` with drops of rain on it (std.gfx3d.127), whose place
+## under a drop and roughness go into `l.bead_under` and `l.bead_rough`:
+## `level` is the height of the surface's own normal and `open` how much of
+## the rain comes here. The drops are worked out in a branch of their own,
+## which no item without them takes; what differs from pixel to pixel is read
+## before it. OpDPdx 207, OpDPdy 208, OpSelectionMerge 247,
+## OpBranchConditional 250, OpLabel 248, OpBranch 249, OpStore 62;
+## GLSL.std.450 Sqrt 31, FSign 6, SmoothStep 49, Length 66, Cross 68,
+## Normalize 69.
+fn beads_on(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    unit int,
+    uv int,
+    v2 int,
+    level int,
+    open int,
+) int
+    c := l.beadc
+    world := emit(mut m, 61, b.v3, [l.in_world])
+    px := emit(mut m, 207, b.v3, [world])
+    py := emit(mut m, 208, b.v3, [world])
+    tx := emit(mut m, 207, v2, [uv])
+    ty := emit(mut m, 208, v2, [uv])
+    m.op(62, [l.bead_n, unit])
+    m.op(62, [l.bead_under, b.zero])
+    m.op(62, [l.bead_rough, b.one])
+    flags := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c1])])
+    wetness := within(mut m, b, glsl, emit(mut m, 81, b.float_t, [flags, 3]))
+    hold := more(mut m, b, c[0], times(mut m, b, c[1], emit(mut m, 12, b.float_t, [
+        glsl,
+        49,
+        c[2],
+        c[3],
+        level,
+    ])))
+    amount := times(mut m, b, times(mut m, b, wetness, open), times(mut m, b, l.bead_much, hold))
+    some := emit(mut m, 186, d.bool_t, [times(mut m, b, amount, l.bead_count), b.zero])
+    yes := m.id()
+    done := m.id()
+    m.op(247, [done, 0])
+    m.op(250, [some, yes, done])
+    m.op(248, [yes])
+    # How far the place on the picture moves from this pixel to the next.
+    moves := times(mut m, b, l.bead_count, emit(mut m, 12, b.float_t, [glsl, 31, larger(
+        mut m,
+        b,
+        glsl,
+        emit(mut m, 148, b.float_t, [tx, tx]),
+        emit(mut m, 148, b.float_t, [ty, ty]),
+    )]))
+    # gfx3d.bead_rough.
+    m.op(62, [l.bead_rough, emit(mut m, 12, b.float_t, [
+        glsl,
+        37,
+        more(mut m, b, c[20], times(mut m, b, c[21], moves)),
+        c[22],
+    ])])
+    su, sv, under := bead_slope(
+        mut m,
+        b,
+        l,
+        glsl,
+        times(mut m, b, emit(mut m, 81, b.float_t, [uv, 0]), l.bead_count),
+        times(mut m, b, emit(mut m, 81, b.float_t, [uv, 1]), l.bead_count),
+        moves,
+        amount,
+    )
+    m.op(62, [l.bead_under, under])
+    # Where u and v grow across the surface, as `bumped` has it.
+    txu := emit(mut m, 81, b.float_t, [tx, 0])
+    txv := emit(mut m, 81, b.float_t, [tx, 1])
+    tyu := emit(mut m, 81, b.float_t, [ty, 0])
+    tyv := emit(mut m, 81, b.float_t, [ty, 1])
+    sign := emit(mut m, 12, b.float_t, [glsl, 6, less(
+        mut m,
+        b,
+        times(mut m, b, txu, tyv),
+        times(mut m, b, tyu, txv),
+    )])
+    across := emit(mut m, 142, b.v3, [
+        emit(mut m, 131, b.v3, [
+            emit(mut m, 142, b.v3, [px, tyv]),
+            emit(mut m, 142, b.v3, [py, txv]),
+        ]),
+        sign,
+    ])
+    down := emit(mut m, 142, b.v3, [
+        emit(mut m, 131, b.v3, [
+            emit(mut m, 142, b.v3, [py, txu]),
+            emit(mut m, 142, b.v3, [px, tyu]),
+        ]),
+        sign,
+    ])
+    along := emit(mut m, 148, b.float_t, [unit, across])
+    t := emit(mut m, 131, b.v3, [across, emit(mut m, 142, b.v3, [unit, along])])
+    long := emit(mut m, 12, b.float_t, [glsl, 66, t])
+    right := emit(mut m, 142, b.v3, [t, emit(mut m, 136, b.float_t, [b.one, larger(
+        mut m,
+        b,
+        glsl,
+        long,
+        c[23],
+    )])])
+    side := emit(mut m, 12, b.v3, [glsl, 68, unit, right])
+    wrong := emit(mut m, 186, d.bool_t, [emit(mut m, 148, b.float_t, [side, down]), b.zero])
+    # Down the picture: `up` is `side`, or its other way where that is wrong.
+    turn := emit(mut m, 169, b.float_t, [wrong, sv, emit(mut m, 127, b.float_t, [sv])])
+    turned := emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 129, b.v3, [unit, emit(
+        mut m,
+        129,
+        b.v3,
+        [emit(mut m, 142, b.v3, [right, su]), emit(mut m, 142, b.v3, [side, turn])],
+    )])])
+    m.op(62, [l.bead_n, turned])
+    m.op(249, [done])
+    m.op(248, [done])
+    emit(mut m, 61, b.v3, [l.bead_n])
+
+## gfx3d.bead_slope at `(u, v)`: towards growing u, towards growing v, and how
+## much of the place is under a drop.
+fn bead_slope(
+    mut m Module,
+    b Base,
+    l Lamps,
+    glsl int,
+    u int,
+    v int,
+    moves int,
+    amount int,
+)(int, int, int)
+    c := l.beadc
+    n := l.beadi
+    mut su := b.zero
+    mut sv := b.zero
+    mut under := b.zero
+    for layer in 0..2
+        cos := c[10 + layer * 2]
+        sin := c[11 + layer * 2]
+        mut step := moves
+        mut qu := less(mut m, b, times(mut m, b, u, cos), times(mut m, b, v, sin))
+        mut qv := more(mut m, b, times(mut m, b, u, sin), times(mut m, b, v, cos))
+        if layer == 1
+            step = times(mut m, b, moves, c[5])
+            qu = more(mut m, b, times(mut m, b, qu, c[5]), c[8])
+            qv = more(mut m, b, times(mut m, b, qv, c[5]), c[9])
+        keeps := less(mut m, b, b.one, emit(mut m, 12, b.float_t, [glsl, 49, c[7], c[6], step]))
+        cu := emit(mut m, 12, b.float_t, [glsl, 8, qu])
+        cv := emit(mut m, 12, b.float_t, [glsl, 8, qv])
+        mut iu := emit(mut m, 110, b.int_t, [cu])
+        if layer == 1
+            iu = emit(mut m, 128, b.int_t, [iu, n[6]])
+        iv := emit(mut m, 110, b.int_t, [cv])
+        mut hashed := List[int]()
+        for k in 0..3
+            hashed.push(puddle_hash(
+                mut m,
+                b,
+                l,
+                emit(mut m, 128, b.int_t, [iu, n[k * 2]]),
+                emit(mut m, 128, b.int_t, [iv, n[k * 2 + 1]]),
+            ))
+        grown := within(mut m, b, glsl, times(
+            mut m,
+            b,
+            less(mut m, b, amount, times(mut m, b, c[14], hashed[0])),
+            c[15],
+        ))
+        whole := more(mut m, b, c[16], times(mut m, b, c[17], times(
+            mut m,
+            b,
+            hashed[1],
+            hashed[2],
+        )))
+        rest := less(mut m, b, b.one, times(mut m, b, c[18], whole))
+        du := less(
+            mut m,
+            b,
+            less(mut m, b, less(mut m, b, qu, cu), whole),
+            times(mut m, b, rest, hashed[1]),
+        )
+        dv := less(
+            mut m,
+            b,
+            less(mut m, b, less(mut m, b, qv, cv), whole),
+            times(mut m, b, rest, hashed[2]),
+        )
+        wide := larger(mut m, b, glsl, times(mut m, b, whole, grown), c[19])
+        far := emit(mut m, 136, b.float_t, [
+            more(mut m, b, times(mut m, b, du, du), times(mut m, b, dv, dv)),
+            times(mut m, b, wide, wide),
+        ])
+        much := times(mut m, b, keeps, less(mut m, b, b.one, under))
+        steep := larger(mut m, b, glsl, less(mut m, b, b.one, times(mut m, b, far, far)), b.zero)
+        turn := emit(mut m, 136, b.float_t, [
+            times(mut m, b, times(mut m, b, c[4], steep), much),
+            wide,
+        ])
+        su = more(mut m, b, su, times(mut m, b, turn, more(
+            mut m,
+            b,
+            times(mut m, b, du, cos),
+            times(mut m, b, dv, sin),
+        )))
+        sv = more(mut m, b, sv, times(mut m, b, turn, less(
+            mut m,
+            b,
+            times(mut m, b, dv, cos),
+            times(mut m, b, du, sin),
+        )))
+        inside := within(mut m, b, glsl, times(mut m, b, less(mut m, b, b.one, far), c[15]))
+        under = more(mut m, b, under, times(mut m, b, inside, much))
+    (su, sv, under)
 
 ## gfx3d.puddle_wave at `(x, z)`. GLSL.std.450 Floor is 8, SmoothStep 49,
 ## FMix 46; OpConvertFToS 110.
