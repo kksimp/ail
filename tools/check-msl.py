@@ -55,7 +55,7 @@ float3 pow(float3, float3);
 float mix(float, float, float); float3 mix(float3, float3, float);
 // What a shader's own function may call (std.gfx3d.41).
 template <class T> T as_type(uint);
-float sin(float); float cos(float); float tan(float); float atan(float); float sqrt(float); float abs(float);
+float sin(float); float cos(float); float tan(float); float atan(float); float acos(float); float sqrt(float); float abs(float);
 float floor(float); float ceil(float); float log(float); float log2(float); float atan2(float, float);
 float3 max(float3, float3); float4 max(float4, float4); float4 min(float4, float4); float3 clamp(float3, float3, float3); float2 clamp(float2, float, float);
 """

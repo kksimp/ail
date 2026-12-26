@@ -838,6 +838,44 @@ mean as at full size. The shade is slightly softer than at full size, keeps
 to the surface it belongs to at an edge, and costs about a third of the
 work. *(ADR 1750)*
 
+**std.gfx3d.91** — With `Occlusion.horizon` the wide shade of std.gfx3d.45 is
+found by horizons in place of the ring; `strength`, `radius`, the fade for a
+small `radius` on the screen, the contact shade (std.gfx3d.61), the mean of 4
+by 4 shares and `half` (std.gfx3d.71) are as they were, and as many depths are
+read. Through a pixel with a surface at `p` and normal `n` run
+`HORIZON_SLICES` (2) lines, the first at half of the pixel's `occlusion_turn`
+and the others evenly up to half a turn from it. Each way along a line
+`HORIZON_STEPS` (4) places are read, the place `j` at `horizon_step(j, reach)`
+pixels, `max(reach * ((j + 1) / 4)^2, 1)`, for the ring's reach in pixels.
+In the plane of the line and the line of sight, angles count from the
+direction to the eye; `lean` is the angle of `n`'s part in that plane, of
+length `weight`. A side's horizon starts at the surface's own plane,
+`cos(lean + 90°)` one way and `cos(lean - 90°)` the other, and a place at
+distance `far` from `p` raises it to `low + (c - low) * near`, where `c` is
+the cosine of its angle and `near` is `clamp((radius - far) / (HORIZON_FALL *
+radius), 0, 1)`: a place further than `radius` raises nothing. A line's open
+light is `horizon_open(weight, lean, top_fore, top_back)`: with each top's
+angle `h` kept within 90° of `lean`, `weight / 4` times the sum over both of
+`cos(lean) + 2 h sin(lean) - cos(2 h - lean)`. With nothing raised that is
+`horizon_whole(weight, lean)`, `weight * (cos(lean) + lean * sin(lean))`. The
+pixel's shade is `max(1 - sum of open / sum of whole, 0) * strength`, so a
+flat open surface has none whichever way it faces. Against the ring, a face
+with shallow steps beside it, as a neck under a chin, keeps its light, and a
+crease keeps its shade. *(ADR 1802)*
+
+```ail rules=std.gfx3d.91
+use std.gfx3d
+
+fn main()
+    how := gfx3d.Occlusion(radius: 0.5, horizon: true)
+    print(how.horizon)
+    # Nothing above a surface that faces the eye, then a wall on one side.
+    print(gfx3d.horizon_open(1.0, 0.0, 0.0, 0.0))
+    print(gfx3d.horizon_open(1.0, 0.0, 1.0, 0.0))
+    print(gfx3d.horizon_whole(1.0, 0.0))
+    print([gfx3d.horizon_step(j, 32.0) for j in 0..gfx3d.HORIZON_STEPS])
+```
+
 **std.gfx3d.72** — `sky_faces(sky, size = 128)` is the six pictures of a sky
 worked out from the air, in the order `environment` takes them (std.gfx3d.50),
 so the drawn sky (std.gfx3d.56), mirrors, sky light and bounced light take it

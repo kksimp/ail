@@ -4982,6 +4982,53 @@ pub struct Occlusion
     ## by how well their distances fit (std.gfx3d.71): about a third of the
     ## work, a slightly softer shade.
     pub half bool = false
+    ## The shade by horizons (std.gfx3d.91) in place of the ring of
+    ## std.gfx3d.45: along a few lines through each pixel the highest thing
+    ## within `radius` each way, and the share of the sky's light that is left
+    ## between the two. Creases get their shade and a thing in front of a far
+    ## wall leaves no dark rim on it. The same number of places are read.
+    pub horizon bool = false
+
+## How many lines through a pixel `Occlusion.horizon` follows, and how many
+## places it reads each way along one (std.gfx3d.91).
+pub HORIZON_SLICES := 2
+pub HORIZON_STEPS := 4
+
+## The last share of `radius` over which a place counts for less and less
+## as a horizon (std.gfx3d.91).
+pub HORIZON_FALL := 0.6
+
+## How many pixels along its line the place `j` of `HORIZON_STEPS` is, for a
+## line of `reach` pixels (std.gfx3d.91): closer together near the pixel, and
+## never the pixel itself.
+pub fn horizon_step(j int, reach float) float
+    share := (j + 1).to_float() / HORIZON_STEPS.to_float()
+    (reach * share * share).max(1.0)
+
+## The angle whose cosine is `c`, from 0 to half a turn.
+pub fn horizon_angle(c float) float
+    k := c.max(-1.0).min(1.0)
+    (1.0 - k * k).sqrt().atan2(k)
+
+## The share of the sky's light that reaches a surface between two horizons
+## (std.gfx3d.91), on one line through it. `lean` is the angle of the surface's
+## normal from the line to the eye, in the line's plane, and `weight` the
+## length of the normal's part in that plane; `top_fore` and `top_back` are
+## the cosines of the angles from the line to the eye to the highest thing
+## each way. With nothing above the surface's own plane it is
+## `horizon_whole`, which is 1 only for a surface that faces the eye: a
+## renderer divides the sum over its lines by the sum of those.
+pub fn horizon_open(weight float, lean float, top_fore float, top_back float) float
+    quarter := 1.57079633
+    fore := lean + (horizon_angle(top_fore) - lean).max(0.0 - quarter).min(quarter)
+    back := lean + (0.0 - horizon_angle(top_back) - lean).max(0.0 - quarter).min(quarter)
+    arc_fore := lean.cos() + 2.0 * fore * lean.sin() - (2.0 * fore - lean).cos()
+    arc_back := lean.cos() + 2.0 * back * lean.sin() - (2.0 * back - lean).cos()
+    weight * (arc_fore + arc_back) * 0.25
+
+## What `horizon_open` gives with nothing above the surface's own plane.
+pub fn horizon_whole(weight float, lean float) float
+    weight * (lean.cos() + lean * lean.sin())
 
 ## How wide the tighter shade of `Occlusion.contact` is, as a share of `radius`.
 pub CONTACT_SHARE := 0.25
@@ -5150,10 +5197,10 @@ pub fn Scene.occlusion_block(self, w int, h int) List[float]?
                 out[c * 4 + r] -= from[r] * back.m[c * 4 + 3]
     out.extend([how.radius, how.strength, w.to_float(), h.to_float()])
     # The tighter shade (std.gfx3d.61): its strength and its radius. Then 1
-    # for `half` (std.gfx3d.71), a zero, and the camera's `depth_curve`.
+    # for `half` (std.gfx3d.71), 1 for `horizon` (std.gfx3d.91), and the camera's `depth_curve`.
     out.extend([how.contact.max(0.0), how.radius * CONTACT_SHARE])
     curve := self.camera.depth_curve()
-    out.extend([if how.half then 1.0 else 0.0, 0.0, curve.0, curve.1])
+    out.extend([if how.half then 1.0 else 0.0, if how.horizon then 1.0 else 0.0, curve.0, curve.1])
     out.extend([0.0 for _ in 0..6])
     out
 

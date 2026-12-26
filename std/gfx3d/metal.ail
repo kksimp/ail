@@ -967,6 +967,55 @@ SHADERS := """
             float far_out = min(wide / max(per, 1.0e-20), 48.0);
             float faded = min(max((far_out - 2.0) / 4.0, 0.0), 1.0);
             if (faded <= 0.0) continue;
+            if (pass == 0 && c.more.w > 0.0) \{
+                // The shade by horizons (std.gfx3d.91), as std.gfx3d.soft has
+                // it in horizon_shade: two lines a quarter turn apart, four
+                // places each way, and gfx3d.horizon_open of the two tops.
+                float3 v = -line;
+                float open = 0.0;
+                float whole = 0.0;
+                for (int s = 0; s < 2; s++) \{
+                    float angle = turn * 0.5 + float(s) * 1.57079633;
+                    float2 dir = float2(cos(angle), sin(angle));
+                    float3 ahead = crease_place(c, pos + dir, d) - p;
+                    float3 level = ahead - v * dot(ahead, v);
+                    float level_size = length(level);
+                    float3 side = level / max(level_size, 1.0e-20);
+                    float3 axis = cross(side, v);
+                    float3 inside = n - axis * dot(n, axis);
+                    float weight = length(inside);
+                    if (!(level_size > 0.0 && weight > 0.0)) continue;
+                    float lean = acos(min(max(dot(inside, v) / weight, -1.0), 1.0));
+                    if (dot(inside, side) < 0.0) lean = -lean;
+                    float arcs = 0.0;
+                    for (int way = 0; way < 2; way++) \{
+                        float sign = way == 0 ? 1.0 : -1.0;
+                        float low = cos(lean + sign * 1.57079633);
+                        float top = low;
+                        for (int j = 0; j < 4; j++) \{
+                            float share = float(j + 1) * 0.25;
+                            float t = max(far_out * share * share, 1.0) * sign;
+                            int tx = int(floor(pos.x + dir.x * t));
+                            int ty = int(floor(pos.y + dir.y * t));
+                            if (tx < 0 || ty < 0 || tx > last_x || ty > last_y) continue;
+                            float there = deep.read(uint2(tx, ty)).x;
+                            if (there >= 1.0) continue;
+                            float3 seen = crease_place(c, float2(float(tx) + 0.5, float(ty) + 0.5), there) - p;
+                            float far = length(seen);
+                            if (!(far > 0.0)) continue;
+                            float near = min(max((wide - far) / (0.6 * wide), 0.0), 1.0);
+                            top = max(top, low + (dot(seen, v) / far - low) * near);
+                        }
+                        float edge = sign * acos(min(max(top, -1.0), 1.0));
+                        edge = lean + min(max(edge - lean, -1.57079633), 1.57079633);
+                        arcs += cos(lean) + 2.0 * edge * sin(lean) - cos(2.0 * edge - lean);
+                    }
+                    open += weight * arcs * 0.25;
+                    whole += weight * (cos(lean) + lean * sin(lean));
+                }
+                if (whole > 0.0) shade += max(1.0 - open / whole, 0.0) * strong * faded;
+                continue;
+            }
             float bias = per + 0.02 * wide;
             float least = 0.0001 * wide * wide;
             float co = cos(turn) * far_out;
