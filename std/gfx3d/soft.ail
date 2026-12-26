@@ -1635,6 +1635,7 @@ pub fn draw(
     shaders List[gfx3d.Shader] = [],
     eye float = 1.0,
     probed List[probes.Probes] = [],
+    grounds List[gfx3d.Ground] = [],
 ) List[u8]
     requires w > 0 and h > 0
     px, _ := draw_deep(
@@ -1646,6 +1647,7 @@ pub fn draw(
         shaders: shaders,
         eye: eye,
         probed: probed,
+        grounds: grounds,
     )
     px
 
@@ -1841,6 +1843,7 @@ pub fn draw_deep(
     glass_px List[u8] = [],
     glass_depth List[float] = [],
     probed List[probes.Probes] = [],
+    grounds List[gfx3d.Ground] = [],
 )(List[u8], List[float])
     requires w > 0 and h > 0
     # The camera's matrix, shaken in frame `count` of smoothing (std.gfx3d.70).
@@ -1891,6 +1894,8 @@ pub fn draw_deep(
     # The depths before the first solid item that takes no such shade
     # (std.gfx3d.112): where such items are then nearer, the pixel is theirs.
     mut shaded_depth := List[float]()
+    # Grass is solid: drawn before the creases are shaded (std.gfx3d.95).
+    mut grassy := scene.grass.len() > 0
     for n in scene.draw_order()
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
@@ -1898,6 +1903,9 @@ pub fn draw_deep(
         if creases != none and shaded_depth.len() == 0 and item.unshaded()
             shaded_depth = depth
         if item.clear()
+            if grassy
+                grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm)
+                grassy = false
             if block := creases
                 occlude(mut px, depth, block, w, h, before: shaded_depth)
                 creases = none
@@ -1973,6 +1981,8 @@ pub fn draw_deep(
                     many: many,
                     probed: probed,
                 )
+    if grassy
+        grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm)
     if block := creases
         occlude(mut px, depth, block, w, h, before: shaded_depth)
     if block := beams
@@ -2061,6 +2071,94 @@ fn sparkle(
                             px[at * 4 + k] = sum.min(255).to_u8()
                         else
                             px[at * 4 + k] = mix(color, under, alpha)
+
+## One point of a blade on the screen: pixel position, depth and color.
+struct Tip
+    x float
+    y float
+    z float
+    c gfx3d.Vec3
+
+## Draws the scene's grass (std.gfx3d.95): every blade of every square in view
+## as a strip of triangles, solid, colored from point to point.
+fn grass(
+    mut px List[u8],
+    mut depth List[float],
+    scene gfx3d.Scene,
+    grounds List[gfx3d.Ground],
+    w int,
+    h int,
+    seen gfx3d.Mat4,
+    eye float,
+    map List[float],
+    slots List[float],
+    lm gfx3d.Mat4,
+)
+    m := seen.m
+    to_sun := scene.light.dir.unit().times(-1.0)
+    for tile in scene.grass_tiles(grounds)
+        field := scene.grass[tile.field]
+        ground := grounds[field.ground]
+        for i in 0..tile.count
+            mut blade := scene.grass_blade(field, ground, tile.tx, tile.tz, i) else continue
+            if map.len() > 0
+                # The sun's shadow at the root, for the whole blade.
+                s := moved(lm, blade.root.x, blade.root.y, blade.root.z)
+                open := visible(map, slots, s, 1.0)
+                if open < 1.0
+                    blade = scene.grass_blade(
+                        field,
+                        ground,
+                        tile.tx,
+                        tile.tz,
+                        i,
+                        shadow: open,
+                    ) else continue
+            mut tips := List[Tip]()
+            mut whole := true
+            for k in 0..tile.points
+                p := blade.point(k, tile.points)
+                c := clip_of(m, p)
+                if c.3 <= 1.0e-6 or c.2 < 0.0
+                    whole = false
+                    break
+                tips.push(Tip(
+                    x: (c.0 / c.3 + 1.0) * 0.5 * w.to_float(),
+                    y: (1.0 - c.1 / c.3) * 0.5 * h.to_float(),
+                    z: c.2 / c.3,
+                    c: scene.grass_shown(blade, gfx3d.blade_share(k, tile.points), eye: eye),
+                ))
+            if not whole
+                continue
+            for k in 2..tips.len()
+                grass_triangle(mut px, mut depth, w, h, tips[k - 2], tips[k - 1], tips[k])
+
+## One triangle of a blade, seen from either side.
+fn grass_triangle(mut px List[u8], mut depth List[float], w int, h int, a Tip, b Tip, c Tip)
+    area := (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if area == 0.0
+        return
+    x0 := pixel(lowest(a.x, b.x, c.x) - 0.5, w)
+    x1 := pixel(highest(a.x, b.x, c.x) + 0.5, w)
+    y0 := pixel(lowest(a.y, b.y, c.y) - 0.5, h)
+    y1 := pixel(highest(a.y, b.y, c.y) + 0.5, h)
+    for y in y0..y1
+        fy := y.to_float() + 0.5
+        for x in x0..x1
+            fx := x.to_float() + 0.5
+            wa := ((b.x - fx) * (c.y - fy) - (b.y - fy) * (c.x - fx)) / area
+            wb := ((c.x - fx) * (a.y - fy) - (c.y - fy) * (a.x - fx)) / area
+            wc := 1.0 - wa - wb
+            if wa < 0.0 or wb < 0.0 or wc < 0.0
+                continue
+            z := a.z * wa + b.z * wb + c.z * wc
+            at := y * w + x
+            if z >= depth[at]
+                continue
+            depth[at] = z
+            px[at * 4] = byte_of(a.c.x * wa + b.c.x * wb + c.c.x * wc)
+            px[at * 4 + 1] = byte_of(a.c.y * wa + b.c.y * wb + c.c.y * wc)
+            px[at * 4 + 2] = byte_of(a.c.z * wa + b.c.z * wb + c.c.z * wc)
 
 ## `p` in clip space: x, y, z and w.
 fn clip_of(m List[float], p gfx3d.Vec3)(float, float, float, float)
