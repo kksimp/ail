@@ -4,6 +4,7 @@
 
 use std.gfx3d
 use std.gfx3d.render
+use std.gfx3d.spirv
 use std.image
 
 fn near_to(a int, b int, off int) bool
@@ -27,7 +28,7 @@ fn roughest(a image.Image) int
             worst = worst.max(((a.pixel(x, y) >> 16) % 256 - (a.pixel(x - 1, y) >> 16) % 256).abs())
     worst
 
-fn plain(size int, value int) image.Image
+fn flat(size int, value int) image.Image
     image.Image(
         width: size,
         height: size,
@@ -37,8 +38,8 @@ fn plain(size int, value int) image.Image
 fn main() ! render.RenderError
     # Half way from one picture to another, and which copy is the blurriest,
     # with the live quarter and the bright half a GPU is told of.
-    print("half way {gfx3d.mixed_picture(plain(1, 10), plain(1, 201), 0.5).pixels[0]}")
-    mut held := gfx3d.environment([plain(32, 0) for _ in 0..gfx3d.LIVE_SIDES])
+    print("half way {gfx3d.mixed_picture(flat(1, 10), flat(1, 201), 0.5).pixels[0]}")
+    mut held := gfx3d.environment([flat(32, 0) for _ in 0..gfx3d.LIVE_SIDES])
     mut told := [held.last_copy()]
     held.live = true
     told.push(held.last_copy())
@@ -201,6 +202,14 @@ fn main() ! render.RenderError
     _ := r.refresh_environment(7, was, at) else err
         print(err.why)
         false
+    # Its pictures are drawn, not given.
+    r.update_environment(street, [flat(8, 0) for _ in 0..gfx3d.LIVE_SIDES]) else err
+        print(err.why)
+    # Only a GPU says what the sides took.
+    if cost := r.timings()
+        print("no time of the sides {cost.around_ms == none}")
+    # The shader that mixes two rounds starts with the SPIR-V magic number.
+    print("mixes {spirv.around_fragment_words()[0] == 0x07230203}")
     r.remove_texture(street)?
     _ := r.refresh_environment(street, was, at) else err
         print(err.why)

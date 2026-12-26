@@ -21,7 +21,7 @@ fresh: one side a call, the last whole round fading in over the next. The game n
 `Scene.reflections`. No new syntax and no new field of the scene.
 
 - **What a call costs.** When it draws: one frame of `size` by `size` pixels of the items near `at`, one pass over the
-  scene's items, and while something changed the mix and the smaller copies of six small pictures. When it does not:
+  scene's items, and in the round after a round the mix and the smaller copies of six small pictures. When it does not:
   the look through the items for a shiny one in view, or nothing past `reach`. A game that never calls it pays nothing.
 - **Light past white.** A side is drawn with an exposure of an eighth and no tone curve, and what mirrors it takes it
   eight times as bright (`LIVE_RANGE`). Colors stay 8 bits a channel, so every pipeline there is draws a side. Cut at
@@ -55,6 +55,10 @@ fresh: one side a call, the last whole round fading in over the next. The game n
 - What is mirrored is right for a thing at `at` and shifted elsewhere, as in ADR 1724. A box for the street is the next
   step (#3458).
 - A thing that moves shows up to two rounds late: 12 frames, a fifth of a second at 60.
-- On Vulkan and Metal a side is read back and handed to the card again, which is right but slow, and a change of size
-  makes the renderer let go of the frame it mirrors or smooths with. Both end when the sides stay on the card, in the
-  change this one lands with.
+- On Vulkan and Metal the sides stay on the card: twelve pictures an environment (the round being drawn and the last
+  whole one, by turns), and a small pass that takes each side of the shown cube a share of the way. At 128 pixels that
+  is about 1.3 MB with the shown cube.
+- A side has its own targets, records and hiding, swapped with the game's while it is drawn (`step_aside`), so what a
+  frame keeps for the next is left alone. The lists as long as the scene are swapped in place and not copied: with
+  20,000 items the copies took 6 ms a side.
+- `Timings.around_ms` is the sides' own time on the card. `gpu_ms` stays the frame's.

@@ -443,10 +443,11 @@ nothing but by being mirrored. *(ADR 1720)*
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
-or into the program), `cpu_ms` (the program preparing it), and the `draws` and
-`triangles` the picture took, without the shadow map's and without what the
-camera cannot see. A time is `none` where the
-device cannot say: Metal gives no `opaque_ms` or `see_through_ms`, and the CPU
+or into the program), `cpu_ms` (the program preparing it), `around_ms` (the
+sides that `refresh_environment`, std.gfx3d.136, drew since the frame before,
+which `gpu_ms` leaves out), and the `draws` and `triangles` the picture took,
+without the shadow map's and without what the camera cannot see. A time is
+`none` where the device cannot say: Metal gives no `opaque_ms` or `see_through_ms`, and the CPU
 rasteriser gives `cpu_ms` alone, its whole drawing time. A tile-based GPU may
 report a pass's share only roughly. Times are at the device's clock of the
 moment, which a GPU with little to do lowers
@@ -2318,7 +2319,12 @@ material, a custom shader, or an item with `shine` or a `roughness` map
 under a `Light.mirror`, and any item under a `Light.bounce`. Live
 surroundings are for mirroring: a `Scene.sky` that shows them shows them dark
 under a grade. A handle that is not from `add_live_environment`, or was
-removed, is refused. *(ADR 1845)*
+removed, is refused, and so is a live one by `update_environment`. On a GPU the pictures are drawn and mixed where they stay,
+and until the GPU has them (std.gfx3d.74) a call draws nothing.
+What a call costs: when it draws, one frame of `size` by `size` pixels of the
+items within `reach`, and a look through all items; when it does not, only a
+look for a shiny item in view, or nothing when the eye is past `reach`.
+`Timings.around_ms` says what the GPU took. *(ADR 1845)*
 
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
 of a frame that go to handing new meshes to the GPU. With the limit 0, as at
