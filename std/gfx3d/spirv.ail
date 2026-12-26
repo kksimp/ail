@@ -176,6 +176,9 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     waves := m.id()
     # -0.125, 1 / 64, 64, 10, 100 and 8, for gusts that are not the usual.
     held := [m.id(), m.id(), m.id(), m.id(), m.id(), m.id()]
+    # A bool, and -1, 4096 and 1023, for a mesh with heights of its own.
+    flag := m.id()
+    packing := [m.id(), m.id(), m.id()]
     in_joints := m.id()
     in_weights := m.id()
     glsl := m.id()
@@ -298,6 +301,10 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
         0xBE000000, 0x3C800000, 0x42800000, 0x41200000, 0x42C80000, 0x41000000,
     ].enumerate()
         m.op(43, [b.float_t, held[at], bits])
+    # OpTypeBool; -1.0, 4096.0 and 1023.0 as bits.
+    m.op(20, [flag])
+    for at, bits in [0xBF800000, 0x45800000, 0x447FC000].enumerate()
+        m.op(43, [b.float_t, packing[at], bits])
     if shadows
         m.op(59, [out_v4_t, out_s, 3])
     if lit
@@ -338,7 +345,16 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
         p4 = at
         # GLSL.std.450 Normalize is 69.
         n = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 79, b.v3, [turned, turned, 0, 1, 2])])
-    world := blown(mut m, b, glsl, given, p4, tiny, mostly, gusts, waves, held)
+    # A mesh with heights of its own says so by a red and green of -1 or less
+    # (gfx3d.Mesh.tints, std.gfx3d.114). OpFOrdLessThanEqual 188; OpSelect 169.
+    raw := emit(mut m, 61, b.v3, [in_tint])
+    tx := emit(mut m, 81, b.float_t, [raw, 0])
+    stemmed := emit(mut m, 188, flag, [tx, packing[0]])
+    stem := emit(mut m, 133, b.float_t, [
+        emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 81, b.float_t, [raw, 2])]),
+        emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 79, b.v3, [given[1], given[1], 0, 1, 2])]),
+    ])
+    world := blown(mut m, b, glsl, given, p4, tiny, mostly, gusts, waves, held, stemmed, stem)
     vp := load_push(mut m, b, b.c0, b.push_mat4, b.mat4)
     m.op(62, [out_pos, emit(mut m, 145, b.v4, [vp, world])])
     mut sum := 0
@@ -354,7 +370,18 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     m.op(62, [out_n, sum])
     m.op(62, [out_dir, emit(mut m, 80, b.v3, toward)])
     m.op(62, [out_color, given[7]])
-    m.op(62, [out_tint, emit(mut m, 61, b.v3, [in_tint])])
+    # OpFNegate 127, OpFSub 131, OpFDiv 136; GLSL.std.450 Floor 8, FMix 46.
+    code := emit(mut m, 131, b.float_t, [emit(mut m, 127, b.float_t, [tx]), b.one])
+    high := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 136, b.float_t, [code, packing[1]])])
+    under := emit(mut m, 131, b.float_t, [code, emit(mut m, 133, b.float_t, [high, packing[1]])])
+    unpacked := emit(mut m, 80, b.v3, [
+        emit(mut m, 136, b.float_t, [high, packing[2]]),
+        emit(mut m, 136, b.float_t, [under, packing[2]]),
+        emit(mut m, 81, b.float_t, [raw, 1]),
+    ])
+    weight := emit(mut m, 169, b.float_t, [stemmed, b.one, b.zero])
+    weights := emit(mut m, 80, b.v3, [weight, weight, weight])
+    m.op(62, [out_tint, emit(mut m, 12, b.v3, [glsl, 46, raw, unpacked, weights])])
     # The two lights' colors from their 24 bits: OpShiftRightLogical 194,
     # OpBitwiseAnd 199, OpConvertSToF 111.
     rest := emit(mut m, 61, b.v4, [in_rest])
@@ -408,6 +435,8 @@ fn blown(
     gusts int,
     waves int,
     held List[int],
+    stemmed int,
+    stem int,
 ) int
     # OpMatrixTimesVector 145, OpCompositeExtract 81, OpFMul 133, OpFSub 131,
     # OpFDiv 136; GLSL.std.450 FAbs 4, Sin 13, Sqrt 31, FMax 40.
@@ -491,7 +520,9 @@ fn blown(
     gust := emit(mut m, 129, b.float_t, [steady, emit(mut m, 133, b.float_t, [share, swing])])
     anchor := emit(mut m, 81, b.float_t, [given[3], 1])
     height := emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 131, b.float_t, [y, anchor])])
-    far := emit(mut m, 133, b.float_t, [height, gust])
+    # OpSelect 169.
+    own_height := emit(mut m, 169, b.float_t, [stemmed, stem, height])
+    far := emit(mut m, 133, b.float_t, [own_height, gust])
     leaned := emit(mut m, 80, b.v3, [
         emit(mut m, 129, b.float_t, [x, emit(mut m, 133, b.float_t, [wx, far])]),
         emit(mut m, 129, b.float_t, [y, emit(mut m, 133, b.float_t, [wy, far])]),
