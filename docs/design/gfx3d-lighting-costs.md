@@ -90,6 +90,10 @@ which looked like every later effect costing 7.8 ms.
 from the end of the frame before to its own end: the program's own time between the frames, the renderer's copy of the
 scene, the draw call in 19 parts (waiting for the frame before, loading meshes and pictures, the plan, recording,
 submit, the present call, reading back and the rest), the collector's runs and pauses, and how many meshes were new.
+Then what may have made the GPU or its driver slow: the effects the frame was drawn with and those of the frame
+before, whether it is the first frame drawn with their pipelines (a driver may finish a pipeline at its first draw),
+how many pipelines of effects were made in it, the lamps casting shadows and the squares of the sun's shadow map
+against the frame before, and the GPU's time for each pass (in a window that of the frame before).
 Off screen, submit lasts until the GPU is done. The parts are the program's time; the GPU's own is in
 `Renderer.timings()`. With the switch on each frame reads `gc.stats()`, which ends a sweep the collector had put off;
 the line gives that cost as "reading it". It prints nothing when unset.
