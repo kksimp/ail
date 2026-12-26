@@ -241,6 +241,13 @@ SHADERS := """
         return (lead * ka + kb) * (1.0 + lead * (1.0 / max(ka + kb, 0.01) - 1.0));
     }
     // gfx3d.puddle_hash: whole numbers that stay under 31 bits.
+    // gfx3d.skin_wrap (std.gfx3d.92) for each channel of `wrap`: the cosine
+    // `facing` where it is `wrap` or more, falling smoothly to nothing at
+    // `wrap` past the edge of the light's shadow.
+    static float3 skin_wrap(float facing, float3 wrap) \{
+        float3 within = clamp(float3(facing), -wrap, wrap);
+        return saturate(facing) + ((within + wrap) * (within + wrap) / (4.0 * max(wrap, 1.0e-6)) - max(within, 0.0));
+    }
     static float puddle_hash(int ix, int iz) \{
         int n = (ix & 1023) + (iz & 1023) * 1024;
         n = (n * 1597 + 51749) & 0xFFFFF;
@@ -573,9 +580,9 @@ SHADERS := """
         float3 sheen = float3(0.0);
         float nap = 0.0;
         float napped = 0.0;
-        if ((fx_set & 131072) != 0 && material && in.mat.x >= 2.0) \{
-            int both = int(in.mat.x * 0.5);
-            metal_held = in.mat.x - 2.0 * float(both);
+        if ((fx_set & 131072) != 0 && in.mat.x >= 16.0) \{
+            int both = int(in.mat.x * 0.0625);
+            metal_held = in.mat.x - 16.0 * float(both);
             if (f.eye.w > 0.0) \{
                 float pixels = f.lots.y / max(length(f.eye.xyz - in.world), 0.1);
                 float red = (maps & 2) != 0 ? rough_held.r : 0.0;
@@ -642,7 +649,7 @@ SHADERS := """
             int y = int(place.y);
             // Skin's wrapped light is not kept off by the thing itself:
             // finish[16].y is a metre towards the light in the map's depth.
-            float sun_away = sun_strength > 0.0 ? min(sun_facing / sun_strength - 0.15, 0.0) : 0.0;
+            float sun_away = sun_strength > 0.0 ? min(sun_facing / sun_strength, 0.0) : 0.0;
             float deep = (in.s.z + sun_away * sunk * f.finish[24].y) * f.steps[k + 2].x + f.steps[k + 2].y;
             float near = min(deep, 1.0) - (0.0015 + 0.006 * max(1.0 - lambert, 0.0)) * f.steps[k + 2].z;
             // The 2 by 2 texels around the place: each of the 9 it may
@@ -660,7 +667,7 @@ SHADERS := """
         lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share * cloth_kept);
         if (wrapped) \{
             // gfx3d.skin_wrap for each channel, in place of the cosine.
-            float3 round = saturate((sun_facing / sun_strength + wrap) / (1.0 + wrap)) * sun_strength;
+            float3 round = skin_wrap(sun_facing / sun_strength, wrap) * sun_strength;
             lit += in.sun * ((round - max(sun_facing, 0.0)) * (share * cloth_kept));
         }
         // The surroundings' light from where the surface faces
@@ -670,7 +677,7 @@ SHADERS := """
             if (f.haze.w > 0.5) soft = pow(soft, float3(2.2));
             lit += soft * f.extra.x;
         }
-        float shine = in.mat.x;
+        float shine = metal_held;
         // gfx3d.look_code: a gloss, or -4 - gloss with kept normals.
         float gloss = in.mat.y < -3.75 ? -4.0 - in.mat.y : in.mat.y;
         // A material (std.gfx3d.81): mat.x is its metal and mat.y its
@@ -782,7 +789,7 @@ SHADERS := """
                         int y = int(st.y * float(side));
                         float bias = 2.0 * deep / float(side) * (1.0 + 3.0 * (1.0 - saturate(abs(facing)))) + 0.01;
                         // Skin's wrapped light is not kept off by the thing itself.
-                        bias += min(max(0.15 - facing, 0.0) * sunk, far * 0.9) * deep / far;
+                        bias += min(max(-facing, 0.0) * sunk, far * 0.9) * deep / far;
                         float near = reach / (reach - 0.05) * (1.0 - 0.05 / max(deep - bias, 0.05));
                         float seen = 0.0;
                         for (int j = -1; j <= 1; j++)
@@ -793,7 +800,7 @@ SHADERS := """
                 }
                 float3 c = lamp.color.rgb * fade;
                 if (widest > 0.0) \{
-                    added += c * saturate((facing + wrap) / (1.0 + wrap));
+                    added += c * skin_wrap(facing, wrap);
                     if (facing <= 0.0) \{
                         added += c * (-facing * through);
                         continue;
