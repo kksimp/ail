@@ -3805,11 +3805,12 @@ fn Vulkan.fill_order(mut self, scene gfx3d.Scene)
             continue
         if self.pictures_late and not scene.items[n].pictured(pictures)
             continue
-        if scene.is_laid(n)
-            laid.push(n)
-            continue
         if scene.items[n].clear()
-            clear.push(n)
+            # A mark has a veil: only here is it asked, not of every item.
+            if scene.is_laid(n)
+                laid.push(n)
+            else
+                clear.push(n)
             continue
         if q >= had
             self.order.push(n)
@@ -4847,6 +4848,14 @@ fn Vulkan.back_triangles(mut self, handle int) ! VulkanError
             triangles,
             regions,
         )
+    # The draws of this frame read them: transfer writes (0x1000) are visible
+    # to index reads (0x2) in the vertex input stage (0x4).
+    barrier := info(46, 24)
+    u32_at(barrier, 16, 0x1000)
+    u32_at(barrier, 20, 0x2)
+    unsafe
+        vkCmdPipelineBarrier(self.command, 0x1000, 0x4, 0, 1, barrier, 0, 0, 0, 0)
+    release(barrier)
     self.backs[chunk].used += need
     self.backs[chunk].live += 1
     self.loaded[handle].back = self.backs[chunk].buffer
