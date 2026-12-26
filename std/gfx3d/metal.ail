@@ -1142,30 +1142,6 @@ SHADERS := """
         // under water, extra.z 1 over its size.
         float puddle = 0.0;
         float pool = 1.0;
-        // Under a cover the rain does not reach (std.gfx3d.85,
-        // gfx3d.rain_open): rain is gfx3d.rain_slot.
-        float open = 1.0;
-        float soak = 0.0;
-        float snow = 0.0;
-        if ((fx_set & 16896) == 16896 && veil == 0 && f.rain[2].w > 0.0) \{
-            float rx = in.world.x * f.rain[0].x + f.rain[0].z;
-            float rz = in.world.z * f.rain[0].y + f.rain[0].w;
-            if (rx >= f.rain[1].x + 6.0 && rx <= f.rain[1].z - 5.0
-                && rz >= f.rain[1].y + 6.0 && rz <= f.rain[1].w - 5.0) \{
-                int ix = int(rx);
-                int iz = int(rz);
-                float part_x = rx - float(ix);
-                float part_z = rz - float(iz);
-                float3 over = float3(1.0 - part_x, 1.0, part_x);
-                float3 along = float3(1.0 - part_z, 1.0, part_z);
-                float under = min(in.world.y * f.rain[2].x + f.rain[2].y, 1.0) - f.rain[2].z;
-                float clear = 0.0;
-                for (int j = -1; j <= 1; j++)
-                    for (int i = -1; i <= 1; i++)
-                        clear += under <= map.read(uint2(ix + i, iz + j)) ? over[i + 1] * along[j + 1] : 0.0;
-                open = clear * 0.25;
-            }
-        }
         // The ground under grass (std.gfx3d.115); a veil is not ground. By
         // its share it holds no water, as a leaf holds none.
         Lawn under_grass;
@@ -1175,10 +1151,14 @@ SHADERS := """
         if ((fx_set & 4194304) != 0 && veil == 0) under_grass = lawn_kept(in.world, lawn, land);
         float leafy = leaf ? 1.0 : under_grass.share;
         // How much of the wetness the item takes (gfx3d.rain_taken).
+        float soak = 0.0;
+        float snow = 0.0;
+        float take_code = 1.0;
+        float take_alpha = 1.0;
         if ((fx_set & 512) != 0 && veil == 0) \{
             int code = int((in.color.w - floor(in.color.w)) * 64.0 + 0.5);
-            open *= float(31 - (code & 31)) / 31.0;
-            if (code >= 32) open *= saturate(sampled.a * 2.0 - 1.0);
+            take_code = float(31 - (code & 31)) / 31.0;
+            if (code >= 32) take_alpha = saturate(sampled.a * 2.0 - 1.0);
             // What it drinks here (gfx3d.soak_at).
             float red = (maps & 2) != 0 ? rough_held.r : 0.0;
             int drinks = int(floor(in.color.w));
@@ -1220,6 +1200,52 @@ SHADERS := """
                 }
             }
         }
+        // Under a cover the rain does not reach (std.gfx3d.85,
+        // gfx3d.rain_open): rain is gfx3d.rain_slot.
+        float open = 1.0;
+        // Read only where water can stay: nothing of it shows where the
+        // item takes no rain, nor where nothing faces up, but for what drinks
+        // it, drops, and snow over a normal map.
+        bool pooled = ((fx_set & 2560) == 2560 && !leaf && lies > 0.95) || soak > 0.0
+            || ((fx_set & 537002496) == 537002496 && in.mat.x >= 16.0)
+            || (f.shaft[2].w > 0.0 && lies > 0.35);
+        if ((fx_set & 16896) == 16896 && veil == 0 && f.rain[2].w > 0.0
+            && take_code * take_alpha > 0.0 && (n.y > 0.0 || pooled)) \{
+            float rx = in.world.x * f.rain[0].x + f.rain[0].z;
+            float rz = in.world.z * f.rain[0].y + f.rain[0].w;
+            if (rx >= f.rain[1].x + 6.0 && rx <= f.rain[1].z - 5.0
+                && rz >= f.rain[1].y + 6.0 && rz <= f.rain[1].w - 5.0) \{
+                int ix = int(rx);
+                int iz = int(rz);
+                float part_x = rx - float(ix);
+                float part_z = rz - float(iz);
+                float3 over = float3(1.0 - part_x, 1.0, part_x);
+                float3 along = float3(1.0 - part_z, 1.0, part_z);
+                float under = min(in.world.y * f.rain[2].x + f.rain[2].y, 1.0) - f.rain[2].z;
+                // The 3 by 3 texels around the place in four gathers of 2 by 2
+                // (w, z, x, y are the lower and upper row), summed in the
+                // order the reads were.
+                constexpr sampler four(coord::normalized, filter::nearest, address::clamp_to_edge);
+                float2 per = 1.0 / float2(map.get_width(), map.get_height());
+                float4 sw = map.gather(four, float2(ix, iz) * per);
+                float4 se = map.gather(four, float2(ix + 1, iz) * per);
+                float4 nw = map.gather(four, float2(ix, iz + 1) * per);
+                float4 ne = map.gather(four, float2(ix + 1, iz + 1) * per);
+                float clear = 0.0;
+                clear += under <= sw.w ? over.x * along.x : 0.0;
+                clear += under <= sw.z ? over.y * along.x : 0.0;
+                clear += under <= se.z ? over.z * along.x : 0.0;
+                clear += under <= sw.x ? over.x * along.y : 0.0;
+                clear += under <= sw.y ? over.y * along.y : 0.0;
+                clear += under <= se.y ? over.z * along.y : 0.0;
+                clear += under <= nw.x ? over.x * along.z : 0.0;
+                clear += under <= nw.y ? over.y * along.z : 0.0;
+                clear += under <= ne.y ? over.z * along.z : 0.0;
+                open = clear * 0.25;
+            }
+        }
+        open *= take_code;
+        open *= take_alpha;
         // Lying snow (std.gfx3d.130, gfx3d.snow_share): shaft[2].w is
         // Scene.snow_cover. Where it lies it wins over water, soak and shine.
         if ((fx_set & 512) != 0 && veil == 0 && f.shaft[2].w > 0.0) \{
@@ -1245,7 +1271,9 @@ SHADERS := """
         }
         if ((fx_set & 2560) == 2560 && veil == 0) \{
             float2 spot = in.world.xz * f.extra.z;
-            float wave = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
+            float wave = 0.0;
+            if (!leaf && lies > 0.95 && open > 0.0 && leafy < 1.0)
+                wave = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
             // gfx3d.puddle_from.
             float rest = 1.0 - saturate(f.extra.y);
             float rest4 = rest * rest * rest * rest;
@@ -6128,10 +6156,14 @@ fn Metal.encode_map(
             msg3(enc, "setVertexBytes:length:atIndex:", address(f), FRAME_FLOATS * 4, 3)
             # By number and in place, as in `run`: a list picked by `if` was
             # a copy of the part's runs.
-            runs := if part.lamp < 0 then plan.map.len() else plan.lamps[part.lamp].len()
+            # The rain's square has draws of its own.
+            rain := part.rain
+            runs := if rain then plan.rain.len() else (if part.lamp < 0 then plan.map.len() else plan.lamps[part.lamp].len())
             for q in 0..runs
                 mut run := gfx3d.Run(item: 0, first: 0, count: 0)
-                if part.lamp < 0
+                if rain
+                    run = plan.rain[q]
+                elif part.lamp < 0
                     run = plan.map[q]
                 else
                     run = plan.lamps[part.lamp][q]

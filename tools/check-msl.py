@@ -37,13 +37,14 @@ float4x4 operator*(float4x4, float4x4);
 #define fragment
 #define kernel
 #define thread
-namespace filter { constexpr int linear = 0; }
+namespace filter { constexpr int linear = 0; constexpr int nearest = 1; }
+namespace coord { constexpr int normalized = 0; }
 namespace address { constexpr int clamp_to_edge = 0; }
-struct sampler { sampler() = default; constexpr sampler(int, int) {} };
+struct sampler { sampler() = default; constexpr sampler(int, int) {} constexpr sampler(int, int, int) {} };
 struct level { level(float); };
 struct gradient2d { gradient2d(float2, float2); };
 template <class T> struct texture2d { float4 sample(sampler, float2) const; float4 sample(sampler, float2, level) const; float4 sample(sampler, float2, gradient2d) const; float4 read(uint2) const; uint get_width() const; uint get_height() const; };
-template <class T> struct depth2d { float read(uint2) const; };
+template <class T> struct depth2d { float read(uint2) const; float4 gather(sampler, float2) const; uint get_width() const; uint get_height() const; };
 template <class T> struct texturecube { float4 sample(sampler, float3, level) const; };
 template <class T> struct texture3d { float4 sample(sampler, float3, level) const; };
 template <class T> struct depth2d_ms { float read(uint2, uint) const; };

@@ -27,6 +27,25 @@ fn Module.op(mut self, code int, args List[int])
     self.words.push((args.len() + 1) * 65536 + code)
     self.words.extend(args)
 
+## Opens work done only where `on` holds; returns the label it was asked
+## at, the work's and the one they meet at, for `end_if`.
+fn begin_if(mut m Module, on int)(int, int, int)
+    before := m.id()
+    work := m.id()
+    done := m.id()
+    m.op(249, [before])
+    m.op(248, [before])
+    m.op(247, [done, 0])
+    m.op(250, [on, work, done])
+    m.op(248, [work])
+    (before, work, done)
+
+## Closes it: `made` where the work ran, `held` elsewhere (OpPhi 245).
+fn end_if(mut m Module, kind int, before int, work int, done int, made int, held int) int
+    m.op(249, [done])
+    m.op(248, [done])
+    emit(mut m, 245, kind, [made, work, held, before])
+
 ## The words of the name "main".
 MAIN_A := 0x6E69616D
 
@@ -1456,8 +1475,6 @@ fn mesh_fragment(
         wet = b.zero
         if lamps.lawn
             lawn_kept(mut m, b, d, mut lamps, glsl)
-        if lamps.cover
-            lamps.open = rain_open(mut m, b, d, lamps, glsl)
         if takes
             # How much of the wetness the item takes (gfx3d.rain_taken):
             # OpFOrdGreaterThanEqual 190, GLSL.std.450 Floor 8. Its picture is
@@ -1563,7 +1580,52 @@ fn mesh_fragment(
                     b.float_t,
                     [by_alpha, stays, b.one],
                 )])
-            if lamps.cover
+        if lamps.cover
+            # Read only where water can stay: nothing of it shows where the
+            # item takes no rain, nor where nothing faces up, but for what
+            # drinks it, drops, and snow over a normal map.
+            # OpFOrdGreaterThan 186, OpLogicalOr 166, OpLogicalAnd 167.
+            mut need := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [unit, 1]), b.zero])
+            if lamps.puddles
+                mut pooled := emit(mut m, 186, d.bool_t, [level, lamps.pudc[6]])
+                if not layered and not veiled
+                    pooled = emit(mut m, 167, d.bool_t, [pooled, emit(mut m, 188, d.bool_t, [
+                        emit(mut m, 81, b.float_t, [mat, 3]),
+                        b.zero,
+                    ])])
+                need = emit(mut m, 166, d.bool_t, [need, pooled])
+            if takes
+                need = emit(mut m, 166, d.bool_t, [need, emit(
+                    mut m,
+                    186,
+                    d.bool_t,
+                    [soak, b.zero],
+                )])
+            if lamps.beads
+                need = emit(mut m, 166, d.bool_t, [need, emit(
+                    mut m,
+                    186,
+                    d.bool_t,
+                    [lamps.bead_count, b.zero],
+                )])
+            if lamps.snowy
+                need = emit(mut m, 166, d.bool_t, [need, emit(
+                    mut m,
+                    186,
+                    d.bool_t,
+                    [level, lamps.snowc[0]],
+                )])
+            if takes
+                need = emit(mut m, 167, d.bool_t, [need, emit(
+                    mut m,
+                    186,
+                    d.bool_t,
+                    [taken, b.zero],
+                )])
+            before, work, met := begin_if(mut m, need)
+            read := rain_open(mut m, b, d, lamps, glsl)
+            lamps.open = end_if(mut m, b.float_t, before, work, met, read, b.one)
+            if takes
                 lamps.open = emit(mut m, 133, b.float_t, [lamps.open, taken])
             # Lying snow (std.gfx3d.130, gfx3d.snow_share): where it lies it
             # wins over water, soak, gloss and the finishes' shine.
@@ -1816,6 +1878,21 @@ fn mesh_fragment(
             spot := emit(mut m, 61, b.v3, [lamps.in_world])
             sx := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [spot, 0]), per])
             sz := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [spot, 2]), per])
+            # Its pattern only where a puddle can lie.
+            mut lay := emit(mut m, 186, d.bool_t, [level, lamps.pudc[6]])
+            if not layered and not veiled
+                lay = emit(mut m, 167, d.bool_t, [lay, emit(mut m, 188, d.bool_t, [
+                    emit(mut m, 81, b.float_t, [mat, 3]),
+                    b.zero,
+                ])])
+            if lamps.cover
+                lay = emit(mut m, 167, d.bool_t, [lay, emit(
+                    mut m,
+                    186,
+                    d.bool_t,
+                    [lamps.open, b.zero],
+                )])
+            start, inside, after := begin_if(mut m, lay)
             wide := puddle_wave(mut m, b, lamps, glsl, sx, sz)
             fine := puddle_wave(
                 mut m,
@@ -1835,6 +1912,7 @@ fn mesh_fragment(
                 emit(mut m, 133, b.float_t, [lamps.pudc[0], wide]),
                 emit(mut m, 133, b.float_t, [lamps.pudc[1], fine]),
             ])
+            pattern := end_if(mut m, b.float_t, start, inside, after, wave, b.zero)
             # gfx3d.puddle_from. GLSL.std.450 FClamp is 43.
             rest := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
                 glsl,
@@ -1865,7 +1943,7 @@ fn mesh_fragment(
                 49,
                 from,
                 emit(mut m, 129, b.float_t, [from, lamps.pudc[5]]),
-                wave,
+                pattern,
             ])
             lamps.puddle = emit(mut m, 133, b.float_t, [in_water, emit(mut m, 12, b.float_t, [
                 glsl,
@@ -2285,7 +2363,10 @@ fn mesh_fragment(
                 0,
             ])
         spot := emit(mut m, 61, b.v3, [lamps.in_world])
-        slope_x, slope_z := ring_slope(
+        # The drops' squares only where a ring can show: a puddle, or water
+        # that ripples (OpFOrdGreaterThan 186, OpPhi 245).
+        dry, wetted, joined := begin_if(mut m, emit(mut m, 186, d.bool_t, [ringed, b.zero]))
+        made_x, made_z := ring_slope(
             mut m,
             b,
             lamps,
@@ -2295,6 +2376,8 @@ fn mesh_fragment(
             clock,
             per,
         )
+        slope_x := end_if(mut m, b.float_t, dry, wetted, joined, made_x, b.zero)
+        slope_z := emit(mut m, 245, b.float_t, [made_z, wetted, b.zero, dry])
         eye := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c0])])
         to_eye := emit(mut m, 131, b.v3, [emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2]), spot])
         away := emit(mut m, 12, b.float_t, [
