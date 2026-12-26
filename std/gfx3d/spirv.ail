@@ -589,7 +589,18 @@ fn mesh_fragment(
         for v in [dx * crests * 6.2832, dz * crests * 6.2832, rate, dx * part, dz * part]
             ripples.push((m.id(), v))
     glass := m.id()
-    if veiled or lamps.glassy
+    # A shader for cut-outs also leaves out the pixels of an item's `fade`
+    # (std.gfx3d.108), by where the pixel is.
+    cutting := lit and not layered and not veiled and (extras & gfx3d.EXTRA_CUTOUTS) != 0
+    fades := Fades(
+        two: m.id(),
+        four: m.id(),
+        quarter: m.id(),
+        over: m.id(),
+        all: m.id(),
+        half: m.id(),
+    )
+    if veiled or lamps.glassy or cutting
         entry_args.push(coord)
     m.op(15, entry_args)
     # OpExecutionMode OriginUpperLeft.
@@ -629,6 +640,8 @@ fn mesh_fragment(
         m.op(72, [lamps.frame_t, 9, 35, 1408])
     if lamps.puddles
         m.op(72, [lamps.frame_t, 9, 35, 1664])
+    if cutting and not lamps.glassy
+        m.op(71, [coord, 11, 15])
     if lamps.glassy
         # The frame before at set 1, binding 8, its depths at binding 7,
         # and six vectors of the block: `Scene.mirror_block`.
@@ -709,6 +722,10 @@ fn mesh_fragment(
     m.op(59, [in_v3, in_ambient, 1])
     m.op(59, [in_v3, in_sun, 1])
     m.op(59, [out_v4_t, out_c, 3])
+    if cutting
+        declare_fades(mut m, b, fades)
+        if not lamps.glassy
+            m.op(59, [flat_v4, coord, 1])
     if lamps.glassy
         m.op(59, [flat_v4, coord, 1])
         m.op(59, [sampled_ptr, deep, 0])
@@ -750,6 +767,8 @@ fn mesh_fragment(
     mut water := 0
     mut bend := 0
     mut plus := 0
+    mut fade_code := 0
+    mut cut_at := 0
     if lit
         mat = emit(mut m, 61, b.v4, [lamps.in_mat])
         if veiled
@@ -780,7 +799,18 @@ fn mesh_fragment(
             ])])
         # A cut-out seen from behind is lit on that side. OpLogicalNot 168.
         behind := emit(mut m, 168, d.bool_t, [emit(mut m, 61, d.bool_t, [in_front])])
-        holes := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
+        # With a fade the record's number holds its code as well.
+        mut cut_w := emit(mut m, 81, b.float_t, [mat, 3])
+        if cutting
+            fade_code = fade_of(mut m, b, glsl, fades, cut_w)
+            cut_w = emit(mut m, 131, b.float_t, [cut_w, emit(
+                mut m,
+                133,
+                b.float_t,
+                [fade_code, fades.four],
+            )])
+            cut_at = cut_w
+        holes := emit(mut m, 186, d.bool_t, [cut_w, b.zero])
         # A ground's mat.w is how often its layers repeat, and back faces of a
         # solid are not drawn.
         # gfx3d.look_code: under -2.25 the mesh's normals are kept.
@@ -1517,7 +1547,7 @@ fn mesh_fragment(
         # After every sample, so that a discarded pixel takes no part in
         # derivatives. OpSelectionMerge 247, OpKill 252; OpFOrdLessThan 184.
         alpha := emit(mut m, 81, b.float_t, [texel, 3])
-        cutoff := emit(mut m, 81, b.float_t, [mat, 3])
+        cutoff := cut_at
         mut hole := emit(mut m, 184, d.bool_t, [alpha, cutoff])
         if covered
             # A cut-out's edge (std.gfx3d.47): the alpha written says how much
@@ -1552,6 +1582,16 @@ fn mesh_fragment(
                 b.float_t,
                 [cut, inside, b.one],
             )])
+        # OpLogicalOr 166.
+        hole = emit(mut m, 166, d.bool_t, [hole, fade_gone(
+            mut m,
+            b,
+            d.bool_t,
+            glsl,
+            fades,
+            fade_code,
+            emit(mut m, 61, b.v4, [coord]),
+        )])
         gone := m.id()
         kept := m.id()
         m.op(247, [kept, 0])
@@ -1563,6 +1603,69 @@ fn mesh_fragment(
     m.op(253, [])
     m.op(56, [])
     finish(m)
+
+## The numbers the code of a fade needs: 2, 4, a quarter, 16.5, 32 and 0.5.
+struct Fades
+    two int
+    four int
+    quarter int
+    over int
+    all int
+    half int
+
+fn declare_fades(mut m Module, b Base, f Fades)
+    m.op(43, [b.float_t, f.two, 0x40000000])
+    m.op(43, [b.float_t, f.four, 0x40800000])
+    m.op(43, [b.float_t, f.quarter, 0x3E800000])
+    m.op(43, [b.float_t, f.over, 0x41840000])
+    m.op(43, [b.float_t, f.all, 0x42000000])
+    m.op(43, [b.float_t, f.half, 0x3F000000])
+
+## The fade code in the number `held` a record has for the cut-off
+## (`gfx3d.FADE_STEP`): 0 for a sky, whose number is under 0. GLSL.std.450
+## Floor 8, FMax 40.
+fn fade_of(mut m Module, b Base, glsl int, f Fades, held int) int
+    emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 133, b.float_t, [held, f.quarter])]),
+        b.zero,
+    ])
+
+## `v` halved and rounded down, and what is left over, 0 or 1.
+fn halved(mut m Module, b Base, glsl int, f Fades, v int)(int, int)
+    down := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 133, b.float_t, [v, f.half])])
+    (down, emit(mut m, 131, b.float_t, [v, emit(mut m, 133, b.float_t, [down, f.two])]))
+
+## Whether the fade code `code` leaves out the pixel at `spot`, as
+## `gfx3d.fade_hides` says. GLSL.std.450 FAbs 4; OpFOrdGreaterThanEqual 190.
+fn fade_gone(mut m Module, b Base, bool_t int, glsl int, f Fades, code int, spot int) int
+    x := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 81, b.float_t, [spot, 0])])
+    y := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 81, b.float_t, [spot, 1])])
+    x_half, a := halved(mut m, b, glsl, f, x)
+    y_half, bb := halved(mut m, b, glsl, f, y)
+    _, c := halved(mut m, b, glsl, f, x_half)
+    _, dd := halved(mut m, b, glsl, f, y_half)
+    first := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [
+            emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 131, b.float_t, [a, bb])]),
+            f.two,
+        ]),
+        bb,
+    ])
+    second := emit(mut m, 129, b.float_t, [
+        emit(mut m, 133, b.float_t, [
+            emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 131, b.float_t, [c, dd])]),
+            f.two,
+        ]),
+        dd,
+    ])
+    k := emit(mut m, 129, b.float_t, [emit(mut m, 133, b.float_t, [first, f.four]), second])
+    start := emit(mut m, 184, bool_t, [k, code])
+    end := emit(mut m, 190, bool_t, [k, emit(mut m, 131, b.float_t, [f.all, code])])
+    # Up to 16 from the start of the pattern, from 17 from its end.
+    low := emit(mut m, 184, bool_t, [code, f.over])
+    emit(mut m, 169, bool_t, [low, start, end])
 
 ## The frame's `haze`: exposure in z, and in w the tone of a graded frame, 0 for
 ## none, 1 clamp, 2 Reinhard, 3 filmic (std.gfx3d.39).
@@ -1750,9 +1853,8 @@ pub fn cut_fragment_words(covered bool = false) List[int]
     half := m.id()
     tiny := m.id()
     m.op(17, [1])
-    if covered
-        # OpExtInstImport "GLSL.std.450".
-        m.op(11, [glsl, 0x4C534C47, 0x6474732E, 0x3035342E, 0])
+    # OpExtInstImport "GLSL.std.450".
+    m.op(11, [glsl, 0x4C534C47, 0x6474732E, 0x3035342E, 0])
     m.op(14, [0, 1])
     if covered
         m.op(15, [4, entry, MAIN_A, 0, in_uv, in_mat, out_c])
@@ -1784,13 +1886,27 @@ pub fn cut_fragment_words(covered bool = false) List[int]
         # 0.5 and 1e-6, as the lit shader has them.
         m.op(43, [b.float_t, half, 0x3F000000])
         m.op(43, [b.float_t, tiny, 0x358637BD])
+    fades := Fades(
+        two: m.id(),
+        four: m.id(),
+        quarter: m.id(),
+        over: m.id(),
+        all: m.id(),
+        half: m.id(),
+    )
+    declare_fades(mut m, b, fades)
     m.op(54, [b.void_t, entry, 0, b.fn_t])
     m.op(248, [m.id()])
     uv := emit(mut m, 61, v2, [in_uv])
     texel := emit(mut m, 87, b.v4, [emit(mut m, 61, sampled_t, [picture]), uv])
     alpha := emit(mut m, 81, b.float_t, [texel, 3])
     mat := emit(mut m, 61, b.v4, [in_mat])
-    cutoff := emit(mut m, 81, b.float_t, [mat, 3])
+    # Without the code of a fade (std.gfx3d.108), which leaves shadows alone.
+    held := emit(mut m, 81, b.float_t, [mat, 3])
+    cutoff := emit(mut m, 131, b.float_t, [held, emit(mut m, 133, b.float_t, [
+        fade_of(mut m, b, glsl, fades, held),
+        fades.four,
+    ])])
     mut hole := emit(mut m, 184, bool_t, [alpha, cutoff])
     mut inside := b.one
     if covered

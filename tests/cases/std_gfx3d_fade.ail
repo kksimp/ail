@@ -1,0 +1,132 @@
+## std.gfx3d.108: `Instance.fade` leaves a fixed pattern of pixels out of the
+## camera's picture, so that one level of a thing goes while the next comes.
+## Every line ends true.
+use std.gfx3d
+use std.gfx3d.render
+
+## A box above the ground in the sun, in `color` at `fade`; then, when
+## `second` is not 0, another in that color in the same place at `fade - 1`.
+## With `there` false there is no box.
+fn picture(
+    mut r render.Renderer,
+    box int,
+    ground int,
+    fade float,
+    second int,
+    there bool,
+    casts bool = true,
+) List[int] ! render.RenderError
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(3.0, 4.0, 6.0), gfx3d.v3(0.0, 0.5, 0.0), 50.0, 1.5),
+        [],
+        0x8090a0,
+    )
+    scene.light.shadows = true
+    scene.light.dir = gfx3d.v3(-0.4, -1.0, -0.3).unit()
+    scene.items.push(gfx3d.Instance(
+        mesh: ground,
+        at: gfx3d.v3(0.0, -0.05, 0.0),
+        color: 0x909090,
+        casts: false,
+    ))
+    if there
+        scene.items.push(gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(0.0, 1.2, 0.0),
+            color: 0xc04020,
+            fade: fade,
+            casts: casts,
+        ))
+    if second != 0
+        scene.items.push(gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(0.0, 1.2, 0.0),
+            color: second,
+            fade: fade - 1.0,
+            casts: false,
+        ))
+    img := r.render(scene, 240, 160)?
+    [img.pixel(x, y) for y in 0..160 for x in 0..240]
+
+## How many pixels of `a` and `b` differ.
+fn apart(a List[int], b List[int]) int
+    mut n := 0
+    for i in 0..a.len()
+        if a[i] != b[i]
+            n += 1
+    n
+
+fn main() ! render.RenderError
+    # The pattern: a code leaves out that many pixels of every sixteen, and a
+    # fade and the one a whole step under it leave out each pixel once.
+    mut counts := true
+    mut once := true
+    for code in 1..17
+        mut gone := 0
+        for y in 0..4
+            for x in 0..4
+                first := gfx3d.fade_hides(code, x + 8, y + 12)
+                other := gfx3d.fade_hides(32 - code, x + 8, y + 12)
+                if first
+                    gone += 1
+                if code < 16 and first == other
+                    once = false
+        if gone != code
+            counts = false
+    half := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0, fade: 0.5)
+    back := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0, fade: -0.5)
+    print("a code leaves out that many of sixteen pixels: {counts}; a fade and the one a step under it leave each pixel out once: {once}; codes {half.fade_code()} {back.fade_code()} {gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0).fade_code()}")
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    ground := r.add_mesh(gfx3d.box(20.0, 0.1, 20.0))
+    whole := picture(mut r, box, ground, 0.0, 0, true)?
+    bare := picture(mut r, box, ground, 0.0, 0, false)?
+    shade := picture(mut r, box, ground, 0.0, 0, true, casts: false)?
+    # The box's own pixels: where it changes a picture in which it casts nothing.
+    mut own := 0
+    for i in 0..whole.len()
+        if shade[i] != bare[i]
+            own += 1
+    for fade in [0.25, 0.5, 0.75]
+        faded := picture(mut r, box, ground, fade, 0, true)?
+        mut left := 0
+        mut beside := 0
+        for i in 0..whole.len()
+            if shade[i] == bare[i]
+                # Outside the box the picture is the whole one, shadow and all.
+                if faded[i] != whole[i]
+                    beside += 1
+            elif faded[i] == whole[i]
+                left += 1
+        share := left.to_float() / own.to_float()
+        print("at {fade} about {((1.0 - fade) * 100.0):.0} of 100 of its pixels are left: {(share - (1.0 - fade)).abs() < 0.03}; its shadow and the rest are as before: {beside == 0}")
+    gone := picture(mut r, box, ground, 1.0, 0, true)?
+    other := picture(mut r, box, ground, -1.0, 0, true)?
+    # Gone from the picture, its shadow stays: outside its own pixels the whole picture.
+    mut kept_shadow := true
+    for i in 0..whole.len()
+        if shade[i] == bare[i] and gone[i] != whole[i]
+            kept_shadow = false
+    print("at 1 and at -1 nothing of it is drawn: {apart(gone, other) == 0 and apart(gone, whole) >= own - 200}; its shadow stays: {kept_shadow and apart(gone, bare) > 100}")
+    # Two levels in one place, one going and one coming.
+    blue := picture(mut r, box, ground, 1.0, 0x2040c0, true)?
+    mut mixes := true
+    for step in 1..16
+        t := step.to_float() / 16.0
+        both := picture(mut r, box, ground, t, 0x2040c0, true)?
+        mut first := 0
+        mut next := 0
+        mut neither := 0
+        for i in 0..whole.len()
+            if shade[i] == bare[i]
+                continue
+            if both[i] == whole[i]
+                first += 1
+            elif both[i] == blue[i]
+                next += 1
+            else
+                neither += 1
+        want := own.to_float() * t
+        if neither != 0 or (next.to_float() - want).abs() > own.to_float() * 0.03
+            mixes = false
+    print("one level going and the next coming fill every pixel once, in fifteen steps: {mixes}")

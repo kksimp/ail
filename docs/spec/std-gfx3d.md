@@ -2381,7 +2381,9 @@ picks. `d.pick(kind, id, at, size, loaded = 0, seen = true)` gives the
 - A level changes only when the size is 15% past its limit, after half a
   second at the level before, and at most 10 things change in a frame and 16
   fade at once, the largest first. `Choice.was` is the level it fades from and
-  `mix` the share of `level`, 1 in a quarter second.
+  `mix` the share of `level`, 1 in a quarter second: the items of `was` are
+  drawn with `fade: mix` and those of `level` with `fade: mix - 1`
+  (std.gfx3d.108).
 - `loaded` is the finest level the program has ready; a finer one is not
   chosen. `d.wants(most = 8)` lists the things that would be finer, largest
   first, one out of view at half its size.
@@ -2400,7 +2402,9 @@ picks. `d.pick(kind, id, at, size, loaded = 0, seen = true)` gives the
 
 `d.reach(kind, level, size)` is the distance in metres within which a thing
 is worth drawing at `level`, for cells and merged meshes. A kind that is not
-there gives level 0 and reach 0. *(ADR 1815)*
+there gives level 0 and reach 0. An `id` names a thing within its kind: a
+person's face and clothes are two kinds picked with the same `id`, each with
+its own limits, places and levels. *(ADR 1815)*
 
 ```ail rules=std.gfx3d.106
 use std.gfx3d
@@ -2453,6 +2457,33 @@ fn main()
     for _ in 0..60
         d.spent(33.4, work_ms: 20.0)
     print("{d.quality() < 1.0} {d.cost_at(1.0) == none}")   # true true
+```
+
+**std.gfx3d.108** — `Instance.fade`, from -1 to 1 and 0 by default, leaves a
+fixed pattern of pixels out of the camera's picture: `fade` rounded to
+sixteenths says how many of every sixteen, in a pattern four pixels each way
+that stands still on the screen. Under 0 the pattern is taken from its other
+end, so an item at `f` and one at `f - 1` in the same place fill every pixel
+once: one level of a thing going while the next comes, with nothing blended
+and nothing sorted. At 1 and at -1 nothing of the item is drawn. Its shadow
+is as without a fade, so of two levels one casts (std.gfx3d.109). The three
+renderers leave out the same pixels (`gfx3d.fade_hides`). A fading item hides
+nothing (std.gfx3d.78); a ground of layers, a sky and a veil have no fade.
+*(ADR 1816)*
+
+```ail rules=std.gfx3d.108
+use std.gfx3d
+
+fn main()
+    at := gfx3d.v3(0.0, 0.0, 0.0)
+    going := gfx3d.Instance(mesh: 0, at: at, color: 0xc04020, fade: 0.25)
+    coming := gfx3d.Instance(mesh: 1, at: at, color: 0xc04020, fade: 0.25 - 1.0, casts: false)
+    mut both := 0
+    for y in 0..4
+        for x in 0..4
+            if gfx3d.fade_hides(going.fade_code(), x, y) == gfx3d.fade_hides(coming.fade_code(), x, y)
+                both += 1
+    print("{going.fade_code()} {coming.fade_code()} {both}")   # 4 28 0
 ```
 
 **std.gfx3d.109** — `Instance.shows` says where an item is drawn: the sum of

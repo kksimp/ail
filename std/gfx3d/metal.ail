@@ -166,6 +166,8 @@ SHADERS := """
         Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(0.0, 0.0, 1.0));
         return f.lm * blown(inst[iid], b.at);
     }
+    // The cut-off without the code of a fade (std.gfx3d.108), which leaves
+    // shadows alone: gfx3d.FADE_STEP.
     struct C \{ float4 pos [[position]]; float2 uv; float cut [[flat]]; };
     vertex C map_cut_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                        device const packed_float3* p [[buffer(0)]],
@@ -176,7 +178,7 @@ SHADERS := """
         C o;
         o.pos = f.lm * blown(inst[iid], float4(float3(p[idx[vid]]), 1.0));
         o.uv = float2(uv[idx[vid]]);
-        o.cut = inst[iid].mat.w;
+        o.cut = inst[iid].mat.w - 4.0 * max(floor(inst[iid].mat.w * 0.25), 0.0);
         return o;
     }
     vertex C map_cut_bent_v(uint vid [[vertex_id]], uint iid [[instance_id]],
@@ -192,12 +194,26 @@ SHADERS := """
         C o;
         o.pos = f.lm * blown(inst[iid], b.at);
         o.uv = float2(uv[i]);
-        o.cut = inst[iid].mat.w;
+        o.cut = inst[iid].mat.w - 4.0 * max(floor(inst[iid].mat.w * 0.25), 0.0);
         return o;
     }
     fragment void map_cut_f(C in [[stage_in]], texture2d<float> picture [[texture(1)]],
                             sampler smooth [[sampler(0)]]) \{
         if (picture.sample(smooth, in.uv).a < in.cut) discard_fragment();
+    }
+    // gfx3d.fade_hides (std.gfx3d.108): whether the fade code leaves out the
+    // pixel at `at`.
+    static bool fade_gone(float code, float2 at) \{
+        if (code < 0.5) return false;
+        int x = int(at.x);
+        int y = int(at.y);
+        int a = x & 1;
+        int b = y & 1;
+        int c = (x >> 1) & 1;
+        int d = (y >> 1) & 1;
+        int k = 4 * (2 * (a ^ b) + b) + 2 * (c ^ d) + d;
+        int n = int(code + 0.5);
+        return n <= 16 ? k < n : k >= 32 - n;
     }
     // gfx3d.material_light (std.gfx3d.81): the share of a light from `l` a
     // material mirrors in its own color, and the share it mirrors as it is.
@@ -374,6 +390,10 @@ SHADERS := """
         int veil = int(in.mat.z + 0.5) >> 20;
         float sheer = cut;
         if (veil > 0) cut = 0.0;
+        // A fade (std.gfx3d.108): from 4 up the number holds its code as
+        // well. A ground's number is how often its layers repeat.
+        float fading = (veil == 0 && (int(in.mat.z + 0.5) & 8) == 0) ? max(floor(cut * 0.25), 0.0) : 0.0;
+        cut -= fading * 4.0;
         if ((fx_set & 4) != 0 && cut < 0.0) \{
             // The sky (std.gfx3d.56): the surroundings at their sharpest along
             // the line of sight, graded as light is and clear of fog.
@@ -423,6 +443,7 @@ SHADERS := """
         // neighbours. What lights it is not worked out: the lamps, the
         // shadows and the mirrored sky ask no neighbour.
         bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);
+        if (fade_gone(fading, in.pos.xy)) hole = true;
         // A cut-out seen from behind is lit on that side, and a veil.
         // gfx3d.look_code: under -2.25 the mesh's normals are kept.
         if ((cut > 0.0 || veil > 0) && !front && in.mat.y >= -2.25) n = -n;
@@ -4578,7 +4599,9 @@ fn Metal.run(
                 # Front faces only: cull back 2.
                 msg1(enc, "setCullMode:", 2)
             # A solid item with no cut-off throws no pixel away.
-            whole := not blending and scene.items[run.item].cutoff <= 0.0
+            whole := not blending
+                and scene.items[run.item].cutoff <= 0.0
+                and scene.items[run.item].fade == 0.0
             mut chosen := if blending then self.clear_pso elif whole then self.whole_pso else self.mesh_pso
             if run.bends
                 chosen = if blending then self.bent_clear_pso elif whole then self.bent_whole_pso else self.bent_pso
