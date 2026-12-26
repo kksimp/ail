@@ -682,9 +682,9 @@ SHADERS := """
                 float2 uv = float2(dir.x, dir.z) / l;
                 if (dir.y < 0.0) uv = (1.0 - abs(uv.yx)) * select(float2(-1.0), float2(1.0), uv >= 0.0);
                 float2 at2 = min(max((uv * 0.5 + 0.5) * 8.0 - 0.5, float2(0.0)), float2(7.0));
-                float2 low = min(floor(at2), float2(6.0));
-                float2 f2 = at2 - low;
-                int start = int(low.y * 8.0 + low.x);
+                float2 least_at = min(floor(at2), float2(6.0));
+                float2 f2 = at2 - least_at;
+                int start = int(least_at.y * 8.0 + least_at.x);
                 float2 seen = float2(0.0);
                 for (int c = 0; c < 4; c++) \{
                     int here = start + (c & 1) + (c >> 1) * 8;
@@ -1377,7 +1377,7 @@ SHADERS := """
         // How far towards a light the place is moved, for each unit that it
         // faces away, before the light's shadow map is asked: the `thick`
         // of each finish that scatters here (gfx3d.skin_in).
-        float sunk = 0.0;
+        float sinks = 0.0;
         // Cloth's shine here (std.gfx3d.102, gfx3d.sheen_in): its color and
         // its nap, by the shares of the finishes that have one.
         float3 sheen = float3(0.0);
@@ -1401,7 +1401,7 @@ SHADERS := """
                     fringe = f.finish[first * 3 + 1].y * smoothstep(one.w * 0.5, one.w, pixels);
                     float3 part = one.rgb * much;
                     wrap += part;
-                    if (part.r + part.g + part.b > 0.0) sunk += f.finish[first * 3 + 1].x;
+                    if (part.r + part.g + part.b > 0.0) sinks += f.finish[first * 3 + 1].x;
                     if ((fx_set & 16777216) != 0) \{
                         float2 hair = f.finish[first * 3 + 1].zw;
                         combed += much * hair.x;
@@ -1419,7 +1419,7 @@ SHADERS := """
                     float much = saturate((red - 0.5235) / 0.4765) * smoothstep(one.w * 0.5, one.w, pixels);
                     float3 part = one.rgb * much;
                     wrap += part;
-                    if (part.r + part.g + part.b > 0.0) sunk += f.finish[over * 3 + 1].x;
+                    if (part.r + part.g + part.b > 0.0) sinks += f.finish[over * 3 + 1].x;
                     if ((fx_set & 16777216) != 0) \{
                         float2 hair = f.finish[over * 3 + 1].zw;
                         combed += much * hair.x;
@@ -1500,7 +1500,7 @@ SHADERS := """
             // Skin's wrapped light is not kept off by the thing itself:
             // finish[16].y is a metre towards the light in the map's depth.
             float sun_away = sun_strength > 0.0 ? min(sun_facing / sun_strength, 0.0) : 0.0;
-            float deep = (in.s.z + sun_away * sunk * f.finish[24].y) * f.steps[k + 2].x + f.steps[k + 2].y;
+            float deep = (in.s.z + sun_away * sinks * f.finish[24].y) * f.steps[k + 2].x + f.steps[k + 2].y;
             float near = min(deep, 1.0) - (0.0015 + 0.006 * max(1.0 - lambert / max(length(in.dir), 1.0), 0.0)) * f.steps[k + 2].z;
             // The 2 by 2 texels around the place: each of the 9 it may
             // touch by how much of it lies within them.
@@ -1533,10 +1533,10 @@ SHADERS := """
         // A relief's own shadow (std.gfx3d.125).
         if (carved) share *= unshaded;
         // A sky's light: less of it from below (std.gfx3d.44).
-        float3 around_light = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y);
+        float3 spread = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y);
         // The probes' light where their boxes reach (std.gfx3d.94).
-        if ((fx_set & 2097152) != 0) around_light = probe_light(probed, probe_pic, in.world, n, around_light);
-        lit = around_light + in.sun * (lambert * share * cloth_kept);
+        if ((fx_set & 2097152) != 0) spread = probe_light(probed, probe_pic, in.world, n, spread);
+        lit = spread + in.sun * (lambert * share * cloth_kept);
         if (wrapped) \{
             // gfx3d.skin_wrap for each channel, in place of the cosine.
             float3 round = skin_wrap(sun_facing / sun_strength, wrap) * sun_strength;
@@ -1698,12 +1698,12 @@ SHADERS := """
                         int y = int(st.y * float(side));
                         float bias = 2.0 * deep / float(side) * (1.0 + 3.0 * (1.0 - saturate(abs(facing)))) + 0.01;
                         // Skin's wrapped light is not kept off by the thing itself.
-                        bias += min(max(-facing, 0.0) * sunk, far * 0.9) * deep / far;
+                        bias += min(max(-facing, 0.0) * sinks, far * 0.9) * deep / far;
                         float near = reach / (reach - 0.05) * (1.0 - 0.05 / max(deep - bias, 0.05));
                         float seen = 0.0;
-                        for (int j = -1; j <= 1; j++)
+                        for (int down = -1; down <= 1; down++)
                             for (int i = -1; i <= 1; i++)
-                                seen += near <= map.read(uint2(left + clamp(x + i, 0, side - 1), top + clamp(y + j, 0, side - 1))) ? 1.0 : 0.0;
+                                seen += near <= map.read(uint2(left + clamp(x + i, 0, side - 1), top + clamp(y + down, 0, side - 1))) ? 1.0 : 0.0;
                         fade *= seen / 9.0;
                     }
                 }
@@ -1801,13 +1801,13 @@ SHADERS := """
                                           f.glass[4].x * facing_eye, false, smooth);
                         if (found.w > 0.0) \{
                             // A frame kept for reading back has red and blue exchanged.
-                            float3 lit = f.flags.y > 0.5 ? found.zyx : found.xyz;
+                            float3 shown = f.flags.y > 0.5 ? found.zyx : found.xyz;
                             if ((fx_set & 8388608) != 0 && f.haze.w > 3.5)
-                                lit = uncurved(lit, f.haze.z, f.haze.w);
+                                shown = uncurved(shown, f.haze.z, f.haze.w);
                             else
-                                lit = float3(untoned(lit.x, f.haze.z, f.haze.w), untoned(lit.y, f.haze.z, f.haze.w),
-                                             untoned(lit.z, f.haze.z, f.haze.w));
-                            seen_sky = mix(seen_sky, lit, found.w * sharp);
+                                shown = float3(untoned(shown.x, f.haze.z, f.haze.w), untoned(shown.y, f.haze.z, f.haze.w),
+                                             untoned(shown.z, f.haze.z, f.haze.w));
+                            seen_sky = mix(seen_sky, shown, found.w * sharp);
                         }
                     }
                 }
