@@ -1306,6 +1306,15 @@ fn mesh_fragment(
     mut added := lambert
     mut share := b.one
     if shadows
+        # A sun stronger than 1 counts as 1: the bias goes by how the surface
+        # is turned (std.gfx3d.14). Length is 66, FMax 40, OpFDiv 136.
+        strength := emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 12, b.float_t, [glsl, 66, dir]),
+            b.one,
+        ])
+        turned := emit(mut m, 136, b.float_t, [lambert, strength])
         share = if lit then stepped(
             mut m,
             b,
@@ -1313,8 +1322,8 @@ fn mesh_fragment(
             lamps,
             glsl,
             in_s,
-            lambert,
-        ) else visible(mut m, b, d, glsl, in_s, lambert)
+            turned,
+        ) else visible(mut m, b, d, glsl, in_s, turned)
         if lit
             # Without shadows the map holds nothing: take no notice of it.
             flags := emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])

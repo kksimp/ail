@@ -130,7 +130,8 @@ much of it lies within them, so an edge is soft and moves smoothly. See-through 
 receive shadows and cast none. A lit surface does not shade itself, however
 strong the light: the depth it is compared at is brought nearer the light by
 more the more the light grazes it, and never by less than for a surface that
-faces the light. *(ADR 1692)*
+faces the light. It goes by how the surface is turned, not by how strong the
+light is: a light stronger than 1 counts as 1 here. *(ADR 1692)*
 
 **std.gfx3d.15** — `use std.gfx3d.model`: `model.obj(text, materials: mtl)` is
 the `Model` in a Wavefront OBJ file: one `Part` (`name`, `mesh`, `color`,
