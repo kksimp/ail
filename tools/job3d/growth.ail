@@ -4,7 +4,8 @@
 ## path through the dry part. VIEW is `border`, `dry`, `path`, `far` (the
 ## border from 60 m), `dryfar`, `clearing` (dry spots of every size in lush
 ## grass) or `heights`. Writes growth-VIEW.png. Drawn by the processor's
-## renderer.
+## renderer, or by the graphics card with `card`; `grey` and `earth` give the
+## ground another color than the field's `far`.
 use std.env
 use std.fs
 use std.gfx3d
@@ -84,7 +85,8 @@ fn main() !
             put(mut cover, 1.0, 1.0, 1.0, if x >= 280 and x < 284 then 0.0 else 1.0)
     growth := image.image(WIDE, WIDE, bytes.from_list(kinds))?
     paths := image.image(WIDE, WIDE, bytes.from_list(cover))?
-    mut r := render.software()
+    # `card` draws with the graphics card.
+    mut r := if args.contains("card") then render.open_gpu()? else render.software()
     start := time.mono_ns()
     kept := gfx3d.ground(heights, ACROSS, SIDE, cover: paths, growth: growth)
     print("growth: the ground's pictures made in {(time.mono_ns() - start) / 1000000} ms")
@@ -139,6 +141,10 @@ fn main() !
                 60.0,
                 w.to_float() / h.to_float(),
             )
+        elif word == "grey"
+            scene.items[0].color = 0x8c8c8c
+        elif word == "earth"
+            scene.items[0].color = 0x8c855c
         elif word == "brown"
             scene.items[0].color = 0x7a6a42
             scene.grass[0].far = 0x7a6a42

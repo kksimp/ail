@@ -2453,7 +2453,10 @@ off, the tone and the fog. Close to the camera that is `1 - floor`, the
 ground between the stalks that shade it; from half the field's `reach` on
 it is `scene.grass_far(field)`, the mean colour of the field's far blades
 as a share of the ground's colour `far`, red, green and blue; between the
-two it changes as `grass_floor_light` does (`grass_ground`). The ground
+two it changes as `grass_floor_light` does (`grass_ground`). That holds for
+ground of the colour `far`; on any other the grass's colour lies over it by
+its share and takes only the ground's brightness (`gfx3d.grass_over`,
+`GroundColor`), so grass is green on brown ground too. The ground
 keeps that colour past `reach`, so a field ends in no line: the mean colour
 of a patch seen from 5 to 150 units is within 8 levels of 255. The share is
 taken by how much grows there, the cover's alpha between its four nearest
@@ -2526,7 +2529,8 @@ picture says what the field says.
 The ground under grass (std.gfx3d.115) follows: `ground.under_at(x, z)` says
 how much of it takes the grass's colour, how dry it is, how much more soil
 shows than in the whole field, and how much of `floor` darkens it, less for
-short grass, which shades less. Under dry grass it has the colour of straw.
+short grass, which shades less. Straw lies over the ground under dry grass, by
+how dry it is, whatever the ground's own colour.
 Dry grass keeps its colour to within a quarter of a pixel of the end of the
 cover, so no green shows along a path, and the path keeps its own.
 

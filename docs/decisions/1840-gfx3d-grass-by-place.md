@@ -28,6 +28,15 @@ no soil at the feet of someone looking down.
   by straw looked like strips of paper: its blades are a third narrower,
   differ two and a half times as much in brightness, and three in eight are
   broken half the way up.
+- **Grass far off and straw lie over the ground by share** (`GroundColor`):
+  they take the brightness of the ground's lit colour, not its hue. As a
+  multiple of the ground, which ADR 1822 used, the colour was right only on
+  ground of the colour `far`; on brown or grey ground straw turned violet.
+  Light of a lamp's own colour is lost on what lies there; that is rare.
+- **Only a blade's foot reads the ground's colour,** at its two lowest
+  points, four words of the state picture. The rest of the blade goes by the
+  one pixel of `growth` it has read. The pixel shader reads the state in
+  place of the cover, as many words as before.
 - **The ground's part is worked out once,** in `Ground.state`, when the
   ground is made, so a pixel reads one picture and not two.
 - **Dry ground ends sharply at a path.** With a soft edge the item's green
