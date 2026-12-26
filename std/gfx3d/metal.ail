@@ -1700,6 +1700,9 @@ pub struct Metal
     back_pso int
     depth int
     clear_depth int
+    ## For an item that takes no shade of the corners, drawn once more
+    ## (std.gfx3d.112): where it is as near as the depth, which is not written.
+    bare_depth int
     library int
     ## The shadow map and its pipeline, made for the first frame with shadows.
     map_pso int
@@ -2364,6 +2367,9 @@ pub fn open() Metal ! MetalError
     # See-through surfaces are hidden by nearer ones and hide nothing.
     msg1(depth_desc, "setDepthWriteEnabled:", 0)
     clear_depth := msg1(device, "newDepthStencilStateWithDescriptor:", depth_desc)
+    # MTLCompareFunctionLessEqual is 3: the same pipeline gives the same depth.
+    msg1(depth_desc, "setDepthCompareFunction:", 3)
+    bare_depth := msg1(device, "newDepthStencilStateWithDescriptor:", depth_desc)
     msg0(depth_desc, "release")
     Metal(
         device: device,
@@ -2374,6 +2380,7 @@ pub fn open() Metal ! MetalError
         back_pso: back_pso,
         depth: depth,
         clear_depth: clear_depth,
+        bare_depth: bare_depth,
         library: library,
         flake_over: 0,
         flake_add: 0,
@@ -4218,6 +4225,7 @@ fn Metal.resume_main(
     scene gfx3d.Scene,
     frame int,
     swap bool,
+    air bool = true,
 ) int
     creases := scene.occlusion_block(self.w, self.h) else []
     shafts := scene.shaft_pass(self.w, self.h) else []
@@ -4248,6 +4256,19 @@ fn Metal.resume_main(
             self.deep,
             creases,
         )
+    if air
+        self.air_over(enc, scene, swap)
+    else
+        self.start_main(enc, scene)
+    enc
+
+## The light of the air and the lamps' halos added to the frame, already
+## worked out (`resume_main`), and the main pass's state set again. Apart from
+## `resume_main` it follows the items drawn once more because they take no
+## shade of the corners (std.gfx3d.112): the air lies over them too.
+fn Metal.air_over(self, enc int, scene gfx3d.Scene, swap bool)
+    shafts := scene.shaft_pass(self.w, self.h) else []
+    halos := scene.halo_pass(self.w, self.h) else []
     if shafts.len() > 0
         over_frame(self.spare, enc, self.air_psos[1], self.air, self.deep, air_values(shafts, swap))
     if halos.len() > 0
@@ -4260,7 +4281,6 @@ fn Metal.resume_main(
             haze_values(halos, swap),
         )
     self.start_main(enc, scene)
-    enc
 
 # ---- Bloom (std.gfx3d.46) ----
 
@@ -4648,9 +4668,52 @@ fn Metal.run(
         # By number, and the item's and the mesh's fields read in place: a
         # copy of the item, with its pose, and of the mesh's record for every
         # draw were two blocks each for the collector.
-        for q in 0..plan.main.len()
+        # The runs in turn, and after the solid ones those that take no shade
+        # of the corners once more (std.gfx3d.112), counted from `runs` up.
+        runs := plan.main.len()
+        mut steps := List[int]()
+        mut bare := List[int]()
+        for q in 0..runs
+            if owed and scene.items[plan.main[q].item].unshaded()
+                bare.push(q + runs)
+            if scene.items[plan.main[q].item].clear() and bare.len() > 0
+                for again in bare
+                    steps.push(again)
+                bare.clear()
+            steps.push(q)
+        for again in bare
+            steps.push(again)
+        mut redrawing := false
+        for step in steps
+            q := step % runs
             run := plan.main[q]
             on := scene.items[run.item].mesh
+            if step >= runs and not redrawing
+                # The shade over the frame, then these items as they were.
+                redrawing = true
+                owed = false
+                msg0(enc, "endEncoding")
+                put_floats(f, frame_values(
+                    scene,
+                    lm,
+                    swap,
+                    1.0,
+                    slots,
+                    last: last_copy,
+                    vp: shaken,
+                    eye: self.eye_used,
+                ))
+                enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap, air: false)
+                msg1(enc, "setDepthStencilState:", self.bare_depth)
+                current = 0
+                written = -1.0
+                bound = unbound()
+            if step < runs and redrawing
+                redrawing = false
+                self.air_over(enc, scene, swap)
+                current = 0
+                written = -1.0
+                bound = unbound()
             if scene.items[run.item].clear() and not blending
                 blending = true
                 if owed
@@ -4766,6 +4829,8 @@ fn Metal.run(
             send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
             draws += 1
             indices += self.loaded[on].count * run.count
+        if redrawing
+            self.air_over(enc, scene, swap)
         if owed
             msg0(enc, "endEncoding")
             put_floats(f, frame_values(

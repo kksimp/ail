@@ -1848,13 +1848,18 @@ pub fn draw_deep(
     mut hazes := scene.halo_pass(w, h)
     # Creases are shaded once the solid items are drawn (std.gfx3d.45).
     mut creases := scene.occlusion_block(w, h)
+    # The depths before the first solid item that takes no such shade
+    # (std.gfx3d.112): where such items are then nearer, the pixel is theirs.
+    mut shaded_depth := List[float]()
     for n in scene.draw_order()
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
             continue
+        if creases != none and shaded_depth.len() == 0 and item.unshaded()
+            shaded_depth = depth
         if item.clear()
             if block := creases
-                occlude(mut px, depth, block, w, h)
+                occlude(mut px, depth, block, w, h, before: shaded_depth)
                 creases = none
             if block := beams
                 shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
@@ -1928,7 +1933,7 @@ pub fn draw_deep(
                     many: many,
                 )
     if block := creases
-        occlude(mut px, depth, block, w, h)
+        occlude(mut px, depth, block, w, h, before: shaded_depth)
     if block := beams
         shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
     if block := hazes
@@ -2297,10 +2302,17 @@ fn ring_shade(
 
 ## Darkens the picture's creases (std.gfx3d.45): each pixel's share as a byte,
 ## then the mean of the 4 by 4 shares around it times its color.
-fn occlude(mut px List[u8], depth List[float], block List[float], w int, h int)
+fn occlude(
+    mut px List[u8],
+    depth List[float],
+    block List[float],
+    w int,
+    h int,
+    before List[float] = [],
+)
     ring := gfx3d.occlusion_ring()
     if block[22] > 0.0
-        occlude_half(mut px, depth, block, ring, w, h)
+        occlude_half(mut px, depth, block, ring, w, h, before: before)
         return
     mut shares := [255.to_u8() for _ in 0..w * h]
     for y in 0..h
@@ -2313,6 +2325,10 @@ fn occlude(mut px List[u8], depth List[float], block List[float], w int, h int)
                 for i in -2..2
                     sum += shares[(y + j).max(0).min(h - 1) * w + (x + i).max(0).min(w - 1)].to_int()
             if sum == 16 * 255
+                continue
+            # An item that takes no shade is nearer here than what was drawn
+            # before it (std.gfx3d.112).
+            if before.len() > 0 and depth[y * w + x] < before[y * w + x]
                 continue
             share := sum.to_float() / (16.0 * 255.0)
             at := (y * w + x) * 4
@@ -2330,6 +2346,7 @@ fn occlude_half(
     ring List[float],
     w int,
     h int,
+    before List[float] = [],
 )
     hw := (w + 1) / 2
     hh := (h + 1) / 2
@@ -2341,7 +2358,7 @@ fn occlude_half(
     for y in 0..h
         for x in 0..w
             d := depth[y * w + x]
-            if d >= 1.0
+            if d >= 1.0 or (before.len() > 0 and d < before[y * w + x])
                 continue
             own := block[24] * d / (1.0 + block[25] * d)
             x0 := (x - 1).max(0) / 2

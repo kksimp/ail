@@ -1,0 +1,108 @@
+## An item with `shade: false` (std.gfx3d.112) takes no shade of the corners
+## (std.gfx3d.45, .71): its pixels are as with no occlusion, every other
+## pixel keeps its shade, and it still shades what it stands on. With a
+## see-through item in the scene and behind a far wall it is the same.
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn lamp_scene(meshes List[int], takes bool, lamp bool, glass bool) gfx3d.Scene
+    mut items := [
+        gfx3d.Instance(mesh: meshes[0], at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xc0c0c0),
+        gfx3d.Instance(mesh: meshes[1], at: gfx3d.v3(0.0, 1.5, -1.2), color: 0xc0c0c0),
+    ]
+    if lamp
+        items.push(gfx3d.Instance(
+            mesh: meshes[2],
+            at: gfx3d.v3(0.0, 0.5, -0.6),
+            color: 0xfff0d0,
+            glow: 0.5,
+            shade: takes,
+        ))
+    if glass
+        items.push(gfx3d.Instance(
+            mesh: meshes[2],
+            at: gfx3d.v3(-2.0, 0.5, 1.0),
+            color: 0x4080ff,
+            alpha: 0.5,
+        ))
+    mut scene := gfx3d.scene(
+        gfx3d.orbit(gfx3d.v3(0.0, 0.5, 0.0), 6.0, 0.4, 0.5, 50.0, 1.0),
+        items,
+        0x101418,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.3, -0.7, -0.6).unit(), ambient: 0.6, diffuse: 0.4)
+    scene
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    meshes := [
+        r.add_mesh(gfx3d.box(12.0, 0.2, 12.0)),
+        r.add_mesh(gfx3d.box(12.0, 3.0, 0.2)),
+        r.add_mesh(gfx3d.box(1.0, 1.0, 1.0)),
+    ]
+    without := r.render(lamp_scene(meshes, true, false, false), 200, 200)?
+    for name, how, glass in [
+        ("ring", gfx3d.Occlusion(radius: 0.8, contact: 0.5), false),
+        ("half", gfx3d.Occlusion(radius: 0.8, contact: 0.5, half: true), false),
+        ("with glass", gfx3d.Occlusion(radius: 0.8, contact: 0.5), true),
+    ]
+        mut scene := lamp_scene(meshes, true, true, glass)
+        plain := r.render(scene, 200, 200)?
+        scene.occlusion = how
+        shaded := r.render(scene, 200, 200)?
+        scene = lamp_scene(meshes, false, true, glass)
+        scene.occlusion = how
+        bare := r.render(scene, 200, 200)?
+        mut own := 0
+        mut greyed := 0
+        mut kept := 0
+        mut others := 0
+        mut under := 0
+        for y in 0..200
+            for x in 0..200
+                if not glass and plain.pixel(x, y) != without.pixel(x, y)
+                    own += 1
+                    if shaded.pixel(x, y) != plain.pixel(x, y)
+                        greyed += 1
+                    if bare.pixel(x, y) != plain.pixel(x, y)
+                        kept += 1
+                elif bare.pixel(x, y) != shaded.pixel(x, y)
+                    others += 1
+                elif shaded.pixel(x, y) != plain.pixel(x, y)
+                    under += 1
+        if glass
+            mut same := 0
+            for y in 0..200
+                for x in 0..200
+                    if bare.pixel(x, y) != shaded.pixel(x, y)
+                        same += 1
+            print("{name}: the pictures differ in pixels: {same > 300}, others shaded: {under > 2000}")
+        else
+            print("{name}: the item's pixels shaded: {greyed > 300} with shade: false: {kept}; other pixels changed: {others}, shaded: {under > 2000}")
+    # 1 m behind a wall far away it does not show through.
+    wall := r.add_mesh(gfx3d.box(400.0, 400.0, 0.1))
+    thing := r.add_mesh(gfx3d.box(100.0, 100.0, 0.5))
+    for far in [300.0, 500.0]
+        mut scene := gfx3d.scene(
+            gfx3d.camera(gfx3d.v3(3.0, 2.0, 0.0), gfx3d.v3(0.0, 0.0, 0.0 - far), 45.0, 1.0),
+            [
+                gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 0.0, 0.0 - far), color: 0xff0000),
+                gfx3d.Instance(
+                    mesh: thing,
+                    at: gfx3d.v3(0.0, 0.0, -1.3 - far),
+                    color: 0xffffff,
+                    glow: 1.0,
+                    shade: false,
+                ),
+            ],
+            0x000000,
+        )
+        scene.occlusion = gfx3d.Occlusion(radius: 0.5)
+        shot := r.render(scene, 100, 100)?
+        mut through := 0
+        for y in 0..100
+            for x in 0..100
+                if ((shot.pixel(x, y) >> 16) & 255) > 40
+                    through += 1
+        print("behind a wall {far.to_int()} m away: {through} pixels show")
