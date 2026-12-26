@@ -5,7 +5,8 @@
 # one-token call). Best of `reps` runs, in us. `AIL_ROWS4=0` in the environment turns the fused kernels off (the two-step
 # path), so the same binary times both:
 #   ail build tools/perfbench/micro/rows4.ail -o rows4 && ./rows4 && AIL_ROWS4=0 ./rows4
-# An argument sets the rows (default 1536: about 1.2 MB of weights, in cache; 8960 reads 6.9 MB a pass).
+# An argument sets the rows (default 1536: about 1.2 MB of weights, in cache; 8960 reads 6.9 MB a pass), a second one the
+# columns of a group (default 64; 32 or a multiple of 64 runs the fused kernels).
 use std.env
 use std.time
 
@@ -52,10 +53,10 @@ fn run(
         ys.rows_u4i8(w, sc, sc, xt, sx, cx, xs, rb, g, 0, rows)
 
 fn main()
-    rows := (env.args().get(1) else "1536").to_int() else 1536
+    rows := (env.args().get(0) else "1536").to_int() else 1536
     reps := 30
     rb := 768
-    g := 32
+    g := ((env.args().get(1) else "64").to_int() else 64) / 2
     gpr := rb / g
     w := noise(rows * rb, 7)
     sch := scales(rows * gpr, false)

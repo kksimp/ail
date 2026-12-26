@@ -1,0 +1,33 @@
+# conc.task.12: a task waiting for the network does not wait out a computation that starts later
+# while another thread is free.
+use std.net
+use std.time
+
+fn serve(l net.Listener)
+    c := l.accept() else return
+    line := c.read_line() else return
+    c.write("{(line else "")}!\n") else return
+
+fn crunch(ms int) int
+    end := time.now_ms() + ms
+    mut x := 1
+    while time.now_ms() < end
+        for i in 0..100000
+            x = (x * 31 + i) % 1000003
+    x
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":").last() else "0").to_int() else 0
+    s := spawn serve(l)
+    time.sleep_ms(100)
+    t := spawn crunch(4000)
+    time.sleep_ms(200)
+    t0 := time.now_ms()
+    c := net.connect("127.0.0.1", port)?
+    c.write("ping\n")?
+    r := c.read_line()?
+    print(r else "")
+    print(time.now_ms() - t0 < 2000)
+    _ := t.wait()?
+    s.wait()?

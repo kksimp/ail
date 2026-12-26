@@ -767,7 +767,7 @@ C functions are declared, not imported: types `int`, `float`, `bool`, `i8`...`u6
 6 integer-like and 8 float arguments; no `mut`; a struct of those types passes by value in the platform's
 C layout; a `fn(...)` parameter is a C callback (a declared function's name, or `mem.c_fn(f)`). A narrow C
 `int` result is declared `i32`. `std.mem`: `cstr(s) *u8`, `from_cstr(p) str`, `free(p)`, `alloc(n, 0)`,
-`null()`, `cast(p, example)`; pointers `p.read()`, `p.write(v)`, `p.offset(n)`, `p.is_null()`; bad accesses trap.
+`null()`, `cast(p, example)`, `copy(p, xs)` (a `List[u8]`'s bytes to `p` in one copy); pointers `p.read()`, `p.write(v)`, `p.offset(n)`, `p.is_null()`; bad accesses trap.
 
 ```ail
 use std.mem

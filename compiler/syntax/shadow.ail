@@ -1,0 +1,174 @@
+## Whether a name before `[` is a local, so `run[0]` indexes it although a generic `fn run[T]` exists
+## (gen.infer.2, expr.bind.5). It reads the tokens backwards, a line at a time: the lines whose blocks hold the
+## cursor, up to the declaration, and the lines beside them. A block that has ended is passed over, so its names
+## and a local function's parameters stay inside it.
+use ast
+
+## Whether `name` is bound for the cursor, whose name comes just after token `from`.
+fn shadowed_in(tokens List[Token], from int, name str) bool
+    if comp_binds(tokens, from + 2, name)
+        return true
+    mut hi := from.min(tokens.len() - 1)
+    mut holds := true
+    mut cursor := true
+    while true
+        mut lo := hi + 1
+        while lo > 0 and not ends_line(tokens[lo - 1].tok)
+            lo -= 1
+        first := if lo < tokens.len() then tok_text(tokens[lo].tok) else ""
+        if holds
+            if header_binds(tokens, lo, hi, name) or cursor and closure_binds(tokens, lo, hi, name)
+                return true
+            # `impl FromJson for List[T]` binds nothing.
+            outermost := lo < tokens.len() and tokens[lo].pos.col == 1
+            if (cursor or not outermost) and line_binds(tokens, lo, hi, name)
+                return true
+            if outermost
+                return false
+        elif not has_own_block(first) and line_binds(tokens, lo, hi, name)
+            return true
+        # To the line before this one, past the blocks that have ended.
+        holds = false
+        cursor = false
+        mut depth := 0
+        hi = lo - 1
+        while hi >= 0
+            t := tokens[hi].tok
+            if t == Tok.Dedent
+                depth += 1
+            elif t == Tok.Indent
+                if depth == 0
+                    holds = true
+                else
+                    depth -= 1
+            elif depth == 0 and t != Tok.Newline
+                break
+            hi -= 1
+        if hi < 0
+            return false
+
+## Whether a line that starts with `word` binds only for its own block or its own line.
+fn has_own_block(word str) bool
+    match word
+        "fn" | "for" | "par" | "while" | "if" | "elif" | "else" => true
+        _ => false
+
+fn ends_line(t Tok) bool
+    t == Tok.Newline or t == Tok.Indent or t == Tok.Dedent
+
+fn is_name(t Token, name str) bool
+    tok_tag(t.tok) == "id" and tok_text(t.tok) == name
+
+fn text_at(tokens List[Token], i int) str
+    if i >= 0 and i < tokens.len() then tok_text(tokens[i].tok) else ""
+
+## `run :=`, `a, run :=`, `mut run` and `for i, run in`.
+fn line_binds(tokens List[Token], lo int, hi int, name str) bool
+    mut bind := lo
+    while bind <= hi and tok_text(tokens[bind].tok) != ":="
+        tag := tok_tag(tokens[bind].tok)
+        if tag != "id" and tag != "kw" and not [",", "(", ")"].contains(tok_text(tokens[bind].tok))
+            bind = hi + 1
+        bind += 1
+    mut in_for := false
+    for j in lo..=hi
+        word := tok_text(tokens[j].tok)
+        if tok_tag(tokens[j].tok) == "kw"
+            if word == "for"
+                in_for = true
+            elif word == "in"
+                in_for = false
+        if is_name(tokens[j], name)
+            if in_for or j < bind and bind <= hi or text_at(
+                tokens,
+                j + 1,
+            ) == ":=" or text_at(tokens, j - 1) == "mut"
+                return true
+    false
+
+## What the header of a block binds for it: a function's parameters, the names of a match arm, `else err`.
+fn header_binds(tokens List[Token], lo int, hi int, name str) bool
+    params := lo <= hi and (text_at(tokens, lo) == "fn" or text_at(tokens, lo + 1) == "fn")
+    # An arm's names stand before its guard and its `=>`.
+    mut arrow := lo
+    mut names := hi + 1
+    while arrow <= hi and tok_text(tokens[arrow].tok) != "=>"
+        if tok_text(tokens[arrow].tok) == "if"
+            names = names.min(arrow)
+        arrow += 1
+    for j in lo..=hi
+        if is_name(tokens[j], name)
+            after := text_at(tokens, j + 1)
+            if params and ["(", ",", "mut", "move"].contains(text_at(tokens, j - 1)) and not [
+                ",",
+                ")",
+                "]",
+                "[",
+                ".",
+            ].contains(after)
+                return true
+            if j < names.min(arrow) and arrow <= hi and not ["(", ".", ":"].contains(after)
+                return true
+            if j == lo + 1 and j == hi and text_at(tokens, lo) == "else"
+                return true
+    false
+
+## `|a, run|` or `|run List[int]|` before the cursor, in the function literal it stands in.
+fn closure_binds(tokens List[Token], lo int, hi int, name str) bool
+    for j in lo..=hi
+        if is_name(tokens[j], name) and ["|", ","].contains(text_at(tokens, j - 1))
+            mut open := j - 1
+            while open >= lo and in_params(tokens[open])
+                open -= 1
+            mut shut := j + 1
+            while shut <= hi and in_params(tokens[shut])
+                shut += 1
+            if open >= lo
+                and shut <= hi
+                and text_at(tokens, open) == "|"
+                and text_at(tokens, shut) == "|"
+                and depth_of(tokens, open, j) == 0
+                mut depth := 0
+                for k in shut + 1..=hi
+                    depth += step(tokens[k])
+                    if depth < 0
+                        break
+                if depth >= 0
+                    return true
+    false
+
+## The brackets opened less those closed in `tokens[from..to]`.
+fn depth_of(tokens List[Token], from int, to int) int
+    [step(tokens[k]) for k in from..to].sum()
+
+fn in_params(t Token) bool
+    tag := tok_tag(t.tok)
+    tag == "id" or tag == "kw" or [",", "[", "]", "(", ")"].contains(tok_text(t.tok))
+
+## `run[0] for run in xs`: a comprehension names its variable after the cursor, in the brackets around it.
+fn comp_binds(tokens List[Token], from int, name str) bool
+    mut depth := 0
+    mut low := 0
+    mut in_for := false
+    mut k := from.max(0)
+    while k < tokens.len() and not ends_line(tokens[k].tok)
+        depth += step(tokens[k])
+        low = low.min(depth)
+        if tok_tag(tokens[k].tok) == "kw" and depth == low
+            word := tok_text(tokens[k].tok)
+            if word == "for"
+                in_for = true
+            elif word == "in"
+                in_for = false
+        if in_for and is_name(tokens[k], name)
+            return true
+        k += 1
+    false
+
+fn step(t Token) int
+    if tok_tag(t.tok) != "sym"
+        return 0
+    match tok_text(t.tok)
+        "(" | "[" | "\{" => 1
+        ")" | "]" | "}" => -1
+        _ => 0

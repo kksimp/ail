@@ -7,10 +7,22 @@
 ##     AIL_NATIVE_FRESH=1 ./ail run tools/job3d/mix.ail [W H [WORDS...]]
 ##
 ## Words: `solid` gives no item a cut-off, `dry` turns the rain off, `plain`
-## turns fog, grade, lamp and rain off, `far` lists the items far to near.
+## turns fog, grade, lamp and rain off, `far` lists the items far to near,
+## `flat` stands the 175 side by side so that none hides another: what the
+## cut-outs' depth pass costs where it has nothing to gain. `ties` is the hard
+## case for that pass: the items share one mesh, so that a draw holds many,
+## every fifth lies exactly where the one before it does, in red (a single
+## pass shows none of the red), and each see-through item stands 5 mm behind a cut-out's front, from
+## 16 m to 50 m away. `swap` replaces five meshes before
+## each frame, which a renderer that keeps something for a mesh must follow. `dense` draws each triangle of a mesh twice, the second time in red, and `ready` prepares
+## the meshes ahead with their triangles last to first (std.gfx3d.75). `save` writes the
+## last frame to mix-frame.png, and `compare` says how the last frame differs
+## from that file: run once with each to compare two settings pixel by pixel.
+use std.fs
 use std.gfx3d
 use std.gfx3d.render
 use std.image
+use std.image.png
 use std.mem
 use std.time
 
@@ -34,10 +46,58 @@ fn picture(holes bool) image.Image ! render.RenderError
         return render.RenderError(why: err.why)
     made
 
+## Writes the frame to mix-frame.png, or says how it differs from the one there: how many pixels, by how
+## much at most, how many by more than 16 of 255 in some channel, how many have a neighbour to the left
+## or above that also differs, and the rows and columns they lie in.
+fn compare(save bool, w int, h int, px bytes) !str
+    if save
+        fs.write_bytes("mix-frame.png", png.encode(image.image(w, h, px)?)?)?
+        return "saved mix-frame.png"
+    was := png.decode(fs.read_bytes("mix-frame.png")?)?
+    if was.width != w or was.height != h
+        return "mix-frame.png is {was.width}x{was.height}"
+    mut differ := 0
+    mut most := 0
+    mut clear := 0
+    mut joined := 0
+    mut left := w
+    mut right := -1
+    mut top := h
+    mut bottom := -1
+    mut above := [false for _ in 0..w]
+    mut first := ""
+    for y in 0..h
+        mut before := false
+        for x in 0..w
+            mut worst := 0
+            for c in 0..4
+                d := (px[(y * w + x) * 4 + c].to_int() - was.pixels[(y * w + x) * 4 + c].to_int()).abs()
+                if d > worst
+                    worst = d
+            now := worst > 0
+            if now
+                if differ < 8
+                    at := (y * w + x) * 4
+                    first = "{first} ({x},{y}: {was.pixels[at].to_int()},{was.pixels[at + 1].to_int()},{was.pixels[at + 2].to_int()} now {px[at].to_int()},{px[at + 1].to_int()},{px[at + 2].to_int()})"
+                differ += 1
+                if worst > most
+                    most = worst
+                if worst > 16
+                    clear += 1
+                if before or above[x]
+                    joined += 1
+                left = left.min(x)
+                right = right.max(x)
+                top = top.min(y)
+                bottom = bottom.max(y)
+            before = now
+            above[x] = now
+    "against mix-frame.png: {differ} of {w * h} pixels differ, at most by {most}, {clear} by more than 16, {joined} beside another, columns {left} to {right}, rows {top} to {bottom}; the first{first}"
+
 fn main() ! render.RenderError
     args := env.args()
-    w := if args.len() > 1 then args[0].to_int() else 1920 else 1920
-    h := if args.len() > 1 then args[1].to_int() else 1080 else 1080
+    w := if args.len() > 1 then (args[0].to_int() else 1920) else 1920
+    h := if args.len() > 1 then (args[1].to_int() else 1080) else 1080
     words := if args.len() > 2 then args.slice(2) else []
     solid := words.contains("solid")
     plain := words.contains("plain")
@@ -45,18 +105,35 @@ fn main() ! render.RenderError
     leaves := r.add_texture(picture(true)?)
     stone := r.add_texture(picture(false)?)
     # Every item has its own mesh, as a game's have: one draw each.
-    shape := gfx3d.box(8.0, 6.0, 0.2)
+    mut shape := gfx3d.box(8.0, 6.0, 0.2)
+    if words.contains("dense")
+        # Every triangle twice, the second time in red: each pixel of a mesh is a tie within
+        # it, and a single pass shows none of the red.
+        n := shape.vertex_count()
+        was := shape
+        shape.positions.extend(was.positions)
+        shape.normals.extend(was.normals)
+        shape.uvs.extend(was.uvs)
+        shape.colors = [1.0 for _ in 0..n * 3]
+        for _ in 0..n
+            shape.colors.extend([1.0, 0.1, 0.1])
+        shape.indices.extend([i + n for i in was.indices])
+    if words.contains("ready")
+        shape = gfx3d.prepared(shape, reversed: true)
+    ties := words.contains("ties")
+    shared := r.add_mesh(shape)
     mut items := List[gfx3d.Instance]()
     # Twenty-five rows of seven, one row behind the other.
     for k in 0..175
         row := k / 7
         col := k % 7
         mut item := gfx3d.Instance(
-            mesh: r.add_mesh(shape),
+            mesh: if ties then shared else r.add_mesh(shape),
             at: gfx3d.v3(
                 (col - 3).to_float() * 7.0 + (row % 3).to_float(),
                 2.0,
-                0.0 - row.to_float() * 1.5,
+                # No two in one plane: which of two such is seen is not the renderer's to say.
+                0.0 - row.to_float() * 1.5 - col.to_float() * 0.05,
             ),
             color: 0x707070 + k * 0x000101,
             texture: stone,
@@ -69,15 +146,41 @@ fn main() ! render.RenderError
             item.cutoff = if solid then 0.0 else 0.5
         elif k % 12 != 0
             item.normals = stone
+        if words.contains("flat")
+            # Twenty-five across and seven up, a fifth the size, in nearly one plane.
+            item.scale = gfx3d.v3(0.2, 0.2, 1.0)
+            item.at = gfx3d.v3(
+                (k % 25 - 12).to_float() * 1.75,
+                0.8 + (k / 25).to_float() * 1.3,
+                0.0 - k.to_float() * 0.001,
+            )
+        if ties
+            # Side by side and a fifth the size, each column 1.4 m farther: 16 m to 50 m away.
+            item.scale = gfx3d.v3(0.2, 0.2, 1.0)
+            item.at = gfx3d.v3(
+                (k % 25 - 12).to_float() * 1.75,
+                0.8 + (k / 25).to_float() * 1.3,
+                0.0 - (k % 25).to_float() * 1.4,
+            )
+        if ties and k % 5 == 4
+            # Exactly where the one before is, in red: every pixel of the two is at one depth.
+            item.at = items[k - 1].at
+            item.color = 0xff2020
         items.push(item)
     for k in 0..35
-        items.push(gfx3d.Instance(
+        mut glass := gfx3d.Instance(
             mesh: r.add_mesh(shape),
             at: gfx3d.v3((k % 7 - 3).to_float() * 7.0, 2.0, 3.0 + (k / 7).to_float()),
             scale: gfx3d.v3(0.5, 0.5, 1.0),
             color: 0x80a0c0 + k,
             alpha: 0.4,
-        ))
+        )
+        if ties
+            # A pane 1 cm thick whose front is 5 mm behind the front of item 5k + 1, a cut-out or a solid.
+            under := items[k * 5 + 1].at
+            glass.at = gfx3d.v3(under.x + 0.2, under.y - 0.2, under.z + 0.09)
+            glass.scale = gfx3d.v3(0.1, 0.1, 0.05)
+        items.push(glass)
     if words.contains("far")
         items.reverse()
     cam := gfx3d.camera(
@@ -97,6 +200,11 @@ fn main() ! render.RenderError
         )]
         if not words.contains("dry")
             scene.wetness = 0.86
+    if words.contains("mirror")
+        scene.mirror_frame = gfx3d.MirrorFrame()
+        for k in 0..scene.items.len()
+            scene.items[k].rough = 0.05
+            scene.items[k].metal = 0.8
     mut walls := List[float]()
     mut gpus := List[float]()
     mut opaques := List[float]()
@@ -106,6 +214,10 @@ fn main() ! render.RenderError
         # The frame goes into the program's memory, as to a window's.
         dst := mem.alloc(w * h * 4, 0.to_u8())
         for f in 0..60
+            if words.contains("swap")
+                # Five meshes are replaced before each frame, by the same shape.
+                for j in 0..5
+                    r.update_mesh(scene.items[(f * 5 + j) % 175].mesh, shape)?
             t := time.mono_ns()
             r.render_to(scene, w, h, dst)?
             if f < 2
@@ -115,8 +227,16 @@ fn main() ! render.RenderError
                 gpus.push(times.gpu_ms else 0.0)
                 opaques.push(times.opaque_ms else 0.0)
                 draws = times.draws
-        # Every 61st byte of the picture.
-        for at in 0..w * h * 4 / 61
-            sum = (sum * 31 + dst.offset(at * 61).read().to_int()) % 1000000007
+        # Every byte of the picture: one in 61 missed a dozen pixels that differed.
+        for at in 0..w * h * 4
+            sum = (sum * 31 + dst.offset(at).read().to_int()) % 1000000007
+        if words.contains("save") or words.contains("compare")
+            mut px := List[u8]()
+            px.reserve(w * h * 4)
+            for at in 0..w * h * 4
+                px.push(dst.offset(at).read())
+            told := compare(words.contains("save"), w, h, bytes.from_list(px)) else err
+                "mix-frame.png: {err}"
+            print(told)
         mem.free(dst)
     print("{r.backend()} {w}x{h} {words}: frame middle {middle(walls):.2} ms, gpu {middle(gpus):.2}, solid pass {middle(opaques):.2}, {draws} draws, check {sum}")
