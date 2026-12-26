@@ -399,9 +399,9 @@ struct Shade
 ## asks for it, which draws with the full set until its own is whole.
 struct LitSet
     mask int
-    ## The pipelines made so far, in the order they are made: solid,
-    ## see-through, layered, bent solid, bent see-through, then four for each
-    ## shader as `Vulkan.painted` has them.
+    ## Solid, see-through, layered, bent solid, bent see-through, then four
+    ## for each shader as `Vulkan.painted` has them; 0 where one is not made
+    ## yet. Those for bent meshes wait for a scene that has one.
     pipes List[int]
     ## Whether a frame was drawn with them yet: a driver may finish a pipeline
     ## at its first draw (`AIL_3D_SLOW_MS` reports it).
@@ -1357,6 +1357,8 @@ fn make_pipeline(
         began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
         pipe_made(began)
+        vkDestroyShaderModule(device, vs, 0)
+        vkDestroyShaderModule(device, fs_module, 0)
     take(cell)
 
 ## What particles are drawn with: one pipeline that lays them over what is
@@ -3195,7 +3197,7 @@ fn Vulkan.shading(mut self) Shade ! VulkanError
     self.shade = made
     # With the lamps' first pipelines, those with every effect, so that no
     # later frame waits for them (see `LitSet`).
-    _ := self.build_lit(self.lit_set(LIT_FULL), 1000000)?
+    _ := self.build_lit(self.lit_set(LIT_FULL), 1000000, true)?
     for bends in [false, true]
         self.veil_pipes.push(
             make_pipeline(
@@ -3233,7 +3235,7 @@ pub fn Vulkan.add_shader(mut self, code List[int]) ! VulkanError
             )
     self.painted.push(four)
     self.codes.push(code)
-    _ := self.build_lit(self.lit_set(LIT_FULL), 1000000)?
+    _ := self.build_lit(self.lit_set(LIT_FULL), 1000000, true)?
 
 ## The mask of the set with every effect.
 LIT_FULL := gfx3d.EXTRA_LAMP_SHADOWS
@@ -3263,46 +3265,49 @@ fn Vulkan.lit_set(mut self, mask int) int
     self.lit_sets.len() - 1
 
 ## Makes up to `most` of the pipelines the set `at` still lacks, and says
-## whether it is whole.
-fn Vulkan.build_lit(mut self, at int, most int) bool ! VulkanError
+## whether it has all a frame needs: those for bent meshes only when it
+## `bends`.
+fn Vulkan.build_lit(mut self, at int, most int, bends bool) bool ! VulkanError
     made := self.shading()?
     mask := self.lit_sets[at].mask
     wanted := 5 + 4 * self.codes.len()
+    while self.lit_sets[at].pipes.len() < wanted
+        self.lit_sets[at].pipes.push(0)
     mut left := most
-    while left > 0 and self.lit_sets[at].pipes.len() < wanted
-        n := self.lit_sets[at].pipes.len()
+    for n in 0..wanted
+        for_bent := n == 3 or n == 4 or (n >= 5 and (n - 5) % 4 >= 2)
+        if self.lit_sets[at].pipes[n] != 0 or (for_bent and not bends)
+            continue
+        if left <= 0
+            return false
         mut kind := Kind.Solid
-        mut bends := false
         mut layered := false
         mut paint := List[int]()
         if n < 5
             if n == 1 or n == 4
                 kind = Kind.Clear
             layered = n == 2
-            bends = n >= 3
         else
             paint = self.codes[(n - 5) / 4]
-            bends = (n - 5) % 4 >= 2
             if (n - 5) % 2 == 1
                 kind = Kind.Clear
-        self.lit_sets[at].pipes.push(
-            make_pipeline(
-                self.device,
-                made.layout,
-                self.render_pass,
-                kind,
-                true,
-                lit: true,
-                bends: bends,
-                glows: self.glows,
-                layered: layered,
-                paint: paint,
-                extras: mask,
-            )?,
-        )
+        one := make_pipeline(
+            self.device,
+            made.layout,
+            self.render_pass,
+            kind,
+            true,
+            lit: true,
+            bends: for_bent,
+            glows: self.glows,
+            layered: layered,
+            paint: paint,
+            extras: mask,
+        )?
+        self.lit_sets[at].pipes[n] = one
         self.slow_pipes += 1
         left -= 1
-    self.lit_sets[at].pipes.len() >= wanted
+    true
 
 ## Whether `item` is a cut-out the depth pass can draw: solid, of one picture,
 ## not bent, with no shader, patches or layers of its own.
@@ -3472,13 +3477,16 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
     if mask == 0
         return
     at := self.lit_set(mask)
-    mut ready := self.build_lit(at, 1)?
+    # The full set always has those for bent meshes, so one that nobody
+    # prepared is drawn by that until this set has its own.
+    bends := self.planned.joints.len() > 0
+    mut ready := self.build_lit(at, 1, bends)?
     # The same without the cut-outs' code, for the items that have no cut-off.
     bare_mask := mask - (mask & gfx3d.EXTRA_CUTOUTS)
     mut bare := if bare_mask == mask then at else -1
     if ready and bare_mask != mask and bare_mask != 0
         bare = self.lit_set(bare_mask)
-        ready = self.build_lit(bare, 1)?
+        ready = self.build_lit(bare, 1, bends)?
     if ready
         self.lit_now = at
         self.lit_bare = bare
@@ -3486,7 +3494,7 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
             self.cut_ready_for(mask)?
         return
     full := self.lit_set(LIT_FULL)
-    _ := self.build_lit(full, 1000000)?
+    _ := self.build_lit(full, 1000000, true)?
     self.lit_now = full
     self.lit_bare = full
 
@@ -3588,17 +3596,15 @@ pub fn Vulkan.prepare(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
     if scene.particles.len() > 0
         _ := self.sparks_ready()?
     mask := scene.lit_extras()
+    bends := scene.items.any(|item| item.pose.len() > 0)
+    if mask != 0 or scene.needs_lamps() or scene.light.shadows or bends
+        _ := self.build_lit(self.lit_set(LIT_FULL), 1000000, true)?
     if mask != 0
-        or scene.needs_lamps()
-        or scene.light.shadows
-        or scene.items.any(|item| item.pose.len() > 0)
-        _ := self.build_lit(self.lit_set(LIT_FULL), 1000000)?
-    if mask != 0
-        _ := self.build_lit(self.lit_set(mask), 1000000)?
+        _ := self.build_lit(self.lit_set(mask), 1000000, bends)?
         bare := mask - (mask & gfx3d.EXTRA_CUTOUTS)
         if bare != mask
             if bare != 0
-                _ := self.build_lit(self.lit_set(bare), 1000000)?
+                _ := self.build_lit(self.lit_set(bare), 1000000, bends)?
             self.cut_ready_for(mask)?
 
 ## Writes the frame's block.

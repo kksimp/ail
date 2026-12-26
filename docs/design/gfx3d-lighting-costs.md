@@ -48,6 +48,9 @@ one machine the last picture is the same.
   in the second frame in which a lamp casts shadows, when the squares of the first are kept (std.gfx3d.58). `prepare`
   makes it since, and also what it left to the first frame before: the shadow map's own on Metal, and on both
   backends those for posed meshes, particles, depth of field, smoothing, motion blur and colour grading.
+- 8 of the 19 pipelines Vulkan makes for a set of effects are for posed meshes. They are made only for a scene that has
+  one, as on Metal: 99 pipelines for the walk's sets instead of 147. A posed mesh nobody prepared is drawn with the set
+  of every effect, the same picture, while its own are made one a frame.
 - `tools/job3d/ready.ail` prepares and draws each kind of thing in turn and says whether any frame made a pipeline.
 
 What a game does: while it loads, hand `prepare` one scene for each set of effects it will turn on, holding one item of

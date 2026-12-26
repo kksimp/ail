@@ -6,7 +6,9 @@
 ##     ./ail run tools/job3d/ready.ail
 ##
 ## A line for each: its name, the pipelines made ahead and those made in the
-## frames, `true` when those are none. The last line says whether all are.
+## frames, `true` when those are none. Then a posed mesh that `prepare` was
+## not told of, which must be drawn right all the same. The last line says
+## whether all is as it should be.
 ## Without a GPU it stops: the processor's renderer makes none.
 use std.gfx3d
 use std.gfx3d.render
@@ -69,6 +71,41 @@ fn dress(mut scene gfx3d.Scene, what str, stem int, holes int)
     if what == "bent meshes" or what == "bent meshes with shadows"
         scene.items[1].mesh = stem
         scene.items[1].pose = [gfx3d.identity(), turned(0.5)]
+
+## A posed mesh that `prepare` was not told of: its frames make the pipelines
+## it needs, one each, and show from the first on what they show once all are
+## there.
+fn unprepared(mut r render.Renderer, floor int, stem int) bool ! render.RenderError
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.5, 7.0), gfx3d.v3(0.0, 0.5, 0.0), 55.0, 16.0 / 9.0),
+        [
+            gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x607050),
+            gfx3d.Instance(mesh: stem, at: gfx3d.v3(0.0, 0.8, 0.0), color: 0xa06040, shine: 0.4),
+        ],
+        0x8fb4d8,
+    )
+    scene.light.shadows = true
+    # Two effects that no other scene here has together, so the set is new.
+    scene.fog = gfx3d.Fog(color: 0x8090a0, density: 0.03)
+    scene.wetness = 0.6
+    r.prepare(scene, W, H)?
+    before, _ := r.pipelines_made()
+    still := r.render(scene, W, H)?
+    ready, _ := r.pipelines_made()
+    scene.items[1].pose = [gfx3d.identity(), turned(0.7)]
+    first := r.render(scene, W, H)?
+    mut same := true
+    for _ in 0..12
+        next := r.render(scene, W, H)?
+        same = same and next.pixels == first.pixels
+    after, _ := r.pipelines_made()
+    _ := r.render(scene, W, H)?
+    settled, _ := r.pipelines_made()
+    bent := first.pixels != still.pixels
+    print("a posed mesh not prepared: {after - ready} made in the frames")
+    print("  the still one waited for none {ready == before}, the posed one is drawn posed {bent}")
+    print("  the same picture before and after they are made {same}, none made later {settled == after}")
+    ready == before and bent and same and settled == after
 
 fn main() ! render.RenderError
     mut r := render.open()
@@ -140,3 +177,5 @@ fn main() ! render.RenderError
         all = all and after == ahead
         print("{what}: {ahead - start} ahead, {after - ahead} in the frames, {after == ahead}")
     print("no frame waited: {all}")
+    all = unprepared(mut r, floor, stem)? and all
+    print("all as it should be: {all}")
