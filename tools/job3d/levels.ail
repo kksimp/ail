@@ -27,6 +27,7 @@
 use std.env
 use std.fs
 use std.gfx3d
+use std.gfx3d.detail
 use std.gfx3d.metal
 use std.gfx3d.probes
 use std.gfx3d.render
@@ -839,6 +840,74 @@ fn run(
         ))
     middles(all)
 
+## Asks for `pace` ms a frame, less than the level takes, and tells what the
+## budget turned down for it and when (std.gfx3d.148).
+fn hurried(
+    mut r render.Renderer,
+    v Village,
+    level gfx3d.Level,
+    mut stage Stage,
+    dst *u8,
+    pace float,
+    seconds float,
+) List[str] ! render.RenderError
+    mut moving := at_level(v, Shown(level: level))
+    asked := moving.quality
+    aspect := stage.w.to_float() / stage.h.to_float()
+    mut budget := detail.detail()
+    budget.pace(pace)
+    budget.set_sizes([1.0, 1.25, 1.5])
+    mut out := List[str]()
+    mut t := 0.0
+    mut recent := List[float]()
+    mut size := 1.0
+    mut quality := 1.0
+    while t < seconds
+        moving.camera = walk(t - (t / 4.0).floor() * 4.0, aspect)
+        moving.time = t + 1.0
+        moving.shrink = budget.shrink()
+        moving.quality = asked * budget.quality()
+        start := time.mono_ns()
+        if level.live_reach > 0.0
+            _ := r.refresh_environment(
+                v.live,
+                moving,
+                gfx3d.v3(-2.1, 1.0, -1.4),
+                reach: level.live_reach,
+                leave_out: [v.cart],
+                walls: (STREET_LOW, STREET_HIGH),
+            )?
+        besides := (time.mono_ns() - start).to_float() / 1.0e6
+        if stage.targets.len() > 0
+            r.render_shared(
+                moving,
+                stage.w,
+                stage.h,
+                stage.targets[stage.turn % stage.targets.len()],
+                ahead: true,
+            )?
+        else
+            unsafe
+                r.render_enlarged_to(moving, stage.w, stage.h, stage.w, stage.h, dst)?
+        stage.turn += 1
+        clock := (time.mono_ns() - start).to_float() / 1.0e6
+        mut frame := clock
+        if stage.targets.len() == 0
+            # In a window one frame is drawn while the next is made.
+            if times := r.timings()
+                frame = ((times.gpu_ms else clock) + (times.around_ms else 0.0)).max(times.cpu_ms + besides)
+        t += clock / 1000.0
+        recent.push(frame)
+        if recent.len() > 20
+            recent.remove_at(0)
+        budget.spent(frame, work_ms: frame)
+        if budget.shrink() != size or budget.quality() != quality
+            out.push("  at {t:.1} s, frames of {fixed(middle(recent))} ms: size {budget.shrink()}, detail {fixed(budget.quality())}")
+            size = budget.shrink()
+            quality = budget.quality()
+    out.push("  at the end frames of {fixed(middle(recent))} ms, nothing left to turn down: {budget.at_least()}")
+    out
+
 fn fixed(ms float) str
     "{ms:.2}"
 
@@ -1035,6 +1104,14 @@ fn main() !
                 started := time.mono_ns()
                 got := best[r.level_for(views, w, h, ms)?].name
                 report.say("level_for {ms} ms a frame: {got}, found in {(time.mono_ns() - started) / 1000000} ms")
+            if best[0].drawn == 1.0
+                now := run(mut r, v, views[0], Shown(level: best[0]), mut stage, dst, 30)?
+                took := if stage.targets.len() > 0 then now.clock else now.card.max(now.program)
+                report.say("")
+                for share in [0.85, 0.5]
+                    report.say("{best[0].name} at {(share * 100.0).round().to_int()} of 100 of its time, {fixed(took * share)} ms:")
+                    for line in hurried(mut r, v, best[0], mut stage, dst, took * share, 12.0)?
+                        report.say(line)
         mem.free(dst)
     if memory
         return

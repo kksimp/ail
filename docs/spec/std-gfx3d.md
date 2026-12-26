@@ -4422,3 +4422,45 @@ fn main() ! render.RenderError
     level := levels[r.level_for(scenes, 320, 180, 16.7)?]
     print("{level.name} on {r.card()}")
 ```
+
+**std.gfx3d.148** — The budget of std.gfx3d.107 also turns the size drawn when
+`d.set_sizes(factors)` names more than one factor of `prepare_shrinks`
+(std.gfx3d.133), 1 for the full size among them. It starts at the least factor,
+the largest picture. The program writes `d.shrink()` to `Scene.shrink` each
+frame; without `set_sizes` it is 1.
+
+At a judgement with frames too long, one thing is turned:
+
+- a quality over 1 goes down first, to 1 at once when frames are over 1.25 of
+  the wanted time;
+- then the next smaller size;
+- at the smallest, or while sizes are left alone, the quality, as in
+  std.gfx3d.107.
+
+A smaller size after which frames are still too long and less than a tenth
+shorter is given back, and sizes are left alone for 30 seconds, doubled each
+time up to 300, unless frames get a quarter longer. This is judged after each
+size with `work_ms` over the wanted time, else at the smallest.
+
+Up goes in reverse: the quality to 1, then the next larger size after room for
+10 seconds, then the quality over 1. With `work_ms` a larger size waits until
+the work, times what the size saved when it was turned to, is under 0.95 of the
+wanted time. A larger size that is followed by frames too long is taken back and
+not tried again for 30 seconds, doubled each time up to 300.
+
+`d.at_least()` is true when the last judgement found frames too long and
+nothing was left to turn down, or nothing that helps. `d.hold` holds the size
+too. *(ADR 1867)*
+
+```ail rules=std.gfx3d.148
+use std.gfx3d.detail
+
+fn main()
+    mut d := detail.detail()
+    d.pace(16.7)
+    d.set_sizes([1.0, 1.25, 1.5])
+    for _ in 0..300
+        work := 5.0 + 15.0 / (d.shrink() * d.shrink())
+        d.spent(work, work_ms: work)
+    print("{d.shrink()} {d.quality()} {d.at_least()}")   # 1.25 1.0 false
+```
