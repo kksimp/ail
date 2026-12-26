@@ -382,6 +382,14 @@ pub struct Instance
     ## `metal` and 0.5 for `rough`.
     pub metal float? = none
     pub rough float? = none
+    ## A finish from `Scene.finishes`, by number (std.gfx3d.89): how the
+    ## item's surface is lit close to the eye, as skin, cloth or hair. The
+    ## item is then a material. The red of the item's `roughness` picture
+    ## says where: `finish` where it is under 0.5, in full at 0, and
+    ## `finish_over` where it is over 0.5, in full at 1, so one mesh can be
+    ## skin, plain and hair. With no such picture `finish` is everywhere.
+    pub finish int? = none
+    pub finish_over int? = none
     ## Handles of textures that hold a normal map (std.gfx3d.23) and a roughness
     ## map (std.gfx3d.24), laid out by the same `Mesh.uvs` as `texture`.
     pub normals int? = none
@@ -983,6 +991,14 @@ pub struct Scene
     ## Ground under a roof stays dry (std.gfx3d.85): what casts shadows also
     ## keeps the rain off what is below it, within `size` around the camera.
     pub rain_cover RainCover? = none
+    ## What items name with `Instance.finish` (std.gfx3d.89), at most
+    ## `MAX_FINISHES`.
+    pub finishes List[Finish] = []
+    ## Multiplies every size on the screen that detail is chosen by
+    ## (std.gfx3d.89): under 1 things count as smaller and get their far
+    ## forms sooner, as a slower computer wants; over 1 later. A system
+    ## that chooses detail writes it; a program without one may set it.
+    pub quality float = 1.0
     ## What shaders read as `Surface.time` and `Surface.p0` to `p3`: at most
     ## four numbers (std.gfx3d.41).
     pub time float = 0.0
@@ -2226,7 +2242,7 @@ pub fn Instance.pictured(self, count int) bool
 
 ## Whether the item is a material (std.gfx3d.81): `metal` or `rough` is set.
 pub fn Instance.material(self) bool
-    self.metal != none or self.rough != none
+    self.metal != none or self.rough != none or self.finish != none or self.finish_over != none
 
 ## The number an item's record holds for its gloss or roughness, in four
 ## ranges that do not meet, so that a shader tells them apart:
@@ -2255,6 +2271,83 @@ pub fn look_of(code float)(bool, bool, float)
 ## `LOOK_PLAIN_KEPT` that the item is no material.
 pub LOOK_KEPT := -2.25
 pub LOOK_PLAIN_KEPT := -3.75
+
+## A way a material is lit close to the eye (std.gfx3d.89). From `near`
+## pixels a metre on the screen (`Scene.detail_at`) it is drawn in
+## full, at half of `near` and under in its far form, which costs what a
+## plain material does, and in between as a smooth mix of the two
+## (`finish_share`). The default suits a face: in full from about 120
+## pixels tall, plain under 60.
+pub struct Finish
+    pub near float = 500.0
+
+pub MAX_FINISHES := 8
+
+## How much of a finish's close form a place gets that covers `pixels` a
+## metre: 1 from `near`, 0 at half of `near` and under.
+pub fn finish_share(pixels float, near float) float
+    if near <= 0.0
+        return 1.0
+    smooth_step(near * 0.5, near, pixels)
+
+## Where an item's two finishes are, from the red of its `roughness`
+## picture, 0 to 1: the share of `finish`, 1 at 0 and falling to nothing
+## just under the middle, and the share of `finish_over`, rising from just
+## over the middle to 1 at 1. Within `FINISH_PLAIN` of 0.5 both are 0, so
+## that a picture of 8 bits, which cannot hold 0.5, can say plain.
+pub fn finish_mask(red float)(float, float)
+    wide := 0.5 - FINISH_PLAIN
+    (((wide - red) / wide).max(0.0).min(1.0), ((red - 0.5 - FINISH_PLAIN) / wide).max(0.0).min(1.0))
+
+pub FINISH_PLAIN := 0.0235
+
+## The numbers of an item's finishes that the scene holds, each `none`
+## when the item names none or one the scene has not.
+pub fn Scene.finishes_of(self, item Instance)(int?, int?)
+    most := self.finishes.len().min(MAX_FINISHES)
+    (finish_held(item.finish, most), finish_held(item.finish_over, most))
+
+fn finish_held(named int?, most int) int?
+    n := named?
+    if n >= 0 and n < most then n else none
+
+## What an item's record holds in place of `metal` when it has a finish:
+## `metal + 2 * (finish + 1) + 32 * (finish_over + 1)`, a finish that is
+## `none` counting as -1. Without finishes it is `metal` itself.
+pub fn finish_code(metal float, first int?, over int?) float
+    metal.max(0.0).min(1.0)
+        + 2.0 * ((first else -1) + 1).to_float()
+        + 32.0 * ((over else -1) + 1).to_float()
+
+## `finish_code` read back: the metal and the two finishes.
+pub fn finish_of(code float)(float, int?, int?)
+    whole := (code / 2.0).floor().to_int()
+    first := whole % 16 - 1
+    over := whole / 16 - 1
+    (code - 2.0 * whole.to_float(), if first < 0 then none else first, if over < 0 then none else over)
+
+## How many times larger than at a right angle of view the camera shows
+## things: 1 over the tangent of half its angle of view (`fov`).
+pub fn Camera.zoom(self) float
+    m := self.view_proj.m
+    v3(m[1], m[5], m[9]).length()
+
+## How many pixels a metre covers at `at` in a picture `height` pixels
+## tall (std.gfx3d.89): `height * zoom / (2 * distance)`, the distance
+## from the eye and no less than `DETAIL_NEAREST`. It does not change as
+## the camera turns. A thing's size on the screen is its size times this.
+## 0 for a camera with no eye.
+pub fn Camera.pixels_per_metre(self, at Vec3, height float) float
+    if eye := self.eye()
+        return height * self.zoom() / (2.0 * at.minus(eye).length().max(DETAIL_NEAREST))
+    0.0
+
+pub DETAIL_NEAREST := 0.1
+
+## What detail at `at` is chosen by (std.gfx3d.89): the camera's
+## `pixels_per_metre` times the scene's `quality`.
+pub fn Scene.detail_at(self, at Vec3, height float) float
+    self.quality.max(0.0) * self.camera.pixels_per_metre(at, height)
 
 ## A material's `metal` and `rough`, each from 0 to 1.
 pub fn Instance.metalled(self) float
