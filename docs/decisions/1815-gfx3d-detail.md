@@ -30,13 +30,26 @@ and time, and nothing of what a level is. No new syntax; a program that does not
   before faces.
 - **Calm:** 15% past a limit to change, half a second at a level, at most 10 changes given out a frame and 16 fades
   at once, both largest thing first; a finer level only when the program says it is loaded. A camera put elsewhere
-  settles everything in that frame.
-- **Slots** go to the largest on the screen, a newcomer needing to be a quarter larger. They are given once a frame
-  from the sizes of the frame before, so `pick` needs no order.
+  settles everything in that frame, and the slots in the next.
+- **A fade of 0.3 s**, set by a walk at 1.4 m/s past each change, a picture a frame at 1440p, on software Vulkan
+  (`tools/job3d/seen.ail`): what a change adds to a frame over 8 by 8 pixels, against the most the coarser level
+  flickers by itself before it. With levels off by 2 pixels, at once: a villager 2.5 to 3.5 times that flicker, a tree
+  13, a house whose timbers come back 35. A fade of 0.15 s or more brings the villager level with it; the tree is at
+  1.8 and the house at 2.8 with 0.3 s. A quarter second was as good but for the house (4.5): its 15 frames give two of
+  the sixteen steps in one frame. 0.5 s is no better and draws both levels for longer. At once with levels off by 1
+  pixel is still seen (villager 1.3 to 1.5, tree 7), so a fade is not left out.
+- **Slots** go to the largest in view, a newcomer needing to be a quarter larger. They are given once a frame
+  from the sizes of the frame before, so `pick` needs no order. First they went by size alone, and in a trial twelve
+  people just behind the player kept the six in front from ever being at their best. One out of view now holds its
+  place for 0.2 s, so a glance aside passes nothing to and fro, and after that only while nobody in view wants it.
+- **Coming into view** a thing starts at the level its size asks for, or the finest that is loaded and has a place
+  free. It used to start at the coarsest and was at its best 17 frames later, in plain view. There is no fade, since
+  there is nothing on the screen to fade from, and it does not count among the 10 changes. No "soon in view" answer is
+  needed: a program may say `seen` a little early.
 - **Out of view** a thing keeps its level for a second, for a player who turns back, and its shadow's level goes on
   by its size. The shadow's level changes less often than the thing's, since a changed shadow flickers on the
   ground.
-- **A thing not picked** keeps its level and its place for two seconds and is then forgotten.
+- **A thing not picked** counts as out of view and is forgotten after two seconds.
 - **`Choice`** carries `level`, `was` and `mix`, so a program draws two levels across a fade, and hands `mix` to
   what else follows the choice (`gfx3d.pose_chains`, `Chains.fade`).
 - **Far things are not picked one by one:** `reach(kind, level, size)` is the same limit in metres, to compare with
@@ -49,6 +62,11 @@ and time, and nothing of what a level is. No new syntax; a program that does not
   longest frame of half a second, so one long frame changes nothing. With frames in step with the screen there is
   no telling how much room is left, so a rise is a try: one that fails is taken back and not tried again for 30
   seconds, then 60, up to 300.
+- **Lowering that does not help is given back.** In The Living Chronicle, with a pace out of reach, the quality went
+  to 0.5 and saved 0.3 ms of 9: the time was the game's own. So the budget compares the frames with those from
+  before it began to lower and, when even the lowest quality would save less than a tenth, puts the quality back
+  and waits 30 seconds, doubled each time. The first second and frames that load are left out, since the same game
+  started at 0.90 with frames of 9 ms, and with much room the quality climbs a tenth each half second.
 - **The pace (30 or 60) stays the program's.** `cost_at` says what a frame would take at another quality, so a
   program at 30 can see whether 60 would fit.
 
@@ -67,6 +85,12 @@ had. No `Scene.detail_scale`: it would be a second number saying what `quality` 
 `renderer.hidden()` only counted them. A game passes `seen: false` to `pick` for those, a frame late, which the
 second a thing keeps its level out of sight covers. While the hider rests the list is empty and everything counts
 as seen: finer than needed, never coarser. The hider keeps the list as it goes, a push for each hidden item.
+
+The list is for spending less on a thing (chains, animation, a finer level) and never for leaving it or its shadow
+out of the scene: it is a frame old, and the hider does that itself with this frame's view. At a cover's edge the
+list changes from frame to frame and the level does not: a crate in and out of cover on each of 300 frames, or half a
+second each way, kept its level throughout, and one that shows for a single frame every two seconds changes level
+twice in that time, once each way (`tests/cases/std_gfx3d_detail_cover`).
 
 ## Alternatives
 

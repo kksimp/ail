@@ -328,13 +328,23 @@ bit. *(ADR 1709)*
 **std.gfx3d.42** — `scene.wind` is the direction the wind blows in and, as its
 length, how hard; `Instance.sway` is how far an item gives to it. A point of a
 swaying item, at `p` in the world, is drawn at `p` plus
-`wind * sway * h * (0.65 + 0.35 * sin(phase))`, where `h` is how far `p` is above
-or below the item's `at`, `phase` is `2.5 * scene.time - 1.5 * d`, and `d` is
-how far `p` lies along the wind's level direction, so gusts travel downwind and a
-mesh whose origin is where it is held (the foot of a blade, the top of hung
-cloth) stays fastened there. Shadows move with it; normals do not turn. Nothing
-sways without `wind`, or with a `sway` of 0. `scene.swayed(item, p)` is the
-moved point. *(ADR 1692)*
+`wind * sway * h * gust`, where `h` is how far `p` is above or below the item's
+`at` and `gust` is `1 - share + share * sin(phase)`, `phase` is
+`speed * scene.time - ripple * d`, and `d` is how far `p` lies along the wind's
+level direction, so gusts travel downwind and a mesh whose origin is where it is
+held (the foot of a blade, the top of hung cloth) stays fastened there. Shadows
+move with it; normals do not turn. Nothing sways without `wind`, or with a
+`sway` of 0. `scene.swayed(item, p)` is the moved point.
+
+`speed`, `ripple` and `share` are `scene.gusts`, a `Gusts`; `none`, the
+default, is `Gusts()`: 2.5 radians a second, 1.5 radians a unit and 0.35, so a
+gust is `6.28 / ripple` units from the next. `ripple` counts in tenths up to
+6.3 and `share` in hundredths from 0 to 1 (`Gusts.held`), on every renderer.
+`scene.gust(p)` is `gust` at a place for a `sway` above 0, a number without a
+unit from `1 - 2 * share` to 1, and 1 without wind: whatever else the wind
+moves reads it or the three numbers, so that it leans in the same gusts.
+`scene.gust_clock()` is what an item's record carries to a GPU.
+*(ADR 1692, ADR 1809)*
 
 **std.gfx3d.43** — `Light.shadow_steps` above 1, with a `shadow_reach`, shares
 the shadow map between that many squares around the camera's eye, 4 at most,
@@ -1001,6 +1011,15 @@ many it looked at, and `renderer.hidden_items()` which: their numbers in
 (std.gfx3d.106). The list is empty while the hider rests, so an item not in
 it may still be out of sight. The CPU rasteriser draws every item.
 *(ADR 1752, ADR 1815)*
+
+The list is of the frame before, so an item in it may be in sight now. A
+program may do less for such an item: leave its chains and animation as they
+are, or not load or choose a finer level. It must still list the item in
+`scene.items`, and what casts its shadow: the renderer hides again with this
+frame's view, while an item left out by the program would be missing from the
+first frame it is seen in, and its shadow, which may fall in sight, from every
+frame. The numbers are those of the `scene.items` that was drawn, so a program
+that lists its items anew each frame keeps the number each thing had.
 
 ## Examples
 
@@ -2378,6 +2397,29 @@ a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
 
+**std.gfx3d.97** — `gfx3d.pose_chains(cloth, id, mut pose, first, place = none,
+mix = 1.0)` turns the joints of a mesh to where the points of garment `id` of
+a `chains.Chains` are (std.chains.2). The order of the joints is fixed: one
+joint for each link, chain by chain and in a chain from the top, so joint `j`
+of chain `c` is `pose[first + c * points + j]`. Each of those matrices must
+hold the joint with no movement, the pose the garment's places at rest were
+worked out with; it is changed in place. Joint `j` sits at the top of its
+link (the chain's root for the first, the point above otherwise) and is
+turned by the shortest way from the link's direction at rest to its direction
+now, which adds no twist. `place` is the item's `model()` when the chains are
+in the world and the mesh is not. `mix` from 0 to 1 is how far the joints go
+from rest to the chains: 0 leaves `pose` untouched (std.chains.11). Joints
+`pose` does not have are left out. `gfx3d.pack_chains(cloth, id, mut bones,
+first, place, mix)` does the same in packed bytes, 64 a joint: sixteen
+32-bit floats, column by column. *(ADR 1803)*
+
+**std.gfx3d.98** — `scene.air(speed) chains.Air` is the air for
+`Chains.step`: the scene's wind at `speed` metres a second in its level
+direction, at the scene's `time` and with the scene's gusts (`Scene.gusting`),
+so cloth gusts in time with the leaves the same wind sways (std.gfx3d.42). The length of `Scene.wind` is how far things
+bend and not a speed, so the speed is given. Still air without a wind.
+*(ADR 1803)*
+
 **std.gfx3d.106** — `use std.gfx3d.detail`: how much detail a thing gets, by
 its size on the screen. `detail.detail()` is the state of one view.
 `d.kind(Kind(from, slots = [], weight = 1.0))` names a sort of thing: `from`
@@ -2392,24 +2434,32 @@ picks. `d.pick(kind, id, at, size, loaded = 0, seen = true)` gives the
 - A level changes only when the size is 15% past its limit, after half a
   second at the level before, and at most 10 things change in a frame and 16
   fade at once, the largest first. `Choice.was` is the level it fades from and
-  `mix` the share of `level`, 1 in a quarter second: the items of `was` are
+  `mix` the share of `level`, 1 after 0.3 seconds: the items of `was` are
   drawn with `fade: mix` and those of `level` with `fade: mix - 1`
   (std.gfx3d.108).
 - `loaded` is the finest level the program has ready; a finer one is not
   chosen. `d.wants(most = 8)` lists the things that would be finer, largest
   first, one out of view at half its size.
 - `slots[level]`, when over 0, is the most things at that level or finer:
-  the largest get the places, and a newcomer takes one only when a quarter
-  larger than who holds it.
+  the largest in view get the places, and a newcomer takes one only when a
+  quarter larger than who holds it. A thing out of view (`seen` false, or not
+  picked) holds its place against those in view for 0.2 s; after that it keeps
+  it only while nobody in view wants it, for a second at most.
 - With `seen` false a thing keeps its level for a second and is then at the
-  coarsest level that is drawn. `Choice.shadow`, the level for its shadow,
+  coarsest level that is drawn. Each pick with `seen` true starts the second
+  again, so a thing that steps in and out of cover at an edge
+  (`renderer.hidden_items()`, std.gfx3d.78) keeps its level. `Choice.shadow`, the level for its shadow,
   goes on by its size and changes only when two levels from the thing's or a
   quarter past a limit.
-- A thing not picked keeps its level and place for two seconds and is then
-  forgotten.
+- A thing not seen in the frame before, or never, is in its first frame in
+  view at the level its size asks for, with no fade and outside the count of
+  changes: nothing of it was on the screen. Where that level is not loaded or
+  has no free place it takes the finest that is, and fades on from there.
+- A thing not picked is out of view, and forgotten after two seconds.
 - When the eye moves more than 2 m in a frame or the zoom changes by more
   than a quarter, every pick of that frame takes its level at once with no
-  fade; so does a thing picked for the first time.
+  fade; for a kind with `slots` so does the next frame, when the places have
+  gone to who is in view now.
 
 `d.reach(kind, level, size)` is the distance in metres within which a thing
 is worth drawing at `level`, for cells and merged meshes. A kind that is not
@@ -2435,16 +2485,27 @@ fn main()
 **std.gfx3d.107** — The budget of a `detail.Detail` steers the quality by the
 time frames take. `d.pace(ms)` gives the wanted time between frames (16.7
 for 60 pictures a second; 0, as at first, turns the budget off).
-`d.spent(frame_ms, work_ms = none)` is called once a frame with the time
-from the frame before to this one on the clock and, when the program knows
-it, how long the frame's work took without the wait for the screen.
+`d.spent(frame_ms, work_ms = none, loading = false)` is called once a frame
+with the time from the frame before to this one on the clock and, when the
+program knows it, how long the frame's work took without the wait for the
+screen. `loading` says that a mesh, a picture or a pipeline was loaded or
+made in the frame.
 `d.quality()` is what the program writes to `Scene.quality`: 1 at first,
 from 0.5 to 2.
 
 Every half second the reading that nine tenths of the frames are no longer
 than is judged. Frames over 1.08 of the wanted time, or work over the wanted
 time: the quality is multiplied by 0.9. Work under three quarters of the
-wanted time for 3 seconds (1 second when under half): by 1.03. With no
+wanted time for 3 seconds: by 1.03; under 0.6 of it: by 1.1 after every
+judgement. The first second after `pace` is left out, and so are frames with
+`loading` and the 3 after them, until loading has gone on for 3 seconds
+without a pause.
+
+Lowering that does not help is given back: when the lowest quality makes, or
+by the work so far would make, frames less than a tenth shorter than they
+were when the quality began to go down, what is slow is not the pictures. The
+quality goes back to where it was and is left there for 30 seconds, doubled
+each time up to 300, unless frames get a quarter longer. With no
 `work_ms`, frames in step with the screen say nothing against room, so the
 quality rises the same way; a rise that is followed by frames too long is
 taken back, and the quality is not raised past that value for 30 seconds,

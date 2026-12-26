@@ -78,7 +78,7 @@ fn main()
     print("zoom doubles the size: {(b.pixels / a.pixels - 2.0).abs() < 1.0e-6}; the same beside the middle: {(side.pixels - a.pixels).abs() < 1.0e-9}")
 
     # Walking back and forth over a limit by 5% never changes the level; 20%
-    # past it does, with a fade of a quarter second.
+    # past it does, with a fade of 0.3 seconds.
     mut w := detail.detail()
     kw := w.kind(people)
     limit := 0.24 * 1080.0 * scene.camera.zoom() / 2.0 / 20.0
@@ -145,6 +145,22 @@ fn main()
                 who.push(id)
         most = most.max(best)
     print("slots: never more than 4 at their best {most == 4}, the nearest four {who == [0, 1, 2, 3]}")
+    # A place at a level counts those at finer ones too, whether or not the
+    # finer level has a limit of its own.
+    mut counts := List[str]()
+    for slots in [[4, 12], [0, 12], [12, 4]]
+        mut m := detail.detail()
+        km := m.kind(detail.Kind(from: [150.0, 20.0, 12.0, 4.0], slots: slots))
+        mut worst := 0
+        mut at := List[int]()
+        for f in 0..90
+            m.view(scene, 1080.0, 1.0 / 60.0)
+            at = [0, 0, 0]
+            for id in 0..30
+                at[m.pick(km, id, ahead(0.6 + id.to_float() * 0.01), 0.24).level] += 1
+            worst = worst.max(at[0] + at[1])
+        counts.push("{slots}: {at}, at most {worst}")
+    print("30 faces, places and how many at each level, and at level 1 or finer: {counts.join("; ")}")
     mut tenth := 9
     mut half := 9
     for f in 0..90
@@ -162,8 +178,8 @@ fn main()
         most = most.max(best + (if half == 0 then 1 else 0))
     print("a newcomer a tenth larger than the smallest seated stays at level {tenth}; one a half larger gets level {half}; still at most 4: {most == 4}")
 
-    # One that is not picked for a second keeps its level and its place;
-    # after two seconds it is forgotten and its place is free for another.
+    # One that is not picked gives its place to one in view that wants it;
+    # after two seconds it is forgotten.
     mut g := detail.detail()
     kg := g.kind(detail.Kind(from: [150.0, 20.0], slots: [1]))
     for f in 0..30
@@ -180,7 +196,7 @@ fn main()
     for f in 0..200
         g.view(scene, 1080.0, 1.0 / 60.0)
         after = g.pick(kg, 2, ahead(1.0), 0.24).level
-    print("away for a second: back at level {back.level} with no fade {back.mix == 1.0}, the other waited at {waiting}; forgotten after two: {g.len(kg) == 1}, and the other has its place: level {after}")
+    print("away for a second: back at level {back.level} with no fade {back.mix == 1.0}, as the other has its place at {waiting}; forgotten after two: {g.len(kg) == 1}, the other still at level {after}")
 
     # Out of view a thing keeps its level for a second, then is at the
     # coarsest that is drawn; its shadow's level goes on by its size.
@@ -300,6 +316,59 @@ fn main()
     for f in 0..60
         kept.spent(40.0)
     print("let go, it steers again: {kept.quality() < 0.8}; never under {detail.QUALITY_LEAST}: {kept.quality() >= detail.QUALITY_LEAST}")
+
+    # A start with slow frames that load: the first second is left out, and
+    # so are frames said to load, but not loading that never ends.
+    mut start := detail.detail()
+    start.pace(16.7)
+    for f in 0..20
+        start.spent(50.0, work_ms: 48.0)
+    for f in 0..200
+        start.spent(
+            if f % 5 == 0 then 60.0 else 9.0,
+            work_ms: if f % 5 == 0 then 60.0 else 9.0,
+            loading: f % 5 == 0,
+        )
+    calm := start.quality()
+    for f in 0..200
+        start.spent(40.0, work_ms: 40.0 * start.quality(), loading: true)
+    print("slow frames that load take nothing: {calm >= 1.0}; loading for 8 s does: {start.quality() < calm}")
+
+    # Much room, from the lowest quality: back at 1 in 6 s.
+    mut roomy := detail.detail()
+    roomy.pace(16.7)
+    roomy.hold(0.5)
+    roomy.hold(none)
+    mut took := 0.0
+    while roomy.quality() < 1.0 and took < 60.0
+        roomy.spent(16.7, work_ms: 5.0 + 4.0 * roomy.quality())
+        took += 0.0167
+    print("much room: from 0.5 to 1 in under 6 s: {took < 6.0}")
+
+    # A pace out of reach. Where the quality saves 0.6 ms in 9 it comes back
+    # and is left alone; where it saves 4 in 20 it stays down, as it does
+    # when the load grows by half while it is left alone.
+    for known in [true, false]
+        mut stuck := detail.detail()
+        stuck.pace(6.0)
+        mut under := 0
+        for f in 0..6000
+            took_ms := 8.4 + 0.6 * stuck.quality()
+            stuck.spent(took_ms, work_ms: if known then took_ms else none)
+            if stuck.quality() < 1.0
+                under += 1
+        print("lowering saves 0.6 of 9 ms, work known {known}: quality {stuck.quality()}, lower for under a fifth of the time: {under < 1200}")
+        for f in 0..600
+            stuck.spent(
+                5.0 + 9.0 * stuck.quality(),
+                work_ms: if known then 5.0 + 9.0 * stuck.quality() else none,
+            )
+        print("the load grows and lowering helps: quality {stuck.quality()}")
+    mut helps := detail.detail()
+    helps.pace(6.0)
+    for f in 0..3000
+        helps.spent(12.0 + 8.0 * helps.quality(), work_ms: 12.0 + 8.0 * helps.quality())
+    print("lowering saves 4 of 20 ms: quality {helps.quality()}")
 
     # A person's face and clothes: two kinds picked with one id, each with
     # its own limits, places and levels.

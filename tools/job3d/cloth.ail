@@ -1,0 +1,247 @@
+## Pictures of a garment of `std.chains` on a figure: `coat` (a figure walks,
+## then stops) or `hair` (a head a metre from the camera turns in gusts).
+## Every tenth of 90 frames is written to cloth-WORD-NN.png in the folder it
+## is run from, with the software renderer, or with the graphics card's given
+## the word `gpu`. With `rest` the chains are left out, which is the far
+## version of the same figure.
+##
+##     ./ail run tools/job3d/cloth.ail coat|hair [gpu] [rest]
+use std.chains
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+use std.image.png
+
+## A sheet of cloth that hangs from an arc: `count` chains of `points` links
+## from the angle `from` to `to` round the y axis, `wide` from it at the top
+## (at height `top`) and `flare` more for each link of `long` below. Its
+## places at rest in `rest` and `roots`, and the mesh with the joints of
+## `gfx3d.pose_chains` from joint `first`.
+fn sheet(
+    count int,
+    points int,
+    from float,
+    to float,
+    wide float,
+    flare float,
+    top float,
+    long float,
+    first int,
+    mut roots List[float],
+    mut rest List[float],
+) gfx3d.Mesh
+    closed := to - from > 6.2
+    spans := if closed then count else count - 1
+    roots.clear()
+    rest.clear()
+    for c in 0..count
+        a := from + (to - from) * c.to_float() / spans.to_float()
+        roots.push(a.cos() * wide)
+        roots.push(top)
+        roots.push(a.sin() * wide)
+        for p in 0..points
+            reach := wide + flare * (p + 1).to_float()
+            rest.push(a.cos() * reach)
+            rest.push(top - (p + 1).to_float() * long)
+            rest.push(a.sin() * reach)
+    across := spans * 4
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut joints := List[int]()
+    mut weights := List[float]()
+    mut indices := List[int]()
+    for row in 0..points + 1
+        for col in 0..across + 1
+            at := col.to_float() / 4.0
+            c := at.floor().to_int().min(spans - 1)
+            side := at - c.to_float()
+            next := (c + 1) % count
+            a := from + (to - from) * at / spans.to_float()
+            reach := wide + flare * row.to_float()
+            positions.push(a.cos() * reach)
+            positions.push(top - row.to_float() * long)
+            positions.push(a.sin() * reach)
+            normals.push(a.cos())
+            normals.push(0.0)
+            normals.push(a.sin())
+            # The link above this row and the link below it, half and half:
+            # the top row has only the first, the hem only the last.
+            above := (row - 1).max(0)
+            below := row.min(points - 1)
+            joints.push(first + c * points + above)
+            joints.push(first + c * points + below)
+            joints.push(first + next * points + above)
+            joints.push(first + next * points + below)
+            weights.push((1.0 - side) * 0.5)
+            weights.push((1.0 - side) * 0.5)
+            weights.push(side * 0.5)
+            weights.push(side * 0.5)
+    for row in 0..points
+        for col in 0..across
+            i := row * (across + 1) + col
+            j := i + across + 1
+            # Both sides, so that it shows from inside too.
+            for tri in [i, j, i + 1, i + 1, j, j + 1, i, i + 1, j, i + 1, j + 1, j]
+                indices.push(tri)
+    gfx3d.Mesh(
+        positions: positions,
+        normals: normals,
+        indices: indices,
+        joints: joints,
+        weights: weights,
+    )
+
+## Writes `picture` as the file `name`; what went wrong, or nothing.
+fn save(name str, picture image.Image) !str
+    fs.write_bytes(name, png.encode(picture)?)?
+    ""
+
+fn main() ! render.RenderError
+    args := env.args()
+    hair := args.contains("hair")
+    word := if hair then "hair" else "coat"
+    mut r := if args.contains("gpu") then render.open() else render.software()
+    mut roots := List[float]()
+    mut rest := List[float]()
+    mut cloth := chains.chains()
+    # Long hair: 13 chains of 5 round the back of a head. A coat: 6 chains of
+    # 3 round the hips, widening downwards.
+    shape := if hair then sheet(13, 5, 0.3, 2.84, 0.15, 0.012, 1.72, 0.06, 1, mut roots, mut rest) else sheet(
+        6,
+        3,
+        0.0,
+        6.2831853,
+        0.2,
+        0.03,
+        1.0,
+        0.18,
+        1,
+        mut roots,
+        mut rest,
+    )
+    count := if hair then 13 else 6
+    points := if hair then 5 else 3
+    long := if hair then (0.06 * 0.06 + 0.012 * 0.012).sqrt() else (0.18 * 0.18 + 0.03 * 0.03).sqrt()
+    garment := cloth.add(chains.Garment(
+        chains: count,
+        points: points,
+        length: long,
+        keep: if hair then 0.94 else 0.90,
+        hold: if hair then 0.01 else 0.02,
+        linked: true,
+        ring: not hair,
+    ))
+    worn := r.add_mesh(shape)
+    body := r.add_mesh(gfx3d.box(0.3, 0.55, 0.2))
+    leg := r.add_mesh(gfx3d.box(0.11, 0.9, 0.13))
+    head := r.add_mesh(gfx3d.box(0.19, 0.24, 0.21))
+    ground := r.add_mesh(gfx3d.box(30.0, 0.02, 30.0))
+    mut shown := 0
+    for f in 0..90
+        t := f.to_float() / 60.0
+        # The coat's wearer walks at 1.4 m/s for a second, then stands. The
+        # head turns from side to side.
+        x := if hair then 0.0 else t.min(1.0) * 1.4
+        turn := if hair then (t * 3.0).sin() * 0.6 else 0.0
+        stride := if hair or t > 1.0 then 0.0 else (t * 9.0).sin() * 0.25
+        mut worn_item := gfx3d.Instance(
+            mesh: worn,
+            at: gfx3d.v3(x, 0.0, 0.0),
+            color: if hair then 0x4a2c17 else 0x34506b,
+            turn: turn,
+        )
+        worn_item.pose = [gfx3d.identity() for _ in 0..1 + count * points]
+        place := worn_item.model()
+        # Where it hangs and its places at rest, in the world.
+        mut at_roots := List[float]()
+        mut at_rest := List[float]()
+        for k in 0..roots.len() / 3
+            p := place.m
+            at_roots.push(p[0] * roots[k * 3] + p[4] * roots[k * 3 + 1] + p[8] * roots[k * 3 + 2] + p[12])
+            at_roots.push(p[1] * roots[k * 3] + p[5] * roots[k * 3 + 1] + p[9] * roots[k * 3 + 2] + p[13])
+            at_roots.push(p[2] * roots[k * 3] + p[6] * roots[k * 3 + 1] + p[10] * roots[k * 3 + 2] + p[14])
+        for k in 0..rest.len() / 3
+            p := place.m
+            at_rest.push(p[0] * rest[k * 3] + p[4] * rest[k * 3 + 1] + p[8] * rest[k * 3 + 2] + p[12])
+            at_rest.push(p[1] * rest[k * 3] + p[5] * rest[k * 3 + 1] + p[9] * rest[k * 3 + 2] + p[13])
+            at_rest.push(p[2] * rest[k * 3] + p[6] * rest[k * 3 + 1] + p[10] * rest[k * 3 + 2] + p[14])
+        # Two legs under a coat, a head and shoulders under hair.
+        bodies := if hair then [0.0, 1.58, 0.0, 0.0, 1.66, 0.0, 0.15, 0.15, -0.2, 1.38, 0.0, 0.2, 1.38, 0.0, 0.14, 0.14] else [
+            x - 0.07,
+            0.95,
+            0.0,
+            x - 0.07 + stride,
+            0.45,
+            0.0,
+            0.1,
+            0.08,
+            x + 0.07,
+            0.95,
+            0.0,
+            x + 0.07 - stride,
+            0.45,
+            0.0,
+            0.1,
+            0.08,
+        ]
+        cloth.set(garment, at_roots, at_rest, bodies: bodies)
+        eye := if hair then gfx3d.v3(0.55, 1.7, 0.85) else gfx3d.v3(0.7 + 0.5, 1.0, 2.6)
+        to := if hair then gfx3d.v3(0.0, 1.6, 0.0) else gfx3d.v3(0.7, 0.75, 0.0)
+        mut scene := gfx3d.scene(gfx3d.camera(eye, to, 45.0, 1.5), [], 0x9db4c8)
+        scene.time = t
+        scene.wind = gfx3d.v3(0.3, 0.0, 0.2)
+        cloth.step(1.0 / 60.0, scene.air(if hair then 4.0 else 1.0))
+        if not args.contains("rest")
+            gfx3d.pose_chains(cloth, garment, mut worn_item.pose, 1, place: place)
+        scene.items.push(gfx3d.Instance(
+            mesh: ground,
+            at: gfx3d.v3(0.0, -0.01, 0.0),
+            color: 0x6f7a5c,
+        ))
+        scene.items.push(worn_item)
+        if hair
+            scene.items.push(gfx3d.Instance(
+                mesh: head,
+                at: gfx3d.v3(0.0, 1.62, 0.0),
+                color: 0xd9a989,
+                turn: turn,
+            ))
+            scene.items.push(gfx3d.Instance(
+                mesh: body,
+                at: gfx3d.v3(0.0, 1.2, 0.0),
+                color: 0x3b3f52,
+                scale: gfx3d.v3(1.5, 1.0, 1.0),
+            ))
+        else
+            scene.items.push(gfx3d.Instance(
+                mesh: body,
+                at: gfx3d.v3(x, 1.26, 0.0),
+                color: 0x34506b,
+            ))
+            scene.items.push(gfx3d.Instance(
+                mesh: head,
+                at: gfx3d.v3(x, 1.66, 0.0),
+                color: 0xd9a989,
+            ))
+            scene.items.push(gfx3d.Instance(
+                mesh: leg,
+                at: gfx3d.v3(x - 0.07, 0.45, 0.0),
+                color: 0x2a2a30,
+                roll: 0.0 - stride,
+            ))
+            scene.items.push(gfx3d.Instance(
+                mesh: leg,
+                at: gfx3d.v3(x + 0.07, 0.45, 0.0),
+                color: 0x2a2a30,
+                roll: stride,
+            ))
+        if f % 10 == 9
+            picture := r.render(scene, 960, 640)?
+            told := save("cloth-{word}-{if f < 10 then "0" else ""}{f}.png", picture) else err
+                "{err}"
+            if told != ""
+                print(told)
+            shown += 1
+    print("{shown} pictures of the {word}: cloth-{word}-09.png to cloth-{word}-89.png")
