@@ -119,3 +119,14 @@ items, 1.24 to 0.30 ms at 100,000 (`tools/job3d/sight.ail`).
 item each frame to see whether it still cast. The same test compares the kept numbers with ones worked out anew over
 48 frames of such changes. Same CPU: 0.16 to 0.04 ms a frame at 20,000 items, 0.8 to 0.1 ms at 100,000, and the same
 when every item moves.
+
+Measured 2026-12-25 on the designer's machines (M2, then a Ryzen 9 5900X), 300 of the items moving, ms a frame:
+
+| Pass | 20,000 items | 100,000 items |
+|---|---|---|
+| In sight | 0.35 to 0.13, 0.41 to 0.15 | 2.10 to 0.75, 2.46 to 0.98 |
+| Casters | 0.15 to 0.03, 0.15 to 0.05 | 0.72 to 0.16, 0.83 to 0.21 |
+| Reach, with the mark `Scene.place` makes for it | 0.02 less, 0.02 less | 0.33 less, 0.55 less |
+
+When every item moves nothing gains, and `Scene.place` costs about 2% more on the M2 (0.03 ms at 20,000 items) for
+the mark.

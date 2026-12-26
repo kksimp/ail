@@ -5,8 +5,10 @@
 ## and uses it where the copy was. A call whose argument `k` is provably a last use calls the second body.
 ##
 ## A parameter qualifies when its only use in the function is the first operand of an `rt.list_copy` or
-## `rt.list_copy_deep` (the copy is replaced by the value itself). An argument qualifies when it is the result of
-## a call to `rt.list_new*` or of a user function that returns a list (returns are owned, own.val.1), defined in
+## `rt.list_copy_deep` (the copy is replaced by the value itself), and that copy runs at most once in a call:
+## its block is in no loop. A copy in a loop makes a new list every time round, and the parameter is one list.
+## The same holds for a parameter the function only hands on to such a function. An argument qualifies when it
+## is the result of a call to `rt.list_new*` or of a user function that returns a list (returns are owned, own.val.1), defined in
 ## the call's block, and every other use is a `push` onto it earlier in that block: nothing reads it after the
 ## call, and it is not an operand of the call twice.
 ##
@@ -42,6 +44,21 @@ fn use_counts(f Func) List[int]
             n[u] += 1
     n
 
+## Whether block `b` of `f` runs at most once in a call: no path leads from it back to itself.
+fn runs_once(f Func, b int) bool
+    mut seen := [false for _ in f.blocks]
+    mut stack := f.blocks[b].term.targets
+    while stack.len() > 0
+        x := stack.pop() else break
+        if x == b
+            return false
+        if seen[x]
+            continue
+        seen[x] = true
+        for t in f.blocks[x].term.targets
+            stack.push(t)
+    true
+
 ## The parameter indexes of `f` that only get copied, and where.
 fn copied_params(f Func) List[int]
     mut out := List[int]()
@@ -52,16 +69,17 @@ fn copied_params(f Func) List[int]
         p := f.params[k]
         if not is_list_ty(f.vals[p])
             continue
-        for b in f.blocks
+        for bi in 0..f.blocks.len()
             # Length reads before the copy, in its block, are the only other uses allowed (#2011).
             mut lens := 0
-            for i in b.insts
+            for i in f.blocks[bi].insts
                 if len_read(i, 0) and i.arg(0) == p
                     lens += 1
                 elif i.op == "call"
                     and (i.name == "rt.list_copy" or i.name == "rt.list_copy_deep")
                     and i.arg(0) == p
                     and n[p] == 1 + lens
+                    and runs_once(f, bi)
                     out.push(k)
     out
 
@@ -148,9 +166,10 @@ pub fn own_args(mut m Module)
                 if owned.contains(f.name) and owned[f.name].contains(k)
                     continue
                 mut found := false
-                for b in f.blocks
-                    for i in b.insts
-                        if not found and forwards(i, p, owned) >= 0 and i.name != f.name
+                for bi in 0..f.blocks.len()
+                    for i in f.blocks[bi].insts
+                        hands_on := forwards(i, p, owned) >= 0 and i.name != f.name
+                        if not found and hands_on and runs_once(f, bi)
                             found = true
                 if found
                     if not owned.contains(f.name)

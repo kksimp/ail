@@ -394,8 +394,9 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
     # The CLI is stale when the compiler or std sources are not the ones it was built from: `.native/ail.src` holds a
     # checksum of every `.ail` file's contents and path, taken before the build started. File times can't say: a tree
     # switched while the CLI was building leaves the new CLI newer than sources it never read, a deleted file leaves
-    # nothing newer, and a copy that keeps times can be older than the CLI.
-    src_stamp() { (cd "$root" && find compiler std -name '*.ail' -type f -exec cksum {} + 2>/dev/null | LC_ALL=C sort -k 3 | cksum); }
+    # nothing newer, and a copy that keeps times can be older than the CLI. A hidden file (`ail test` of a compiler file
+    # writes its copy beside it as `.ail-test-...`) is no source: with it every `ail` started meanwhile built the CLI again.
+    src_stamp() { (cd "$root" && find compiler std -name '*.ail' ! -name '.*' -type f -exec cksum {} + 2>/dev/null | LC_ALL=C sort -k 3 | cksum); }
     src_now=; src_stale=
     if [ "${AIL_NATIVE_FRESH:-}" != 1 ]; then
         src_now="$(src_stamp)"
@@ -403,7 +404,7 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
             [ "$src_now" = "$(cat "$root/.native/ail.src" 2>/dev/null)" ] || src_stale=1
         elif [ -x "$native" ]; then
             # A CLI from before the checksum was kept: the file times decide once, and a CLI they pass gets its checksum.
-            if [ -n "$(find "$root/compiler" "$root/std" -name '*.ail' -newer "$native" 2>/dev/null | head -n 1)" ]; then src_stale=1
+            if [ -n "$(find "$root/compiler" "$root/std" -name '*.ail' ! -name '.*' -newer "$native" 2>/dev/null | head -n 1)" ]; then src_stale=1
             elif [ -z "$seed_moved" ] && [ "$have_stage" = "$want_stage" ]; then echo "$src_now" > "$root/.native/ail.src"; fi
         fi
     fi
