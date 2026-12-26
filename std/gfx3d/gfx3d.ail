@@ -4998,12 +4998,25 @@ pub HORIZON_STEPS := 4
 ## as a horizon (std.gfx3d.91).
 pub HORIZON_FALL := 0.6
 
+## The least distance of a place from its pixel, in pixels (std.gfx3d.91):
+## nearer, the place's own pixel lies too far off the line for its height
+## above the surface to be told, and an open floor would be shaded a little.
+pub HORIZON_LEAST := 3.0
+
 ## How many pixels along its line the place `j` of `HORIZON_STEPS` is, for a
-## line of `reach` pixels (std.gfx3d.91): closer together near the pixel, and
-## never the pixel itself.
-pub fn horizon_step(j int, reach float) float
-    share := (j + 1).to_float() / HORIZON_STEPS.to_float()
-    (reach * share * share).max(1.0)
+## line of `reach` pixels (std.gfx3d.91) and a pixel that asks first at the
+## share `start` of the way to the next place: closer together near the
+## pixel, and never under `HORIZON_LEAST`.
+pub fn horizon_step(j int, reach float, start float = 1.0) float
+    share := (j.to_float() + start) / HORIZON_STEPS.to_float()
+    (reach * share * share).max(HORIZON_LEAST)
+
+## Where between two places the lines of the pixel `x`, `y` ask first
+## (std.gfx3d.91): one of 16 shares up to 1, each once in any 4 by 4 pixels
+## and in another order than `occlusion_turn`, so that the mean of 4 by 4
+## shades has asked at 64 distances along 16 lines.
+pub fn horizon_start(x int, y int) float
+    ((x % 4 * 4 + y % 4) * 5 % 16 + 1).to_float() / 16.0
 
 ## The angle whose cosine is `c`, from 0 to half a turn.
 pub fn horizon_angle(c float) float

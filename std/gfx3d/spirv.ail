@@ -4726,7 +4726,7 @@ fn crease_horizon(
     fall := hk[1]
     quarter := hk[2]
     minus := hk[3]
-    shares := [sixteenth, quarter, hk[4], c.one]
+    counts := [c.zero, c.one, two, hk[4]]
     reach := emit(mut m, 12, c.float_t, [
         c.glsl,
         37,
@@ -4750,6 +4750,16 @@ fn crease_horizon(
     ])
     cos := emit(mut m, 12, c.float_t, [c.glsl, 14, turn])
     sin := emit(mut m, 12, c.float_t, [c.glsl, 13, turn])
+    # gfx3d.horizon_start: where between two places the lines ask first.
+    other := emit(mut m, 128, c.int_t, [emit(mut m, 132, c.int_t, [low_x, c4]), low_y])
+    start_n := emit(mut m, 199, c.int_t, [
+        emit(mut m, 128, c.int_t, [emit(mut m, 132, c.int_t, [other, c4]), other]),
+        c15,
+    ])
+    start := emit(mut m, 133, c.float_t, [
+        emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [start_n]), c.one]),
+        sixteenth,
+    ])
     # Towards the eye. OpFNegate 127, OpVectorTimesScalar 142, OpDot 148.
     from := emit(mut m, 131, c.v3, [p, crease_place(mut m, c, back, sizes, cx, cy, c.zero)])
     long := emit(mut m, 12, c.float_t, [
@@ -4823,11 +4833,15 @@ fn crease_horizon(
             low := emit(mut m, 12, c.float_t, [c.glsl, 14, flat])
             mut top := low
             for j in 0..gfx3d.HORIZON_STEPS
+                part := emit(mut m, 133, c.float_t, [
+                    emit(mut m, 129, c.float_t, [counts[j], start]),
+                    quarter,
+                ])
                 t := emit(mut m, 12, c.float_t, [
                     c.glsl,
                     40,
-                    emit(mut m, 133, c.float_t, [reach, shares[j]]),
-                    c.one,
+                    emit(mut m, 133, c.float_t, [reach, emit(mut m, 133, c.float_t, [part, part])]),
+                    hk[4],
                 ])
                 op := if way == 0 then 129 else 131
                 fx := emit(mut m, op, c.float_t, [cx, emit(mut m, 133, c.float_t, [ax, t])])
@@ -4976,13 +4990,13 @@ pub fn occlusion_fragment_words(coarse bool = false) List[int]
     c15 := crease_int(mut m, c, 15)
     ring := [crease_float(mut m, c, float_bits32(v)) for v in gfx3d.occlusion_ring()]
     # For the shade by horizons (std.gfx3d.91): a quarter turn, 0.6, 0.25,
-    # -1.0, 0.5625.
+    # -1.0, 3.0 (gfx3d.HORIZON_LEAST, and the last place's count).
     horizon_consts := [
         crease_float(mut m, c, 0x3FC90FDB),
         crease_float(mut m, c, float_bits32(gfx3d.HORIZON_FALL)),
         crease_float(mut m, c, 0x3E800000),
         crease_float(mut m, c, 0xBF800000),
-        crease_float(mut m, c, 0x3F100000),
+        crease_float(mut m, c, 0x40400000),
     ]
     m.op(54, [c.void_t, entry, 0, c.fn_t])
     m.op(248, [m.id()])

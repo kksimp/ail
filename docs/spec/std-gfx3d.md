@@ -845,8 +845,12 @@ by 4 shares and `half` (std.gfx3d.71) are as they were, and as many depths are
 read. Through a pixel with a surface at `p` and normal `n` run
 `HORIZON_SLICES` (2) lines, the first at half of the pixel's `occlusion_turn`
 and the others evenly up to half a turn from it. Each way along a line
-`HORIZON_STEPS` (4) places are read, the place `j` at `horizon_step(j, reach)`
-pixels, `max(reach * ((j + 1) / 4)^2, 1)`, for the ring's reach in pixels.
+`HORIZON_STEPS` (4) places are read, the place `j` at `horizon_step(j, reach,
+start: s)` pixels, `max(reach * ((j + s) / 4)^2, HORIZON_LEAST)` (3), for the ring's reach in
+pixels, where `s` is the pixel's `horizon_start`: one of 16 shares from 1/16
+to 1, each once in any 4 by 4 pixels and in another order than the turns, so
+that the mean of 4 by 4 shares has asked at 64 distances and the shade of a
+small thing is a soft pool, not rings at four distances.
 In the plane of the line and the line of sight, angles count from the
 direction to the eye; `lean` is the angle of `n`'s part in that plane, of
 length `weight`. A side's horizon starts at the surface's own plane,
