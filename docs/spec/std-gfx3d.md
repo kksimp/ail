@@ -2687,11 +2687,11 @@ snow lies. A veil takes none. A place with normal `n` before its normal map
 and `m` after it takes `snow_share(cover, x, y, z, n.y, tilt, away:, leaf:)`,
 where `tilt` is `(1 - m . n) * 4` held to 0 to 1 and `away` how far the eye is.
 It gives the share `s` and the grain `g`. With `fine` the puddles' noise
-(std.gfx3d.82) at `(x + 0.7y, z + 0.4y) * SNOW_GRAIN` (16), less a half, times
+(std.gfx3d.82) at `(0.8x + 0.6z + 0.7y, 0.8z - 0.6x + 0.4y) * SNOW_GRAIN` (16), less a half, times
 `1.5 - away / 8` held to 0 to 1, and `held` that noise at two sizes at
 `SNOW_PATCH` (0.7) patches a unit, plus `fine / 2`: patches are
-`clamp(9 * (cover * (1.7 + tilt) - 0.35 - held - (1 - n.y) / 2), 0, 1)`, a
-dusting is `min(1.2 cover, 0.35) * clamp(0.8 + 0.9 fine, 0, 1)`, and `s` is the
+`clamp(9 * (cover * (1.55 + tilt) - 0.15 - held - (1 - n.y) / 2), 0, 1)`, a
+dusting is `min(0.8 cover, 0.22) * clamp(0.8 + 0.9 fine, 0, 1)`, and `s` is the
 larger of the two times `(n.y - 0.35) / 0.45` held to 0 to 1; a cut-out keeps
 `clamp(SNOW_LEAF + 2.5 fine, 0.15, 1)` of it (`SNOW_LEAF` 0.6), and `g` is
 `fine * s / 2`. So walls stay bare, early snow is a thin frayed dusting, it
