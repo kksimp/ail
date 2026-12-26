@@ -484,7 +484,16 @@ fn shade(
     sight := camera.towards(at)
     # Rain: darker, shinier and glossier where the surface faces up
     # (std.gfx3d.49).
-    mut left, mut glint, mut polish := gfx3d.soaked(wetness, unit.y, shine, gloss, pool: pool)
+    # A cut-out holds no film of water (std.gfx3d.123).
+    leaf := item.cutoff > 0.0 and item.layers == none
+    mut left, mut glint, mut polish := gfx3d.soaked(
+        wetness,
+        unit.y,
+        shine,
+        gloss,
+        pool: pool,
+        leaf: leaf,
+    )
     # A puddle (std.gfx3d.82): darker again, and standing water's shine and
     # gloss.
     left = left * (1.0 - gfx3d.PUDDLE_DARK * puddle)
@@ -492,7 +501,7 @@ fn shade(
     polish = polish + (gfx3d.WET_POOL - polish).max(0.0) * puddle
     mut rough := 0.0
     if material
-        rough = gfx3d.soaked_rough(wetness, unit.y, -1.0 - gloss)
+        rough = gfx3d.soaked_rough(if leaf then 0.0 else wetness, unit.y, -1.0 - gloss)
         rough = rough - (rough - gfx3d.MATERIAL_SMOOTHEST).max(0.0) * puddle
         glint = shine
         polish = -1.0 - rough
@@ -1050,6 +1059,9 @@ fn fill_triangle(
                 open = gfx3d.rain_open(map, cover, at_world.x, at_world.y, at_world.z)
             if pools.0 > 0.0 and veil == none
                 puddle = gfx3d.puddle_share(pools.0, pools.1, at_world.x, at_world.z, lies) * open
+                # No puddle stands on a cut-out (std.gfx3d.123).
+                if item.cutoff > 0.0 and item.layers == none
+                    puddle = 0.0
                 pool = puddle
                 if puddle > 0.0
                     flat := normal.unit()

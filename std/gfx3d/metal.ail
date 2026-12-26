@@ -463,6 +463,9 @@ SHADERS := """
             }
             n = normalize(n - float3(slope.x, 0.0, slope.y) * water.y);
         }
+        // A cut-out holds no film of water and no puddle (std.gfx3d.123):
+        // mat.w is its cut-off, and a layered or soft item's something else.
+        bool leaf = cut > 0.0 && veil == 0 && (maps & 8) == 0;
         // A puddle's water lies level (std.gfx3d.82, gfx3d.puddle_share), by
         // the surface's own normal: extra.y is how much of the pattern is
         // under water, extra.z 1 over its size.
@@ -497,7 +500,7 @@ SHADERS := """
             float rest = 1.0 - saturate(f.extra.y);
             float rest4 = rest * rest * rest * rest;
             float from = 0.165 + 0.52 * rest + 0.315 * rest4 * rest4 * rest4 * rest4;
-            puddle = smoothstep(from, from + 0.15, wave) * smoothstep(0.95, 0.99, lies) * open;
+            puddle = leaf ? 0.0 : smoothstep(from, from + 0.15, wave) * smoothstep(0.95, 0.99, lies) * open;
             n = normalize(mix(n, float3(0.0, 1.0, 0.0), puddle));
             // With puddles, water stands only in them.
             if (f.extra.y > 0.0) pool = puddle;
@@ -601,14 +604,17 @@ SHADERS := """
         }
         // Rain (std.gfx3d.49, gfx3d.soaked): sky.y is the wetness.
         wet = (fx_set & 512) != 0 ? min(max(f.sky.y, 0.0), 1.0) * open * min(max(n.y, 0.0), 1.0) : 0.0;
-        shine += max(0.5 - shine, 0.0) * wet;
-        gloss += max(48.0 + 464.0 * wet * wet * wet * wet * pool - gloss, 0.0) * wet;
+        float film = leaf ? 0.0 : wet;
+        // A leaf darkens half as much (gfx3d.WET_LEAF).
+        if (leaf) wet *= 0.5;
+        shine += max(0.5 - shine, 0.0) * film;
+        gloss += max(48.0 + 464.0 * film * film * film * film * pool - gloss, 0.0) * film;
         // Standing water's shine and gloss (std.gfx3d.82).
         shine += max(0.9 - shine, 0.0) * puddle;
         gloss += max(512.0 - gloss, 0.0) * puddle;
         if (material) \{
             // gfx3d.soaked_rough; no highlight of the older kind.
-            coarse -= max(coarse - 0.1, 0.0) * wet;
+            coarse -= max(coarse - 0.1, 0.0) * film;
             coarse -= max(coarse - 0.089, 0.0) * puddle;
             shine = 0.0;
             gloss = 1.0;

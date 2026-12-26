@@ -2325,3 +2325,19 @@ writes the triangles last to first behind the indices, 4 bytes an index more:
 a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
+
+**std.gfx3d.123** — In a wet scene (std.gfx3d.49) an item with a `cutoff`
+above 0 and no `layers`, a cut-out such as a tuft or a leaf card, holds no
+film of water: its shine, gloss and a material's roughness stay as dry, it has
+no puddle and no rings (std.gfx3d.82 and .83), and its color darkens by
+`WET_LEAF` (0.5) of what other surfaces lose (`soaked` with `leaf: true`).
+Its normals say up where its leaves hang every way, so as a film of water it
+would mirror the sun or a lamp from all of a lawn at once. *(ADR 1831)*
+
+```ail rules=std.gfx3d.123
+use std.gfx3d
+
+fn main()
+    left, shine, gloss := gfx3d.soaked(1.0, 1.0, 0.1, 8.0, leaf: true)
+    print("{left:.2} {shine} {gloss}")
+```
