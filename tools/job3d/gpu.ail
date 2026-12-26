@@ -3283,6 +3283,77 @@ fn soaks(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     dry += 1
         print("soaked{if near > 0.0 then " in the far form" else ""}: {apart} of 4 times 65536 pixels differ from the processor's {apart < 2500}, it changes the wet picture {changed > 5000} and no dry pixel {dry == 0}")
 
+## Lying snow (std.gfx3d.130), the card against the CPU: a normal map, a
+## cut-out, finishes and a material on balls, at part and full cover, dry,
+## wet, and under a roof.
+fn lying_snow(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    round := gpu.add_mesh(round_ball())
+    _ := cpu.add_mesh(round_ball())
+    slab := gpu.add_mesh(gfx3d.box(3.0, 0.1, 3.0))
+    _ := cpu.add_mesh(gfx3d.box(3.0, 0.1, 3.0))
+    mut px := List[u8]()
+    mut bent := List[u8]()
+    for y in 0..32
+        for x in 0..32
+            px.extend([if x < 16 then 0 else 255, 230, 0, 255])
+            bent.extend([if x % 8 < 4 then 60 else 195, 128, 220, 255])
+    parts := gpu.add_texture(image.Image(width: 32, height: 32, pixels: bytes.from_list(px)))
+    _ := cpu.add_texture(image.Image(width: 32, height: 32, pixels: bytes.from_list(px)))
+    joints := gpu.add_texture(image.Image(width: 32, height: 32, pixels: bytes.from_list(bent)))
+    _ := cpu.add_texture(image.Image(width: 32, height: 32, pixels: bytes.from_list(bent)))
+    mut items := [gfx3d.Instance(
+        mesh: slab,
+        at: gfx3d.v3(0.0, -1.4, 0.0),
+        color: 0x605040,
+        normals: joints,
+    )]
+    for k in 0..4
+        items.push(gfx3d.Instance(
+            mesh: round,
+            at: gfx3d.v3((k % 2).to_float() * 1.6 - 0.8, -0.6, (k / 2).to_float() * 1.6 - 0.8),
+            color: 0x8060a0,
+            rough: if k == 3 then none else 0.9,
+            cutoff: if k == 2 then 0.5 else 0.0,
+            texture: if k == 2 then parts else none,
+            finish: if k == 1 then 0 else none,
+            shine: 0.4,
+            rain_take: if k == 3 then 0.7 else 1.0,
+        ))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 2.5, 5.0), gfx3d.v3(0.0, -0.8, 0.0), 40.0, 1.0)
+    mut scene := gfx3d.scene(camera, items, 0x101418)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.4, -0.8, -0.4).unit(), ambient: 0.35, diffuse: 0.65)
+    scene.finishes = [gfx3d.Finish(sheen: 0x807060)]
+    for roof in [false, true]
+        if roof
+            scene.items.push(gfx3d.Instance(
+                mesh: slab,
+                at: gfx3d.v3(-2.0, 1.2, 0.0),
+                color: 0x303030,
+            ))
+            scene.rain_cover = gfx3d.RainCover()
+            scene.light.shadows = true
+        mut apart := 0
+        mut changed := 0
+        for wetness in [0.0, 0.8]
+            scene.wetness = wetness
+            mut shots := List[image.Image]()
+            for cover in [0.0, 0.4, 1.0]
+                scene.snow_cover = cover
+                mut shot := gpu.render(scene, 256, 256)?
+                for _ in 0..24
+                    shot = gpu.render(scene, 256, 256)?
+                there := cpu.render(scene, 256, 256)?
+                for y in 0..256
+                    for x in 0..256
+                        if not alike(shot.pixel(x, y), there.pixel(x, y))
+                            apart += 1
+                shots.push(shot)
+            for y in 0..256
+                for x in 0..256
+                    if shots[0].pixel(x, y) != shots[2].pixel(x, y)
+                        changed += 1
+        print("lying snow{if roof then " under a roof" else ""}: {apart} of 6 times 65536 pixels differ from the processor's {apart < 6000}, it changes the picture {changed > 5000}")
+
 ## How much rain an item takes (std.gfx3d.123), the card against the CPU: all,
 ## none, half, and half by a picture whose alpha is three quarters, then the
 ## same with puddles.
@@ -3367,6 +3438,7 @@ fn main() ! render.RenderError
     wet_leaves(mut gpu, mut cpu)?
     rain_takes(mut gpu, mut cpu)?
     soaks(mut gpu, mut cpu)?
+    lying_snow(mut gpu, mut cpu)?
     textured(mut gpu, mut cpu)?
     patched(mut gpu, mut cpu)?
     veiled(mut gpu, mut cpu)?
