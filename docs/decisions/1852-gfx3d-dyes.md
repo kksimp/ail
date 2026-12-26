@@ -32,6 +32,15 @@ second picture, no number for each item and no table.
   of the cloth asks for the full size, where `over` is not laid.
 - **The dirt lies in the cloth's light**, so a dirty fold stays a fold.
 
+- **An outfit made in play goes to the card alone.** `Texture.dye_row` works it
+  out in a task, `Renderer.add_dye_row` writes one layer and one line of colors into
+  places kept free (`room`). No frame reads that layer yet, so nothing waits: on software
+  Vulkan with 1024 pictures the call takes 0.3 ms, and handing the whole
+  texture over again 7 to 9 ms and a wait for the frame under way.
+- **The small pictures are made from a table**: every slot in each of the 256
+  lights, once a row, and lines shared among the cores. 7 cuts and 19 rows are
+  dyed and packed in 0.25 s on four cores, to the same bytes as pixel by pixel.
+
 With 1024 pictures in BC7 (`tools/job3d/dyes.ail`): 7 cuts and 19 rows are
 22.7 MB and 19 dyed pictures 25.3 MB. The gain is in draws (a mesh and cut once, not once
 an outfit) and in more outfits: 0.33 MB for one in place of 1.33.
@@ -44,6 +53,8 @@ an outfit) and in more outfits: 0.33 MB for one in place of 1.33.
 - **The far pictures from a quarter of the width:** saves 0.25 MB an outfit, and
   needs a second picture of slots for the size between.
 - **A handle for the dyes beside `texture`:** two that must fit each other.
+- **Room that grows by itself:** a card's array cannot grow, so the first outfit
+  past it would copy the whole texture, a pause nobody asked for. An error says so.
 - **An effect bit:** every item of a scene with one dyed coat would pay, and one
   bit is left.
 - **Four reads as one gather:** the card rounds the place its own way, and on the

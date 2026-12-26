@@ -3811,8 +3811,14 @@ the width, so `over` is seen there close by too: for a body that reads one spot 
 the cloth over a whole hand. Without `over` such a pixel is white in its light.
 
 There are at most `DYE_ROWS` (256) rows. `gfx3d.dyed` makes the texture beside
-the frames for `add_prepared`, `gfx3d.packed` packs it, and
-`texture.add_dye_row(colors)` adds a row, which `update_prepared` hands over. An
+the frames for `add_prepared`, and `gfx3d.packed` packs it. An outfit made in play
+is `texture.dye_row(colors)`, which changes nothing and takes some milliseconds,
+so it runs in a task; `renderer.add_dye_row(coat, row)` then gives its number, and
+items may wear it from the next frame on. Only that row goes to the card, without
+a wait. It needs a place kept there by `room` of `dyed` or `add_dyes` (each a third
+of the picture's memory), and fails with none left, or for a row made for a texture of
+another size or packing. `texture.add_dye_row(colors)` and `take_dye_row(row)` add a
+row to the texture itself, room or not, which `update_prepared` hands over whole. An
 item whose `texture` has no dyes or not that row, or that has `layers`, a
 `shader` or a `veil`, is drawn as without `dye_row`, and so are all on a card
 that binds only four descriptor sets. A dyed item shows no `emissive` map and no

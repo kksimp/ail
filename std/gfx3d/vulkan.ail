@@ -310,6 +310,15 @@ pub error struct VulkanError "{self.why}"
     pub why str
 
 ## A buffer and the memory bound to it; `map` is its address in the program.
+## A row of dyes on its way to the card (std.gfx3d.142): its pictures and, behind
+## them, its colors in `from`, for the layer `row` of `far` and that line of `colors`.
+struct RowWait
+    from Block
+    far int
+    colors int
+    row int
+    sizes List[(int, int, int)]
+
 struct Block
     buffer int
     memory int
@@ -664,6 +673,10 @@ pub struct Vulkan
     ## set's pool; empty lists before the first dyes.
     dyed_sets List[int] = []
     dyed_held List[List[List[int]]] = []
+    ## The rows of dyes to copy with the next frame, and the memory that those of
+    ## the frame under way are copied from.
+    row_waits List[RowWait] = []
+    row_blocks List[Block] = []
     ## The layout of those sets, that of the pipelines that read one, and those
     ## pipelines without any effect, as `painted` has them; 0 and none before
     ## the first dyes.
@@ -3071,7 +3084,7 @@ fn Vulkan.staged(mut self, room int) Block ! VulkanError
 ## Writes the pictures of `tex` and all their sizes into the image `handle`,
 ## which has that shape. `from` is the layout it is in: undefined 0 for a new one,
 ## shader read 5.
-fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int) ! VulkanError
+fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int, spare int = 0) ! VulkanError
     count := tex.levels.len()
     mut pictures := [tex.levels]
     pictures.extend(tex.more)
@@ -3089,7 +3102,7 @@ fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int) ! VulkanError
     # Layouts: undefined 0, transfer destination 7, shader read 5. Transfer
     # write is 0x1000, shader read 0x20; transfer stage 0x1000, fragment 0x80.
     if from == 0
-        self.transition(handle, 0, 7, 0, 0x1000, 0x1, 0x1000, levels: count, layers: slices)
+        self.transition(handle, 0, 7, 0, 0x1000, 0x1, 0x1000, levels: count, layers: slices + spare)
     else
         self.transition(handle, from, 7, 0x20, 0x1000, 0x80, 0x1000, levels: count, layers: slices)
     mut offset := 0
@@ -3107,7 +3120,7 @@ fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int) ! VulkanError
             unsafe
                 vkCmdCopyBufferToImage(self.command, staging.buffer, handle, 7, 1, region)
             offset += level.pixels.len()
-    self.transition(handle, 7, 5, 0x1000, 0x20, 0x1000, 0x80, levels: count, layers: slices)
+    self.transition(handle, 7, 5, 0x1000, 0x20, 0x1000, 0x80, levels: count, layers: slices + spare)
     unsafe
         check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
     self.submit()?
@@ -3121,6 +3134,7 @@ fn Vulkan.upload(
     tex gfx3d.Texture,
     bytes_only bool = false,
     stacked bool = false,
+    spare int = 0,
 )(int, List[int]) ! VulkanError
     count := tex.levels.len()
     w := tex.levels[0].width
@@ -3140,7 +3154,7 @@ fn Vulkan.upload(
     u32_at(a, 36, 1)
     slices := 1 + tex.more.len()
     u32_at(a, 40, count)
-    u32_at(a, 44, slices)
+    u32_at(a, 44, slices + spare)
     u32_at(a, 48, 1)
     # Usage: transfer destination 2, sampled 4.
     u32_at(a, 56, 6)
@@ -3156,7 +3170,7 @@ fn Vulkan.upload(
     release(requirements)
     unsafe
         check(vkBindImageMemory(self.device, handle, memory, 0), "vkBindImageMemory")?
-    self.fill(handle, tex, 0)?
+    self.fill(handle, tex, 0, spare: spare)?
     view_info := info(15, 80)
     i64_at(view_info, 24, handle)
     # VK_IMAGE_VIEW_TYPE_2D is 1, CUBE 3, 2D_ARRAY 5.
@@ -3164,7 +3178,7 @@ fn Vulkan.upload(
     u32_at(view_info, 36, format)
     u32_at(view_info, 56, 1)
     u32_at(view_info, 64, count)
-    u32_at(view_info, 72, slices)
+    u32_at(view_info, 72, slices + spare)
     view_cell := rec(8)
     unsafe
         check(vkCreateImageView(self.device, view_info, 0, view_cell), "vkCreateImageView")?
@@ -4409,6 +4423,13 @@ fn Vulkan.redye(mut self, at int, tex gfx3d.Texture) ! VulkanError
     self.dyed_held[at] = []
     if old.len() > 0
         self.finish()?
+        mut others := List[RowWait]()
+        for wait in self.row_waits
+            if wait.far == old[0][0]
+                self.free_block(wait.from)
+            else
+                others.push(wait)
+        self.row_waits = others
         unsafe
             check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
             for one in old
@@ -4427,7 +4448,7 @@ fn Vulkan.redye(mut self, at int, tex gfx3d.Texture) ! VulkanError
         pixels: dyes.slots,
     )])
     colors := gfx3d.Texture(levels: [dyes.palette()])
-    _, far_held := self.upload(far, stacked: true)?
+    _, far_held := self.upload(far, stacked: true, spare: dyes.room)?
     _, slots_held := self.upload(slots, bytes_only: true)?
     _, colors_held := self.upload(colors)?
     mut held := [far_held, slots_held, colors_held]
@@ -6193,7 +6214,7 @@ fn Vulkan.drop_semaphores(self, all List[int])
         unsafe
             vkDestroySemaphore(self.device, s, 0)
 
-fn Vulkan.begin(self) ! VulkanError
+fn Vulkan.begin(mut self) ! VulkanError
     # The command buffer is the frame's too.
     self.idle()?
     begin := info(42, 32)
@@ -6202,6 +6223,78 @@ fn Vulkan.begin(self) ! VulkanError
     unsafe
         check(vkBeginCommandBuffer(self.command, begin), "vkBeginCommandBuffer")?
     release(begin)
+    if self.row_waits.len() > 0 or self.row_blocks.len() > 0
+        self.copy_rows()
+
+## Copies the rows of dyes that wait to the card, in the command buffer just
+## begun, and frees what the one before copied them from (std.gfx3d.142).
+fn Vulkan.copy_rows(mut self)
+    for old in self.row_blocks
+        self.free_block(old)
+    self.row_blocks = []
+    region := rec(56)
+    u32_at(region, 16, 1)
+    u32_at(region, 28, 1)
+    u32_at(region, 52, 1)
+    for wait in self.row_waits
+        count := wait.sizes.len()
+        # Layouts, accesses and stages as in `fill`. Nothing has read this layer yet.
+        self.transition(wait.far, 5, 7, 0x20, 0x1000, 0x80, 0x1000, levels: count, layer: wait.row)
+        self.transition(wait.colors, 5, 7, 0x20, 0x1000, 0x80, 0x1000)
+        mut offset := 0
+        u32_at(region, 24, wait.row)
+        for i, size in wait.sizes.enumerate()
+            w, h, long := size
+            i64_at(region, 0, offset)
+            u32_at(region, 20, i)
+            u32_at(region, 36, 0)
+            u32_at(region, 44, w)
+            u32_at(region, 48, h)
+            unsafe
+                vkCmdCopyBufferToImage(self.command, wait.from.buffer, wait.far, 7, 1, region)
+            offset += long
+        i64_at(region, 0, offset)
+        u32_at(region, 20, 0)
+        u32_at(region, 24, 0)
+        u32_at(region, 36, wait.row)
+        u32_at(region, 44, gfx3d.DYE_SLOTS + 1)
+        u32_at(region, 48, 1)
+        unsafe
+            vkCmdCopyBufferToImage(self.command, wait.from.buffer, wait.colors, 7, 1, region)
+        self.transition(wait.far, 7, 5, 0x1000, 0x20, 0x1000, 0x80, levels: count, layer: wait.row)
+        self.transition(wait.colors, 7, 5, 0x1000, 0x20, 0x1000, 0x80)
+        self.row_blocks.push(wait.from)
+    self.row_waits = []
+    release(region)
+
+fn Vulkan.free_block(self, old Block)
+    unsafe
+        vkDestroyBuffer(self.device, old.buffer, 0)
+        vkFreeMemory(self.device, old.memory, 0)
+
+## Adds the row `number` to the dyes of the texture `handle`, on the card with the
+## next frame (std.gfx3d.142). One the card has not yet comes with its rows.
+pub fn Vulkan.add_dye_row(mut self, handle int, number int, row gfx3d.DyeRow) ! VulkanError
+    at := handle + 1
+    if at >= self.dyed_held.len() or self.dyed_held[at].len() == 0
+        return
+    colors := gfx3d.Dyes(slots: b"", colors: row.colors, far: []).palette().pixels
+    mut parts := [level.pixels for level in row.far]
+    # A copy starts at a multiple of 16 for blocks and of 4 for pixels, which the
+    # sizes before it are.
+    parts.push(colors)
+    all := bytes.concat(parts)
+    # TRANSFER_SRC is 1.
+    from := block(self.device, self.physical, all.len(), 1)?
+    unsafe
+        _ := memmove(from.map, gpu_vec_addr(all), all.len())
+    self.row_waits.push(RowWait(
+        from: from,
+        far: self.dyed_held[at][0][0],
+        colors: self.dyed_held[at][2][0],
+        row: number,
+        sizes: [(level.width, level.height, level.pixels.len()) for level in row.far],
+    ))
 
 ## Writes `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
 pub fn Vulkan.draw(
@@ -8666,6 +8759,7 @@ fn Vulkan.transition(
     dst_stage int,
     levels int = 1,
     layers int = 1,
+    layer int = 0,
 )
     b := info(45, 72)
     u32_at(b, 16, src_access)
@@ -8677,6 +8771,7 @@ fn Vulkan.transition(
     i64_at(b, 40, image)
     u32_at(b, 48, 1)
     u32_at(b, 56, levels)
+    u32_at(b, 60, layer)
     u32_at(b, 64, layers)
     unsafe
         vkCmdPipelineBarrier(self.command, src_stage, dst_stage, 0, 0, 0, 0, 0, 1, b)

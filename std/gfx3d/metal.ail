@@ -5085,7 +5085,7 @@ fn upload_cube(device int, tex gfx3d.Texture) int
 
 ## The pictures `rows`, each with all its sizes, as the layers of one texture
 ## (std.gfx3d.142).
-fn upload_rows(device int, rows List[List[image.Image]], blocks int) int
+fn upload_rows(device int, rows List[List[image.Image]], blocks int, spare int) int
     desc := msg4(
         class_of("MTLTextureDescriptor"),
         "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
@@ -5096,30 +5096,34 @@ fn upload_rows(device int, rows List[List[image.Image]], blocks int) int
     )
     # MTLTextureType2DArray is 3.
     msg1(desc, "setTextureType:", 3)
-    msg1(desc, "setArrayLength:", rows.len())
+    msg1(desc, "setArrayLength:", rows.len() + spare)
     msg1(desc, "setMipmapLevelCount:", rows[0].len())
     made := msg1(device, "newTextureWithDescriptor:", desc)
     if made == 0
         return 0
     for row, levels in rows.enumerate()
-        for i, level in levels.enumerate()
-            unsafe
-                region := mem.alloc(6, 0)
-                region.offset(3).write(level.width)
-                region.offset(4).write(level.height)
-                region.offset(5).write(1)
-                msg6(
-                    made,
-                    "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
-                    address(mem.cast(region, 0.to_u8())),
-                    i,
-                    row,
-                    gpu_vec_addr(level.pixels),
-                    row_bytes(level.width, blocks),
-                    level.pixels.len(),
-                )
-                mem.free(region)
+        put_row(made, row, levels, blocks)
     made
+
+## Writes the picture `levels` to the layer `row` of the texture `made`.
+fn put_row(made int, row int, levels List[image.Image], blocks int)
+    for i, level in levels.enumerate()
+        unsafe
+            region := mem.alloc(6, 0)
+            region.offset(3).write(level.width)
+            region.offset(4).write(level.height)
+            region.offset(5).write(1)
+            msg6(
+                made,
+                "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+                address(mem.cast(region, 0.to_u8())),
+                i,
+                row,
+                gpu_vec_addr(level.pixels),
+                row_bytes(level.width, blocks),
+                level.pixels.len(),
+            )
+            mem.free(region)
 
 ## A texture of one byte a pixel and one size.
 fn upload_slots(device int, w int, h int, slots bytes) int
@@ -5278,6 +5282,16 @@ pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
     self.chosen[at] = self.sampler_for(tex.anisotropy)
     self.keep_slices(at, tex)
 
+## Adds the row `number` to the dyes of the texture `handle` (std.gfx3d.142). No frame
+## reads that layer yet; the colors, `colors` for all rows, are a new texture, as the
+## frame under way may be reading the old one, which it keeps.
+pub fn Metal.add_dye_row(mut self, handle int, number int, row gfx3d.DyeRow, colors image.Image)
+    at := handle + 1
+    held := self.dyed.get(at) else return
+    put_row(held[0], number, row.far, row.blocks)
+    msg0(held[2], "release")
+    self.dyed[at] = [held[0], held[1], upload(self.device, gfx3d.Texture(levels: [colors]))]
+
 ## Uploads the other layers of `tex`, the texture at place `at`, if it has them.
 fn Metal.keep_slices(mut self, at int, tex gfx3d.Texture)
     if tex.more.len() > 0 and not tex.cube
@@ -5288,7 +5302,7 @@ fn Metal.keep_slices(mut self, at int, tex gfx3d.Texture)
     if dyes := tex.dyes
         size := tex.levels[0]
         self.dyed[at] = [
-            upload_rows(self.device, dyes.far, tex.blocks),
+            upload_rows(self.device, dyes.far, tex.blocks, dyes.room),
             upload_slots(self.device, size.width, size.height, dyes.slots),
             upload(self.device, gfx3d.Texture(levels: [dyes.palette()])),
         ]

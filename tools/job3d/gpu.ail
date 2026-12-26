@@ -3336,6 +3336,54 @@ fn dyed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     if not near(pictures[0].pixel(x, y), pictures[1].pixel(x, y))
                         off += 1
             print("dyed cloth {what}, {far + 3.0} away: {off} of 65536 pixels differ {off < 3000}")
+    # Rows added in play, two before one frame and one before the next, are as
+    # those of a texture that had them when it was handed over; the one that was
+    # there stays. The processor gets the textures too, so handles stay the same.
+    for packed in [false, true]
+        mut few := gfx3d.dyed(cloth, slots, rows[0..1], over: hands, room: 3)
+        if packed
+            few = gfx3d.packed(few, gfx3d.BC7, quick: true)
+        added := [few.dye_row(rows[n], over: hands) for n in 0..3]
+        mut all := few
+        for n in 1..4
+            _ := all.take_dye_row(added[n % 3])
+        whole := gpu.add_prepared(all)?
+        grown := gpu.add_prepared(few)?
+        for tex in [all, few]
+            _ := cpu.add_prepared(tex)?
+        mut scene := gfx3d.scene(
+            gfx3d.camera(gfx3d.v3(0.0, 0.5, 3.0), gfx3d.v3(0.0, 0.0, -9.0), 60.0, 1.0),
+            [gfx3d.Instance(
+                mesh: mesh,
+                at: gfx3d.v3(0.0, 0.0, 0.0),
+                color: 0xffffff,
+                texture: grown,
+                dye_row: 0,
+            )],
+            0x304050,
+        )
+        _ := gpu.render(scene, 256, 256)?
+        mut same := true
+        for n in 1..5
+            if n < 4
+                got := gpu.add_dye_row(grown, added[n % 3])?
+                same = same and got == n
+            if n == 1
+                continue
+            for seen in 0..n.min(3) + 1
+                for far in [0.0, 6.0, 20.0]
+                    scene.items[0].at.z = 0.0 - far
+                    scene.items[0].texture = grown
+                    scene.items[0].dye_row = seen
+                    one := gpu.render(scene, 256, 256)?
+                    scene.items[0].texture = whole
+                    scene.items[0].dye_row = seen
+                    same = same and one.pixels == gpu.render(scene, 256, 256)?.pixels
+        mut full := ""
+        _ := gpu.add_dye_row(grown, added[0]) else err
+            full = err.why
+            0
+        print("dyed cloth, rows added in play{if packed then " in blocks" else ""}, as those handed over with the rest {same}, refused with no room {full.contains("room")}")
 
 ## A shader that stripes a surface by where it is and by the scene's numbers.
 fn banded(s gfx3d.Surface) gfx3d.Color
