@@ -2325,3 +2325,38 @@ writes the triangles last to first behind the indices, 4 bytes an index more:
 a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
+
+**std.gfx3d.96** — Each of the sun's squares of the shadow map
+(std.gfx3d.43) draws what lies over it: a caster whose box, seen along the
+light, reaches into that square or a nearer one, however far it is toward the
+sun. `Scene.square_rects(lm, squares)` is where each square but the farthest
+lies across the light, and `Run.in_square(step)` how many of a draw's records
+square `step` draws; a caster left out covers no texel of the square, so the
+picture is the same. A lamp's squares and the rain's draw as before.
+`AIL_3D_SQUARE_CULL=0` has a GPU draw every caster into every square.
+*(ADR 1808)*
+
+```ail rules=std.gfx3d.96
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 36.0
+    light.shadow_steps = 3
+    meshes := [gfx3d.box(1.0, 2.0, 1.0)]
+    boxes := [meshes[0].bounds()]
+    items := [gfx3d.Instance(mesh: 0, at: gfx3d.v3(30.0, 1.0, 0.0), color: 0x808080)]
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), origin, 60.0, 1.0)
+    scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0)
+    mut placed := gfx3d.Places()
+    order := scene.draw_order()
+    scene.place(mut placed, boxes, [false])
+    scene.reach(mut placed, meshes)
+    lm := scene.light_matrix(meshes, boxes: boxes, placed: placed, spans: placed.reach)
+    squares := scene.shadow_squares(lm, meshes, boxes: boxes, placed: placed, spans: placed.reach)
+    rects := scene.square_rects(lm, squares)
+    plan := scene.plan_kept(mut placed, order, order, [0], order, rects: rects)
+    print("{plan.map[0].in_square(0)} {plan.map[0].in_square(2)}")
+```

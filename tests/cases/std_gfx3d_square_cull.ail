@@ -1,0 +1,88 @@
+## Each square of a shadow map in steps draws the casters that lie over it, and
+## no others are left out (std.gfx3d.96): for items spread around the camera,
+## the number each square draws equals the number whose box, taken through that
+## square's own matrix, or a nearer square's, lies over it, and a tall caster
+## far along the light counts.
+use std.gfx3d
+
+fn next(mut seed int) int
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    seed / 256
+
+## Whether the box of `item`, a box of the given half edges, lies over `square`.
+fn over(item gfx3d.Instance, square gfx3d.ShadowStep, hx float, hy float, hz float) bool
+    mut left := 1.0e30
+    mut right := -1.0e30
+    mut low := 1.0e30
+    mut high := -1.0e30
+    m := square.matrix.m
+    for c in 0..8
+        x := item.at.x + (if c % 2 == 0 then -hx else hx)
+        y := item.at.y + (if c / 2 % 2 == 0 then -hy else hy)
+        z := item.at.z + (if c / 4 == 0 then -hz else hz)
+        u := m[0] * x + m[4] * y + m[8] * z + m[12]
+        v := m[1] * x + m[5] * y + m[9] * z + m[13]
+        left = left.min(u)
+        right = right.max(u)
+        low = low.min(v)
+        high = high.max(v)
+    left <= 1.0 and right >= -1.0 and low <= 1.0 and high >= -1.0
+
+fn main()
+    meshes := [gfx3d.box(1.0, 2.0, 1.0)]
+    boxes := [meshes[0].bounds()]
+    mut seed := 11
+    mut items := List[gfx3d.Instance]()
+    for _ in 0..600
+        x := (next(mut seed) % 9000).to_float() / 100.0 - 45.0
+        y := (next(mut seed) % 400).to_float() / 100.0
+        z := (next(mut seed) % 9000).to_float() / 100.0 - 45.0
+        items.push(gfx3d.Instance(mesh: 0, at: gfx3d.v3(x, y, z), color: 0x808080))
+    # A caster high above the ground, far toward the sun.
+    items.push(gfx3d.Instance(mesh: 0, at: gfx3d.v3(12.0, 90.0, 6.0), color: 0x808080))
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 36.0
+    light.shadow_steps = 3
+    for tried in 0..6
+        turn := tried.to_float() * 1.1
+        scene := gfx3d.Scene(
+            camera: gfx3d.camera(
+                gfx3d.v3(turn.sin() * 9.0, 2.0, turn.cos() * 9.0),
+                gfx3d.v3(0.0, 0.0, 0.0),
+                60.0,
+                1.0,
+            ),
+            items: items,
+            light: light,
+            background: 0,
+        )
+        mut placed := gfx3d.Places()
+        order := scene.draw_order()
+        scene.place(mut placed, boxes, [false])
+        scene.reach(mut placed, meshes)
+        lm := scene.light_matrix(meshes, boxes: boxes, placed: placed, spans: placed.reach)
+        squares := scene.shadow_squares(
+            lm,
+            meshes,
+            boxes: boxes,
+            placed: placed,
+            spans: placed.reach,
+        )
+        casters := scene.casters(order, boxes, [false], placed: placed, spans: placed.reach)
+        rects := scene.square_rects(lm, squares)
+        plan := scene.plan_kept(mut placed, order, order, [0], casters, rects: rects)
+        mut drawn := [0 for _ in 0..squares.len()]
+        for q in 0..plan.map.len()
+            for k in 0..squares.len()
+                drawn[k] += plan.map[q].in_square(k)
+        mut want := [0 for _ in 0..squares.len()]
+        for n in casters
+            mut found := squares.len() - 1
+            for k in 0..squares.len() - 1
+                if over(scene.items[n], squares[k], 0.5, 1.0, 0.5)
+                    found = k
+                    break
+            for k in found..squares.len()
+                want[k] += 1
+        print("view {tried}: {drawn} {want} {drawn == want}")

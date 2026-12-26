@@ -653,6 +653,9 @@ pub struct Vulkan
     ## Whether each off-screen frame prints where its time went, for finding
     ## what is slow on a machine: set by `AIL_3D_CLOCKS=1`.
     clocks bool
+    ## Whether each square of the shadow map draws only what lies over it
+    ## (std.gfx3d.96); `AIL_3D_SQUARE_CULL=0` draws every caster into each.
+    culls_squares bool = true
     ## For finding one long frame in a window (`AIL_3D_SLOW_MS=N`): each frame
     ## that took over N ms from the end of the one before to its own end prints
     ## its parts. `marks` are the readings of the clock in `present` or `draw`, and the
@@ -1828,6 +1831,7 @@ pub fn open() Vulkan ! VulkanError
         order: [],
         seen: [],
         clocks: (env.get("AIL_3D_CLOCKS") else "") == "1",
+        culls_squares: (env.get("AIL_3D_SQUARE_CULL") else "") != "0",
         slow_ms: (env.get("AIL_3D_SLOW_MS") else "").to_int() else 0,
         cut_first: (env.get("AIL_3D_CUT_DEPTH") else "").to_int() else -1,
         cut_exact: (env.get("AIL_3D_CUT_EXACT") else "").to_int() else -1,
@@ -2787,7 +2791,13 @@ fn Vulkan.squares_of(
 
 ## Writes the instance records of a frame and says what to draw: for the shadow
 ## map every opaque item, for the picture those the camera can see.
-fn Vulkan.plan(mut self, scene gfx3d.Scene, meshes List[gfx3d.Mesh]) ! VulkanError
+fn Vulkan.plan(
+    mut self,
+    scene gfx3d.Scene,
+    meshes List[gfx3d.Mesh],
+    lm gfx3d.Mat4,
+    squares List[gfx3d.ShadowStep],
+) ! VulkanError
     self.fill_order(scene)
     self.seen.clear()
     self.places.seen_into(mut self.seen, self.order, scene.camera.sight())
@@ -2809,6 +2819,7 @@ fn Vulkan.plan(mut self, scene gfx3d.Scene, meshes List[gfx3d.Mesh]) ! VulkanErr
         self.jointed,
         casters,
         ordered: self.lamps_now,
+        rects: if self.culls_squares then scene.square_rects(lm, squares) else List[float](),
     )
     # The sky is a draw of its own, not an item of the scene (std.gfx3d.56).
     self.sky = none
@@ -3779,6 +3790,9 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
                         self.loaded[item_mesh].starts[4],
                         1,
                     )
+                many := run.in_square(part.step)
+                if many == 0
+                    continue
                 holes := scene.items[run.item].cutoff > 0.0
                 mut chosen := if holes then made.map_cut_pipeline else made.map_pipeline
                 if run.bends
@@ -3793,7 +3807,7 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
                             wanted = t + 1
                     i64_at(picture, 0, self.textures[wanted])
                     vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, picture, 0, 0)
-                vkCmdDrawIndexed(cb, self.loaded[item_mesh].count, run.count, 0, 0, run.first)
+                vkCmdDrawIndexed(cb, self.loaded[item_mesh].count, many, 0, 0, run.first)
         vkCmdEndRenderPass(cb)
         vkCmdCopyImageToBuffer(cb, made.image, 6, made.texels, 1, region)
         # Stages: transfer 0x1000, fragment shader 0x80.
@@ -4402,7 +4416,7 @@ pub fn Vulkan.draw(
     self.lamps_now = scene.lamps_in_order()
     self.uses_now = scene.item_uses()
     self.mark()
-    self.plan(scene, meshes)?
+    self.plan(scene, meshes, lm, squares)?
     c3 := time.mono_ns()
     self.mark()
     self.choose_lit(scene)?
@@ -4441,6 +4455,9 @@ pub fn Vulkan.draw(
     mut times := self.measured((prepared - start).to_float() / 1000000.0)?
     copying := time.mono_ns()
     if self.clocks
+        if scene.light.shadows
+            drawn := [mesh.count for mesh in self.loaded]
+            io.eprint("std.gfx3d {scene.square_tally(self.planned, squares.len(), drawn)}")
         io.eprint("std.gfx3d clocks, ms: sizing and loading {ms(start, c0)}, passes {ms(c0, c1)}, places and light {ms(c1, c2)}, plan {ms(c2, c3)}, lamps and shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, handed over until done {ms(prepared, c5)}, reading the clocks {ms(c5, copying)}, gpu {times.gpu_ms else 0.0:.2}")
     unsafe
         # In one call: a loop of pointer writes took 16 ms for 1280 by 800.
@@ -6670,7 +6687,7 @@ pub fn Vulkan.present(
     self.lamps_now = scene.lamps_in_order()
     self.uses_now = scene.item_uses()
     self.mark()
-    self.plan(scene, meshes)?
+    self.plan(scene, meshes, lm, squares)?
     self.mark()
     self.choose_lit(scene)?
     self.mark()

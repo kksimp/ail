@@ -2610,6 +2610,21 @@ pub struct Run
     pub count int
     ## Whether the draw bends its mesh by the joint matrices.
     pub bends bool = false
+    ## Of a draw of the shadow map, how many of its records lie over each of
+    ## the three nearer squares (std.gfx3d.96), which come first; -1 for all.
+    pub near0 int = -1
+    pub near1 int = -1
+    pub near2 int = -1
+
+## How many of the draw's records, from `first`, square `step` of the shadow
+## map draws: all of them for the farthest square and for `step` -1.
+pub fn Run.in_square(self, step int) int
+    near := match step
+        0 => self.near0
+        1 => self.near1
+        2 => self.near2
+        _ => -1
+    if near < 0 then self.count else near
 
 ## The draws of one frame and the instance records they read.
 pub struct Plan
@@ -2740,6 +2755,7 @@ pub fn Scene.plan_kept(
     casters List[int],
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
+    rects List[float] = [],
 ) Plan
     mut plan := Plan(map: [], main: [], records: [], joints: [])
     self.plan_kept_into(
@@ -2751,6 +2767,7 @@ pub fn Scene.plan_kept(
         casters,
         ordered: ordered,
         lamps_held: lamps_held,
+        rects: rects,
     )
     plan
 
@@ -2767,6 +2784,7 @@ pub fn Scene.plan_kept_into(
     casters List[int],
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
+    rects List[float] = [],
 )
     count := self.items.len()
     if held.known.len() != count or held.turned.len() != count * TURNED_BYTES / 8
@@ -2796,15 +2814,37 @@ pub fn Scene.plan_kept_into(
     mut starts := Map[int, int]()
     if self.light.shadows
         plan.records.reserve((casters.len() + seen.len()) * INSTANCE_BYTES)
+        # Which cells of items lie beside each nearer square (std.gfx3d.96).
+        beside := if rects.len() > 0 then self.cells_outside(held, rects) else List[bool]()
         for batch in self.batches(casters, joints: joints)
-            plan.map.push(self.run_kept(
-                batch,
+            mut near0 := -1
+            mut near1 := -1
+            mut near2 := -1
+            mut sorted := batch
+            if rects.len() > 0
+                items, a, b, c := self.by_square(
+                    batch.items,
+                    held.reach,
+                    held.cell_of,
+                    beside,
+                    rects,
+                )
+                sorted.items = items
+                near0 = a
+                near1 = b
+                near2 = c
+            mut run := self.run_kept(
+                sorted,
                 joints,
                 mut plan.records,
                 mut plan.joints,
                 mut starts,
                 mut held,
-            ))
+            )
+            run.near0 = near0
+            run.near1 = near1
+            run.near2 = near2
+            plan.map.push(run)
         # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`. Of a
         # lamp in `lamps_held` the renderer still has the squares, from a
@@ -2839,6 +2879,115 @@ pub fn Scene.plan_kept_into(
             mut starts,
             mut held,
         ))
+
+## For each square of the shadow map but the farthest, the last of `squares`,
+## where it lies across the light: the least and the most along the light's two
+## directions, as `Places.reach` measures, four numbers a square. A caster that
+## reaches none of that casts nothing into the square, however near the sun or
+## far from the square it is along the light (std.gfx3d.96). Nothing with one
+## square.
+pub fn Scene.square_rects(self, lm Mat4, squares List[ShadowStep]) List[float]
+    mut out := List[float]()
+    if squares.len() < 2
+        return out
+    m := lm.m
+    sx := v3(m[0], m[4], m[8]).length()
+    sy := v3(m[1], m[5], m[9]).length()
+    if not (sx > 0.0 and sy > 0.0)
+        return out
+    for k in 0..squares.len() - 1
+        q := squares[k]
+        # The place `s` of the farthest square is at `s * scale + shift` here.
+        out.push(((-1.0 - q.shift_x) / q.scale - m[12]) / sx)
+        out.push(((1.0 - q.shift_x) / q.scale - m[12]) / sx)
+        out.push(((-1.0 - q.shift_y) / q.scale - m[13]) / sy)
+        out.push(((1.0 - q.shift_y) / q.scale - m[13]) / sy)
+    out
+
+## For each square of `rects`, one after another, whether each cell of
+## `placed` lies wholly beside it (`Places.cells_beside`); nothing without a
+## grid of the items.
+fn Scene.cells_outside(self, placed Places, rects List[float]) List[bool]
+    mut out := List[bool]()
+    if placed.cell_grid.len() != 5 or placed.cell_of.len() != self.items.len()
+        return out
+    side, up, _ := self.light.frame()
+    for k in 0..rects.len() / 4
+        mid := v3(
+            (rects[k * 4] + rects[k * 4 + 1]) * 0.5,
+            (rects[k * 4 + 2] + rects[k * 4 + 3]) * 0.5,
+            0.0,
+        )
+        half := (rects[k * 4 + 1] - rects[k * 4]) * 0.5
+        out.extend(placed.cells_beside(side, up, mid, half))
+    out
+
+## `items` with those over the nearest square of `rects` first, then those
+## over the next, and so on, each group in its order, and how many of them the
+## first one, two and three squares draw (-1 for a square there is not).
+## `spans` is `Places.reach`, `beside` is `cells_outside`.
+fn Scene.by_square(
+    self,
+    items List[int],
+    spans List[float],
+    cell_of List[int],
+    beside List[bool],
+    rects List[float],
+)(List[int], int, int, int)
+    steps := rects.len() / 4
+    cells := if steps > 0 then beside.len() / steps else 0
+    mut of := List[int]()
+    of.reserve(items.len())
+    mut counts := [0, 0, 0, 0]
+    mut ordered := true
+    mut last := 0
+    for n in items
+        r := n * 6
+        mut found := steps
+        for k in 0..steps
+            if cells > 0 and beside[k * cells + cell_of[n]]
+                continue
+            if spans[r] <= rects[k * 4 + 1]
+                and spans[r + 3] >= rects[k * 4]
+                and spans[r + 1] <= rects[k * 4 + 3]
+                and spans[r + 4] >= rects[k * 4 + 2]
+                found = k
+                break
+        of.push(found)
+        counts[found] += 1
+        if found < last
+            ordered = false
+        last = found
+    near0 := counts[0]
+    near1 := if steps > 1 then near0 + counts[1] else -1
+    near2 := if steps > 2 then near0 + counts[1] + counts[2] else -1
+    if ordered
+        return (items, near0, near1, near2)
+    mut at := [0, near0, near0 + counts[1], near0 + counts[1] + counts[2]]
+    mut out := [0 for _ in 0..items.len()]
+    for i in 0..items.len()
+        k := of[i]
+        out[at[k]] = items[i]
+        at[k] += 1
+    (out, near0, near1, near2)
+
+## For a renderer's clocks: how many casters and triangles each of the sun's
+## `squares` squares of the shadow map draws of `plan`. `indices` holds the
+## number of indices of each loaded mesh.
+pub fn Scene.square_tally(self, plan Plan, squares int, indices List[int]) str
+    mut out := "shadow squares"
+    for k in 0..squares
+        mut casters := 0
+        mut triangles := 0
+        for q in 0..plan.map.len()
+            run := plan.map[q]
+            many := run.in_square(k)
+            mesh := self.items[run.item].mesh
+            casters += many
+            if mesh >= 0 and mesh < indices.len()
+                triangles += many * (indices[mesh] / 3)
+        out = "{out}, {k}: {casters} casters {triangles} triangles"
+    out
 
 fn Scene.run_kept(
     self,
@@ -4864,6 +5013,9 @@ pub struct MapPart
     ## Which of a lamp's six sides this is, as `cube_side` numbers them; -1
     ## for the sun's.
     pub face int = -1
+    ## Which of the sun's squares this is, for `Run.in_square`; -1 for a
+    ## lamp's and the rain's, which draw everything.
+    pub step int = -1
 
 ## Every square a GPU draws of the shadow map: the sun's `squares`, then six
 ## for each lamp that casts shadows (std.gfx3d.58). With `flip` the lamps' are
@@ -4876,8 +5028,8 @@ pub fn map_parts(
     lamps List[PointLight]? = none,
 ) List[MapPart]
     mut out := [
-        MapPart(matrix: q.matrix, x: q.x, y: q.y, side: q.side, inset: 4, lamp: -1)
-        for q in squares
+        MapPart(matrix: q.matrix, x: q.x, y: q.y, side: q.side, inset: 4, lamp: -1, step: k)
+        for k, q in squares.enumerate()
     ]
     casting := scene.lamp_shadows().min(plan.lamps.len())
     side := lamp_face_side(casting)
