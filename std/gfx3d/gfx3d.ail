@@ -7175,13 +7175,15 @@ pub struct GrassTile
 ## The squares of grass a renderer draws this frame (std.gfx3d.95): those
 ## within `reach` that may be in the picture, each with the blades its
 ## nearest place keeps, so that a far square sends few. A square nearer than
-## `GRASS_QUARTERS` comes in parts, those in view. `grounds` are the
-## renderer's, by handle.
+## `GRASS_QUARTERS` comes in parts, those in view. Along any line of sight
+## the nearer comes first, so that a card leaves out what it hides.
+## `grounds` are the renderer's, by handle.
 pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
     mut out := List[GrassTile]()
     if self.grass.len() == 0
         return out
     eye := self.camera.eye()
+    sides := self.camera.edges()
     for f, field in self.grass.enumerate()
         if f >= GRASS_FIELDS or field.ground < 0 or field.ground >= grounds.len()
             continue
@@ -7200,8 +7202,15 @@ pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
             z0 = ((from.z - field.at.z - field.reach) / GRASS_TILE).floor().to_int().max(0)
             x1 = (((from.x - field.at.x + field.reach) / GRASS_TILE).floor().to_int() + 1).min(ground.tiles)
             z1 = (((from.z - field.at.z + field.reach) / GRASS_TILE).floor().to_int() + 1).min(ground.tiles)
-        for tz in z0..z1
-            for tx in x0..x1
+        mut from_x := x0
+        mut from_z := z0
+        if from := eye
+            from_x = ((from.x - field.at.x) / GRASS_TILE).floor().to_int()
+            from_z = ((from.z - field.at.z) / GRASS_TILE).floor().to_int()
+        for nz in 0..z1 - z0
+            tz := outward(nz, from_z, z0, z1)
+            for nx in 0..x1 - x0
+                tx := outward(nx, from_x, x0, x1)
                 at := tz * ground.tiles + tx
                 if ground.bare[at]
                     continue
@@ -7217,8 +7226,46 @@ pub fn Scene.grass_tiles(self, grounds List[Ground]) List[GrassTile]
                     GrassTile(field: f, tx: tx, tz: tz, count: blades, points: 3),
                     low,
                     high,
+                    sides,
                 )
     out
+
+# The `n`th nearest to `from` of the numbers from `low` to before `high`.
+fn outward(n int, from int, low int, high int) int
+    at := from.max(low).min(high - 1)
+    below := at - low
+    above := high - 1 - at
+    both := below.min(above)
+    if n > 2 * both
+        return if above > below then low + n else high - 1 - n
+    if n % 2 == 1 then at + (n + 1) / 2 else at - n / 2
+
+# The six sides of what the camera sees, four numbers each: a place is inside
+# one where `a x + b y + c z + d` is 0 or more.
+fn Camera.edges(self) List[float]
+    m := self.view_proj.m
+    mut out := List[float]()
+    for side in 0..6
+        for k in 0..4
+            w := m[k * 4 + 3]
+            v := m[k * 4 + side / 2]
+            # A clip z runs from 0 to w, x and y from -w to w.
+            out.push(if side == 4 then v elif side % 2 == 0 then w + v else w - v)
+    out
+
+# Whether the box from `low` to `high` may be in view: `Camera.sees` for a
+# box in the world, from `sides`.
+fn in_edges(sides List[float], low Vec3, high Vec3) bool
+    for side in 0..6
+        a := sides[side * 4]
+        b := sides[side * 4 + 1]
+        c := sides[side * 4 + 2]
+        most := (a * low.x).max(a * high.x)
+            + (b * low.y).max(b * high.y)
+            + (c * low.z).max(c * high.z)
+        if most + sides[side * 4 + 3] < 0.0
+            return false
+    true
 
 # Adds the square `whole`, or a part of it, that reaches from `low` to `high`,
 # to `out` if it may be in the picture: as it is, or in quarters when it is
@@ -7230,6 +7277,7 @@ fn Scene.grass_part(
     whole GrassTile,
     low Vec3,
     high Vec3,
+    sides List[float],
 )
     mut away := field.near
     if from := self.camera.eye()
@@ -7242,8 +7290,8 @@ fn Scene.grass_part(
     # As far as its tallest and its widest blade, the one furthest off, reach.
     side := high.x - low.x
     pad := field.height * 1.5 + field.width * grass_widen(field.share(away + side * 1.5))
-    if not self.camera.sees(
-        identity(),
+    if not in_edges(
+        sides,
         v3(low.x - pad, low.y, low.z - pad),
         v3(high.x + pad, high.y + pad, high.z + pad),
     )
@@ -7251,7 +7299,13 @@ fn Scene.grass_part(
     if (whole.step == 1 and away < GRASS_QUARTERS)
         or (whole.step == 4 and away < GRASS_QUARTERS / 2.0)
         half := side / 2.0
-        for q in 0..4
+        # The quarter nearest the camera first, the one across from it last.
+        mut nearest := 0
+        if from := self.camera.eye()
+            nearest = (if from.x > low.x + half then 1 else 0)
+                + (if from.z > low.z + half then 2 else 0)
+        for n in 0..4
+            q := n ^ nearest
             corner := v3(
                 low.x + (q % 2).to_float() * half,
                 low.y,
@@ -7260,11 +7314,14 @@ fn Scene.grass_part(
             mut part := whole
             part.first = whole.first + q * whole.step
             part.step = whole.step * 4
-            self.grass_part(mut out, field, part, corner, v3(
-                corner.x + half,
-                high.y,
-                corner.z + half,
-            ))
+            self.grass_part(
+                mut out,
+                field,
+                part,
+                corner,
+                v3(corner.x + half, high.y, corner.z + half),
+                sides,
+            )
         return
     mut tile := whole
     keep := (field.share(away) * whole.count.to_float()).ceil().to_int().min(whole.count)
