@@ -421,6 +421,12 @@ pub struct Instance
     ## Whether the item casts a shadow: not for a sky or the land under
     ## everything, which would widen the shadow map (std.gfx3d.27).
     pub casts bool = true
+    ## Where the item is drawn (std.gfx3d.109): the sum of `SHOWS_EYE` for
+    ## the camera's picture, `SHOWS_SHADOW` for the shadow maps and
+    ## `SHOWS_MIRROR` for mirrored surroundings drawn from the scene. An item
+    ## for the shadow alone keeps a shadow steady while what is seen changes
+    ## its level. `casts` false still means no shadow.
+    pub shows int = 7
     ## The handle of a shader from `Renderer.add_shader` that gives the surface
     ## its color (std.gfx3d.41).
     pub shader int? = none
@@ -2349,6 +2355,32 @@ pub DETAIL_NEAREST := 0.1
 pub fn Scene.detail_at(self, at Vec3, height float) float
     self.quality.max(0.0) * self.camera.pixels_per_metre(at, height)
 
+## The camera's picture, the shadow maps, and mirrored surroundings drawn
+## from the scene: what `Instance.shows` adds up (std.gfx3d.109).
+pub SHOWS_EYE := 1
+pub SHOWS_SHADOW := 2
+pub SHOWS_MIRROR := 4
+
+## Whether the item is drawn into the shadow maps: it `casts` and `shows`
+## there.
+pub fn Instance.shadowed(self) bool
+    self.casts and (self.shows & SHOWS_SHADOW) != 0
+
+## Whether the item is drawn into the camera's picture.
+pub fn Instance.eyed(self) bool
+    (self.shows & SHOWS_EYE) != 0
+
+## Takes out of `seen` the items that are not drawn into the camera's
+## picture (std.gfx3d.109), keeping the order.
+pub fn Scene.eyed_into(self, mut seen List[int])
+    mut kept := 0
+    for q in 0..seen.len()
+        if (self.items[seen[q]].shows & SHOWS_EYE) != 0
+            seen[kept] = seen[q]
+            kept += 1
+    while seen.len() > kept
+        _ := seen.pop()
+
 ## A material's `metal` and `rough`, each from 0 to 1.
 pub fn Instance.metalled(self) float
     (self.metal else 0.0).max(0.0).min(1.0)
@@ -2767,7 +2799,7 @@ fn Scene.near_lamps(
                         hits = hits | (1 << slot)
                 if hits == 0
                     continue
-        if self.items[n].alpha < 1.0 or not self.items[n].casts
+        if self.items[n].alpha < 1.0 or not self.items[n].shadowed()
             continue
         if not veils and self.items[n].veil != none
             continue
@@ -2798,7 +2830,7 @@ pub fn Scene.plan(
     if self.light.shadows
         casting := casters else [
             n
-            for n in order if not self.items[n].clear() and self.items[n].casts
+            for n in order if not self.items[n].clear() and self.items[n].shadowed()
         ]
         records.reserve((casting.len() + seen.len()) * INSTANCE_BYTES)
         for batch in self.batches(casting, joints: joints)
@@ -4068,7 +4100,7 @@ pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
         if item.mesh < 0
             or item.mesh >= meshes.len()
             or item.alpha <= 0.0
-            or not item.casts
+            or not item.shadowed()
             or meshes[item.mesh].vertex_count() == 0
             # Past every square, and no part of what the light must fit.
             if out.reach[r] != 1.0e30
@@ -4190,7 +4222,7 @@ pub fn Scene.casters(
     kept := spans else []
     for n in order
         item := self.items[n]
-        if item.clear() or not item.casts
+        if item.clear() or not item.shadowed()
             continue
         if mid := middle
             if item.mesh < 0 or item.mesh >= boxes.len()
@@ -4248,7 +4280,7 @@ fn Scene.cast_spans(
     rz := v3(t[2], t[6], t[10])
     for n in 0..self.items.len()
         item := self.items[n]
-        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0 or not item.casts
+        if item.mesh < 0 or item.mesh >= meshes.len() or item.alpha <= 0.0 or not item.shadowed()
             continue
         if meshes[item.mesh].vertex_count() == 0
             continue
@@ -4790,7 +4822,7 @@ pub fn LampKeep.settled(self, lamps List[PointLight], casting int) List[PointLig
 ## What of item `n` decides the shadow it casts, besides where it stands: -1
 ## for one that casts none, else its holes (std.gfx3d.25) and their texture.
 fn Scene.lamp_flag(self, n int) int
-    if not self.items[n].casts or self.items[n].alpha < 1.0
+    if not self.items[n].shadowed() or self.items[n].alpha < 1.0
         return -1
     if self.items[n].cutoff <= 0.0
         return 0

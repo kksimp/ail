@@ -2454,3 +2454,13 @@ fn main()
         d.spent(33.4, work_ms: 20.0)
     print("{d.quality() < 1.0} {d.cost_at(1.0) == none}")   # true true
 ```
+
+**std.gfx3d.109** — `Instance.shows` says where an item is drawn: the sum of
+`gfx3d.SHOWS_EYE` (1), the camera's picture; `SHOWS_SHADOW` (2), the shadow
+maps of the sun and of lamps; and `SHOWS_MIRROR` (4), surroundings drawn from
+the scene. 7 by default. An item without the eye bit is not in the picture,
+hides nothing (std.gfx3d.78) and is not picked (std.gfx3d.6), and its shadow
+falls as before; one without the shadow bit casts none, as with `casts`
+false, which still means no shadow whatever `shows` says. Outside the item's
+own pixels a picture with the item for the shadow alone is the picture with
+the whole item. *(ADR 1816)*
