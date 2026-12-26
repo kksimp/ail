@@ -37,7 +37,7 @@ no soil at the feet of someone looking down.
 ## Consequences
 
 Pictures made at new places cost a new ground (`renderer.set_ground`); the
-512 by 512 pictures of the demo take some 40 ms.
+512 by 512 pictures of the demo take 25 ms.
 
 ## Rejected alternatives
 
