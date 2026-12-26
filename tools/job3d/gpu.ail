@@ -2723,6 +2723,60 @@ fn levelled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErr
     theirs := cpu.timings() else return
     print("levels of detail: {off} of 65536 pixels differ {off < 1200}; {mine.draws} draws, {mine.triangles} triangles {mine.triangles == theirs.triangles and mine.draws == 2}")
 
+## `Instance.shows` on the GPU (std.gfx3d.109): a box above the ground in the
+## sun, for the eye alone, for the shadow alone and nowhere, against the same
+## scene with the box as it is, without its shadow and without the box.
+fn shown(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    box := gpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    ground := gpu.add_mesh(gfx3d.box(20.0, 0.1, 20.0))
+    # The later checks give both renderers the same handles.
+    _ := cpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    _ := cpu.add_mesh(gfx3d.box(20.0, 0.1, 20.0))
+    mut pictures := List[image.Image]()
+    # The box whole, not there, with no shadow, for the eye, for the shadow, nowhere.
+    for how in 0..6
+        mut scene := gfx3d.scene(
+            gfx3d.camera(gfx3d.v3(3.0, 4.0, 6.0), gfx3d.v3(0.0, 0.5, 0.0), 50.0, 1.5),
+            [],
+            0x8090a0,
+        )
+        scene.light.shadows = true
+        scene.light.dir = gfx3d.v3(-0.4, -1.0, -0.3).unit()
+        scene.items.push(gfx3d.Instance(
+            mesh: ground,
+            at: gfx3d.v3(0.0, -0.05, 0.0),
+            color: 0x909090,
+            casts: false,
+        ))
+        if how != 1
+            scene.items.push(gfx3d.Instance(
+                mesh: box,
+                at: gfx3d.v3(0.0, 1.2, 0.0),
+                color: 0xc04020,
+                casts: how != 2,
+                shows: [7, 7, 7, gfx3d.SHOWS_EYE, gfx3d.SHOWS_SHADOW, gfx3d.SHOWS_MIRROR][how],
+            ))
+        pictures.push(gpu.render(scene, 240, 160)?)
+    mut eye := 0
+    mut nowhere := 0
+    mut beside := 0
+    mut shade := 0
+    for y in 0..160
+        for x in 0..240
+            whole := pictures[0].pixel(x, y)
+            bare := pictures[1].pixel(x, y)
+            if pictures[3].pixel(x, y) != pictures[2].pixel(x, y)
+                eye += 1
+            if pictures[5].pixel(x, y) != bare
+                nowhere += 1
+            if pictures[2].pixel(x, y) == bare
+                # Not one of the box's own pixels.
+                if pictures[4].pixel(x, y) != whole
+                    beside += 1
+                if pictures[4].pixel(x, y) != bare
+                    shade += 1
+    print("shows: for the eye alone {eye} pixels from the box with no shadow {eye == 0}; nowhere {nowhere} from no box {nowhere == 0}; for the shadow alone {beside} from the whole outside the box {beside == 0}, a shadow of {shade} pixels {shade > 100}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     print(gpu.backend())
@@ -2751,6 +2805,7 @@ fn main() ! render.RenderError
     d := cpu.render(seen, 64, 64)?
     print("glass: gpu {c.pixel(32, 32).to_hex()} cpu {d.pixel(32, 32).to_hex()} {near(c.pixel(32, 32), d.pixel(32, 32))}")
     shadowed(mut gpu, mut cpu)?
+    shown(mut gpu, mut cpu)?
     textured(mut gpu, mut cpu)?
     patched(mut gpu, mut cpu)?
     veiled(mut gpu, mut cpu)?
