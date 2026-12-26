@@ -1002,10 +1002,30 @@ fn device_block(device int, physical int, size int, usage int) int ! VulkanError
         check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory")?
     buffer
 
+## Pipelines made by this program so far and the nanoseconds they took, for
+## `pipelines_made`.
+PIPES := Atomic(0)
+PIPES_NS := Atomic(0)
+
+fn pipe_made(began int)
+    PIPES.add(1)
+    PIPES_NS.add(time.mono_ns() - began)
+
+## How many pipelines Vulkan was asked for so far, and the milliseconds that
+## took: a program that reads it around a frame sees whether the frame waited
+## for one (std.gfx3d.63).
+pub fn pipelines_made()(int, float)
+    (PIPES.load(), PIPES_NS.load().to_float() / 1000000.0)
+
 fn shader(device int, words List[int]) int ! VulkanError
     code := rec(words.len() * 4)
     for i in 0..words.len()
         u32_at(code, i * 4, words[i])
+    # `AIL_3D_COLD`: a number in the header's generator word, which changes
+    # nothing but the bytes, so a driver's store of built shaders misses.
+    cold := (env.get("AIL_3D_COLD") else "").to_int() else 0
+    if cold != 0 and words.len() > 2
+        u32_at(code, 8, cold & 0xffff)
     # VkShaderModuleCreateInfo.
     a := info(16, 40)
     i64_at(a, 24, words.len() * 4)
@@ -1332,7 +1352,9 @@ fn make_pipeline(
     u32_at(a, 136, 0xFFFFFFFF)
     cell := rec(8)
     unsafe
+        began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        pipe_made(began)
     take(cell)
 
 ## What particles are drawn with: one pipeline that lays them over what is
@@ -1415,7 +1437,9 @@ fn make_particle_pipeline(device int, layout int, render_pass int, add bool) int
     u32_at(a, 136, 0xFFFFFFFF)
     cell := rec(8)
     unsafe
+        began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        pipe_made(began)
         vkDestroyShaderModule(device, vs, 0)
         vkDestroyShaderModule(device, fs_module, 0)
     for r in [
@@ -1525,7 +1549,9 @@ fn make_overlay_pipeline(
     u32_at(a, 136, 0xFFFFFFFF)
     cell := rec(8)
     unsafe
+        began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        pipe_made(began)
     # A window makes this pipeline anew at each size, so nothing may be left.
     unsafe
         vkDestroyShaderModule(device, vs, 0)
@@ -4674,7 +4700,9 @@ fn make_flat_pipeline(
     u32_at(a, 136, 0xFFFFFFFF)
     cell := rec(8)
     unsafe
+        began := time.mono_ns()
         check(vkCreateGraphicsPipelines(device, 0, 1, a, 0, cell), "vkCreateGraphicsPipelines")?
+        pipe_made(began)
         vkDestroyShaderModule(device, vs, 0)
         vkDestroyShaderModule(device, fs_module, 0)
     for r in [

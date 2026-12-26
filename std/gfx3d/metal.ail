@@ -1854,6 +1854,29 @@ fn pool_give(pool int, p *u8, size int)
 OBJC_SLOTS := 2048
 OBJC_NAMES := Atomic(0)
 
+## Pipelines made by this program so far and the nanoseconds they took, for
+## `pipelines_made`.
+PIPES := Atomic(0)
+PIPES_NS := Atomic(0)
+
+fn pipe_made(began int)
+    PIPES.add(1)
+    PIPES_NS.add(time.mono_ns() - began)
+
+## How many pipelines Metal was asked for so far, and the milliseconds that
+## took: a program that reads it around a frame sees whether the frame waited
+## for one (std.gfx3d.63).
+pub fn pipelines_made()(int, float)
+    (PIPES.load(), PIPES_NS.load().to_float() / 1000000.0)
+
+## `AIL_3D_COLD`: a number in a constant no shader reads, so the system's
+## store of built shaders misses.
+fn cold_source(source str) str
+    cold := (env.get("AIL_3D_COLD") else "").to_int() else 0
+    if cold == 0
+        return source
+    "{source}\nstatic const int ail_cold_{cold} = {cold};\n"
+
 ## The table's address; the first caller makes it.
 fn objc_table() int
     at := OBJC_NAMES.load()
@@ -2119,12 +2142,14 @@ fn pipeline(
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         pso := msg2(
             device,
             "newRenderPipelineStateWithDescriptor:error:",
             desc,
             address(mem.cast(err, 0.to_u8())),
         )
+        pipe_made(began)
         why := if pso == 0 then error_text(err.read()) else ""
         mem.free(err)
         msg0(desc, "release")
@@ -2157,12 +2182,14 @@ fn particle_pipeline(device int, library int, add bool) int ! MetalError
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         pso := msg2(
             device,
             "newRenderPipelineStateWithDescriptor:error:",
             desc,
             address(mem.cast(err, 0.to_u8())),
         )
+        pipe_made(began)
         why := if pso == 0 then error_text(err.read()) else ""
         mem.free(err)
         msg0(desc, "release")
@@ -2218,12 +2245,14 @@ fn depth_pipeline(
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         pso := msg2(
             device,
             "newRenderPipelineStateWithDescriptor:error:",
             desc,
             address(mem.cast(err, 0.to_u8())),
         )
+        pipe_made(began)
         why := if pso == 0 then error_text(err.read()) else ""
         mem.free(err)
         msg0(desc, "release")
@@ -2250,7 +2279,7 @@ pub fn open() Metal ! MetalError
         library = msg3(
             device,
             "newLibraryWithSource:options:error:",
-            ns_string(library_source()),
+            ns_string(cold_source(library_source())),
             0,
             address(mem.cast(err, 0.to_u8())),
         )
@@ -3218,7 +3247,7 @@ pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
         library = msg3(
             self.device,
             "newLibraryWithSource:options:error:",
-            ns_string(shader_source(code)),
+            ns_string(cold_source(shader_source(code))),
             0,
             address(mem.cast(err, 0.to_u8())),
         )
@@ -3620,12 +3649,14 @@ fn flat_pipeline(
     unsafe
         err := mem.alloc(1, 0)
         err.write(0)
+        began := time.mono_ns()
         pso := msg2(
             device,
             "newRenderPipelineStateWithDescriptor:error:",
             desc,
             address(mem.cast(err, 0.to_u8())),
         )
+        pipe_made(began)
         why := if pso == 0 then error_text(err.read()) else ""
         mem.free(err)
         msg0(desc, "release")
