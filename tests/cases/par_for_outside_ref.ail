@@ -1,0 +1,89 @@
+# conc.par.33: a `par for` that may write through a `ref` from outside the iteration is an error,
+# in the body or through the functions and function values it calls.
+struct Buf
+    n int
+    xs List[int]
+
+struct Holder
+    b ref Buf
+
+struct Job
+    run fn(int) int
+
+fn fill(b ref Buf, i int) int
+    b.xs.push(i)
+    b.xs.len()
+
+fn mid(b ref Buf, i int) int
+    c := b
+    d := [c]
+    fill(d[0], i)
+
+fn all(bufs List[ref Buf], i int) int
+    for b in bufs
+        b.n += i
+    i
+
+fn Holder.touch(self, i int) int
+    self.b.n += i
+    self.b.n
+
+fn through_call(b ref Buf, k int) List[int]
+    x := b
+    [mid(x, i) par for i in 0..k]
+
+fn one_of_a_list(bufs List[ref Buf], k int) List[int]
+    [fill(bufs[i], i) par for i in 0..k]
+
+fn each_element(bufs List[ref Buf]) List[int]
+    [fill(b, 1) par for b in bufs]
+
+fn whole_list(bufs List[ref Buf], k int) List[int]
+    [all(bufs, i) par for i in 0..k]
+
+fn in_a_struct(h Holder, k int) List[int]
+    [h.touch(i) par for i in 0..k]
+
+fn out_of_a_map(m Map[int, ref Buf], k int) List[int]
+    mut out := [0 for _i in 0..k]
+    par for i in 0..k
+        if b := m.get(0)
+            out[i] = fill(b, i)
+    out
+
+fn by_a_local(bufs List[ref Buf], k int)
+    par for i in 0..k
+        c := bufs[0]
+        c.xs.push(i)
+
+fn local_function(b ref Buf, k int) List[int]
+    fn bump(x ref Buf) int
+        x.n += 1
+        x.n
+    mut out := [0 for _i in 0..k]
+    par for i in 0..k
+        out[i] = bump(b)
+    out
+
+fn function_value(f fn(int) int, k int) List[int]
+    [f(i) par for i in 0..k]
+
+fn stored_function(j Job, k int) List[int]
+    [(j.run)(i) par for i in 0..k]
+
+fn main()
+    b := ref Buf(n: 0, xs: [])
+    bufs := [b, b]
+    mut m := Map[int, ref Buf]()
+    m[0] = b
+    by_a_local(bufs, 2)
+    n := through_call(b, 2).len()
+        + one_of_a_list(bufs, 2).len()
+        + each_element(bufs).len()
+        + whole_list(bufs, 2).len()
+        + in_a_struct(Holder(b: b), 2).len()
+        + out_of_a_map(m, 2).len()
+        + local_function(b, 2).len()
+        + function_value(|i| fill(b, i), 2).len()
+        + stored_function(Job(run: |i| fill(b, i)), 2).len()
+    print(n)

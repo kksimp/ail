@@ -1,0 +1,130 @@
+# Files sent over TLS on more connections than there are workers, to a client that takes a little
+# from each in turn, so senders wait in the middle of a write while others run on the same worker:
+# each has buffers of its own for as long as it sends (net_buf.ail), and every file arrives whole.
+# The files are larger than the socket buffers hold, so every sender waits, and the server still
+# takes the next connection: a waiting TLS write parks its task (conc.task.13).
+use std.env
+use std.fs
+use std.net
+use std.proc
+
+FILES := 12
+SIZE := 12000001
+
+fn data(k int) bytes
+    line := bytes.from_list([((i * 31 + i / 251 + k * 17) % 256).to_u8() for i in 0..50000])
+    bytes.concat([line for _ in 0..241])[0..SIZE]
+
+fn send(c net.Conn, dir str)
+    send_one(c, dir) else err
+        print("send: {err}")
+
+fn send_one(c net.Conn, dir str) !
+    k := c.read_bytes(1)?
+    fd := fs.fd_open("{dir}/{k[0]}", 0)?
+    sent := c.send_file(fd, 0, SIZE)?
+    fs.fd_close(fd)
+    if sent != SIZE
+        print("sent {sent}")
+    c.close()
+
+fn serve(l net.Listener, dir str) !
+    g := TaskGroup()
+    for _ in 0..FILES
+        g.add(spawn send(l.accept()?, dir))
+    g.wait_all()?
+
+fn client(port int) !
+    mut conns := List[net.Conn]()
+    for k in 0..FILES
+        c := net.connect("127.0.0.1", port)?
+        c.start_tls("a.test")?
+        c.write_bytes(bytes.from_list([k.to_u8()]))?
+        conns.push(c)
+    mut parts := [List[bytes]() for _ in 0..FILES]
+    mut left := FILES
+    mut open := [true for _ in 0..FILES]
+    while left > 0
+        for k in 0..FILES
+            if open[k]
+                b := conns[k].read_bytes(20000)?
+                if b.len() == 0
+                    open[k] = false
+                    left -= 1
+                parts[k].push(b)
+    mut right := 0
+    for k in 0..FILES
+        if bytes.concat(parts[k]) == data(k)
+            right += 1
+        else
+            print("file {k} is wrong")
+    print("{right} of {FILES} files arrived whole")
+
+fn main() !
+    args := env.args()
+    if args.len() == 2 and args[0] == "client"
+        client(args[1].to_int() else 0)?
+        return
+    task.set_threads(3)
+    dir := fs.make_temp_dir("ail-at-once-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    for k in 0..FILES
+        fs.write_bytes("{dir}/{k}", data(k))?
+    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: a_pem(), key: a_key())], [])?
+    t := spawn serve(l, dir)
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+    opts.timeout_ms = 60000
+    out := proc.run_with(env.program(), ["client", l.addr().split(":")[1]], opts)?
+    print("{out.out.trim()}{out.err.trim()}")
+    t.wait()?
+    l.close()
+    for f in fs.list_dir(dir)?
+        fs.remove("{dir}/{f}")?
+    fs.remove(dir)?
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBmjCCAUGgAwIBAgIUcd5EJACTmbXtQ2xd++iTC8tDz7cwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjAaMRgwFgYDVQQDDA9BSUwgU05JIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT/vno0N73tWxGIepVLdmtS9dszlI+IZAc6Ck5X",
+        "ooV2CHkbuFx2mmkvEOdhjCDzThTUeswWqO27EPlKITzl5ynRo2MwYTAdBgNVHQ4E",
+        "FgQUDhhyiS5nCWLj7lvDiEKWI3LdGCQwHwYDVR0jBBgwFoAUDhhyiS5nCWLj7lvD",
+        "iEKWI3LdGCQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI",
+        "zj0EAwIDRwAwRAIgPi2Ba+EOJJKW0WoJk5yzNjRlrEn8T07lDW8c3PL5mVkCICDr",
+        "yLDhHUh7/ENuyyFXML14JsJATcMivu0PB8JA7Snr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
