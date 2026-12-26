@@ -36,7 +36,8 @@
 ## (std.gfx3d.119); `strands` and `strandsfar` give every item that shine;
 ## `paint` holds a sheet of car paint over a third of the picture, 0.55 m
 ## before the camera, and `paintdrops` the same with drops of rain on it
-## (std.gfx3d.127), which want a wet scene.
+## (std.gfx3d.127), which want a wet scene; `weave` the same sheet with a
+## small normal map that repeats 40 times across it (std.gfx3d.135).
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
@@ -54,6 +55,27 @@ use std.image
 use std.mem
 use std.proc
 use std.time
+
+## The normals of a weave, eight threads each way across the picture.
+fn woven(size int) image.Image
+    mut px := List[u8]()
+    for y in 0..size
+        for x in 0..size
+            u := x.to_float() / size.to_float() * 8.0
+            v := y.to_float() / size.to_float() * 8.0
+            # A thread is round across its own way, and dips where it goes under.
+            over := (u.floor().to_int() + v.floor().to_int()) % 2 == 0
+            left := (u - u.floor()) * 2.0 - 1.0
+            up := (v - v.floor()) * 2.0 - 1.0
+            tip := if over then left else left * 0.4
+            dip := if over then up * 0.4 else up
+            px.extend([
+                (127.5 + 90.0 * tip).to_int().to_u8(),
+                (127.5 - 90.0 * dip).to_int().to_u8(),
+                220,
+                255,
+            ])
+    image.Image(width: size, height: size, pixels: bytes.from_list(px))
 
 ## A seeded sequence, the same on every machine.
 struct Dice
@@ -455,9 +477,11 @@ fn main() ! render.RenderError
                 finish: 0,
                 casts: false,
             ))
-    if extras.contains("paint") or extras.contains("paintdrops")
+    if extras.contains("paint") or extras.contains("paintdrops") or extras.contains("weave")
         scene.finishes = [gfx3d.Finish(
             beads: if extras.contains("paintdrops") then 87.0 else 0.0,
+            fine: if extras.contains("weave") then 0.8 else 0.0,
+            fine_tile: 40.0,
             near: 0.0,
         )]
         hair_from = scene.items.len()
@@ -472,6 +496,7 @@ fn main() ! render.RenderError
             at: gfx3d.v3(0.0, 0.0, 0.0),
             color: 0x7a1016,
             rough: 0.25,
+            fine: if extras.contains("weave") then r.add_texture(woven(128)) else none,
             finish: 0,
             casts: false,
         ))

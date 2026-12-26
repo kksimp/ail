@@ -1232,6 +1232,19 @@ fn fill_triangle(
                     strand_powered = power
                     if wetness > 0.0 and veil == none
                         beads = gfx3d.beads_in(finishes, item, red, detail / far)
+                    # A small normal map that repeats (std.gfx3d.135).
+                    if small := maps.fine
+                        often, tips := gfx3d.fine_in(finishes, item, red, detail / far)
+                        if tips > 0.0
+                            mut close := [a, b, c]
+                            for k in 0..3
+                                close[k].u = close[k].u * often
+                                close[k].v = close[k].v * often
+                            su, sv := gfx3d.fine_slope(
+                                textured(small, close[0], close[1], close[2], area, cx, cy),
+                                tips,
+                            )
+                            normal = tipped(maps, normal.unit(), su, sv)
             # Water's ripples turn its normal (std.gfx3d.69).
             if wet_one := veil
                 if wet_one.waves != 0.0
@@ -1287,7 +1300,7 @@ fn fill_triangle(
                 )
                 beaded = under
                 bead_rough = smooth
-                normal = beaded_normal(maps, normal.unit(), su, sv)
+                normal = tipped(maps, normal.unit(), su, sv)
             # Rings where raindrops land (std.gfx3d.83): in puddles, and on
             # water that ripples.
             if drops.0 > 0.0
@@ -1721,6 +1734,8 @@ struct Maps
     normals gfx3d.Texture?
     roughness gfx3d.Texture?
     emissive gfx3d.Texture?
+    ## The small normal map that repeats (std.gfx3d.135).
+    fine gfx3d.Texture?
     ## The layers of a ground, their weights and how often the layers repeat.
     layers gfx3d.Texture?
     weights gfx3d.Texture?
@@ -1732,6 +1747,7 @@ fn surface(
     normals gfx3d.Texture?,
     roughness gfx3d.Texture?,
     emissive gfx3d.Texture?,
+    fine gfx3d.Texture?,
     layers gfx3d.Texture?,
     weights gfx3d.Texture?,
     tile float,
@@ -1751,6 +1767,7 @@ fn surface(
         normals: normals,
         roughness: roughness,
         emissive: emissive,
+        fine: fine,
         layers: layers,
         weights: weights,
         tile: tile,
@@ -1775,8 +1792,8 @@ fn bumped(maps Maps, n gfx3d.Vec3, texel gfx3d.Vec3) gfx3d.Vec3
     right.times(x).plus(up.times(y)).plus(n.times(z)).unit()
 
 ## The normal `n` turned by `su` towards where the texture's u grows and by
-## `sv` towards where its v does (std.gfx3d.127).
-fn beaded_normal(maps Maps, n gfx3d.Vec3, su float, sv float) gfx3d.Vec3
+## `sv` towards where its v does (std.gfx3d.127, .135).
+fn tipped(maps Maps, n gfx3d.Vec3, su float, sv float) gfx3d.Vec3
     t := maps.across.minus(n.times(n.dot(maps.across)))
     long := t.length()
     if long <= 1.0e-20
@@ -2154,6 +2171,10 @@ pub fn draw_deep(
                 normals,
                 roughness,
                 picture_of(textures, item.emissive),
+                if item.fine != none and scene.fined(item) then picture_of(
+                    textures,
+                    item.fine,
+                ) else none,
                 if soft == none then picture_of(textures, item.layers) else none,
                 picture_of(textures, item.weights),
                 item.tile,

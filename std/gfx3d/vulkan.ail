@@ -548,6 +548,9 @@ pub struct Vulkan
     cpu bool
     ## Whether the device binds the five sets that emissive maps need.
     glows bool
+    ## Whether it binds six, and so has the small normal maps that repeat
+    ## (std.gfx3d.135).
+    fines bool
     command int
     render_pass int
     layout int
@@ -2043,7 +2046,8 @@ pub fn open() Vulkan ! VulkanError
         physical: physical,
         name: name,
         cpu: kind == 4,
-        glows: binds_five(physical),
+        glows: binds(physical, 5),
+        fines: binds(physical, 6),
         command: command,
         render_pass: render_pass,
         layout: layout,
@@ -2090,15 +2094,15 @@ pub fn open() Vulkan ! VulkanError
         timings: none,
     )
 
-## Whether `physical` binds at least five descriptor sets at once:
+## Whether `physical` binds at least `least` descriptor sets at once:
 ## VkPhysicalDeviceLimits.maxBoundDescriptorSets, of which four are sure.
-fn binds_five(physical int) bool
+fn binds(physical int, least int) bool
     props := rec(1040)
     unsafe
         vkGetPhysicalDeviceProperties(physical, props)
     sets := read_u32(props, 360)
     release(props)
-    sets >= 5
+    sets >= least
 
 ## An image, its memory and its view. `aspect` is 1 for color, 2 for depth.
 fn Vulkan.image(
@@ -3252,15 +3256,17 @@ fn Vulkan.make_shade(self) Shade ! VulkanError
     u32_at(push_range, 0, 0x11)
     u32_at(push_range, 8, 128)
     # The color picture, the frame's buffers, then the normal, roughness and
-    # emissive maps; a device that binds only four sets has no emissive maps.
-    sets_of := rec(40)
+    # emissive maps, and the small normal map; a device that binds only four
+    # sets has no emissive maps, and one that binds five no small ones.
+    sets_of := rec(48)
     i64_at(sets_of, 0, self.texture_layout)
     i64_at(sets_of, 8, set_layout)
     i64_at(sets_of, 16, self.texture_layout)
     i64_at(sets_of, 24, self.texture_layout)
     i64_at(sets_of, 32, self.texture_layout)
+    i64_at(sets_of, 40, self.texture_layout)
     pipeline_layout := info(30, 48)
-    u32_at(pipeline_layout, 20, if self.glows then 5 else 4)
+    u32_at(pipeline_layout, 20, if self.fines then 6 elif self.glows then 5 else 4)
     i64_at(pipeline_layout, 24, sets_of)
     u32_at(pipeline_layout, 32, 1)
     i64_at(pipeline_layout, 40, push_range)
@@ -3360,7 +3366,7 @@ fn bent_pipelines(
 ## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
 ## color and start, density and falloff, down to the three vectors of the
 ## shafts of light and the eight of the veils.
-LAMP_BYTES := 2768
+LAMP_BYTES := 2832
 
 ## After them, `gfx3d.many_block` (std.gfx3d.87).
 MANY_BYTES := gfx3d.MANY_FOURS * 16
@@ -3385,7 +3391,7 @@ fn Vulkan.shading(mut self) Shade ! VulkanError
                 lit: true,
                 bends: bends,
                 glows: self.glows,
-                extras: LIT_FULL,
+                extras: self.able(LIT_FULL),
             )?,
         )
     made
@@ -3433,6 +3439,11 @@ LIT_FULL := gfx3d.EXTRA_LAMP_SHADOWS
     + gfx3d.EXTRA_MANY
     + gfx3d.EXTRA_FINISH
     + gfx3d.EXTRA_STRAND
+    + gfx3d.EXTRA_FINE
+
+## The effects of `mask` that this device has the bindings for.
+fn Vulkan.able(self, mask int) int
+    if self.fines then mask else mask - (mask & gfx3d.EXTRA_FINE)
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Vulkan.lit_set(mut self, mask int) int
@@ -3477,7 +3488,7 @@ fn Vulkan.build_lit(mut self, at int, most int) bool ! VulkanError
                 glows: self.glows,
                 layered: layered,
                 paint: paint,
-                extras: mask,
+                extras: self.able(mask),
             )?,
         )
         left -= 1
@@ -3658,7 +3669,7 @@ fn Vulkan.fringe_ready(mut self, mask int) ! VulkanError
                 lit: true,
                 bends: bends,
                 glows: self.glows,
-                extras: mask,
+                extras: self.able(mask),
             )?,
         )
     self.fringe_mask = mask
@@ -3719,7 +3730,7 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
                 true,
                 lit: true,
                 glows: self.glows,
-                extras: mask,
+                extras: self.able(mask),
             )?
             self.cut_color_mask = mask
         return
@@ -3816,6 +3827,8 @@ fn Vulkan.set_lamps(
     f32_at(at, tail + 4, gfx3d.sunk_scale(lm))
     for k, value in scene.bead_block().enumerate()
         f32_at(at, tail + 16 + k * 4, value)
+    for k, value in scene.fine_block().enumerate()
+        f32_at(at, tail + 16 + gfx3d.MAX_FINISHES * 4 + k * 4, value)
     # Many lamps (std.gfx3d.87): their cells, written when the lamps change.
     # A scene without them has its lamps listed in the first cell and a cell
     # size without end (`per` 0), for the shader with every effect.
@@ -4194,7 +4207,7 @@ fn Vulkan.record(
         vkCmdBindPipeline(cb, 0, solid)
         if _ := shade
             vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
-        mut bound := [-1, -1, -1, -1]
+        mut bound := [-1, -1, -1, -1, -1]
         # The mesh whose buffers are bound, and for how many streams.
         mut on_mesh := -1
         mut streams := 0
@@ -4244,6 +4257,7 @@ fn Vulkan.record(
             item_backdrop := if n < 0 then sky_item.backdrop else scene.items[n].backdrop
             item_cutoff := if n < 0 then sky_item.cutoff else scene.items[n].cutoff
             item_emissive := if n < 0 then (sky_item.emissive else ABSENT) else (scene.items[n].emissive else ABSENT)
+            item_fine := if n < 0 then ABSENT else (scene.items[n].fine else ABSENT)
             item_layers := if n < 0 then (sky_item.layers else ABSENT) else (scene.items[n].layers else ABSENT)
             item_mesh := if n < 0 then sky_item.mesh else scene.items[n].mesh
             item_normals := if n < 0 then (sky_item.normals else ABSENT) else (scene.items[n].normals else ABSENT)
@@ -4450,9 +4464,10 @@ fn Vulkan.record(
             # A ground of layers takes them as its picture, and their weights
             # where a normal map would be.
             ground := item_layers != ABSENT
-            for slot in 0..4
+            for slot in 0..5
                 at := if slot == 0 then 0 else slot + 1
-                if slot > 0 and (not lamps or (at == 4 and not self.glows))
+                if slot > 0
+                    and (not lamps or (at == 4 and not self.glows) or (at == 5 and not self.fines))
                     continue
                 # No list of the four for every run: it was two blocks a draw.
                 mut handle := item_emissive
@@ -4462,6 +4477,8 @@ fn Vulkan.record(
                     handle = if ground then item_weights else item_normals
                 elif slot == 2
                     handle = item_roughness
+                elif slot == 4
+                    handle = item_fine
                 mut wanted := 0
                 if handle >= 0 and handle + 1 < self.textures.len()
                     wanted = handle + 1
@@ -4573,9 +4590,9 @@ fn Vulkan.record(
                         self.loaded[edge_mesh].starts[4],
                         1,
                     )
-                    for slot in 0..4
+                    for slot in 0..5
                         at := if slot == 0 then 0 else slot + 1
-                        if at == 4 and not self.glows
+                        if (at == 4 and not self.glows) or (at == 5 and not self.fines)
                             continue
                         mut handle := scene.items[run.item].emissive else ABSENT
                         if slot == 0
@@ -4584,6 +4601,8 @@ fn Vulkan.record(
                             handle = scene.items[run.item].normals else ABSENT
                         elif slot == 2
                             handle = scene.items[run.item].roughness else ABSENT
+                        elif slot == 4
+                            handle = scene.items[run.item].fine else ABSENT
                         mut wanted := 0
                         if handle >= 0 and handle + 1 < self.textures.len()
                             wanted = handle + 1

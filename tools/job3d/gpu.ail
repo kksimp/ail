@@ -3288,6 +3288,105 @@ fn beads(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         wanted := if near > 0.0 or wetness == 0.0 then changed == 0 else changed > 2000
         print("drops{name}: {apart} of 2 times 65536 pixels differ from the processor's {apart < 2500}, {changed} changed by them {wanted}")
 
+## A fine relief that repeats (std.gfx3d.135), the card against the CPU: a ball
+## with that alone, one with two finishes parted by a picture, a mirrored one
+## with its own normals and a cut-out, dry and wet, close by and far away.
+fn fine_relief(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    round := gpu.add_mesh(round_ball())
+    _ := cpu.add_mesh(round_ball())
+    folded := gpu.add_mesh(round_ball(mirrored: true))
+    _ := cpu.add_mesh(round_ball(mirrored: true))
+    mut px := List[u8]()
+    mut slopes := List[u8]()
+    mut bumps := List[u8]()
+    mut holes := List[u8]()
+    for y in 0..32
+        for x in 0..32
+            px.extend([if x < 16 then 0 else 255, 170, 0, 255])
+            slopes.extend([170, 110, 240, 255])
+            a := x.to_float() * 0.19635
+            b := y.to_float() * 0.19635
+            bumps.extend([
+                (127.5 + 70.0 * a.sin()).to_int().to_u8(),
+                (127.5 + 70.0 * b.sin()).to_int().to_u8(),
+                220,
+                255,
+            ])
+            holes.extend([200, 190, 90, if (x / 8 + y / 8) % 2 == 0 then 255 else 0])
+    mut ids := List[int]()
+    for held in [px, slopes, bumps, holes]
+        picture := image.Image(width: 32, height: 32, pixels: bytes.from_list(held))
+        ids.push(gpu.add_texture(picture))
+        _ := cpu.add_texture(picture)
+    mut items := List[gfx3d.Instance]()
+    for k in 0..4
+        items.push(gfx3d.Instance(
+            mesh: if k == 2 then folded else round,
+            at: gfx3d.v3((k % 2).to_float() * 2.2 - 1.1, (k / 2).to_float() * 2.2 - 1.1, 0.0),
+            turn: if k == 2 then 3.1 else 1.2,
+            color: 0xa07050,
+            texture: if k == 3 then ids[3] else none,
+            cutoff: if k == 3 then 0.5 else 0.0,
+            rough: if k == 0 then none else 0.4,
+            roughness: if k == 1 then ids[0] else none,
+            normals: if k == 2 then ids[1] else none,
+            fine: ids[2],
+            finish: 0,
+            finish_over: if k == 1 then 5 else none,
+            shine: 0.3,
+            gloss: 40.0,
+        ))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 35.0, 1.0)
+    mut scene := gfx3d.scene(camera, items, 0x101418)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.5, -0.6, -0.6).unit(),
+        ambient: 0.3,
+        diffuse: 0.6,
+        mirror: 0.6,
+    )
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(3.0, 1.0, 4.0),
+        color: 0xffd0a0,
+        strength: 1.0,
+        reach: 12.0,
+    )]
+    for name, near, wetness, shown in [
+        ("", 0.0, 0.0, true),
+        (" in the wet, under drops", 0.0, 0.7, true),
+        (" part of the way out", 72.0, 0.0, true),
+        (" in the far form", 1.0e9, 0.0, true),
+        (" with no such picture", 0.0, 0.0, false),
+    ]
+        scene.wetness = wetness
+        for n in 0..4
+            scene.items[n].fine = if shown then ids[2] else none
+        mut shots := List[image.Image]()
+        mut apart := 0
+        for some in [0.8, 0.0]
+            scene.finishes = [gfx3d.Finish(near: near) for _ in 0..6]
+            scene.finishes[0].fine = some
+            scene.finishes[0].fine_tile = 5.0
+            scene.finishes[0].soak = 0.4
+            scene.finishes[5].fine = some * 0.6
+            scene.finishes[5].fine_tile = 11.0
+            scene.finishes[5].beads = 14.0
+            mut shot := gpu.render(scene, 256, 256)?
+            for _ in 0..24
+                shot = gpu.render(scene, 256, 256)?
+            there := cpu.render(scene, 256, 256)?
+            for y in 0..256
+                for x in 0..256
+                    if not alike(shot.pixel(x, y), there.pixel(x, y))
+                        apart += 1
+            shots.push(shot)
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if shots[0].pixel(x, y) != shots[1].pixel(x, y)
+                    changed += 1
+        wanted := if near > 1.0e6 or not shown then changed == 0 else changed > 8000
+        print("fine relief{name}: {apart} of 2 times 65536 pixels differ from the processor's {apart < 2500}, {changed} changed by it {wanted}")
+
 ## What drinks the rain (std.gfx3d.126), the card against the CPU: cloth, two
 ## finishes parted by a picture, a cut-out and an item that is no material, in
 ## sun and lamp light, close by and in the far form.
@@ -3443,6 +3542,7 @@ fn main() ! render.RenderError
     rain_takes(mut gpu, mut cpu)?
     soaks(mut gpu, mut cpu)?
     beads(mut gpu, mut cpu)?
+    fine_relief(mut gpu, mut cpu)?
     textured(mut gpu, mut cpu)?
     patched(mut gpu, mut cpu)?
     veiled(mut gpu, mut cpu)?

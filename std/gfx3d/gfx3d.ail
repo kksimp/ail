@@ -491,6 +491,12 @@ pub struct Instance
     ## The handle of a texture whose colors the surface gives off itself, added
     ## whatever the light does, as lit windows at night (std.gfx3d.33).
     pub emissive int? = none
+    ## The handle of a small normal map that repeats over the item, on top of
+    ## its `normals` or without any: pores, a weave, the grit of stone
+    ## (std.gfx3d.135). How often and how strongly is in the item's `finish`
+    ## (`Finish.fine_tile`, `Finish.fine`), which it needs, and it is gone
+    ## where the finish is. An item with `layers` or a `veil` shows none.
+    pub fine int? = none
     ## The handle of a texture of layers, from `Renderer.add_layers`, for ground:
     ## each pixel mixes them by the weights in the red, green, blue and alpha of
     ## the texture `weights`, laid over the mesh by its `uvs`, while the layers
@@ -1642,6 +1648,8 @@ pub EXTRA_FINISH := 131072
 ## Some finish has the shine of strands (std.gfx3d.119): only with
 ## `EXTRA_FINISH`.
 pub EXTRA_STRAND := 16777216
+## Some item shows a fine relief (std.gfx3d.135): only with `EXTRA_FINISH`.
+pub EXTRA_FINE := 268435456
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1650,6 +1658,7 @@ pub ITEMS_PATCHED := 2
 pub ITEMS_CUT := 4
 pub ITEMS_MATERIAL := 8
 pub ITEMS_FINISH := 16
+pub ITEMS_FINE := 32
 
 ## What the items ask of the lighting, added up, found in one pass over them.
 ## A renderer asks once a frame and hands the answer to `needs_lamps` and
@@ -1670,7 +1679,9 @@ pub fn Scene.item_uses(self) int
         if (out & ITEMS_LIT) == 0
             and (item.shine > 0.0 or item.normals != none or item.roughness != none or item.emissive != none or item.layers != none or item.shader != none or item.through > 0.0 or item.backdrop or item.veil != none)
             out = out | ITEMS_LIT
-        if out == 31
+        if (out & ITEMS_FINE) == 0 and item.fine != none and self.fined(item)
+            out = out | ITEMS_FINE
+        if out == 63
             break
     out
 
@@ -1718,6 +1729,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_FINISH
         if self.stranded()
             out += EXTRA_STRAND
+        if (found & ITEMS_FINE) != 0
+            out += EXTRA_FINE
     out
 
 # ---- Many lamps (std.gfx3d.87) ----
@@ -2513,6 +2526,7 @@ pub fn Instance.pictured(self, count int) bool
         and (self.emissive else -1) < count
         and (self.layers else -1) < count
         and (self.weights else -1) < count
+        and (self.fine else -1) < count
 
 ## Whether the item is a material (std.gfx3d.81): `metal` or `rough` is set.
 pub fn Instance.material(self) bool
@@ -2596,6 +2610,12 @@ pub struct Finish
     ## down, and follow the item. About the picture's width on the item in
     ## metres over 0.008 to start with: 150 for a picture 1.2 metres wide.
     pub beads float = 0.0
+    ## Fine relief (std.gfx3d.135): how strongly the picture an item names in
+    ## `Instance.fine` tips its surface, from 0, not at all, to 1, as the
+    ## picture says, or more. Pores, a weave, the grit of stone.
+    pub fine float = 0.0
+    ## How many times that picture repeats across the item's own.
+    pub fine_tile float = 8.0
 
 pub MAX_FINISHES := 8
 
@@ -2895,6 +2915,50 @@ pub fn Scene.bead_block(self) List[float]
     for i in 0..self.finishes.len().min(MAX_FINISHES)
         out[i] = self.finishes[i].beads.max(0.0)
     out
+
+## What the shaders read of the finishes' fine relief (std.gfx3d.135), after
+## the `beads`: `fine_tile` for each of `MAX_FINISHES`, then `fine` for each.
+pub fn Scene.fine_block(self) List[float]
+    mut out := [0.0 for _ in 0..MAX_FINISHES * 2]
+    for i in 0..self.finishes.len().min(MAX_FINISHES)
+        out[i] = self.finishes[i].fine_tile
+        out[MAX_FINISHES + i] = self.finishes[i].fine.max(0.0)
+    out
+
+## How often the picture `Instance.fine` repeats at a place of `item`, and how
+## strongly it tips the surface there (std.gfx3d.135): of the item's finishes as
+## `skin_in` has them.
+pub fn fine_in(table List[Finish], item Instance, red float, pixels float)(float, float)
+    most := table.len().min(MAX_FINISHES)
+    low, high := finish_mask(red)
+    if n := finish_held(item.finish, most)
+        if low > 0.0
+            return (table[n].fine_tile, low * finish_share(pixels, table[n].near) * table[n].fine.max(0.0))
+    if n := finish_held(item.finish_over, most)
+        if high > 0.0
+            return (table[n].fine_tile, high * finish_share(pixels, table[n].near) * table[n].fine.max(0.0))
+    (0.0, 0.0)
+
+## How far a normal picture's color `texel` tips the surface towards where its
+## u grows and where its v does, by the red and the green. White, what an item
+## without the picture reads, tips nothing: no normal is that flat.
+pub fn fine_slope(texel Vec3, much float)(float, float)
+    if texel.x + texel.y > 1.9
+        return (0.0, 0.0)
+    ((texel.x * 2.0 - 1.0) * much, (1.0 - texel.y * 2.0) * much)
+
+## Whether item `n`'s `fine` shows at all, however close it is (std.gfx3d.135).
+pub fn Scene.fined(self, item Instance) bool
+    if item.fine == none or item.layers != none or item.veil != none
+        return false
+    first, over := self.finishes_of(item)
+    if n := first
+        if self.finishes[n].fine > 0.0
+            return true
+    if n := over
+        if self.finishes[n].fine > 0.0
+            return true
+    false
 
 ## How many drops stand across the picture of `item` at a place, and how
 ## much of the rain its finish there leaves in them, 0 to 1 (std.gfx3d.127):
@@ -3228,11 +3292,11 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
     # The opaque batches' keys, and the see-through batches after them.
     mut keys := List[int]()
     mut clear := List[Batch]()
-    mut opaque := Map[(int, int, int, int, int), int]()
+    mut opaque := Map[(int, int, int, int, int, int), int]()
     # Most items have no emissive map, layers or shader: one number tells
     # those apart, and finds their batch faster than five do.
     mut plain := Map[int, int]()
-    mut last := (-1, -1, -1, -1, -1)
+    mut last := (-1, -1, -1, -1, -1, -1)
     mut last_alpha := 0.0
     mut last_veil := none
     for n in order
@@ -3251,6 +3315,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
             and item.layers == none
             and item.weights == none
             and item.shader == none
+            and item.fine == none
             if at := plain.get(key)
                 out[at].items.push(n)
             else
@@ -3258,7 +3323,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = []) List[Batch]
                 out.push(Batch(item: n, items: [n], bends: bends))
                 keys.push(key)
             continue
-        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1)
+        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1, item.fine else -1)
         if not item.clear()
             if at := opaque.get(both)
                 out[at].items.push(n)

@@ -64,7 +64,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[27]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[31]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -444,6 +444,7 @@ SHADERS := """
                            sampler smooth_bumps [[sampler(1)]],
                            sampler smooth_rough [[sampler(2)]],
                            sampler smooth_glows [[sampler(3)]],
+                           sampler smooth_fine [[sampler(4)]],
                            texture2d<float> ground1 [[texture(5)]],
                            texture2d<float> ground2 [[texture(6)]],
                            texture2d<float> ground3 [[texture(7)]],
@@ -589,6 +590,41 @@ SHADERS := """
             int drinks = int(in.color.w);
             soak = (float(drinks & 255) * saturate((0.4765 - red) / 0.4765)
                     + float(drinks >> 8) * saturate((red - 0.5235) / 0.4765)) / 255.0;
+        }
+        // A small normal map that repeats (std.gfx3d.135, gfx3d.fine_in): how
+        // often and how strongly follow the finishes' `beads` in the block, four
+        // to a vector. It comes in the place of the second ground layer.
+        if ((fx_set & 268566528) == 268566528 && veil == 0 && (maps & 8) == 0 && in.mat.x >= 16.0 && f.eye.w > 0.0) \{
+            int both = int(in.mat.x * 0.0625);
+            float red = (maps & 2) != 0 ? rough_held.r : 0.0;
+            int first = (both & 15) - 1;
+            int over = (both >> 4) - 1;
+            float low = saturate((0.4765 - red) / 0.4765);
+            float high = saturate((red - 0.5235) / 0.4765);
+            int which = first >= 0 && low > 0.0 ? first : over >= 0 && high > 0.0 ? over : -1;
+            float much = which >= 0 ? f.finish[29 + which / 4][which % 4] * max(low, high) : 0.0;
+            if (much > 0.0) \{
+                float whole = f.finish[which * 3].w;
+                much *= smoothstep(whole * 0.5, whole, f.lots.y / max(length(f.eye.xyz - in.world), 0.1));
+            }
+            if (much > 0.0) \{
+                float often = f.finish[27 + which / 4][which % 4];
+                float2 texel = ground1.sample(smooth_fine, in.uv * often, gradient2d(tx * often, ty * often)).rg;
+                // White is no normal: the item names no such picture.
+                float2 slope = texel.x + texel.y > 1.9 ? float2(0.0)
+                    : float2(texel.x * 2.0 - 1.0, 1.0 - texel.y * 2.0) * much;
+                float side = sign(tx.x * ty.y - ty.x * tx.y);
+                float3 across = (px * ty.y - py * tx.y) * side;
+                float3 down = (py * tx.x - px * ty.x) * side;
+                float3 t = across - n * dot(n, across);
+                float len = length(t);
+                if (len > 1.0e-20) \{
+                    t /= len;
+                    float3 up = cross(n, t);
+                    if (dot(up, down) > 0.0) up = -up;
+                    n = normalize(n + t * slope.x - up * slope.y);
+                }
+            }
         }
         if ((fx_set & 2560) == 2560 && veil == 0) \{
             float2 spot = in.world.xz * f.extra.z;
@@ -2004,7 +2040,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 336
+FRAME_FLOATS := 352
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -2042,8 +2078,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 262143
-FX_TOLD := 262143 - 256
+FX_FULL := 262143 + gfx3d.EXTRA_STRAND + gfx3d.EXTRA_FINE
+FX_TOLD := FX_FULL - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -2583,7 +2619,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 262143,
+    effects int = 285474815,
     fringe bool = false,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
@@ -3721,6 +3757,7 @@ fn frame_values(
     block.extend(scene.finish_block())
     block.extend([scene.detail_scale(tall), gfx3d.sunk_scale(lm), 0.0, 0.0])
     block.extend(scene.bead_block())
+    block.extend(scene.fine_block())
     block
 
 ## Copies the frame's instance records to a buffer the GPU reads.
@@ -5177,6 +5214,9 @@ fn Metal.run(
             mut one := self.place_of(scene.items[run.item].texture)
             mut two := self.place_of(scene.items[run.item].normals)
             mut five := self.textures[0]
+            # The small normal map that repeats (std.gfx3d.135) comes in slot 5.
+            fine := if scene.items[run.item].layers
+                == none then self.place_of(scene.items[run.item].fine) else 0
             mut six := five
             mut seven := five
             if t := scene.items[run.item].layers
@@ -5190,7 +5230,10 @@ fn Metal.run(
             self.pictured(enc, mut bound, 2, two)
             self.pictured(enc, mut bound, 3, self.place_of(scene.items[run.item].roughness))
             self.pictured(enc, mut bound, 4, self.place_of(scene.items[run.item].emissive))
-            self.plain(enc, mut bound, 5, five)
+            if fine > 0
+                self.pictured(enc, mut bound, 5, fine)
+            else
+                self.plain(enc, mut bound, 5, five)
             self.plain(enc, mut bound, 6, six)
             self.plain(enc, mut bound, 7, seven)
             self.plain(enc, mut bound, 8, if scene.items[run.item].backdrop then behind else around)
@@ -5299,7 +5342,7 @@ fn Metal.run(
                 self.pictured(enc, mut bound, 2, self.place_of(scene.items[run.item].normals))
                 self.pictured(enc, mut bound, 3, self.place_of(scene.items[run.item].roughness))
                 self.pictured(enc, mut bound, 4, self.place_of(scene.items[run.item].emissive))
-                self.plain(enc, mut bound, 5, white)
+                self.pictured(enc, mut bound, 5, self.place_of(scene.items[run.item].fine))
                 self.plain(enc, mut bound, 6, white)
                 self.plain(enc, mut bound, 7, white)
                 self.plain(enc, mut bound, 8, around)

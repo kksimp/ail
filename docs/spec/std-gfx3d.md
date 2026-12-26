@@ -2724,3 +2724,38 @@ fn main()
     print(gfx3d.bead_slope(3.4, 7.7, 0.0, 0.0).2)
     print(gfx3d.bead_slope(3.4, 7.7, 0.25, 1.0).2)
 ```
+
+**std.gfx3d.135** — Fine relief. `Instance.fine` names a small normal map that
+repeats over the item: pores, a weave, the grit of stone. It lies on top of the
+item's `normals`, or on an item without any. The item's `finish` or
+`finish_over` (std.gfx3d.89) says how: `Finish.fine_tile` (8) is how many times
+the picture repeats for each whole step of the item's own `u` and `v`,
+`Finish.fine` (0) how strongly it tips the surface, 1 as the picture says.
+`fine_in(finishes, item, red, pixels)` gives both at a place: of the finish
+that the red of the roughness picture picks, the strength times that finish's
+mask and `finish_share`. So it is there close to the eye and gone where the
+finish has its far form. `fine_slope(texel, much)` is `((2 r - 1) much,
+(1 - 2 g) much) = (su, sv)`, and (0, 0) for a texel with `r + g` over 1.9,
+which is no normal but the white of a picture that is not there. The normal
+`n`, after the item's own `normals`, becomes
+`normalize(n + right * su + down * sv)`, with `right` and `down` as in
+std.gfx3d.127. Puddles and drops come after it, and water that soaks in leaves
+it. The picture is read with its smaller sizes, whose bumps are flatter, so it
+goes smooth and not noisy as it gets small. An item with `layers` or a `veil`
+shows none (`Scene.fined`), and an item has one such picture for both its
+finishes. Without a `fine` picture, with `Finish.fine` 0, or in the far form
+every picture is as without it. A Vulkan device that binds fewer than six
+descriptor sets at once draws without it. The three renderers draw the same
+picture. *(ADR 1844)*
+
+```ail rules=std.gfx3d.135
+use std.gfx3d
+
+fn main()
+    # Cloth whose picture is 0.5 metres wide, of a weave 2 centimetres wide.
+    cloth := gfx3d.Finish(fine: 0.7, fine_tile: 25.0)
+    coat := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x334466, fine: 0, finish: 0)
+    # From 1 metre in a picture 1080 pixels tall, and from 11.
+    print(gfx3d.fine_in([cloth], coat, 0.0, 900.0))
+    print(gfx3d.fine_in([cloth], coat, 0.0, 80.0))
+```
