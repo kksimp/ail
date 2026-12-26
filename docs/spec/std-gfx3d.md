@@ -666,6 +666,9 @@ the lamp's side (`lamp_shift`) and nearer the lamp by `lamp_bias`, against
 stripes of its own shadow. With lamps' shadows the sun's map has the other
 three quarters: `shadow_steps` (std.gfx3d.43) is at most 3, and one step is a
 quarter of the map. The CPU and GPU renderers agree as for the sun's shadows.
+On a software Vulkan driver a pixel at a lamp's shadow edge may differ by one
+level between two frames of one scene when its shaders are changed for ones
+without the effects it does not use.
 A renderer may keep a lamp's squares from the frame before instead of drawing
 them again, which gives the same picture. `scene.held_lamps(mut keep, placed,
 drawable, lamps, meshes)` says for each casting lamp whether it may: the map
