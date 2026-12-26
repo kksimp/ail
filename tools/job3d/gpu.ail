@@ -5775,6 +5775,30 @@ fn husked() ! render.RenderError
                 less.update_mesh(k, mesh)?
     say("saving memory without picking: {apart} pixels unlike a whole renderer's {apart == 0}")
 
+## The level a computer is given (std.gfx3d.147): the best with all the time in
+## the world, the last with none, and a name for the card.
+fn level_chosen() ! render.RenderError
+    mut r := render.open_gpu()?
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut full := gfx3d.scene(
+        cam,
+        [gfx3d.Instance(mesh: cube, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xff8040)],
+        0x203040,
+    )
+    full.bloom = gfx3d.Bloom()
+    mut scenes := List[gfx3d.Scene]()
+    for level in [gfx3d.high(), gfx3d.medium(), gfx3d.low()]
+        mut each := full
+        each.at_level(level)
+        scenes.push(each)
+    r.prepare_shrinks([1.25, 1.5])
+    r.prepare_all(scenes, 64, 64)?
+    best := r.level_for(scenes, 64, 64, 1.0e6)?
+    least := r.level_for(scenes, 64, 64, 1.0e-6)?
+    say("level: with time {best}, with none {least} {best == 0 and least == 2}")
+    say("level: the card has a name {r.card().len() > 0 and r.card() != "software"}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     say(gpu.backend())
@@ -5829,6 +5853,7 @@ fn main() ! render.RenderError
     stood_in(mut gpu, mut cpu)?
     packed_pictures()?
     lean()?
+    level_chosen()?
     husked()?
     lamp_shadowed(mut gpu, mut cpu)?
     haloed(mut gpu, mut cpu)?
