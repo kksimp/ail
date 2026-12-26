@@ -712,7 +712,7 @@ all := rs.wait_all()?       # List[int] in the order added; `?` for Trapped
 fs := TaskGroup[int ! Bad]()  # tasks returning int ! Bad: wait_all fails with the first error added, cancels the rest
 ch := Channel[int](8)       # send waits while full; close() when done
 v := ch.recv() else break   # none once closed and empty
-w := ch.try_recv() else 0   # none if nothing now; recv_for(ms) waits at most ms
+w := ch.try_recv() else 0   # none if nothing now; recv_for(ms) waits at most ms; to wait, never loop on this
 for v in ch                 # receives until closed and empty
     print(v)
 select                      # first ready arm in order; channels of any types

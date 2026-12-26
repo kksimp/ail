@@ -8,6 +8,14 @@ fn poll(ch Channel[int]) int
             return v
     unreachable("loop")
 
+fn pick(ch Channel[int]) int
+    while true
+        select
+            v := ch.recv() => return v
+            after 20 => continue
+            closed => return -1
+    unreachable("loop")
+
 fn feed(ch Channel[int], n int)
     for i in 0..n
         ch.send(i)
@@ -22,3 +30,12 @@ fn main()
     f.wait() else
         print("feeder trapped")
     print(rs.len())
+    other := Channel[int](1)
+    g2 := TaskGroup[int]()
+    for _ in 0..80
+        g2.add(spawn pick(other))
+    f2 := spawn feed(other, 80)
+    rs2 := g2.wait_all() else []
+    f2.wait() else
+        print("feeder trapped")
+    print(rs2.len())
