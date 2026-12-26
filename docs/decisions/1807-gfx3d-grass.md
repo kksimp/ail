@@ -101,6 +101,16 @@ Grass in Ghost of Tsushima"), written from the talk; no code is ported.
   (std.gfx3d.29) do not light grass.
 - Renderers agree in the mean colour of a block, not pixel by pixel.
 
+**Points that draw nothing** (2026-12-26). Of 2.75 million points sent at
+view 30, 20% belong to blades their own distance thins away and 15% to blades
+outside the picture in squares partly in it; with a growth picture 37% and
+10%. Metal's blade shader gives both up as soon as they can be told: the
+first from a bound on the distance, before a hash or a read of the ground,
+the second once the root is known, before shadow, light and color. The points
+that are drawn are the same to the last bit. The frame's and the field's
+floats are constants at fixed places, and what nothing depends on is not
+worked out (tufts that do not pull, snow that no wave can change).
+
 ## Rejected alternatives
 
 - **Fading the blades' colours to the ground's with distance.** It hides
