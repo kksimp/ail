@@ -4222,7 +4222,8 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
             extras: LIT_FULL,
         ))
     full := self.lit_set(LIT_FULL)
-    lacks := self.lit_lacks(full)
+    # A shader's of the game's own wait for an item with it.
+    lacks := self.lit_lacks(full).filter(|n| n < 5)
     whole := wants.len()
     for n in lacks
         wants.push(self.set_want(layout, LIT_FULL, n))
@@ -4302,33 +4303,47 @@ fn Vulkan.shading(mut self) Shade ! VulkanError
     self.shade = made
     made
 
-## Builds the pipelines of the shader with `code` (std.gfx3d.41).
-pub fn Vulkan.add_shader(mut self, code List[int]) ! VulkanError
-    made := self.shading()?
-    mut wants := List[Want]()
-    for bends in [false, true]
-        for kind in [Kind.Solid, Kind.Clear]
-            wants.push(lit_want(
-                made.layout,
-                self.render_pass,
-                kind,
-                self.glows,
-                bends: bends,
-                paint: code,
-            ))
-    # With them the four of the set with every effect.
+## Keeps the shader with `code` (std.gfx3d.41). Its pipelines are made for the
+## first scene given to `prepare`, or the first frame, with an item of it.
+pub fn Vulkan.add_shader(mut self, code List[int])
     self.codes.push(code)
+    self.painted.push([0, 0, 0, 0])
+
+## Makes at once the pipelines that the items in `kinds` need, each a shader
+## of the game's own and its place in `painted`: that one, and the one of the
+## set with every effect, which stands in for those of the others.
+fn Vulkan.paint_ready(mut self, kinds List[(int, int)]) ! VulkanError
+    lacks := kinds.filter(|one| self.painted[one.0][one.1] == 0)
+    if lacks.len() == 0
+        return
+    made := self.shading()?
     full := self.lit_set(LIT_FULL)
-    lacks := self.lit_lacks(full)
-    for n in lacks
-        wants.push(self.set_want(made.layout, LIT_FULL, n))
-    pipes := make_pipelines(self.device, wants) else err
-        _ := self.codes.pop()
-        return err
-    self.painted.push(pipes[0..4])
-    for i, n in lacks.enumerate()
-        self.lit_sets[full].pipes[n] = pipes[4 + i]
-    self.slow_pipes += lacks.len()
+    _ := self.lit_lacks(full)
+    mut wants := List[Want]()
+    for one in lacks
+        wants.push(lit_want(
+            made.layout,
+            self.render_pass,
+            if one.1 % 2 == 1 then Kind.Clear else Kind.Solid,
+            self.glows,
+            bends: one.1 >= 2,
+            paint: self.codes[one.0],
+        ))
+        wants.push(self.set_want(made.layout, LIT_FULL, 5 + 4 * one.0 + one.1))
+    pipes := make_pipelines(self.device, wants)?
+    for i, one in lacks.enumerate()
+        self.painted[one.0][one.1] = pipes[2 * i]
+        self.lit_sets[full].pipes[5 + 4 * one.0 + one.1] = pipes[2 * i + 1]
+    self.slow_pipes += pipes.len()
+
+## Adds to `kinds` what `paint_ready` has to know of `item`.
+fn paint_kind(mut kinds List[(int, int)], item gfx3d.Instance, bends bool, shaders int)
+    at := item.shader else return
+    if at >= shaders
+        return
+    one := (at, (if bends then 2 else 0) + (if item.alpha < 1.0 then 1 else 0))
+    if not kinds.contains(one)
+        kinds.push(one)
 
 ## The bytes of the zeros that stand for the grass's floats and the grounds'
 ## words: as many floats as `Scene.grass_block` is long at most.
@@ -4617,6 +4632,18 @@ fn Vulkan.fringe_want(self, layout int, mask int, bends bool) Want
 ## full set, which draws the same picture (`lit_pipe`); of those the frame
 ## before wanted, this one makes the first.
 fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
+    if self.codes.len() > 0
+        mut kinds := List[(int, int)]()
+        for q in 0..self.planned.main.len()
+            # The sky is no item of the scene's.
+            if self.planned.main[q].item >= 0
+                paint_kind(
+                    mut kinds,
+                    scene.items[self.planned.main[q].item],
+                    self.planned.main[q].bends,
+                    self.codes.len(),
+                )
+        self.paint_ready(kinds)?
     used := scene.lit_extras(uses: self.uses_now)
     # Only the veils' shaders hold water's code (std.gfx3d.120).
     mask := used - (used & gfx3d.EXTRA_WATER)
@@ -4856,19 +4883,22 @@ pub fn Vulkan.prepare(
     mut sets := List[(int, int)]()
     mut cuts := List[(Kind, int)]()
     mut edges := List[int]()
+    mut kinds := List[(int, int)]()
     for n in 0..scenes.len()
-        self.scene_ready(mut sets, mut cuts, mut edges, scenes[n], target)?
+        self.scene_ready(mut sets, mut cuts, mut edges, mut kinds, scenes[n], target)?
     if enlarges or self.upscale > 1.0 or scenes.any(|scene| scene.sharpen_now(false) > 0.0)
         _ := self.enlarging_ready()?
+    self.paint_ready(kinds)?
     self.sets_ready(sets, cuts, edges)?
 
 ## `prepare` for one scene, but for its sets of effects, whose pipelines it
-## adds to `sets` and `cuts`.
+## adds to `sets` and `cuts`, and the shaders of the game's own, to `kinds`.
 fn Vulkan.scene_ready(
     mut self,
     mut sets List[(int, int)],
     mut cuts List[(Kind, int)],
     mut edges List[int],
+    mut kinds List[(int, int)],
     scene gfx3d.Scene,
     target Target,
 ) ! VulkanError
@@ -4890,6 +4920,8 @@ fn Vulkan.scene_ready(
         or scene.items.any(|item| item.pose.len() > 0)
         # With the set of every effect.
         _ := self.shading()?
+    for k in 0..scene.items.len()
+        paint_kind(mut kinds, scene.items[k], scene.items[k].pose.len() > 0, self.codes.len())
     if mask != 0
         self.set_wanted(mut sets, mut cuts, scene, mask)
     edged := if mask != 0 then mask else LIT_FULL

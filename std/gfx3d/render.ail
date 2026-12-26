@@ -308,30 +308,20 @@ pub fn Renderer.texture_ready(self, handle int) bool
         late = found.pictures_loading(self.textures.len())
     handle < self.textures.len() - late
 
-## Keeps `shader` and returns the handle an `Instance.shader` names it by,
-## building its GPU code (std.gfx3d.41).
+## Keeps `shader` and returns the handle an `Instance.shader` names it by
+## (std.gfx3d.41). The first `prepare` or frame after it compiles all that were
+## added, at once, so a GPU that refuses one says so there.
 pub fn Renderer.add_shader(mut self, shader gfx3d.Shader) int ! RenderError
     if (self.gpu != none or self.vk != none) and shader.code.len() == 0
         return RenderError(why: "std.gfx3d.41: make the shader with `gfx3d.shader(name_of_a_function)`")
-    code := shader.code
-    mut why := ""
-    mut failed := false
     if gpu := self.gpu
         mut device := gpu
-        device.add_shader(code) else err
-            failed = true
-            why = err.why
+        device.add_shader(shader.code)
         self.gpu = device
-    if failed
-        return RenderError(why: why)
     if found := self.vk
         mut other := found
-        other.add_shader(code) else err
-            failed = true
-            why = err.why
+        other.add_shader(shader.code)
         self.vk = other
-    if failed
-        return RenderError(why: why)
     self.shaders.push(shader)
     self.shaders.len() - 1
 

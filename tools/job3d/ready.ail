@@ -8,7 +8,9 @@
 ## A line for each: its name, the pipelines made ahead and those made in the
 ## frames, `true` when those are none. Then the kinds of item one by one,
 ## prepared and not, a pipeline that the driver refuses, two renderers in turn,
-## four sets of effects in one call, a picture drawn smaller and enlarged, and a mesh posed after `prepare`, which must be drawn right all the same.
+## four sets of effects in one call, shaders of the game's own, a picture drawn
+## smaller and enlarged, and a mesh posed after `prepare`, which must be drawn
+## right all the same.
 ## The last line says whether all is as it should be.
 ## Without a GPU it stops: the processor's renderer makes none.
 use std.env
@@ -18,6 +20,7 @@ use std.gfx3d.render
 use std.image
 use std.io
 use std.path
+use std.time
 
 W := 160
 H := 90
@@ -329,6 +332,58 @@ fn enlarged() bool ! render.RenderError
         right = right and after == ready
     right
 
+fn ringed(s gfx3d.Surface) gfx3d.Color
+    k := 0.5 + 0.5 * (s.at.x * 5.0).cos()
+    gfx3d.Color(r: s.color.r * k, g: s.color.g, b: s.color.b * k)
+
+fn dimmed(s gfx3d.Surface) gfx3d.Color
+    gfx3d.Color(r: s.color.r * 0.5, g: s.color.g * 0.6, b: s.color.b * 0.7)
+
+fn checked(s gfx3d.Surface) gfx3d.Color
+    k := if ((s.at.x * 2.0).floor() + (s.at.z * 2.0).floor()).abs() > 2.0 then 1.0 else 0.4
+    gfx3d.Color(r: s.color.r * k, g: s.color.g * k, b: s.color.b)
+
+fn glowing(s gfx3d.Surface) gfx3d.Color
+    gfx3d.Color(r: s.color.r + 0.2, g: s.color.g + 0.1 * s.normal.y.max(0.0), b: s.color.b)
+
+## Five shaders of the game's own, of which a scene uses four: adding them asks
+## the driver for nothing, `prepare` makes those of the four, no frame makes
+## one, and the picture is that of a renderer that was not prepared.
+fn painted() bool ! render.RenderError
+    mut one := render.open()
+    mut two := render.open()
+    a := one.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    b := two.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    start, _ := one.pipelines_made()
+    began := time.mono_ns()
+    mut paints := List[int]()
+    for shader in [
+        gfx3d.shader(tinted),
+        gfx3d.shader(ringed),
+        gfx3d.shader(dimmed),
+        gfx3d.shader(checked),
+        gfx3d.shader(glowing),
+    ]
+        paints.push(one.add_shader(shader)?)
+        _ := two.add_shader(shader)?
+    added, _ := one.pipelines_made()
+    mut left := odd(a, 0.02)
+    mut right := odd(b, 0.02)
+    for k in 0..4
+        at := gfx3d.v3(k.to_float() * 1.5 - 2.25, 0.5, 1.0)
+        left.items.push(gfx3d.Instance(mesh: a, at: at, color: 0xc0a080, shader: paints[k]))
+        right.items.push(gfx3d.Instance(mesh: b, at: at, color: 0xc0a080, shader: paints[k]))
+    one.prepare(left, W, H)?
+    spent := (time.mono_ns() - began).to_float() / 1000000.0
+    ready, _ := one.pipelines_made()
+    first := one.render(left, W, H)?
+    after, _ := one.pipelines_made()
+    second := two.render(right, W, H)?
+    third := two.render(right, W, H)?
+    same := first.pixels == second.pixels and first.pixels == third.pixels
+    print("five shaders of the game's own, four in use: {added - start} pipelines when added, {ready - added} when prepared, {after - ready} in the frame, {spent:.0} ms, the same pictures {same}")
+    added == start and ready > added and after == ready and same
+
 fn main() ! render.RenderError | fs.IoError
     # For `unprepared`; `open` reads it.
     env.set("AIL_3D_LATE_WARN", "1")
@@ -416,6 +471,7 @@ fn main() ! render.RenderError | fs.IoError
     all = in_turn()? and all
     all = at_once()? and all
     all = enlarged()? and all
+    all = painted()? and all
     # Last: standard error goes to a file from there on.
     all = unprepared(mut r, floor, stem)? and all
     print("all as it should be: {all}")

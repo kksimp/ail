@@ -3211,7 +3211,9 @@ pub struct Metal
     ## What leaves out the items hidden behind solid boxes (std.gfx3d.78).
     pub hider gfx3d.Hider
     ## Each shader's library (std.gfx3d.41): the mesh shaders with its function.
+    ## 0 while its code is still among the last ones added, in `paint_codes`.
     paint_libs List[int] = []
+    paint_codes List[List[int]] = []
     ## The mesh pipelines (see `LitSet`), the set with every effect first, and
     ## the set this frame draws with.
     lit_sets List[LitSet] = []
@@ -3768,8 +3770,9 @@ fn or_error(target int, name str, args List[int])(int, str)
         (made, why)
 
 ## The libraries of `sources`, compiled at once; `rule` is the rule an error
-## names.
-fn libraries(device int, sources List[str], rule str) List[int] ! MetalError
+## names, and with `from` it says which shader of the game's own, the first
+## being that one. After an error none is left.
+fn libraries(device int, sources List[str], rule str, from int = -1) List[int] ! MetalError
     texts := [ns_string(source) for source in sources]
     made := at_once(
         [device for _ in sources],
@@ -3780,7 +3783,11 @@ fn libraries(device int, sources List[str], rule str) List[int] ! MetalError
         if made[i] == 0
             # Again, for what is wrong with it.
             _, why := or_error(device, "newLibraryWithSource:options:error:", [texts[i], 0])
-            return MetalError(why: "{rule}: {why}")
+            for library in made
+                # A message to nothing, 0, does nothing.
+                msg0(library, "release")
+            named := if from >= 0 then "shader {from + i}: " else ""
+            return MetalError(why: "{rule}: {named}{why}")
     made
 
 ## What a mesh pipeline is for: items with cut-outs, solid items without,
@@ -5277,25 +5284,27 @@ fn Metal.hold_records(mut self, records List[u8]) ! MetalError
         return
     copy_bytes(msg0(self.instances, "contents"), records)
 
-## Compiles the shader with `code` (std.gfx3d.41), the mesh shaders with its
-## function in them, and makes its pipelines with every effect for meshes that
-## do not bend.
-pub fn Metal.add_shader(mut self, code List[int]) ! MetalError
-    unsafe
-        held := objc_autoreleasePoolPush()
-        self.shader_added(code) else err
-            objc_autoreleasePoolPop(held)
-            return err
-        objc_autoreleasePoolPop(held)
+## Keeps the shader with `code` (std.gfx3d.41). `prepare` or the next frame
+## compiles all that were added since, at once.
+pub fn Metal.add_shader(mut self, code List[int])
+    self.paint_libs.push(0)
+    self.paint_codes.push(code)
 
-fn Metal.shader_added(mut self, code List[int]) ! MetalError
-    made := libraries(self.device, [shader_source(code)], "std.gfx3d.41")?
-    self.paint_libs.push(made[0])
-    first := OWN_SLOTS + 4 * (self.paint_libs.len() - 1)
-    self.build_lit([(0, first), (0, first + 1)]) else err
-        _ := self.paint_libs.pop()
-        msg0(made[0], "release")
-        return err
+## Compiles the shaders of the game's own that are not yet: for each the mesh
+## shaders with its function in them.
+fn Metal.shaders_ready(mut self) ! MetalError
+    if self.paint_codes.len() == 0
+        return
+    from := self.paint_libs.len() - self.paint_codes.len()
+    made := libraries(
+        self.device,
+        [shader_source(code) for code in self.paint_codes],
+        "std.gfx3d.41",
+        from: from,
+    )?
+    for i in 0..made.len()
+        self.paint_libs[from + i] = made[i]
+    self.paint_codes.clear()
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Metal.lit_set(mut self, mask int) int
@@ -5381,6 +5390,7 @@ fn Metal.lit_wanted(
 ## in `slots`, and makes those that no set can stand in for, or when there are
 ## none, one that is still lacking.
 fn Metal.choose_lit(mut self, scene gfx3d.Scene, slots List[int]) ! MetalError
+    self.shaders_ready()?
     mut wanted := List[(int, int)]()
     at := self.lit_wanted(mut wanted, scene, slots, false)
     self.lit_now = at
@@ -5459,6 +5469,7 @@ fn Metal.all_ready(mut self, scenes List[gfx3d.Scene], w int, h int) ! MetalErro
     # a target will be larger than the frame.
     if not self.scales or scenes.any(|scene| scene.sharpen_now(false) > 0.0)
         self.sharpen_ready(not self.scales)?
+    self.shaders_ready()?
     if wanted.len() > 0
         self.build_lit(wanted)?
 
