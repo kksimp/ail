@@ -867,10 +867,14 @@ and only then do the veils' shaders hold their code (`EXTRA_WATER`).
   followed through the depths of the opaque items of this frame, by this
   frame's camera, and only the color is the frame before's, read where the
   place found was in that frame; nothing is found when it was not in it. It
-  asks at `WATER_STEPS` (24) places, in every pixel the same ones (`start` is
-  a half), reads the color smoothed between the four nearest pixels, and its
+  asks at `WATER_STEPS` (24) places, or on a line shorter than that in the
+  picture at `WATER_SPACING` (90) for each picture's height of its length,
+  rounded up, `WATER_FEWEST` (4) at least; at the same ones in every pixel
+  (`start` is a half) and none after the first that counts. It reads the color smoothed between the four nearest pixels, and its
   share fades from 1 to 0 where the line goes by behind something, from half of
-  `thick + 0.03 * far` to all of it. With
+  `thick + 0.03 * far` to all of it, and where the water is looked down at, from
+  `WATER_LEVEL` (0.45) to `WATER_DOWN` (0.6) in the cosine between its normal and
+  the direction to the eye; beyond that nothing is asked. With
   `waves` the mirrored direction's height is taken without its sign, so that
   the water does not mirror its bed.
 - `foam`, a depth: white foam (`FOAM_WHITE`) covers the share `foam_share` of

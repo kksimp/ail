@@ -376,10 +376,16 @@ SHADERS := """
         float last = 0.0;
         bool met = false;
         bool gone = false;
-        int steps = now ? 24 : 12;
+        int steps = 12;
+        if (now) \{
+            // Fewer places on a line that is short in the picture.
+            float2 span = (float2(e.x, e.y) / e.w - float2(a.x, a.y) / a.w) * float2(0.5 * b[4].z / b[4].w, 0.5);
+            steps = int(clamp(ceil(length(span) * 90.0), 4.0, 24.0));
+        }
         for (int i = 0; i < steps; i++) \{
             float part = (float(i) + start) / float(steps);
             float t = part * part;
+            if (now && (met || gone)) break;
             if (!met && !gone) \{
                 float4 g = glass_at(b, deep, a, e, t);
                 if (g.x < 0.0) \{
@@ -872,7 +878,7 @@ SHADERS := """
                     // What the frame before showed where the mirrored line of
                     // sight meets it (std.gfx3d.84), in place of the surroundings.
                     float sharp = material ? 1.0 - smoothstep(0.1, 0.35, coarse) : smoothstep(48.0, 256.0, gloss);
-                    if (pond) sharp = 1.0;
+                    if (pond) sharp = 1.0 - smoothstep(0.45, 0.6, facing_eye);
                     float3 way = n * (2.0 * facing_eye) - sight;
                     if (pond && water.y != 0.0) way.y = abs(way.y);
                     if (sharp > 0.0) \{
