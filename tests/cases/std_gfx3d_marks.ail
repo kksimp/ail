@@ -11,6 +11,10 @@ fn reds(mut r render.Renderer, scene gfx3d.Scene) int ! render.RenderError
             out += 1
     out
 
+## Row `k` of `m` times the place `p`.
+fn row(m gfx3d.Mat4, k int, p gfx3d.Vec3) float
+    m.m[k] * p.x + m.m[4 + k] * p.y + m.m[8 + k] * p.z + m.m[12 + k]
+
 fn main() ! render.RenderError
     block := gfx3d.box(2.0, 2.0, 2.0)
     item := gfx3d.Instance(mesh: 0, at: gfx3d.v3(5.0, 1.0, 0.0), color: 0x808080)
@@ -121,3 +125,10 @@ fn main() ! render.RenderError
     _ := scene.items.pop()
     scene.veils[0].far = 2.0
     print("past its far: {reds(mut r, scene)?}")
+    # The matrix marks are drawn with moves nothing on the picture, only a
+    # little nearer: more so far from the world's middle.
+    plain := scene.camera.view_proj
+    nearer_vp := gfx3d.laid_matrix(plain, none)
+    away := gfx3d.laid_matrix(plain, gfx3d.v3(3000.0, 0.0, 4000.0))
+    sees := [gfx3d.v3(5.0, 1.0, 0.0), gfx3d.v3(6.0, 2.0, -40.0)]
+    print("laid: same place {sees.all(|p| row(nearer_vp, 0, p) == row(plain, 0, p) and row(nearer_vp, 1, p) == row(plain, 1, p) and row(nearer_vp, 3, p) == row(plain, 3, p))}, nearer {sees.all(|p| row(nearer_vp, 2, p) < row(plain, 2, p))}, by {(row(plain, 2, sees[0]) - row(nearer_vp, 2, sees[0])) / row(plain, 3, sees[0]):.8}, far off by {row(plain, 2, sees[0]) - row(away, 2, sees[0]):.5}")

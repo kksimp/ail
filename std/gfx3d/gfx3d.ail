@@ -5361,10 +5361,12 @@ pub fn Scene.draw_order(self) List[int]
         item := self.items[i]
         if item.alpha <= 0.0
             continue
-        if self.is_laid(i)
-            laid.push(i)
-        elif item.clear()
-            clear.push(i)
+        if item.clear()
+            # A mark has a veil: only here is it asked, not of every item.
+            if self.is_laid(i)
+                laid.push(i)
+            else
+                clear.push(i)
         elif item.shade
             solid.push(i)
         else
@@ -5613,11 +5615,19 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     # Red and green carry what the item's two finishes drink of the rain
     # (std.gfx3d.126), 2 for each of 255 steps, in the far form too; not in
     # a dry scene, so that its colors keep their last bits.
-    drinks, over_drinks := if self.wetness > 0.0 then self.soaks(item) else (0.0, 0.0)
-    out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0 + 510.0 * drinks)
-    out.push_f32_le((item.color / 256 % 256).to_float() / 255.0 + 510.0 * over_drinks)
-    # With dyes the blue holds their row as well (std.gfx3d.142).
-    out.push_f32_le((item.color % 256).to_float() / 255.0 + 2.0 * (item.dye_row else 0).to_float())
+    mut red := (item.color / 65536 % 256).to_float() / 255.0
+    mut green := (item.color / 256 % 256).to_float() / 255.0
+    if self.wetness > 0.0
+        drinks, over_drinks := self.soaks(item)
+        red += 510.0 * drinks
+        green += 510.0 * over_drinks
+    mut blue := (item.color % 256).to_float() / 255.0
+    if row := item.dye_row
+        # With dyes the blue holds their row as well (std.gfx3d.142).
+        blue += 2.0 * row.to_float()
+    out.push_f32_le(red)
+    out.push_f32_le(green)
+    out.push_f32_le(blue)
     # The ambient light and the glow together, never under -0.5; for an item
     # that takes no shade (std.gfx3d.112) as -1 less that, which is -1 or
     # under: a shader finds the light back as `max(v, -1 - v)`.
