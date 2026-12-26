@@ -1,0 +1,35 @@
+## std.gfx3d.52: the distances of `renderer.set_detail` follow the scene's
+## `quality`, and the camera's zoom when the call says what zoom they were
+## chosen at. Every line ends true.
+use std.gfx3d
+use std.gfx3d.render
+
+## Whether the box `far` metres ahead is drawn: seen through a camera with
+## the angle of view `fov`, at `quality`.
+fn drawn(r render.Renderer, box int, far float, fov float, quality float) bool
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, far), gfx3d.v3(0.0, 0.0, 0.0), fov, 1.5),
+        [gfx3d.Instance(mesh: box, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xc04020)],
+        0,
+    )
+    scene.quality = quality
+    r.pick(scene, 120.0, 80.0, 240, 160) != none
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    # Not drawn from 10 m on.
+    r.set_detail(box, [gfx3d.Detail(from: 10.0)])?
+    print("at quality 1 as before: drawn at 8 m {drawn(r, box, 8.0, 60.0, 1.0)}, not at 12 m {not drawn(r, box, 12.0, 60.0, 1.0)}")
+    print("at quality a half the distance is 5 m: not at 8 m {not drawn(r, box, 8.0, 60.0, 0.5)}, drawn at 4 m {drawn(r, box, 4.0, 60.0, 0.5)}")
+    print("at quality 1.5 it is 15 m: drawn at 12 m {drawn(r, box, 12.0, 60.0, 1.5)}, not at 16 m {not drawn(r, box, 16.0, 60.0, 1.5)}")
+    print("with no zoom named a longer lens changes nothing: not at 12 m {not drawn(r, box, 12.0, 30.0, 1.0)}")
+    # The same distances, chosen at the zoom of a 60 degree view.
+    chosen := gfx3d.camera(gfx3d.v3(0.0, 0.0, 1.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.5).zoom()
+    r.set_detail(box, [gfx3d.Detail(from: 10.0)], zoom: chosen)?
+    longer := gfx3d.camera(gfx3d.v3(0.0, 0.0, 1.0), gfx3d.v3(0.0, 0.0, 0.0), 30.0, 1.5).zoom() / chosen
+    print("with the zoom named, at that zoom as before: drawn at 8 m {drawn(r, box, 8.0, 60.0, 1.0)}, not at 12 m {not drawn(r, box, 12.0, 60.0, 1.0)}")
+    print("a lens {longer:.2} times as long keeps it that much farther: drawn at 20 m {drawn(r, box, 20.0, 30.0, 1.0)}, not at 23 m {not drawn(r, box, 23.0, 30.0, 1.0)}")
+    print("and both together: at a half, drawn at 10 m {drawn(r, box, 10.0, 30.0, 0.5)}, not at 12 m {not drawn(r, box, 12.0, 30.0, 0.5)}")
+    r.set_detail(box, [])?
+    print("levels taken away: drawn at 100 m {drawn(r, box, 100.0, 30.0, 0.1)}")

@@ -484,7 +484,14 @@ by it; `renderer.timings()` counts what was drawn. The levels of the mesh that
 stands in are not looked at. An empty list takes a mesh's levels away. A camera
 that sees along parallel lines has no eye and draws every item as named. The
 CPU, Vulkan and Metal pictures agree, since the mesh is chosen before any of
-them draws. Rejected: levels held by each `Instance` (thousands of items would
+them draws. The distances are those at a scene `quality` of 1 and are
+multiplied by `scene.quality` (std.gfx3d.89), so the levels of fixed things
+follow the budget of `std.gfx3d.detail` (std.gfx3d.107). With
+`set_detail(mesh, levels, zoom: z)`, `z` being the `Camera.zoom()` the
+distances were chosen at, they are also multiplied by the camera's zoom over
+`z`: through a lens twice as long a thing keeps its finer mesh twice as far.
+Without `zoom` the camera's angle of view changes nothing. *(ADR 1815)*
+Rejected: levels held by each `Instance` (thousands of items would
 repeat them, and a renderer could not keep them beside the mesh), a renderer
 that makes the coarser meshes itself (a later step: it needs a mesh simplifier),
 and switching by the item's size on screen (it depends on the picture's size,
