@@ -97,3 +97,7 @@ change to the helpers can mend.
   object checked). Run 50 times with a collection every 15% of growth, half of
   them beside 6 busy processes, 10 times as a low-pause build and 4 times as
   ARM64 under emulation: all right. Not run: macOS, Windows.
+
+## Correction, 2026-12-26
+
+Not waiting for a helper opened two windows before it takes a sweep range, and both freed live objects. `gc_sweep_work` read the heap's top before its claim, so a helper preempted there could sweep a range of the next, larger sweep with the old top; it now reads the top after the claim. `H_GSNEXT` was 0 until the first sweep stored it, so a helper late from the first mark could take a range that the store then gave out again; ranges are now closed (`GS_CHUNKS`) before the first helper starts. Rule: a helper reads nothing that belongs to a sweep before it holds one of its ranges.

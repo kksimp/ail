@@ -169,11 +169,13 @@ fn gc_par_help()
 ## 1529): each range has its own results block, so no lock is needed.
 fn gc_sweep_work()
     m := heap_state()
-    top_i := (hs(H_TOP) - hs(H_BASE)) / PAGE
     while true
         k := atomic_add(m + 8 * H_GSNEXT, 1)
         if k >= GS_CHUNKS
             return
+        # Read after the claim: the collector does not wait for a helper that holds no range, so
+        # one that was preempted here may be taking the range of a later sweep of a larger heap.
+        top_i := (hs(H_TOP) - hs(H_BASE)) / PAGE
         r := hs(H_GSBUF) + 8 * GS_W * k
         gc_sweep_range(r, gc_sweep_from(k, top_i), gc_sweep_from(k + 1, top_i))
         atomic_add(m + 8 * H_GSDONE, 1)
