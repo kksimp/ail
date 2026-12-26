@@ -249,7 +249,7 @@ the last whole joint are ignored. It draws, picks and bounds as the list does,
 to `f32` precision. Items that stand at most 16 apart in `Scene.items` and hold
 equal bytes, as the pieces of one body do, are handed to the GPU once.
 `instance.is_posed()` says whether an item has either, and `instance.joints()`
-is the pose as matrices. *(ADR 1848)*
+is the pose as matrices. *(ADR 1849)*
 
 **std.gfx3d.27** — The shadow map is fitted around the drawn instances that
 cast. `Instance.casts` false keeps an instance out of it: it still receives

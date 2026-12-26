@@ -1,4 +1,4 @@
-# ADR 1848: A pose can be packed once and shared by a body's pieces
+# ADR 1849: A pose can be packed once and shared by a body's pieces
 
 - **Status:** Accepted
 - **Date:** 2026-12-26
