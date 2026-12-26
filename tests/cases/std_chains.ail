@@ -1,0 +1,230 @@
+## std.chains.1-12: chains of points for coats, hair and ropes. Every line
+## is a limit that holds or does not, so the three hosts print the same.
+use std.chains
+
+## A coat of six chains of three points round a hip at `x`, `z`, with its
+## roots and its places at rest, hanging straight down.
+fn hang(x float, z float, mut roots List[float], mut rest List[float])
+    roots.clear()
+    rest.clear()
+    for c in 0..6
+        a := c.to_float() * 1.0471975512
+        roots.push(x + a.cos() * 0.2)
+        roots.push(1.0)
+        roots.push(z + a.sin() * 0.2)
+        for p in 0..3
+            rest.push(x + a.cos() * 0.2)
+            rest.push(1.0 - (p + 1).to_float() * 0.18)
+            rest.push(z + a.sin() * 0.2)
+
+## The farthest any link of garment `id` is from its length, in metres.
+fn stretch(cloth chains.Chains, id int, long float) float
+    count, points := cloth.shape(id)
+    mut worst := 0.0
+    for c in 0..count
+        r := (cloth.first_root(id) + c) * 3
+        mut px := cloth.roots[r]
+        mut py := cloth.roots[r + 1]
+        mut pz := cloth.roots[r + 2]
+        for p in 0..points
+            x, y, z := cloth.point(id, c, p)
+            d := ((x - px) * (x - px) + (y - py) * (y - py) + (z - pz) * (z - pz)).sqrt()
+            worst = worst.max((d - long).abs())
+            px = x
+            py = y
+            pz = z
+    worst
+
+## How deep the deepest point of garment `id` lies in the capsule `body`.
+fn sunk(cloth chains.Chains, id int, body List[float]) float
+    count, points := cloth.shape(id)
+    mut worst := 0.0
+    tx := body[3] - body[0]
+    ty := body[4] - body[1]
+    tz := body[5] - body[2]
+    line := tx * tx + ty * ty + tz * tz
+    for c in 0..count
+        for p in 0..points
+            x, y, z := cloth.point(id, c, p)
+            w := (((x - body[0]) * tx + (y - body[1]) * ty + (z - body[2]) * tz) / line)
+                .max(0.0)
+                .min(1.0)
+            cx := x - (body[0] + tx * w)
+            cy := y - (body[1] + ty * w)
+            cz := z - (body[2] + tz * w)
+            thick := body[6] * (1.0 - w) + body[7] * w
+            worst = worst.max(thick - (cx * cx + cy * cy + cz * cz).sqrt())
+    worst
+
+## Walks a coat along x at `speed` for a second at `fps` frames a second and
+## gives where its first hem point is, behind its place at rest.
+fn walk(fps int, speed float, g chains.Garment, air chains.Air) float
+    mut cloth := chains.chains()
+    coat := cloth.add(g)
+    mut roots := List[float]()
+    mut rest := List[float]()
+    for f in 0..fps
+        hang((f + 1).to_float() * speed / fps.to_float(), 0.0, mut roots, mut rest)
+        cloth.set(coat, roots, rest)
+        cloth.step(1.0 / fps.to_float(), air)
+    x, _, _ := cloth.point(coat, 0, 2)
+    rest[6] - x
+
+fn main()
+    coat := chains.Garment(chains: 6, points: 3, length: 0.18)
+    still := chains.Air()
+    mut roots := List[float]()
+    mut rest := List[float]()
+
+    # At rest with no wind nothing moves (std.chains.3).
+    mut cloth := chains.chains()
+    a := cloth.add(coat)
+    hang(0.0, 0.0, mut roots, mut rest)
+    mut moved := 0.0
+    for _ in 0..120
+        cloth.set(a, roots, rest)
+        cloth.step(1.0 / 60.0, still)
+        for k in 0..rest.len()
+            moved = moved.max((cloth.now[cloth.first(a) * 3 + k] - rest[k]).abs())
+    print("at rest it moves under a thousandth of a millimetre: {moved < 1.0e-6}")
+
+    # Walking, turning fast and in wind, with a leg in the way: lengths hold
+    # to a millimetre and no point lies deeper than 5 mm in the leg
+    # (std.chains.4, std.chains.6).
+    wind := chains.Air(wx: 6.0, wz: 2.0)
+    mut worst := 0.0
+    mut deep := 0.0
+    # The same coat with no leg given, to see that the leg is in the cloth's way.
+    mut bare := chains.chains()
+    n := bare.add(coat)
+    mut through := 0.0
+    for f in 0..240
+        t := f.to_float() / 60.0
+        # A circle of 1 m in a second and a half, with a jump of 0.6 m at t = 2.
+        x := (t * 4.2).sin() + (if f >= 120 then 0.6 else 0.0)
+        z := (t * 4.2).cos()
+        hang(x, z, mut roots, mut rest)
+        # The leg swings inside the coat, thick at the hip and thin below.
+        swing := (t * 9.0).sin() * 0.1
+        leg := [x, 0.95, z, x + swing, 0.45, z + swing * 0.5, 0.09, 0.07]
+        cloth.set(a, roots, rest, bodies: leg)
+        cloth.step(1.0 / 60.0, wind)
+        worst = worst.max(stretch(cloth, a, 0.18))
+        deep = deep.max(sunk(cloth, a, leg))
+        bare.set(n, roots, rest)
+        bare.step(1.0 / 60.0, wind)
+        through = through.max(sunk(bare, n, leg))
+    print("lengths hold to a millimetre: {worst < 0.001}")
+    print("no point deeper than 5 mm in a leg: {deep < 0.005}; with no leg given, deeper than 3 cm: {through > 0.03}")
+
+    # The same after a second at 30 and at 60 frames a second, to a
+    # centimetre (std.chains.5).
+    slow := walk(30, 1.4, coat, wind)
+    fast := walk(60, 1.4, coat, wind)
+    print("30 and 60 frames a second agree to a centimetre: {(slow - fast).abs() < 0.01}")
+
+    # A walker's coat trails; a runner's trails less with `follow` than
+    # with none, and more than the walker's (std.chains.8).
+    stroll := walk(60, 1.4, coat, still)
+    run := walk(60, 4.6, coat, still)
+    flat := walk(60, 4.6, chains.Garment(chains: 6, points: 3, length: 0.18, follow: 0.0), still)
+    print("a walker's hem trails between 2 and 20 cm: {stroll > 0.02 and stroll < 0.20}")
+    print("a runner's trails more than a walker's, less than with no follow: {run > stroll and run < flat}")
+
+    # Wind pushes the hem its way, and not a garment that catches none
+    # (std.chains.9).
+    blown := walk(60, 0.0, coat, wind)
+    indoors := walk(60, 0.0, chains.Garment(chains: 6, points: 3, length: 0.18, wind: 0.0), wind)
+    print("wind moves the hem downwind: {blown < -0.02}, and not indoors: {indoors.abs() < 1.0e-6}")
+
+    # A root that jumps 100 m puts the garment at rest there, with numbers
+    # that are numbers (std.chains.8).
+    hang(100.0, 0.0, mut roots, mut rest)
+    cloth.set(a, roots, rest)
+    cloth.step(1.0 / 60.0, wind)
+    mut off := 0.0
+    mut sound := true
+    for k in 0..rest.len()
+        v := cloth.now[cloth.first(a) * 3 + k]
+        if not (v - v == 0.0)
+            sound = false
+        off = off.max((v - rest[k]).abs())
+    print("after a jump of 100 m: numbers {sound}, within 2 cm of rest {off < 0.02}")
+
+    # A point that is no number puts the garment back at rest (std.chains.9).
+    rest[4] = 0.0 / 0.0
+    cloth.set(a, roots, rest)
+    cloth.step(1.0 / 60.0, still)
+    hang(100.0, 0.0, mut roots, mut rest)
+    cloth.set(a, roots, rest)
+    cloth.step(1.0 / 60.0, still)
+    x, y, z := cloth.point(a, 0, 1)
+    print("after a place that is no number: {x - x == 0.0 and y - y == 0.0 and z - z == 0.0}")
+
+    # A body never pushes cloth farther out than it lies at rest
+    # (std.chains.6): a leg thicker than the coat is wide leaves it where it is.
+    mut tight := chains.chains()
+    b := tight.add(coat)
+    hang(0.0, 0.0, mut roots, mut rest)
+    mut pushed := 0.0
+    for _ in 0..60
+        tight.set(b, roots, rest, bodies: [0.0, 1.0, 0.0, 0.0, 0.3, 0.0, 0.5, 0.5])
+        tight.step(1.0 / 60.0, still)
+        for k in 0..rest.len()
+            pushed = pushed.max((tight.now[tight.first(b) * 3 + k] - rest[k]).abs())
+    print("a body thicker than the coat leaves it at rest: {pushed < 1.0e-6}")
+
+    # In gusts that differ from chain to chain, neighbours that are linked
+    # stay nearer their distance at rest than ones that are not, and the
+    # ring links the last chain to the first (std.chains.7).
+    gusts := chains.Air(wx: 8.0, wz: 3.0, gust: 1.0, speed: 9.0)
+    mut beside := List[float]()
+    mut round := List[float]()
+    for kind in 0..3
+        mut skirt := chains.chains()
+        s := skirt.add(chains.Garment(
+            chains: 6,
+            points: 3,
+            length: 0.18,
+            linked: kind > 0,
+            ring: kind > 1,
+        ))
+        mut near := 0.0
+        mut ends := 0.0
+        for f in 0..120
+            hang(0.0, 0.0, mut roots, mut rest)
+            skirt.set(s, roots, rest)
+            skirt.step(1.0 / 60.0, gusts)
+            x0, y0, z0 := skirt.point(s, 0, 2)
+            x1, y1, z1 := skirt.point(s, 1, 2)
+            x5, y5, z5 := skirt.point(s, 5, 2)
+            near = near.max((((x0 - x1) * (x0 - x1) + (y0 - y1) * (y0 - y1) + (z0 - z1) * (z0 - z1)).sqrt() - 0.2).abs())
+            ends = ends.max((((x0 - x5) * (x0 - x5) + (y0 - y5) * (y0 - y5) + (z0 - z5) * (z0 - z5)).sqrt() - 0.2).abs())
+        beside.push(near)
+        round.push(ends)
+    print("linked neighbours keep their distance better: {beside[1] < beside[0] * 0.5}")
+    print("the ring holds the last chain to the first: {round[2] < round[1] * 0.5}")
+
+    # Two garments in one `Chains` do not touch each other, and a removed
+    # one's room is used again (std.chains.1).
+    mut two := chains.chains()
+    first := two.add(coat)
+    second := two.add(chains.Garment(chains: 2, points: 5, length: 0.1))
+    two.remove(first)
+    again := two.add(coat)
+    print("garments {first} {second} {again}, room for {two.len()}, shapes {two.shape(second).0}x{two.shape(second).1} {two.shape(again).0}x{two.shape(again).1}")
+    print("joints begin at {two.first(again)} and {two.first(second)}")
+
+    # Asleep it does not move; awake again it starts at rest (std.chains.10).
+    two.effort(again, chains.ASLEEP)
+    hang(0.0, 0.0, mut roots, mut rest)
+    two.set(again, roots, rest)
+    hang(0.5, 0.0, mut roots, mut rest)
+    two.set(again, roots, rest)
+    two.step(1.0 / 60.0, wind)
+    sx, _, _ := two.point(again, 0, 2)
+    two.effort(again, chains.LIGHT)
+    two.set(again, roots, rest)
+    two.step(1.0 / 60.0, still)
+    lx, _, _ := two.point(again, 0, 2)
+    print("asleep it stays: {(sx - 0.2).abs() < 1.0e-9}; awake it is at rest: {(lx - 0.7).abs() < 0.01}")
