@@ -1,0 +1,168 @@
+## gen.decl.3 (ADR 1776): a generic struct or enum that uses itself, directly or through other
+## generic types, with a type argument that grows on every round has no finite set of instances:
+## `Nest[int]` needs `Nest[List[int]]`, which needs `Nest[List[List[int]]]`, without end. The
+## check is on the declarations alone. A node is one type parameter of one declaration; a use
+## `E[.. A ..]` inside `D` gives an edge from every parameter of `D` that `A` mentions to the
+## parameter of `E` that `A` fills, and the edge grows when `A` is more than the bare parameter.
+## A cycle through a growing edge is the error.
+
+use ast
+
+## One use: parameter `from` reaches parameter `to`; `at` is where the use is written.
+struct NestEdge
+    from int
+    to int
+    grows bool
+    at ast.Pos
+    text str
+
+struct NestGraph
+    ## Generic declarations by name; a name declared twice is left out.
+    first Map[str, int]
+    arity Map[str, int]
+    twice Set[str]
+    edges List[NestEdge]
+    count int
+
+fn NestGraph.declare(mut self, name str, n int)
+    if n == 0
+        return
+    if self.first.contains(name)
+        self.twice.add(name)
+        return
+    self.first[name] = self.count
+    self.arity[name] = n
+    self.count += n
+
+## The names of `own` that type `t` mentions, into `out`.
+fn nest_mentions(t ast.TypeRef, own List[str], mut out List[int])
+    match t.shape
+        Named(n, args) =>
+            if args.len() == 0
+                for k in 0..own.len()
+                    if own[k] == n and not out.contains(k)
+                        out.push(k)
+            for a in args
+                nest_mentions(a, own, mut out)
+        Optional(inner) => nest_mentions(inner, own, mut out)
+        Fallible(ok, errors) =>
+            if o := ok
+                nest_mentions(o, own, mut out)
+            if es := errors
+                for e in es
+                    nest_mentions(e, own, mut out)
+        AnyTrait(_) => return
+        RefTo(inner) => nest_mentions(inner, own, mut out)
+        PtrTo(inner) => nest_mentions(inner, own, mut out)
+        FnType(params, ret) =>
+            for p in params
+                nest_mentions(p, own, mut out)
+            if r := ret
+                nest_mentions(r, own, mut out)
+        TupleType(elems) =>
+            for e in elems
+                nest_mentions(e, own, mut out)
+
+fn nest_bare(t ast.TypeRef, name str) bool
+    match t.shape
+        Named(n, args) => n == name and args.len() == 0
+        Optional(_) | Fallible(
+            _,
+            _,
+        ) | AnyTrait(_) | RefTo(_) | PtrTo(_) | FnType(_, _) | TupleType(_) => false
+
+## The edges of the uses written in `t`, a field's type in the declaration whose parameters
+## `own` start at node `base`.
+fn NestGraph.walk(mut self, t ast.TypeRef, own List[str], base int)
+    match t.shape
+        Named(n, args) =>
+            known := self.first.contains(n)
+                and not self.twice.contains(n)
+                and self.arity[n] == args.len()
+            for j in 0..args.len()
+                if known
+                    mut ks := List[int]()
+                    nest_mentions(args[j], own, mut ks)
+                    for k in ks
+                        self.edges.push(NestEdge(
+                            from: base + k,
+                            to: self.first[n] + j,
+                            grows: not nest_bare(args[j], own[k]),
+                            at: t.pos,
+                            text: n,
+                        ))
+                self.walk(args[j], own, base)
+        Optional(inner) => self.walk(inner, own, base)
+        Fallible(ok, errors) =>
+            if o := ok
+                self.walk(o, own, base)
+            if es := errors
+                for e in es
+                    self.walk(e, own, base)
+        AnyTrait(_) => return
+        RefTo(inner) => self.walk(inner, own, base)
+        PtrTo(inner) => self.walk(inner, own, base)
+        FnType(params, ret) =>
+            for p in params
+                self.walk(p, own, base)
+            if r := ret
+                self.walk(r, own, base)
+        TupleType(elems) =>
+            for e in elems
+                self.walk(e, own, base)
+
+## Whether node `to` is reached from node `from` along the edges.
+fn NestGraph.reaches(self, from int, to int) bool
+    mut seen := Set[int]()
+    mut pending := [from]
+    while pending.len() > 0
+        n := pending.pop() else break
+        if n == to
+            return true
+        if seen.contains(n)
+            continue
+        seen.add(n)
+        for e in self.edges
+            if e.from == n
+                pending.push(e.to)
+    false
+
+fn Checker.check_growing_generics(mut self)
+    mut g := NestGraph(
+        first: Map[str, int](),
+        arity: Map[str, int](),
+        twice: Set[str](),
+        edges: [],
+        count: 0,
+    )
+    for s in self.prog.structs
+        g.declare(s.name, s.generics.len())
+    for e in self.prog.enums
+        g.declare(e.name, e.generics.len())
+    if g.count == 0
+        return
+    for s in self.prog.structs
+        if s.generics.len() == 0 or g.twice.contains(s.name)
+            continue
+        own := [p.name for p in s.generics]
+        for f in s.fields
+            g.walk(f.ty, own, g.first[s.name])
+    for e in self.prog.enums
+        if e.generics.len() == 0 or g.twice.contains(e.name)
+            continue
+        own := [p.name for p in e.generics]
+        for v in e.variants
+            for f in v.fields
+                g.walk(f.ty, own, g.first[e.name])
+    mut told := Set[int]()
+    for e in g.edges
+        key := e.at.line * 100000 + e.at.col
+        if not e.grows or told.contains(key) or not g.reaches(e.to, e.from)
+            continue
+        told.add(key)
+        self.err_help(
+            "gen.decl.3",
+            e.at,
+            "this use of `{e.text}` leads back to itself with a larger type argument each time, so the type has no end",
+            "give `{e.text}` the type parameter itself here, or hold the nested value in a type that isn't generic",
+        )

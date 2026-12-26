@@ -20,15 +20,19 @@ fn Lower.lend_else(mut self, name str, value ast.Expr, other ast.Else, pos ast.P
         declare(name, v.ty, copy_if_place(value, v))
         self.note_else_owned(name, value, other)
         return true
-    fixed := self.fixed_place(value)
-    declare(name, v.ty, v.id)
+    apart := self.kept_apart(value, v)
+    fixed := self.fixed_place(value) or apart.id != v.id
+    from := self.origin_of(value)
+    self.lend(value)
+    declare(name, v.ty, apart.id)
     key := lookup(name) else return true
     borrowed.add(key)
-    self.note_from(name, value)
+    self.note_from(name, from)
+    if apart.id != v.id
+        self.note_apart(key)
     facts.stable.add("{fname}|{key}")
     if fixed
         facts.fixed.add("{fname}|{key}")
-    self.lend(value)
     true
 
 ## The local `name` holds an element of type `t` taken out of a list or map. Only a list, a block of its own

@@ -1,0 +1,188 @@
+# HTTP/2 over TLS to clients that read nothing until all of them are connected: the responses wait
+# under the TLS and HTTP/2 write locks, and their tasks park (conc.task.13), so every handshake is
+# still served.
+use std.env
+use std.fs
+use std.net
+use std.net.http2
+use std.proc
+
+CONNS := 4
+CHUNKS := 120
+
+fn on_stream(s http2.Stream)
+    s.respond(200, {}) else err
+        print("respond: {err}")
+        return
+    part := bytes.from_list([(i % 251).to_u8() for i in 0..100000])
+    for _ in 0..CHUNKS
+        s.write(part) else err
+            print("write: {err}")
+            return
+    s.finish({}) else err
+        print("finish: {err}")
+
+fn serve_one(conn net.Conn)
+    http2.serve_streams_with(conn, http2.ServeOpts(parallel: true), on_stream) else err
+        print("serve: {err}")
+
+fn serve(l net.Listener) !
+    g := TaskGroup()
+    for _ in 0..CONNS
+        g.add(spawn serve_one(l.accept()?))
+    g.wait_all()?
+
+PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+fn frame(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h) + payload
+
+fn request(target str) bytes
+    http2.encode([
+        http2.Field(name: ":method", value: "POST"),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":path", value: target),
+        http2.Field(name: ":authority", value: "localhost"),
+    ])
+
+struct Got
+    ty int
+    flags int
+    sid int
+    data bytes
+
+struct Client
+    conn net.Conn
+    buf bytes
+
+fn Client.complete(self) bool
+    if self.buf.len() < 9
+        return false
+    n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+    self.buf.len() >= 9 + n
+
+fn Client.next(mut self) Got ! net.NetError
+    while not self.complete()
+        chunk := self.conn.read_bytes(65536)?
+        if chunk.len() == 0
+            return Got(ty: -1, flags: 0, sid: 0, data: b"")
+        self.buf = self.buf + chunk
+    n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+    g := Got(
+        ty: self.buf[3].to_int(),
+        flags: self.buf[4].to_int(),
+        sid: self.buf.u32_be(5),
+        data: self.buf[9..9 + n],
+    )
+    self.buf = self.buf[9 + n..self.buf.len()]
+    g
+
+fn u32(v int) bytes
+    mut h := List[u8]()
+    h.push_u32_be(v)
+    bytes.from_list(h)
+
+fn client(port int) !
+    mut cs := List[Client]()
+    for _ in 0..CONNS
+        conn := net.connect("127.0.0.1", port)?
+        conn.start_tls("a.test")?
+        conn.write_bytes(
+            PREFACE + frame(
+                4,
+                0,
+                0,
+                b"\x00\x04\x7f\xff\xff\xff",
+            ) + frame(8, 0, 0, u32(1000000000)) + frame(1, 5, 1, request("/w")),
+        )?
+        cs.push(Client(conn: conn, buf: b""))
+    for k in 0..CONNS
+        mut c := cs[k]
+        mut total := 0
+        mut ended := false
+        while not ended
+            g := c.next()?
+            if g.ty < 0
+                print("closed early")
+                break
+            if g.ty == 0
+                total += g.data.len()
+            if (g.ty == 0 or g.ty == 1) and g.flags.bit_and(1) != 0
+                ended = true
+        print("conn {k}: {total}")
+        c.conn.write_bytes(frame(7, 0, 0, b"\x00\x00\x00\x00\x00\x00\x00\x00"))?
+        c.conn.close()
+
+fn main() !
+    args := env.args()
+    if args.len() == 2 and args[0] == "client"
+        client(args[1].to_int() else 0)?
+        return
+    task.set_threads(2)
+    dir := fs.make_temp_dir("ail-h2-wait-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: a_pem(), key: a_key())], [])?
+    t := spawn serve(l)
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+    opts.timeout_ms = 80000
+    out := proc.run_with(env.program(), ["client", l.addr().split(":")[1]], opts)?
+    print("{out.out.trim()}{out.err.trim()}")
+    t.wait()?
+    l.close()
+    fs.remove("{dir}/ca.pem")?
+    fs.remove(dir)?
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBmjCCAUGgAwIBAgIUcd5EJACTmbXtQ2xd++iTC8tDz7cwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjAaMRgwFgYDVQQDDA9BSUwgU05JIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT/vno0N73tWxGIepVLdmtS9dszlI+IZAc6Ck5X",
+        "ooV2CHkbuFx2mmkvEOdhjCDzThTUeswWqO27EPlKITzl5ynRo2MwYTAdBgNVHQ4E",
+        "FgQUDhhyiS5nCWLj7lvDiEKWI3LdGCQwHwYDVR0jBBgwFoAUDhhyiS5nCWLj7lvD",
+        "iEKWI3LdGCQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI",
+        "zj0EAwIDRwAwRAIgPi2Ba+EOJJKW0WoJk5yzNjRlrEn8T07lDW8c3PL5mVkCICDr",
+        "yLDhHUh7/ENuyyFXML14JsJATcMivu0PB8JA7Snr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

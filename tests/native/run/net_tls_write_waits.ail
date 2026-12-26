@@ -1,0 +1,151 @@
+# A TLS write that waits for a slow peer parks its task (conc.task.13): the server goes on taking
+# connections while a write is cancelled, while one is made under a mutex that another task waits
+# for, and while two tasks write on one connection.
+use std.env
+use std.fs
+use std.net
+use std.proc
+use std.time
+
+SIZE := 12000000
+
+fn blob() bytes
+    line := bytes.from_list([((i * 31 + i / 251) % 256).to_u8() for i in 0..50000])
+    bytes.concat([line for _ in 0..240])
+
+fn push(c net.Conn, m Mutex[int], locked bool) str
+    push_one(c, m, locked) else err
+        return "{err}"
+    "sent"
+
+fn push_one(c net.Conn, m Mutex[int], locked bool) !
+    if locked
+        with m as mut n
+            n += 1
+            c.write_bytes(blob())?
+    else
+        c.write_bytes(blob())?
+
+fn count(m Mutex[int])
+    time.sleep_ms(50)
+    with m as mut n
+        n += 1
+
+fn serve(l net.Listener) !
+    # 1: a write that is cancelled while it waits for the network.
+    a := l.accept()?
+    m := Mutex(0)
+    h := spawn push(a, m, false)
+    b := l.accept()?
+    time.sleep_ms(300)
+    h.cancel()
+    r := h.wait()?
+    print("cancelled write: {if r == "sent" then "sent" else "failed"}")
+    a.close()
+    # 2: a write under a mutex, with another task waiting for the mutex.
+    h2 := spawn push(b, m, true)
+    h3 := spawn count(m)
+    c := l.accept()?
+    print("accepted while a mutex holder writes")
+    print("holder: {h2.wait()?}")
+    h3.wait()?
+    print("mutex counted {m.get()}")
+    b.close()
+    # 3: two tasks writing on one connection.
+    x := spawn push(c, m, false)
+    y := spawn push(c, m, false)
+    d := l.accept()?
+    print("accepted while two write on one connection")
+    print("two writers: {x.wait()?} {y.wait()?}")
+    c.close()
+    d.close()
+
+fn drain(c net.Conn) int ! net.NetError
+    mut total := 0
+    while true
+        p := c.read_bytes(65536)?
+        if p.len() == 0
+            return total
+        total += p.len()
+
+fn client(port int) !
+    mut conns := List[net.Conn]()
+    for k in 0..2
+        c := net.connect("127.0.0.1", port)?
+        c.start_tls("a.test")?
+        conns.push(c)
+    time.sleep_ms(1500)
+    c := net.connect("127.0.0.1", port)?
+    c.start_tls("a.test")?
+    conns.push(c)
+    print("b got {drain(conns[1])?}")
+    time.sleep_ms(1000)
+    d := net.connect("127.0.0.1", port)?
+    d.start_tls("a.test")?
+    print("c got {drain(conns[2])?}")
+
+fn main() !
+    args := env.args()
+    if args.len() == 2 and args[0] == "client"
+        client(args[1].to_int() else 0)?
+        return
+    task.set_threads(2)
+    dir := fs.make_temp_dir("ail-wait-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: a_pem(), key: a_key())], [])?
+    t := spawn serve(l)
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+    opts.timeout_ms = 60000
+    out := proc.run_with(env.program(), ["client", l.addr().split(":")[1]], opts)?
+    print("{out.out.trim()}{out.err.trim()}")
+    t.wait()?
+    l.close()
+    fs.remove("{dir}/ca.pem")?
+    fs.remove(dir)?
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBmjCCAUGgAwIBAgIUcd5EJACTmbXtQ2xd++iTC8tDz7cwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjAaMRgwFgYDVQQDDA9BSUwgU05JIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT/vno0N73tWxGIepVLdmtS9dszlI+IZAc6Ck5X",
+        "ooV2CHkbuFx2mmkvEOdhjCDzThTUeswWqO27EPlKITzl5ynRo2MwYTAdBgNVHQ4E",
+        "FgQUDhhyiS5nCWLj7lvDiEKWI3LdGCQwHwYDVR0jBBgwFoAUDhhyiS5nCWLj7lvD",
+        "iEKWI3LdGCQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI",
+        "zj0EAwIDRwAwRAIgPi2Ba+EOJJKW0WoJk5yzNjRlrEn8T07lDW8c3PL5mVkCICDr",
+        "yLDhHUh7/ENuyyFXML14JsJATcMivu0PB8JA7Snr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
