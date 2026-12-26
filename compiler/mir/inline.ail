@@ -95,6 +95,8 @@ pub fn inline_module(mut out Module)
             out.funcs[k] = rewrite_nonneg(out.funcs[k])
             thread_consts(mut out.funcs[k])
             select_branches(mut out.funcs[k])
+        if not opt_off("floatpick")
+            float_picks(mut out.funcs[k])
     build_phase("loops")
     if not opt_off("pure")
         pure_calls(mut out)
@@ -350,6 +352,9 @@ fn inlinable_upto(f Func, allocs bool, limit int) bool
                 continue
             # The failed range test of a binary read notes the length for its trap message (type.bytes.15).
             if i.op == "call" and i.name == "rt.note_len"
+                continue
+            # `max` and `min` of floats are no calls in the code (floatpick.ail, ADR 1854).
+            if i.op == "call" and vmap_minmax(i.name) and not opt_off("floatpick")
                 continue
             if i.op == "call"
                 or i.op == "icall"
