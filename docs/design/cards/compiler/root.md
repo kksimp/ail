@@ -23,7 +23,7 @@ fn positive(str) bool
 fn fwd(str) str [env]
 fn host_target() str [env io proc]
 fn build_cli(List[str]) [clock env fs io proc random]
-fn copies_command(str, bool) int [clock env fs io proc random]
+fn copies_command(str, bool, bool) int [clock env fs io proc random]
 fn compiler_dir() str [env io]
 fn compile_to(str, str, str, str, str, bool, str) [clock env fs io proc random]
 fn cache_store(str, str, str, str, str, bool, str) [clock env fs io proc random]
@@ -123,4 +123,4 @@ fn api_syntax(List[str]) [clock env fs io proc]
 fn api_cmd(List[str]) [clock env fs io proc random]
 ```
 
-trimmed to fit 2000 tokens (~1913); dropped: private items, doc comments, parameter names
+trimmed to fit 2000 tokens (~1915); dropped: private items, doc comments, parameter names

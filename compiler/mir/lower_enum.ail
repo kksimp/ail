@@ -270,6 +270,7 @@ fn Lower.new_variant(mut self, v VariantRef, args List[ast.Arg]?, pos ast.Pos) V
     if a.len() != c.fields.len()
         return unsupported(pos, "`{c.name}(...)` without every field")
     mut vs := [-1 for _ in c.fields]
+    mut parts := [List[int]() for _ in c.fields]
     ats := arg_fields([f.name for f in c.fields], a)
     for k in 0..a.len()
         at := ats[k]
@@ -283,9 +284,17 @@ fn Lower.new_variant(mut self, v VariantRef, args List[ast.Arg]?, pos ast.Pos) V
         # with nothing to copy deeply needs no copy of its own first.
         if self.inline_width(ft) > 0 and self.slots_plain(ft)
             vs[at] = convert(x, ft, expr_pos(a[k].value))
+            # Read now: a later argument may change the struct (own.val.1).
+            parts[at] = self.read_slots(vs[at], ft)
         else
             vs[at] = own_as(a[k].value, x, ft, expr_pos(a[k].value))
-    self.build_variant(v, vs)
+    self.fill_variant(v, vs, parts)
+
+## The slots of the struct `x` of type `t`.
+fn Lower.read_slots(mut self, x int, t Ty) List[int]
+    sn := struct_name(t) else ""
+    sl := structs[sn]
+    [load(x, s, sl[s].ty) for s in 0..sl.len()]
 
 ## Whether no field of struct type `t` needs a deep copy (a number, text, enum).
 fn Lower.slots_plain(self, t Ty) bool
@@ -297,6 +306,10 @@ fn Lower.slots_plain(self, t Ty) bool
 
 ## A new object of variant `v` with field values `vs`.
 fn Lower.build_variant(mut self, v VariantRef, vs List[int]) Val
+    self.fill_variant(v, vs, [List[int]() for _ in vs])
+
+## `build_variant` with the slots of the in-place structs that are read already; an empty list: read them here.
+fn Lower.fill_variant(mut self, v VariantRef, vs List[int], parts List[List[int]]) Val
     t := Ty.Enum(v.en)
     fields := enums[v.en][v.k].fields
     obj := call(
@@ -312,10 +325,9 @@ fn Lower.build_variant(mut self, v VariantRef, vs List[int]) Val
     for k in 0..vs.len()
         w := self.field_word(v.en, fields, k)
         if self.inline_width(fields[k].ty) > 0
-            sn := struct_name(fields[k].ty) else ""
-            sl := structs[sn]
-            for s in 0..sl.len()
-                store(obj, w + s, load(vs[k], s, sl[s].ty))
+            slots := if parts[k].len() > 0 then parts[k] else self.read_slots(vs[k], fields[k].ty)
+            for s in 0..slots.len()
+                store(obj, w + s, slots[s])
         else
             store(obj, w, vs[k])
     Val(id: obj, ty: t)
