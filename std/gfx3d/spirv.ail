@@ -361,7 +361,16 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
             channels.push(emit(mut m, 111, b.float_t, [low]))
         colors.push(emit(mut m, 142, b.v3, [emit(mut m, 80, b.v3, channels), per_255]))
     glow := emit(mut m, 81, b.float_t, [rest, 3])
-    plain := emit(mut m, 131, b.float_t, [emit(mut m, 81, b.float_t, [given[7], 3]), glow])
+    # The ambient light and the glow, or -1 less that for an item that takes
+    # no shade (std.gfx3d.112): max(v, -1 - v). FMax is 40, OpFNegate 127.
+    both := emit(mut m, 81, b.float_t, [given[7], 3])
+    glowing := emit(mut m, 12, b.float_t, [glsl, 40, both, emit(mut m, 127, b.float_t, [emit(
+        mut m,
+        129,
+        b.float_t,
+        [both, b.one],
+    )])])
+    plain := emit(mut m, 131, b.float_t, [glowing, glow])
     all := emit(mut m, 80, b.v3, [glow, glow, glow])
     m.op(62, [out_sun, colors[0]])
     m.op(62, [out_ambient, emit(mut m, 129, b.v3, [
@@ -1263,6 +1272,7 @@ fn mesh_fragment(
             sampled_t,
             int2,
             not layered and (extras & gfx3d.EXTRA_CUTOUTS) != 0,
+            emit(mut m, 81, b.float_t, [color, 3]),
         )])
     if shadows or (lit and lamps.contact)
         added = emit(mut m, 133, b.float_t, [lambert, share])
@@ -2700,6 +2710,7 @@ fn contact_lit(
     sampled_t int,
     int2 int,
     cuts bool,
+    both int,
 ) int
     c := l.contactc
     g := l.glassc
@@ -2714,6 +2725,12 @@ fn contact_lit(
     mut worth := emit(mut m, 186, d.bool_t, [walk, b.zero])
     worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [facing, b.zero])])
     worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [strength, b.zero])])
+    # An item with `shade` off takes none (std.gfx3d.112): its color's fourth
+    # float is then -1 or under.
+    worth = emit(mut m, 167, d.bool_t, [worth, emit(mut m, 186, d.bool_t, [
+        emit(mut m, 129, b.float_t, [both, b.one]),
+        b.zero,
+    ])])
     if cuts
         # A cut-out takes none: its many thin edges would speckle.
         # OpFOrdLessThanEqual 188.

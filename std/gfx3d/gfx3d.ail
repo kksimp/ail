@@ -440,9 +440,10 @@ pub struct Instance
     ## The number in `Scene.veils` of the veil the item is drawn as
     ## (std.gfx3d.68): see-through and soft, as smoke, snow or a glow.
     pub veil int? = none
-    ## Whether the item takes the shade of the frame's corners
-    ## (std.gfx3d.45, .112): not for a thing lit from inside, as a lampshade,
-    ## or cards of hair, which it would grey or speckle.
+    ## Whether the item takes the shade of the frame's corners and the sun's
+    ## contact shadows (std.gfx3d.45, .90, .112): not for a thing lit from
+    ## inside, as a lampshade, or cards of hair, which they would grey or
+    ## speckle. It gives both either way.
     pub shade bool = true
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
@@ -2681,7 +2682,11 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0)
     out.push_f32_le((item.color / 256 % 256).to_float() / 255.0)
     out.push_f32_le((item.color % 256).to_float() / 255.0)
-    out.push_f32_le(self.light.ambient + item.glow)
+    # The ambient light and the glow together, never under -0.5; for an item
+    # that takes no shade (std.gfx3d.112) as -1 less that, which is -1 or
+    # under: a shader finds the light back as `max(v, -1 - v)`.
+    lit := (self.light.ambient + item.glow).max(-0.5)
+    out.push_f32_le(if item.shade then lit else -1.0 - lit)
     # The fourth and fifth floats (std.gfx3d.25, .81): `shine` and `gloss`,
     # or a material's `metal` and `rough`. The fifth says which, and whether
     # the back of a cut-out keeps its normal: `look_code`.

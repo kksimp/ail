@@ -883,9 +883,14 @@ fn main()
 ```
 
 **std.gfx3d.112** — An item with `Instance.shade` false takes no shade of
-the corners (std.gfx3d.45, .61, .71): its pixels are as in a frame with no
-`occlusion`, and every other pixel is as with `shade` true, so the item still
-darkens the ground it stands on. It is for a thing lit from inside, as a
+the corners (std.gfx3d.45, .61, .71, .91) and no contact shadow of the sun
+(std.gfx3d.90): its pixels are as in a frame with no `occlusion` and no
+`Light.contact`, and every other pixel is as with `shade` true, so the item
+still darkens the ground it stands on and throws its contact shadow. For the
+contact shadows a GPU's record of the item holds the ambient light and the
+glow together, never under -0.5, as -1 less that sum; a shader finds the
+light back as `max(v, -1 - v)` and walks for no contact shadow where `v` is
+-1 or under. It is for a thing lit from inside, as a
 lampshade, and for cards of hair or leaves, which that shade would grey or
 speckle. The item is drawn with the solid items, after those that take the
 shade (`Scene.draw_order`; of two solid items at exactly one depth the one
@@ -901,8 +906,8 @@ surface: Metal where its depth is at most the frame's; Vulkan with the depths
 asked `UNSHADED_NEARER` (0.00000024, four of the smallest steps of a depth
 near 1) nearer, so that the same test passes again. At the edge of the item a
 pixel is mixed from its samples as before: the item's part unshaded, the
-rest shaded. A scene with no such item, or with no `occlusion`, is drawn as
-before, with no more work. *(ADR 1818)*
+rest shaded. A scene with no such item is drawn as before, with no more
+work. *(ADR 1818)*
 
 **std.gfx3d.72** — `sky_faces(sky, size = 128)` is the six pictures of a sky
 worked out from the air, in the order `environment` takes them (std.gfx3d.50),

@@ -1,10 +1,11 @@
 ## An item with `shade: false` (std.gfx3d.112) takes no shade of the corners
-## (std.gfx3d.45, .71): its pixels are as with no occlusion, every other
+## (std.gfx3d.45, .71, .91) and no contact shadow (std.gfx3d.90): its pixels are as with no occlusion, every other
 ## pixel keeps its shade, and it still shades what it stands on. With a
 ## see-through item in the scene and behind a far wall it is the same.
 
 use std.gfx3d
 use std.gfx3d.render
+use std.image
 
 fn lamp_scene(meshes List[int], takes bool, lamp bool, glass bool) gfx3d.Scene
     mut items := [
@@ -45,6 +46,7 @@ fn main() ! render.RenderError
     for name, how, glass in [
         ("ring", gfx3d.Occlusion(radius: 0.8, contact: 0.5), false),
         ("half", gfx3d.Occlusion(radius: 0.8, contact: 0.5, half: true), false),
+        ("horizons", gfx3d.Occlusion(radius: 0.8, horizon: true), false),
         ("with glass", gfx3d.Occlusion(radius: 0.8, contact: 0.5), true),
     ]
         mut scene := lamp_scene(meshes, true, true, glass)
@@ -80,6 +82,59 @@ fn main() ! render.RenderError
             print("{name}: the pictures differ in pixels: {same > 300}, others shaded: {under > 2000}")
         else
             print("{name}: the item's pixels shaded: {greyed > 300} with shade: false: {kept}; other pixels changed: {others}, shaded: {under > 2000}")
+    # The sun's contact shadows (std.gfx3d.90): a thin post between a low sun
+    # and the lamp shades it, not with `shade` off, and the floor all the same.
+    post := r.add_mesh(gfx3d.box(0.1, 1.4, 0.1))
+    mut walks := List[image.Image]()
+    for lamp, takes, walk in [
+        (false, true, 0.0),
+        (true, true, 0.0),
+        (true, true, 0.6),
+        (true, false, 0.6),
+    ]
+        mut items := [
+            gfx3d.Instance(mesh: meshes[0], at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xc0c0c0),
+            gfx3d.Instance(mesh: post, at: gfx3d.v3(0.65, 0.7, -0.5), color: 0x806040),
+        ]
+        if lamp
+            items.push(gfx3d.Instance(
+                mesh: meshes[2],
+                at: gfx3d.v3(0.0, 0.5, -0.6),
+                color: 0xfff0d0,
+                glow: 0.2,
+                shade: takes,
+            ))
+        mut scene := gfx3d.scene(
+            gfx3d.orbit(gfx3d.v3(0.0, 0.5, 0.0), 6.0, 0.4, 0.5, 50.0, 1.0),
+            items,
+            0x101418,
+        )
+        scene.light = gfx3d.Light(
+            dir: gfx3d.v3(-0.7, -0.6, -0.3).unit(),
+            ambient: 0.4,
+            diffuse: 0.8,
+            contact: walk,
+        )
+        mut shot := r.render(scene, 200, 200)?
+        for _ in 0..2
+            shot = r.render(scene, 200, 200)?
+        walks.push(shot)
+    mut taken := 0
+    mut spared := 0
+    mut given := 0
+    mut lost := 0
+    for y in 0..200
+        for x in 0..200
+            if walks[1].pixel(x, y) != walks[0].pixel(x, y)
+                if walks[2].pixel(x, y) != walks[1].pixel(x, y)
+                    taken += 1
+                if walks[3].pixel(x, y) != walks[1].pixel(x, y)
+                    spared += 1
+            elif walks[3].pixel(x, y) != walks[2].pixel(x, y)
+                lost += 1
+            elif walks[2].pixel(x, y) != walks[1].pixel(x, y)
+                given += 1
+    print("contact shadows: the item's pixels shaded: {taken > 30} with shade: false: {spared}; other pixels changed: {lost}, shaded: {given > 30}")
     # 1 m behind a wall far away it does not show through.
     wall := r.add_mesh(gfx3d.box(400.0, 400.0, 0.1))
     thing := r.add_mesh(gfx3d.box(100.0, 100.0, 0.5))
