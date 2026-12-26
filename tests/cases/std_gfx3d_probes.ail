@@ -3,6 +3,7 @@
 ## bright edges, and saved probes load as they were.
 use std.gfx3d
 use std.gfx3d.probes
+use std.gfx3d.render
 
 fn slab(
     x float,
@@ -156,6 +157,24 @@ fn main()
     same := again.blend(gfx3d.v3(1.5, 0.0, 0.0), gfx3d.v3(0.0, 1.0, 0.0), nothing).x
     print("loaded: {again.len()} {(same - near).abs() < 0.0001} {again.pending()}")
     print("broken bytes: {probes.load(kept.take(100)) == none}")
+    # The two halves of a fill, as a task would use them.
+    ids := even_.take(3)
+    traced_ := even_.trace(world, scene, ids)
+    even_.put(ids, traced_)
+    print("traced apart: {ids.len()} {traced_.len() == ids.len() * probes.TRACED}")
+    # A renderer takes a copy and draws with it.
+    packed := even_.packed()
+    print("packed: {packed.len() == (probes.HEAD + even_.len() * probes.EACH) * 4}")
+    mut r := render.software()
+    _ := r.add_mesh(meshes[0])
+    handle := r.add_probes(even_)
+    r.update_probes(handle, again) else err
+        print(err.why)
+    scene.probes = handle
+    drawn := r.render(scene, 16, 16) else return
+    scene.probes = none
+    bare := r.render(scene, 16, 16) else return
+    print("drawn with probes: {drawn.pixel(8, 8) != bare.pixel(8, 8)}")
 
 fn sky_of(l gfx3d.Light) gfx3d.Vec3
     gfx3d.v3(l.ambient, l.ambient, l.ambient)
