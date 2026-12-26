@@ -3523,7 +3523,8 @@ memory; for the CPU's renderer and a GPU that does not, or with `AIL_3D_BC=0`,
 they are unpacked. A normal map whose blue is 0, as a BC5 map is read, has its
 blue worked out from the normal's length. Surroundings (std.gfx3d.50) stay
 plain. Packing is lossy and slow next to a frame: do it when the game is built
-(std.gfx3d.111). *(ADR 1817)*
+(std.gfx3d.111). A card may draw its first half second with pictures in blocks
+slowly, so draw those frames behind a loading screen. *(ADR 1817)*
 
 ```ail rules=std.gfx3d.110
 use std.gfx3d
