@@ -403,6 +403,9 @@ struct LitSet
     ## see-through, layered, bent solid, bent see-through, then four for each
     ## shader as `Vulkan.painted` has them.
     pipes List[int]
+    ## Whether a frame was drawn with them yet: a driver may finish a pipeline
+    ## at its first draw (`AIL_3D_SLOW_MS` reports it).
+    drawn bool = false
 
 ## What ambient occlusion needs (std.gfx3d.45), made for the first frame that
 ## asks for it. Between the solid items and the rest of the frame it takes
@@ -664,6 +667,15 @@ pub struct Vulkan
     slow_pause int = 0
     slow_runs int = 0
     slow_backs int = 0
+    ## For the same report: the pipelines of effects made in this frame, the
+    ## effects the frame before was drawn with, and how many lamps cast shadows
+    ## and how many squares the sun's shadow map had in it.
+    slow_pipes int = 0
+    slow_mask int = -1
+    slow_cast int = 0
+    slow_cast_was int = 0
+    slow_squares int = 0
+    slow_squares_was int = 0
     ## What the renderer spent on its own copy of the scene before `present`.
     pub slow_live int = 0
     ## The particles' pipelines and records, made for the first frame with any
@@ -1632,11 +1644,38 @@ fn Vulkan.slow_report(mut self, meshes_before int)
         for k in 0..names.len()
             line = "{line}, {names[k]} {ms(self.marks[k], self.marks[k + 1])}"
         line = "{line}; collector runs {stats["collections"] - self.slow_runs}, pauses {(stats["pause_us"] - self.slow_pause).to_float() / 1000.0:.2}, reading it {ms(last, read)}; new meshes {self.loaded.len() - meshes_before}, reversed triangle lists made {self.slow_backs}"
+        line = "{line}; {self.slow_effects()}"
         io.eprint(line)
     self.slow_runs = stats["collections"]
     self.slow_pause = stats["pause_us"]
     self.slow_backs = 0
+    self.slow_pipes = 0
+    self.slow_mask = if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else 0
+    if self.lit_now >= 0
+        self.lit_sets[self.lit_now].drawn = true
+    if self.lit_bare >= 0
+        self.lit_sets[self.lit_bare].drawn = true
+    self.slow_cast_was = self.slow_cast
+    self.slow_squares_was = self.slow_squares
     self.slow_end = time.mono_ns()
+
+## What of a slow frame may have made the GPU or its driver slow, for
+## `slow_report`: the effects it was drawn with and whether a frame was drawn
+## with their pipelines before, the pipelines made in it, the lamps that cast
+## and the squares of the sun's shadow map against the frame before, and the
+## GPU's time for each pass (off screen of this frame, in a window of the frame
+## before, which is the last one measured).
+fn Vulkan.slow_effects(self) str
+    mask := if self.lit_now >= 0 then self.lit_sets[self.lit_now].mask else 0
+    mut first := false
+    if self.lit_now >= 0 and not self.lit_sets[self.lit_now].drawn
+        first = true
+    if self.lit_bare >= 0 and not self.lit_sets[self.lit_bare].drawn
+        first = true
+    mut line := "effects {mask} (the frame before {self.slow_mask}), first frame drawn with their pipelines {first}, sets of effects {self.lit_sets.len()}, pipelines of effects made {self.slow_pipes}, lamps casting {self.slow_cast} (before {self.slow_cast_was}), squares of the sun's shadow map {self.slow_squares} (before {self.slow_squares_was})"
+    if t := self.timings
+        line = "{line}, gpu {t.gpu_ms else 0.0:.2}: shadows {t.shadows_ms else 0.0:.2}, opaque {t.opaque_ms else 0.0:.2}, see-through {t.see_through_ms else 0.0:.2}, copy {t.copy_ms else 0.0:.2}"
+    line
 
 ## The milliseconds from `from` to `to`, two readings of `time.mono_ns`, as text.
 fn ms(from int, to int) str
@@ -3231,6 +3270,7 @@ fn Vulkan.build_lit(mut self, at int, most int) bool ! VulkanError
                 extras: mask,
             )?,
         )
+        self.slow_pipes += 1
         left -= 1
     self.lit_sets[at].pipes.len() >= wanted
 
@@ -3421,6 +3461,7 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
             self.cut_color = 0
             self.cut_color_mask = -1
             if self.cut_depth == 0
+                self.slow_pipes += 1
                 self.cut_depth = make_pipeline(
                     self.device,
                     made.layout,
@@ -3431,6 +3472,7 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
                     glows: self.glows,
                 )?
             if self.cut_after == 0
+                self.slow_pipes += 1
                 self.cut_after = make_pipeline(
                     self.device,
                     made.layout,
@@ -3440,6 +3482,7 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
                     lit: true,
                     glows: self.glows,
                 )?
+            self.slow_pipes += 1
             self.cut_color = make_pipeline(
                 self.device,
                 made.layout,
@@ -4398,6 +4441,8 @@ pub fn Vulkan.draw(
     self.mark()
     lm := self.light_of(meshes, scene, self.places, self.places.reach)
     squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
+    self.slow_squares = squares.len()
+    self.slow_cast = scene.lamp_shadows()
     c2 := time.mono_ns()
     self.mark()
     self.lamps_now = scene.lamps_in_order()
@@ -6667,6 +6712,8 @@ pub fn Vulkan.present(
     self.mark()
     lm := self.light_of(meshes, scene, self.places, self.places.reach)
     squares := self.squares_of(meshes, scene, lm, self.places, self.places.reach)
+    self.slow_squares = squares.len()
+    self.slow_cast = scene.lamp_shadows()
     self.mark()
     self.lamps_now = scene.lamps_in_order()
     self.uses_now = scene.item_uses()
