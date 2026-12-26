@@ -2511,9 +2511,12 @@ ground, `gfx3d.ground(heights, across, size, cover:, growth:)`, stretched
 over it like the cover: red is `Grass.tufts` at the place, green the share of
 `Grass.density`, blue how dry the grass is, alpha the share of
 `Grass.height` (`ground.growth_at`). Each blade reads one pixel, near the
-place it stands before a tuft pulls it and up to half a pixel aside by its
-number, so two kinds mix over a pixel at their border. Dry blades take the
-colour `Grass.dry`; past half dryness the tallest of nine points carry a seed
+place it stands before a tuft pulls it and up to `GRASS_MIX` (1) unit aside
+by its number, half a pixel where that is more, most of them much less, so
+single blades of two kinds stand among each other at their border. Dry blades
+take the colour `Grass.dry`, differ more in brightness and are narrower by up
+to `GRASS_STRAW_THIN` (0.35); `GRASS_BROKEN` (3) of 8 are broken half the way
+up where it is all dry, never one with a seed head. Past half dryness the tallest of nine points carry a seed
 head, `Grass.seeds` (0 to 1, 1 unless set) of one blade in six where it is
 all dry, narrowing to nothing by `GRASS_HEAD_ENDS` (8) units. Where the
 ground keeps grass short, blades lie over more, up to twice as far. A ground

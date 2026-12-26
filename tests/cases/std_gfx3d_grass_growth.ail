@@ -34,6 +34,25 @@ fn mean(px bytes, w int, h int)(float, float)
             n += 1
     (red.to_float() / n.to_float(), green.to_float() / n.to_float())
 
+## The mean width of the blades of square 12, 5 on `land`, the spread of
+## their brightness as a share of its mean, and the share that is broken.
+fn blades_of(scene gfx3d.Scene, field gfx3d.Grass, land gfx3d.Ground)(float, float, float)
+    mut n := 0.0
+    mut wide := 0.0
+    mut light := 0.0
+    mut squares := 0.0
+    mut broken := 0.0
+    for i in 0..4000
+        if blade := scene.grass_blade(field, land, 12, 5, i * 4)
+            n += 1.0
+            wide += blade.wide
+            light += blade.high.y
+            squares += blade.high.y * blade.high.y
+            if blade.broken
+                broken += 1.0
+    middle := light / n
+    (wide / n, (squares / n - middle * middle).max(0.0).sqrt() / middle, broken / n)
+
 fn main() !
     plain := even_ground(none)
     neutral := even_ground(halves((51, 255, 0, 255))?)
@@ -76,9 +95,9 @@ fn main() !
     print("dry: tufts {tufts}, density {dense:.2}, dryness {dryness}, height {tall:.2}")
     tufts_l, dense_l, dryness_l, tall_l := dry.growth_at(20.0, 10.0, (0.0, 0.0), 0.3)
     print("lush: tufts {tufts_l}, density {dense_l}, dryness {dryness_l}, height {tall_l}")
-    _, _, over, _ := dry.growth_at(63.5, 10.0, (0.4, 0.0), 0.3)
+    _, _, over, _ := dry.growth_at(63.5, 10.0, (0.8, 0.0), 0.3)
     print("moved over the border: dryness {over}")
-    _, _, none_here, _ := plain.growth_at(63.5, 10.0, (0.4, 0.0), 0.3)
+    _, _, none_here, _ := plain.growth_at(63.5, 10.0, (0.8, 0.0), 0.3)
     print("no picture: dryness {none_here}")
 
     # The blades there: fewer, shorter, of straw, and a head on some of the
@@ -97,6 +116,10 @@ fn main() !
     for i in 0..4000
         if scene.grass_blade(field, plain, 12, 5, i * 16) != none
             whole += 1
+    # Straw: narrower, brighter and darker than green blades, some broken.
+    lush_wide, lush_spread, lush_broken := blades_of(scene, field, plain)
+    dry_wide, dry_spread, dry_broken := blades_of(scene, field, dry)
+    print("straw: narrower {dry_wide < lush_wide * 0.7 and dry_wide > lush_wide * 0.6}, more spread in brightness {dry_spread > lush_spread * 1.5}, broken {dry_broken > 0.2 and dry_broken < 0.4}, green broken {lush_broken}")
     print("a third or so of the blades: {alive * 2 < whole and alive * 4 > whole}; heads on some {heads > alive / 12 and heads < alive / 5}")
     mut plucked := field
     plucked.seeds = 0.0

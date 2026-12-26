@@ -20,8 +20,14 @@ no soil at the feet of someone looking down.
   knows. The cover keeps its meaning.
 - **A blade reads one pixel, moved aside by its own hash,** not a mean of
   four: a border is a mix of two kinds of blades, not blades of a middle kind.
+  It reads up to 1 unit aside, most blades much less, so the border of a
+  coarse picture looks as natural as a fine one's. Half a pixel aside, as
+  first drawn, left a hard line.
 - **Dry grass is more than a colour:** seed heads on the tallest blades close
-  by, straw and more soil on the ground, both from the same picture.
+  by, straw and more soil on the ground, both from the same picture. Close
+  by straw looked like strips of paper: its blades are a third narrower,
+  differ two and a half times as much in brightness, and three in eight are
+  broken half the way up.
 - **The ground's part is worked out once,** in `Ground.state`, when the
   ground is made, so a pixel reads one picture and not two.
 - **Dry ground ends sharply at a path.** With a soft edge the item's green
@@ -37,7 +43,7 @@ no soil at the feet of someone looking down.
 ## Consequences
 
 Pictures made at new places cost a new ground (`renderer.set_ground`); the
-512 by 512 pictures of the demo take 25 ms.
+512 by 512 pictures of the demo take 53 ms.
 
 ## Rejected alternatives
 
