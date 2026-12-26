@@ -57,8 +57,11 @@ one machine the last picture is the same.
   after the other. A `VkPipelineCache` of the program's own gained nothing and is not used.
 - On Vulkan `prepare` hands the driver up to 8 pipelines at once, one to a task (`PIPE_TASKS`), as its compiler works on
   one core for each. The pipelines and the error of a refused one are the same however many tasks there are. A pipeline
-  needed in play is still made on the drawing task. For the walk's sets a cold RTX 3070 waited 0.9 s instead of 4.0
-  (without opening the GPU and the shaders with every effect, 1.5 s before).
+  needed in play is still made on the drawing task. A cold RTX 3070 waited 1.6 to 1.7 s from opening the GPU to the end
+  of the walk's first frame, and 5.5 s before (2026-12-26): 0.7 s to open it with the shaders of every effect (1.5
+  before), 0.9 s for the sets (4.0 before). The driver's own time, added up over the tasks, rose from 5.2 to 7.1 s.
+- The first 20 to 50 frames after five seconds without drawing take 15 ms instead of 6 on that card, warm or cold: its
+  clocks fall while it waits. A shorter wait keeps them up.
 - `tools/job3d/ready.ail` prepares and draws each kind of thing in turn and says whether any frame made a pipeline.
 
 What a game does: while it loads, hand `prepare` one scene for each set of effects it will turn on, holding one item of
