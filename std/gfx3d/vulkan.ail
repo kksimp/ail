@@ -1298,8 +1298,8 @@ fn make_layout(device int, textures int) int ! VulkanError
         check(vkCreatePipelineLayout(device, a, 0, cell), "vkCreatePipelineLayout")?
     take(cell)
 
-## How much farther the cut-outs' two passes put their depth, in the smallest
-## steps the depth can hold (see `Kind.CutColor`).
+## How much farther the cut-outs' two passes and their soft edges put their
+## depth, in the smallest steps the depth can hold (see `Kind.CutColor`).
 CUT_DEPTH_BIAS := 1.0
 
 ## What a mesh pipeline draws: solid items, see-through ones, or the depth of
@@ -1309,7 +1309,8 @@ enum Kind
     Clear
     ## The soft edge of a cut-out (std.gfx3d.113): the pixels its cutoff
     ## leaves out, blended by the alpha the shader writes, where nothing
-    ## as near is; no depth is written.
+    ## as near is; no depth is written. Pushed by `CUT_DEPTH_BIAS` as well, or
+    ## it would lie over its own cut-out where the depth went first.
     Fringe
     Map
     CutMap
@@ -1522,7 +1523,7 @@ fn make_pipeline(
     if clear
         # Front faces only: cull back 2; front is counter-clockwise (0).
         u32_at(raster, 32, 2)
-    if kind == Kind.CutDepth or kind == Kind.CutColor
+    if kind == Kind.CutDepth or kind == Kind.CutColor or kind == Kind.Fringe
         # depthBiasEnable and depthBiasConstantFactor: a few of the smallest
         # steps the depth can hold, away from the eye.
         u32_at(raster, 40, 1)
