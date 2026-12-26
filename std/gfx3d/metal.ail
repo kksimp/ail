@@ -3641,9 +3641,10 @@ pub struct Metal
     bones int
     bone_bytes int
     ## The buffer of `gfx3d.many_block` (std.gfx3d.87), 0 before the first
-    ## scene with many lamps, and the lamps it was made for.
+    ## scene with many lamps, and the lamps it was made for, then those of
+    ## `spare_many`.
     many int
-    many_for List[gfx3d.PointLight]
+    many_for List[List[gfx3d.PointLight]]
     ## Each handle's probes (std.gfx3d.94) as the shader reads them, the buffer
     ## that holds one of them with its size, and whose it holds, -1 for none.
     probed List[List[u8]]
@@ -3803,8 +3804,9 @@ pub struct Metal
     flight int = 0
     flight_first int = 0
     ## The second set of the buffers the program writes each frame (instance
-    ## records, joints, particles): a frame takes the set the frame under way
-    ## does not read, so it can be recorded while that one is drawn.
+    ## records, joints, particles, many lamps): a frame takes the set the
+    ## frame under way does not read, so it can be recorded while that one is
+    ## drawn.
     ## What the lamps' squares of the shadow map were drawn from, to keep a
     ## lamp's while nothing changes within its reach (`Scene.held_lamps`), and
     ## how many were kept in the last frame. Then the pipeline and depth state
@@ -3853,6 +3855,7 @@ pub struct Metal
     lawn_indexed List[int] = []
     lawn_points int = 0
     spare_flake_bytes int = 0
+    spare_many int = 0
     flight_cost gfx3d.Timings? = none
 
 ## The address in `p`. `memmove` returns its first argument, and with no bytes
@@ -4804,7 +4807,7 @@ pub fn open() Metal ! MetalError
         bones: 0,
         bone_bytes: 0,
         many: 0,
-        many_for: [],
+        many_for: [[], []],
         probed: [],
         probes: 0,
         probes_in: -1,
@@ -6953,10 +6956,10 @@ fn Metal.hold_many(mut self, most int)
     # Compared where they are: the list is copied only when the block is
     # made again, not in every frame.
     count := if self.lamps_now.len() > most then most else self.lamps_now.len()
-    if self.many != 0 and self.many_for.len() == count
+    if self.many != 0 and self.many_for[0].len() == count
         mut same := true
         for i in 0..count
-            if self.many_for[i] != self.lamps_now[i]
+            if self.many_for[0][i] != self.lamps_now[i]
                 same = false
                 break
         if same
@@ -6971,7 +6974,7 @@ fn Metal.hold_many(mut self, most int)
     mut packed := List[u8]()
     packed.push_f32s_le([v.to_f32() for v in gfx3d.many_block(counted)])
     copy_bytes(msg0(self.many, "contents"), packed)
-    self.many_for = counted
+    self.many_for[0] = counted
 
 ## The frame's main pass again after ambient occlusion and the shafts of
 ## light, which read the frame's block at `frame`: the color and depth
@@ -8099,6 +8102,10 @@ fn Metal.turn_buffers(mut self)
     flake_bytes := self.flake_bytes
     self.flake_bytes = self.spare_flake_bytes
     self.spare_flake_bytes = flake_bytes
+    many := self.many
+    self.many = self.spare_many
+    self.spare_many = many
+    self.many_for.swap(0, 1)
 
 ## Waits for the frame under way, if there is one, and takes its times
 ## (std.gfx3d.29). An error when the GPU did not complete it.
