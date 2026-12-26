@@ -901,6 +901,16 @@ pub fn Renderer.refresh_environment(
     self.put_walls(handle, walls)
     true
 
+## Whether the card holds the sun's map of this round of `handle`.
+fn Renderer.keeps_side_map(self, handle int) bool
+    if found := self.vk
+        if kept := found.side_map
+            return kept.handle == handle
+    if found := self.gpu
+        if kept := found.side_map
+            return kept.handle == handle
+    false
+
 ## Tells the pictures `handle` which street they show (std.gfx3d.140).
 fn Renderer.put_walls(mut self, handle int, walls (gfx3d.Vec3, gfx3d.Vec3)?)
     around := self.live_ones.get(handle) else return
@@ -939,6 +949,8 @@ fn Renderer.refresh_on_card(
     # One scene for all sides, and the items handed to it: a copy of
     # thousands of them for each side took longer than recording it.
     mut seen := scene.live_side([], around.at, 0, around.near, around.reach)
+    # With the round's map on the card a side needs nothing for its shadows.
+    mapped := not whole and around.turn > 0 and scene.light.shadows and self.keeps_side_map(handle)
     seen.items = self.items_near(
         scene,
         around.at,
@@ -948,6 +960,7 @@ fn Renderer.refresh_on_card(
         # A round's first side holds them all: its shadow map is the map of
         # the five after it.
         side: if whole or (around.turn == 0 and scene.light.shadows) then none else around.turn,
+        mapped: mapped,
     )
     into := 1 - around.half
     sides := if whole then [n for n in 0..gfx3d.LIVE_SIDES] else [around.turn]
@@ -1101,6 +1114,7 @@ fn Renderer.items_near(
     leave_out List[int],
     size int,
     side int? = none,
+    mapped bool = false,
 ) List[gfx3d.Instance]
     mut out := List[gfx3d.Instance]()
     wide := size.to_float()
@@ -1121,13 +1135,13 @@ fn Renderer.items_near(
             and scene.items[i].emissive == none
             continue
         if seen := view
-            if not seen.needs(x, y, z, span, scene.items[i].casts)
+            if not seen.needs(x, y, z, span, scene.items[i].casts and not mapped)
                 continue
         if leave_out.contains(i)
             continue
         shows := scene.items[i].shows
         mirrored := (shows & gfx3d.SHOWS_MIRROR) != 0
-        if not mirrored and not scene.items[i].shadowed()
+        if not mirrored and (mapped or not scene.items[i].shadowed())
             continue
         out.push(scene.items[i])
         # A side is a camera's picture, of what mirrors show (std.gfx3d.109).
