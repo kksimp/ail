@@ -3860,6 +3860,14 @@ pub struct Clouds
     ## How far they have been moved besides: for a wind that changes, set
     ## `speed` to 0 and add the way they went to this in each frame.
     pub moved Vec3? = none
+    ## How far the clouds reach up from `height` (std.gfx3d.141): above 0 they
+    ## are drawn as heaps in the sky, each over its own shadow. With 0 only
+    ## their shadows are there.
+    pub thick float = 0.0
+    ## How ragged the heaps are, 0 to 1.
+    pub ragged float = 0.75
+    ## How far away the heaps have faded into the sky.
+    pub far float = 9000.0
 
 ## The least height of the sun, as the sine of its angle, by which the shadow
 ## of a cloud is laid out: a lower one would throw it over the horizon.
@@ -3869,6 +3877,16 @@ CLOUD_LOW := 0.1
 pub fn Scene.clouded(self) bool
     c := self.clouds else return false
     c.shadow > 0.0 and c.cover > 0.0 and c.size > 0.0 and self.light.dir.y < 0.0
+
+## How much of the pattern is cloud. A heap hides more of a slanted view than
+## its foot is wide, so with `thick` (std.gfx3d.141) this is less than `cover`:
+## the clouds then hide about as much of the sky as flat ones do.
+fn Clouds.share(self) float
+    held := self.cover.max(0.0).min(1.0)
+    if self.thick <= 0.0
+        return held
+    tall := self.thick / self.size
+    held + (held.pow(12.0) - held) * tall / (tall + 0.2)
 
 ## The clouds as the renderers take them, twelve numbers (std.gfx3d.124): the
 ## first two fours give the place (u, v) of the picture over a point `p` of
@@ -3890,7 +3908,7 @@ pub fn Scene.cloud_block(self, ready bool = true) List[float]
     v := 0.0 - down.z / steep * c.height - wind.z * way - moved.z
     per := 1.0 / c.size
     soft := c.soft.max(0.001).min(1.0)
-    first := (1.0 - c.cover.min(1.0)) * (1.0 + soft) - soft
+    first := (1.0 - c.share()) * (1.0 + soft) - soft
     [
         per,
         down.x / steep * per,
@@ -3936,6 +3954,160 @@ pub fn cloud_picture(seed int = 1, side int = 256) image.Image
         grey := ((under[k] + under[k + 1]) * 255 / (2 * whole)).to_u8()
         out.extend([grey, grey, grey, 255.to_u8()])
     image.Image(width: side, height: side, pixels: bytes.from_list(out))
+
+# ---- Clouds with volume (std.gfx3d.141) ----
+
+## The clouds are worked out on a picture this many times smaller each way.
+pub HEAP_SHRINK := 3
+
+## At how many places along a sight line the clouds are asked for, and at how
+## many from each of those towards the sun.
+pub HEAP_STEPS := 72
+pub HEAP_SUN_STEPS := 4
+
+## How many times the noise repeats over the pattern, and how much light a heap
+## takes from its foot to its top.
+pub HEAP_LUMPS := 5.7
+pub HEAP_DENSE := 16.0
+
+## The depth from which the frame shows only sky: the sky is drawn at
+## `SKY_DEPTH`, just past this.
+pub HEAP_SKY := 0.999895
+
+## The side of the noise that eats at the clouds' edges.
+pub HEAP_NOISE := 64
+
+## Whether the clouds are drawn as heaps (std.gfx3d.141): with `thick` above 0
+## and a camera with an eye.
+pub fn Scene.heaped(self) bool
+    c := self.clouds else return false
+    c.thick > 0.0 and c.cover > 0.0 and c.size > 0.0 and c.far > 0.0 and self.camera.eye() != none
+
+## What the clouds' small picture needs for a frame `w` by `h`, 32 numbers in
+## fours, or `none` without such clouds. The first three fours have the line of
+## sight through the place `x`, `y` of the small picture, in its texels from the
+## top left: the first plus `x` times the second plus `y` times the third. Their
+## last numbers are how far over the eye the layer begins, `thick` and `far`.
+## Then the eye, less how far the pattern has gone, and one over how far apart
+## the pattern repeats; the way to the sun and where the pattern starts; the
+## sun's light and one over how soft the pattern is; the sky's and `ragged`;
+## and the ground's.
+pub fn Scene.heap_block(self, w int, h int) List[float]?
+    if not self.heaped()
+        return none
+    c := self.clouds else return none
+    eye := self.camera.eye() else return none
+    first, across, down := self.heap_rays(w, h) else return none
+    k := HEAP_SHRINK.to_float()
+    wind := self.wind else v3(0.0, 0.0, 0.0)
+    way := self.time * c.speed
+    moved := c.moved else v3(0.0, 0.0, 0.0)
+    soft := c.soft.max(0.001).min(1.0)
+    up := self.light.dir.unit().times(-1.0)
+    sun := part_of(self.light.sun_color).times(if up.y > 0.0 then self.light.diffuse else 0.0)
+    # A low sun colors the sky that lights them too.
+    blue := part_of(self.light.ambient_color).times(self.light.ambient)
+    gold := part_of(self.light.sun_color)
+    low := if up.y > 0.0 then (1.0 - up.y / 0.4).max(0.0) * 0.8 else 0.0
+    even := (blue.x + blue.y + blue.z) / (gold.x + gold.y + gold.z).max(0.001)
+    sky := blue.times(1.0 - low).plus(gold.times(low * even))
+    under := self.light.under()
+    mut out := List[float]()
+    for v, last in [
+        (first, c.height - eye.y),
+        (across.times(k), c.thick),
+        (down.times(k), c.far),
+        (v3(eye.x - wind.x * way - moved.x, eye.y, eye.z - wind.z * way - moved.z), 1.0 / c.size),
+        (up, (1.0 - c.share()) * (1.0 + soft) - soft),
+        (sun, 1.0 / soft),
+        (sky, c.ragged.max(0.0).min(1.0)),
+        (under, 0.0),
+    ]
+        out.extend([v.x, v.y, v.z, last])
+    out
+
+## The line of sight through the place `x`, `y` of a frame `w` by `h`, in
+## pixels from the top left, as the first plus `x` times the second plus `y`
+## times the third: each goes 1 along the camera's direction.
+fn Scene.heap_rays(self, w int, h int)(Vec3, Vec3, Vec3)?
+    middle, side, rise := self.camera.sky_rays() else return none
+    m := self.camera.view_proj.m
+    unit := 1.0 / v3(m[3], m[7], m[11]).dot(middle)
+    across := side.times(2.0 * unit / w.to_float())
+    down := rise.times(-2.0 * unit / h.to_float())
+    (middle.minus(side).plus(rise).times(unit), across, down)
+
+## What laying the clouds over a frame `w` by `h` needs, 12 numbers: how much
+## the line of sight through a pixel rises, as `heap_rays` has it, and the height of
+## the eye; two numbers that turn a depth `z` of the frame into the distance
+## along the camera's direction, `b / (z - a)`, and the clouds' height and
+## `thick`; the exposure and the tone as `graded` has them, `adapted` being what
+## an exposure that adapts has come to, and the small picture's width and height.
+pub fn Scene.heap_over(self, w int, h int, adapted float = 1.0) List[float]?
+    if not self.heaped()
+        return none
+    c := self.clouds else return none
+    eye := self.camera.eye() else return none
+    first, across, down := self.heap_rays(w, h) else return none
+    middle, _, _ := self.camera.sky_rays() else return none
+    m := self.camera.view_proj.m
+    unit := 1.0 / v3(m[3], m[7], m[11]).dot(middle)
+    exposure, tone := self.graded(eye: adapted)
+    [
+        first.y,
+        across.y,
+        down.y,
+        eye.y,
+        v3(m[2], m[6], m[10]).dot(middle) * unit,
+        m[2] * eye.x + m[6] * eye.y + m[10] * eye.z + m[14],
+        c.height,
+        c.thick,
+        exposure,
+        tone,
+        ((w + HEAP_SHRINK - 1) / HEAP_SHRINK).to_float(),
+        ((h + HEAP_SHRINK - 1) / HEAP_SHRINK).to_float(),
+    ]
+
+## The noise that eats at the clouds' edges, `HEAP_NOISE` texels each way, x
+## first and then y: one byte each, 255 in the middle of a lump. Three sizes of round
+## lumps, and it goes on across its sides.
+pub fn heap_noise() List[u8]
+    side := HEAP_NOISE
+    mut sums := [0.0 for _ in 0..side * side * side]
+    for lumps, weight in [(4, 0.55), (8, 0.3), (16, 0.15)]
+        # A point in each cell.
+        mut spots := List[float]()
+        for k in 0..lumps * lumps * lumps
+            for c in 0..3
+                spots.push(sky_speck(k, c * 31 + lumps, 7))
+        for z in 0..side
+            for y in 0..side
+                for x in 0..side
+                    at := (z * side + y) * side + x
+                    sums[at] = sums[at]
+                        + weight * (1.0 - heap_near(spots, x, y, z, side / lumps, lumps))
+    [((v - 0.25) / 0.6 * 255.0 + 0.5).max(0.0).min(255.0).to_int().to_u8() for v in sums]
+
+## How far the texel is from the nearest of `spots`, at most 1, in cells that
+## are `cell` texels wide.
+fn heap_near(spots List[float], x int, y int, z int, cell int, lumps int) float
+    px := (x.to_float() + 0.5) / cell.to_float()
+    py := (y.to_float() + 0.5) / cell.to_float()
+    pz := (z.to_float() + 0.5) / cell.to_float()
+    mut best := 1.0
+    for k in -1..2
+        cz := z / cell + k
+        for j in -1..2
+            cy := y / cell + j
+            for i in -1..2
+                cx := x / cell + i
+                at := (((cz + lumps) % lumps * lumps + (cy + lumps) % lumps) * lumps + (cx + lumps) % lumps)
+                    * 3
+                dx := cx.to_float() + spots[at] - px
+                dy := cy.to_float() + spots[at + 1] - py
+                dz := cz.to_float() + spots[at + 2] - pz
+                best = best.min(dx * dx + dy * dy + dz * dz)
+    best.sqrt()
 
 ## Smooth noise from 0 to 1 at the pixel `x`, `y` of a picture with `lumps`
 ## lumps across that go on at its edges.

@@ -1,0 +1,98 @@
+## Clouds with volume in the sky over the land (std.gfx3d.141).
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn red(c int) int
+    (c >> 16) & 255
+
+## How many of the rows `from` to `to` of `a` differ from `b` by more than 3.
+fn differ(a image.Image, b image.Image, from int, to int) int
+    mut count := 0
+    for y in from..to
+        for x in 0..a.width
+            if (red(a.pixel(x, y)) - red(b.pixel(x, y))).abs() > 3
+                count += 1
+    count
+
+fn main() ! render.RenderError
+    # The noise: a cube of bytes that goes on across its sides.
+    noise := gfx3d.heap_noise()
+    side := gfx3d.HEAP_NOISE
+    mut step := 0
+    mut seam := 0
+    mut sum := 0
+    for z in 0..side
+        for y in 0..side
+            row := (z * side + y) * side
+            step = step.max((noise[row + 31].to_int() - noise[row + 32].to_int()).abs())
+            seam = seam.max((noise[row].to_int() - noise[row + side - 1].to_int()).abs())
+            sum += noise[row + y].to_int()
+    print("noise: {noise.len()}, no seam: {seam <= step + 20}, on average {sum / (side * side)}")
+
+    mut r := render.software()
+    picture := r.add_texture(gfx3d.cloud_picture(side: 64))
+    land := r.add_mesh(gfx3d.box(4000.0, 1.0, 4000.0))
+    wall := r.add_mesh(gfx3d.box(40.0, 200.0, 1.0))
+    mut scene := gfx3d.scene(
+        gfx3d.Camera(view_proj: gfx3d.perspective(70.0, 1.5, 0.5, 4000.0).mul(gfx3d.look_at(
+            gfx3d.v3(0.0, 10.0, 0.0),
+            gfx3d.v3(0.0, 40.0, -100.0),
+            gfx3d.v3(0.0, 1.0, 0.0),
+        ))),
+        [
+            gfx3d.Instance(mesh: land, at: gfx3d.v3(0.0, -0.5, 0.0), color: 0x80a060),
+            gfx3d.Instance(mesh: wall, at: gfx3d.v3(-60.0, 50.0, -100.0), color: 0x202020),
+        ],
+        0x4070c0,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.4, -0.7, 0.3), ambient: 0.4, diffuse: 0.7)
+    scene.clouds = gfx3d.Clouds(picture: picture, height: 200.0, size: 800.0)
+    flat := r.render(scene, 120, 80)?
+    print("shadows alone: {scene.heaped()} {scene.heap_block(120, 80) == none} {scene.heap_over(120, 80) == none}")
+    scene.clouds = gfx3d.Clouds(picture: picture, height: 200.0, size: 800.0, thick: 150.0)
+    block := scene.heap_block(120, 80) else []
+    over := scene.heap_over(120, 80) else []
+    print("with volume: {scene.heaped()} {block.len()} {over.len()}, a small picture of {over[10]} by {over[11]}")
+    high := r.render(scene, 120, 80)?
+    print("they fill part of the sky: {differ(high, flat, 0, 40) > 800} {differ(high, flat, 0, 40) < 4300}")
+    print("a wall before them stays: {high.pixel(28, 30) == flat.pixel(28, 30)} {red(high.pixel(28, 30)) < 40}")
+    print("the same again: {r.render(scene, 120, 80)? == high}")
+
+    # As much sky for one cover, whatever the height; a full cover leaves none.
+    scene.clouds = gfx3d.Clouds(
+        picture: picture,
+        height: 200.0,
+        size: 800.0,
+        thick: 150.0,
+        cover: 1.0,
+    )
+    full := r.render(scene, 120, 80)?
+    print("full cover: {differ(full, flat, 0, 20)} of 2400")
+    scene.clouds = gfx3d.Clouds(
+        picture: picture,
+        height: 200.0,
+        size: 800.0,
+        thick: 150.0,
+        cover: 0.0,
+    )
+    print("no cover: {scene.heaped()}")
+
+    # They are there with the sun below the horizon too, lit by the sky.
+    scene.clouds = gfx3d.Clouds(picture: picture, height: 200.0, size: 800.0, thick: 150.0)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.4, 0.2, 0.3), ambient: 0.4, diffuse: 0.7)
+    night := r.render(scene, 120, 80)?
+    print("by night: {scene.clouded()} {scene.heaped()} {differ(night, flat, 0, 40) > 800} {night != high}")
+
+    # They drift with the wind, and a whole pattern later they are back.
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.4, -0.7, 0.3), ambient: 0.4, diffuse: 0.7)
+    scene.wind = gfx3d.v3(80.0, 0.0, 0.0)
+    scene.time = 3.0
+    print("moved by the wind: {differ(r.render(scene, 120, 80)?, high, 0, 40) > 300}")
+
+    # A tone and an exposure do to them what they do to the land.
+    scene.time = 0.0
+    scene.wind = none
+    scene.grade = gfx3d.Grade(exposure: 0.5, tone: gfx3d.Tone.AgX, dither: true)
+    print("toned: {differ(r.render(scene, 120, 80)?, high, 0, 40) > 800}")

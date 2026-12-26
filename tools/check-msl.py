@@ -39,7 +39,7 @@ float4x4 operator*(float4x4, float4x4);
 #define thread
 namespace filter { constexpr int linear = 0; constexpr int nearest = 1; }
 namespace coord { constexpr int normalized = 0; }
-namespace address { constexpr int clamp_to_edge = 0; }
+namespace address { constexpr int clamp_to_edge = 0; constexpr int repeat = 1; }
 struct sampler { sampler() = default; constexpr sampler(int, int) {} constexpr sampler(int, int, int) {} };
 struct level { level(float); };
 struct gradient2d { gradient2d(float2, float2); };
