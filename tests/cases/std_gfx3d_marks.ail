@@ -1,0 +1,123 @@
+## Marks on surfaces (std.gfx3d.131).
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn reds(mut r render.Renderer, scene gfx3d.Scene) int ! render.RenderError
+    img := r.render(scene, 100, 100)?
+    mut out := 0
+    for i in 0..10000
+        if img.pixels[i * 4].to_int() > 120 and img.pixels[i * 4 + 1].to_int() < 90
+            out += 1
+    out
+
+fn main() ! render.RenderError
+    block := gfx3d.box(2.0, 2.0, 2.0)
+    item := gfx3d.Instance(mesh: 0, at: gfx3d.v3(5.0, 1.0, 0.0), color: 0x808080)
+
+    # Pressed onto the front face, a unit square: two triangles, cut.
+    stamp := gfx3d.Stamp(at: gfx3d.v3(5.0, 1.0, 1.0), way: gfx3d.v3(0.0, 0.0, -1.0))
+    piece := stamp.cut(block, item)
+    low, high := piece.bounds()
+    print("front: {low.x:.4} {low.y:.4} {low.z:.4} to {high.x:.4} {high.y:.4} {high.z:.4}")
+    mut top := true
+    for i in 0..piece.vertex_count()
+        # The picture's top left lies up and to the left.
+        u := piece.positions[i * 3] + 0.5
+        v := 0.5 - piece.positions[i * 3 + 1]
+        if (piece.uvs[i * 2] - u).abs() > 0.0001 or (piece.uvs[i * 2 + 1] - v).abs() > 0.0001
+            top = false
+    print("the picture stands upright: {top}")
+
+    # Over an edge: the faces that turn away are left out, unless asked for.
+    mut over := stamp
+    over.wide = 3.0
+    over.tall = 1.0
+    print("past the edges: {over.cut(block, item).triangle_count()} triangles of the front")
+    over.way = gfx3d.v3(-0.6, 0.0, -0.8)
+    over.at = gfx3d.v3(6.0, 1.0, 1.0)
+    over.deep = 3.0
+    wrapped := over.cut(block, item)
+    mut fronts := 0
+    mut sides := 0
+    for i in 0..wrapped.vertex_count()
+        if wrapped.normals[i * 3] > 0.9
+            sides += 1
+        if wrapped.normals[i * 3 + 2] > 0.9
+            fronts += 1
+    print("round a corner: {fronts > 0 and sides > 0 and fronts + sides == wrapped.vertex_count()}")
+    over.steep = 0.7
+    print("only the face it is pressed on: {over.cut(block, item).normals.enumerate().all(|p| p.0 % 3 == 2 or p.1.abs() < 0.001)}")
+    over.at = gfx3d.v3(50.0, 1.0, 1.0)
+    print("beside the thing: {over.cut(block, item).indices.len()}")
+
+    # A part of the picture.
+    mut part := stamp
+    part.left = 0.5
+    part.bottom = 0.25
+    shown := part.cut(block, item)
+    print("a part: {shown.uvs.enumerate().all(|p| if p.0 % 2 == 0 then p.1 >= 0.4999 else p.1 <= 0.2501)}")
+
+    # A thing turned and scaled keeps its mark where the stamp is.
+    mut turned := item
+    turned.turn = 0.4
+    turned.scale = gfx3d.v3(2.0, 0.5, 1.5)
+    m := turned.model().m
+    n := gfx3d.v3(m[8], m[9], m[10])
+    at := turned.at.plus(n)
+    held := gfx3d.Stamp(at: at, way: n.times(-1.0), wide: 0.4, tall: 0.4).cut(block, turned)
+    a, b := held.bounds()
+    print("turned and scaled: {b.x - a.x:.3} by {b.y - a.y:.3}")
+
+    # A keeper: its marks stand in the world, and the oldest goes first.
+    mut marks := gfx3d.Marks(most: 2)
+    mut spots := List[bool]()
+    for x in [4.5, 5.0, 5.5]
+        spots.push(marks.add(
+            gfx3d.Stamp(
+                at: gfx3d.v3(x, 1.0, 1.0),
+                way: gfx3d.v3(0.0, 0.0, -1.0),
+                wide: 0.2,
+                tall: 0.2,
+            ),
+            block,
+            item,
+        ))
+    spots.push(marks.add(stamp, gfx3d.empty_mesh(), item))
+    c, d := marks.mesh().bounds()
+    print("kept: {spots} {marks.pieces.len()}, around {marks.origin} from {c.x:.2} to {d.x:.2}")
+
+    # In a scene: over the solid thing, under what is see-through, and only
+    # where there is something to lie on.
+    mut r := render.software()
+    _ := r.add_mesh(block)
+    laid := r.add_mesh(piece)
+    pane := r.add_mesh(gfx3d.box(3.0, 3.0, 0.02))
+    mut red := item
+    red.mesh = laid
+    red.color = 0xff0000
+    red.veil = 0
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(5.0, 1.0, 4.0), gfx3d.v3(5.0, 1.0, 0.0), 50.0, 1.0),
+        [red, item],
+        0x203040,
+    )
+    scene.light.ambient = 1.0
+    scene.light.diffuse = 0.0
+    scene.veils = [gfx3d.Veil(laid: true)]
+    print("in order: {scene.draw_order()} {scene.is_laid(0)} {scene.is_laid(1)}")
+    whole := reds(mut r, scene)?
+    print("shows: {whole > 1000}")
+    scene.items[0].alpha = 0.4
+    print("faint: {r.render(scene, 100, 100)?.pixel(50, 50)}")
+    scene.items[0].alpha = 1.0
+    scene.items.push(gfx3d.Instance(
+        mesh: pane,
+        at: gfx3d.v3(5.0, 1.0, 2.0),
+        color: 0x00ff00,
+        alpha: 0.9,
+    ))
+    print("behind a pane: {scene.draw_order()} {reds(mut r, scene)?}")
+    _ := scene.items.pop()
+    scene.veils[0].far = 2.0
+    print("past its far: {reds(mut r, scene)?}")

@@ -6663,6 +6663,7 @@ fn Metal.fill_order(mut self, scene gfx3d.Scene)
     pictures := self.textures.len() - 1
     had := self.order.len()
     mut q := 0
+    mut laid := List[int]()
     mut clear := List[int]()
     for n in 0..scene.items.len()
         on := scene.items[n].mesh
@@ -6672,6 +6673,9 @@ fn Metal.fill_order(mut self, scene gfx3d.Scene)
             continue
         if self.pictures_late and not scene.items[n].pictured(pictures)
             continue
+        if scene.is_laid(n)
+            laid.push(n)
+            continue
         if scene.items[n].clear()
             clear.push(n)
             continue
@@ -6679,6 +6683,13 @@ fn Metal.fill_order(mut self, scene gfx3d.Scene)
             self.order.push(n)
         else
             self.order[q] = n
+        q += 1
+    # Marks lie on the solid items, in the order they are listed.
+    for w in 0..laid.len()
+        if q >= had
+            self.order.push(laid[w])
+        else
+            self.order[q] = laid[w]
         q += 1
     if clear.len() > 0
         clear.sort(by: |i| 0.0 - scene.camera.depth_of(scene.items[i].at))
@@ -6985,6 +6996,8 @@ fn Metal.run(
         mut blending := false
         mut unculled := false
         mut current := 0
+        # Whether the marks on surfaces are being drawn (std.gfx3d.131).
+        mut laying := false
         # The frame's block differs between draws only by the item's alpha, so
         # it is written and handed over when that changes or a new encoder
         # starts, not for every draw.
@@ -7001,7 +7014,9 @@ fn Metal.run(
         for q in 0..runs
             if owed and scene.items[plan.main[q].item].unshaded()
                 plain_ones.push(q + runs)
-            if scene.items[plan.main[q].item].clear() and plain_ones.len() > 0
+            if plain_ones.len() > 0
+                and scene.items[plan.main[q].item].clear()
+                and not scene.is_laid(plan.main[q].item)
                 for again in plain_ones
                     steps.push(again)
                 plain_ones.clear()
@@ -7017,6 +7032,8 @@ fn Metal.run(
                 # The shade over the frame, then these items as they were.
                 redrawing = true
                 owed = false
+                laying = false
+                unculled = false
                 msg0(enc, "endEncoding")
                 put_floats(f, frame_values(
                     scene,
@@ -7039,8 +7056,20 @@ fn Metal.run(
                 current = 0
                 written = -1.0
                 bound = unbound()
-            if scene.items[run.item].clear() and not blending
+            if not blending and not laying and scene.is_laid(run.item)
+                laying = true
+                unculled = true
+                written = -1.0
+                msg1(enc, "setDepthStencilState:", self.clear_depth)
+                msg1(enc, "setCullMode:", 0)
+            if scene.items[run.item].clear()
+                and not blending
+                and not (laying and scene.is_laid(run.item))
                 blending = true
+                unculled = false
+                if laying
+                    laying = false
+                    written = -1.0
                 if owed
                     owed = false
                     msg0(enc, "endEncoding")
@@ -7120,7 +7149,7 @@ fn Metal.run(
                     alpha,
                     slots,
                     last: last_copy,
-                    vp: shaken,
+                    vp: (if laying then gfx3d.laid_matrix(shaken, scene.camera.eye()) else shaken),
                     eye: self.eye_used,
                     tall: h.to_float(),
                     glass: mirror,

@@ -42,7 +42,8 @@
 ## `clouds` drifts the shadows of clouds over the land (std.gfx3d.124).
 ## `stones` gives the land a normal map, and `relief` in its place that map
 ## with depth (std.gfx3d.125); add `reliefshade` for its own shadow and
-## `relieffar` to see it 300 away instead of 15.
+## `relieffar` to see it 300 away instead of 15. `marks` lays 400 stains on the
+## land up to 70 from the eye (std.gfx3d.131).
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
@@ -158,6 +159,19 @@ fn strands(seed int, w int, h int, count int) image.Image
             px.push((60.0 * t).to_int().to_u8())
             px.push((alpha[y * w + x] * 255.0).to_int().to_u8())
     image.Image(width: w, height: h, pixels: bytes.from_list(px))
+
+## A dark stain that ends softly in a round, in the picture's alpha.
+fn stain(side int) image.Image
+    mut px := List[u8]()
+    for y in 0..side
+        for x in 0..side
+            u := (x.to_float() + 0.5) * 2.0 / side.to_float() - 1.0
+            v := (y.to_float() + 0.5) * 2.0 / side.to_float() - 1.0
+            share := (1.6 - 1.7 * (u * u + v * v) + 0.2 * (u * 9.0).sin() * (v * 7.0).sin())
+                .max(0.0)
+                .min(1.0)
+            px.extend([60, 45, 30, (share * 230.0).to_int().to_u8()])
+    image.Image(width: side, height: side, pixels: bytes.from_list(px))
 
 ## A normal map of round stones, 8 by 8, with their heights in its alpha.
 fn cobbles(size int) image.Image
@@ -607,6 +621,37 @@ fn main() ! render.RenderError
                     scene.items[n].relief = 0.1
                     scene.items[n].relief_shade = extras.contains("reliefshade")
                     scene.items[n].relief_far = if extras.contains("relieffar") then 300.0 else 15.0
+    if extras.contains("marks") and not unshared
+        # Stains 2.5 across on the land about the eye (std.gfx3d.131).
+        mut marks := gfx3d.Marks(most: 400)
+        eye := scene.camera.eye() else gfx3d.v3(0.0, 0.0, 0.0)
+        began := time.mono_ns()
+        for k in 0..400
+            x := eye.x + dice.next() * 70.0
+            z := eye.z + dice.next() * 70.0
+            i := (x / across).floor().to_int()
+            j := (z / across).floor().to_int()
+            if i < 0 or j < 0 or i >= chunks or j >= chunks
+                continue
+            _ := marks.add(
+                gfx3d.Stamp(
+                    at: gfx3d.v3(x, height(x, z), z),
+                    way: gfx3d.v3(0.0, -1.0, 0.0),
+                    wide: 2.5,
+                    tall: 2.5,
+                    deep: 3.0,
+                    turn: k.to_float(),
+                ),
+                land(16, across, (i % 8).to_float() * across, (j % 8).to_float() * across),
+                scene.items[j * chunks + i],
+            )
+        print("marks: {marks.pieces.len()}, {marks.mesh().triangle_count()} triangles, {(time.mono_ns() - began) / 400000} us each with its land made")
+        scene.veils.push(gfx3d.Veil(laid: true, far: 80.0))
+        scene.items.push(marks.item(
+            r.add_mesh(marks.mesh()),
+            r.add_texture(stain(128)),
+            scene.veils.len() - 1,
+        ))
     if extras.contains("clouds")
         # The shadows of clouds that drift over the land (std.gfx3d.124).
         scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), size: side)
