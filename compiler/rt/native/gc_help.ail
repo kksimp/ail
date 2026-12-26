@@ -28,6 +28,12 @@ G_N := 0
 G_SEQ := 8
 G_NEW := 16
 G_NEWI := 24
+## Windows: the address of `WaitOnAddress`, 0 without it; the helpers' thread ids, a word each
+## from `G_TIDS`; and from `G_WAIT` a call frame and compare word for each helper's wait
+## (`gch_sleep`), `G_STEP` apart.
+G_WFN := 32
+G_TIDS := 1280
+G_WAIT := 2048
 G_BUF := 64
 G_ST := 256
 G_STEP := 256
@@ -100,12 +106,14 @@ fn gch_win_entry() int
 ## everything they read is set, so a late helper is a helper like any other.
 fn gch_main(idx int)
     b := hs(H_GCH)
+    if target() == 3
+        store64(b + G_TIDS + 8 * idx, import_call("GetCurrentThreadId", 0, 0, 0, 0))
     m := heap_state()
     mut seen := 0
     while true
         s := atomic_load(b + G_SEQ)
         if s == seen
-            futex_wait_raw(b + G_SEQ, s)
+            gch_sleep(b, idx, s)
             continue
         seen = s
         g := atomic_load(global(GC_REQ))
@@ -113,6 +121,25 @@ fn gch_main(idx int)
             gc_par_work_on(b + G_ST + G_STEP * idx)
         elif g == 3
             gc_sweep_work()
+
+## Sleep while the mark count is `s`. A helper has no thread slot of its own (`thread_slot` gives it
+## the main thread's), so on Windows it must not wait with the runtime's `win_wait`: that builds
+## the call in the slot's buffers, which the main thread uses at the same time.
+fn gch_sleep(b int, idx int, s int)
+    if target() == 3
+        gch_win_wait(load64(b + G_WFN), b + G_WAIT + G_STEP * idx, b + G_SEQ, s)
+        return
+    futex_wait_raw(b + G_SEQ, s)
+
+## Whether the thread `tid` is a mark helper.
+fn gch_is_helper(tid int) bool
+    b := hs(H_GCH)
+    if b <= 0
+        return false
+    for i in 1..GCH_MAX + 1
+        if load64(b + G_TIDS + 8 * i) == tid
+            return true
+    false
 
 ## What the helpers' mark stacks look like: a helper that works changes its own at every object.
 fn gch_sig(b int, m int) int
@@ -192,6 +219,9 @@ fn gch_block() int
     # No sweep is open until one stores 0 here: a helper that wakes late from the first mark
     # reads `GC_REQ` 3 before that store, and would take a range the store then gives out again.
     atomic_store(heap_state() + 8 * H_GSNEXT, GS_CHUNKS)
+    # Looked up here, so that no helper does it: the lookup also uses the main thread's buffers.
+    if target() == 3
+        store64(made + G_WFN, win_sync(0))
     mut n := 0
     while n < want and gch_thread(made, n + 1)
         n += 1
