@@ -846,7 +846,78 @@ and not at all where that pixel shows no surface; a pixel with no surface, or
 with no share that counts, is left as it is. The frame is multiplied by the
 mean as at full size. The shade is slightly softer than at full size, keeps
 to the surface it belongs to at an edge, and costs about a third of the
-work. *(ADR 1750)*
+work. On Apple's chips a game should set it: at 2560 by 1440 on an M2 the
+horizons (std.gfx3d.91) took 4.5 ms of GPU time at full size and 1.9 ms at
+half, on an RTX 3070 0.7 ms and 0.3 ms. *(ADR 1750)*
+
+**std.gfx3d.91** — With `Occlusion.horizon` the wide shade of std.gfx3d.45 is
+found by horizons in place of the ring; `strength`, `radius`, the fade for a
+small `radius` on the screen, the contact shade (std.gfx3d.61), the mean of 4
+by 4 shares and `half` (std.gfx3d.71) are as they were, and as many depths are
+read. Through a pixel with a surface at `p` and normal `n` run
+`HORIZON_SLICES` (2) lines, the first at half of the pixel's `occlusion_turn`
+and the others evenly up to half a turn from it. Each way along a line
+`HORIZON_STEPS` (4) places are read, the place `j` at `horizon_step(j, reach,
+start: s)` pixels, `max(reach * ((j + s) / 4)^2, HORIZON_LEAST)` (3), for the ring's reach in
+pixels, where `s` is the pixel's `horizon_start`: one of 16 shares from 1/16
+to 1, each once in any 4 by 4 pixels and in another order than the turns, so
+that the mean of 4 by 4 shares has asked at 64 distances and the shade of a
+small thing is a soft pool, not rings at four distances.
+In the plane of the line and the line of sight, angles count from the
+direction to the eye; `lean` is the angle of `n`'s part in that plane, of
+length `weight`. A side's horizon starts at the surface's own plane,
+`cos(lean + 90°)` one way and `cos(lean - 90°)` the other, and a place at
+distance `far` from `p` raises it to `low + (c - low) * near`, where `c` is
+the cosine of its angle and `near` is `clamp((radius - far) / (HORIZON_FALL *
+radius), 0, 1)`: a place further than `radius` raises nothing. A line's open
+light is `horizon_open(weight, lean, top_fore, top_back)`: with each top's
+angle `h` kept within 90° of `lean`, `weight / 4` times the sum over both of
+`cos(lean) + 2 h sin(lean) - cos(2 h - lean)`. With nothing raised that is
+`horizon_whole(weight, lean)`, `weight * (cos(lean) + lean * sin(lean))`. The
+pixel's shade is `max(1 - sum of open / sum of whole, 0) * strength`, so a
+flat open surface has none whichever way it faces. Against the ring, a face
+with shallow steps beside it, as a neck under a chin, keeps its light, and a
+crease keeps its shade. *(ADR 1802)*
+
+```ail rules=std.gfx3d.91
+use std.gfx3d
+
+fn main()
+    how := gfx3d.Occlusion(radius: 0.5, horizon: true)
+    print(how.horizon)
+    # Nothing above a surface that faces the eye, then a wall on one side.
+    print(gfx3d.horizon_open(1.0, 0.0, 0.0, 0.0))
+    print(gfx3d.horizon_open(1.0, 0.0, 1.0, 0.0))
+    print(gfx3d.horizon_whole(1.0, 0.0))
+    print([gfx3d.horizon_step(j, 32.0) for j in 0..gfx3d.HORIZON_STEPS])
+```
+
+**std.gfx3d.112** — An item with `Instance.shade` false takes no shade of
+the corners (std.gfx3d.45, .61, .71, .91) and no contact shadow of the sun
+(std.gfx3d.90): its pixels are as in a frame with no `occlusion` and no
+`Light.contact`, and every other pixel is as with `shade` true, so the item
+still darkens the ground it stands on and throws its contact shadow. For the
+contact shadows a GPU's record of the item holds the ambient light and the
+glow together, never under -0.5, as -1 less that sum; a shader finds the
+light back as `max(v, -1 - v)` and walks for no contact shadow where `v` is
+-1 or under. It is for a thing lit from inside, as a
+lampshade, and for cards of hair or leaves, which that shade would grey or
+speckle. The item is drawn with the solid items, after those that take the
+shade (`Scene.draw_order`; of two solid items at exactly one depth the one
+that takes the shade then shows), so every depth a later step reads has it
+(the see-through items, the frame mirrored in the next, depth of field, a
+scaler). `Instance.unshaded()` says whether an item is such a one: solid or a
+cut-out, since a see-through item never takes that shade. The CPU's renderer
+leaves alone the pixels where such an item is nearer than what was drawn
+before it. A GPU draws the item once more after the shade is laid over the
+frame and before the light of the air (std.gfx3d.62) and the lamps' halos,
+with the pipeline it was drawn with, where it is in sight, writing no new
+surface: Metal where its depth is at most the frame's; Vulkan with the depths
+asked `UNSHADED_NEARER` (0.00000024, four of the smallest steps of a depth
+near 1) nearer, so that the same test passes again. At the edge of the item a
+pixel is mixed from its samples as before: the item's part unshaded, the
+rest shaded. A scene with no such item is drawn as before, with no more
+work. *(ADR 1818)*
 
 **std.gfx3d.72** — `sky_faces(sky, size = 128)` is the six pictures of a sky
 worked out from the air, in the order `environment` takes them (std.gfx3d.50),
@@ -2330,6 +2401,72 @@ fn main()
     mut down := lamp
     down.towards = gfx3d.v3(0.0, -1.0, 0.0)
     print(gfx3d.halo_march(gfx3d.v3(4.0, 2.0, 9.0), way, 30.0, down))
+```
+
+**std.gfx3d.90** — `Light.contact`, 0 by default, gives the sun the small
+shadows its map cannot hold, as of a stone, a collar or a blade of grass
+(contact shadows). A pixel of a solid item that faces the sun and that the
+shadow map leaves lit walks `contact` world units, under `CONTACT_REACH`
+(4), from its place towards the sun, through the depths of the frame before
+with the camera matrix that frame was drawn with (std.gfx3d.84). The walk
+asks one place for each pixel it covers in that frame, `contact_steps` (8)
+at most and `CONTACT_MOST` (16) at the very most: `n` places at `(i + start)
+/ n * contact_share(n, pixels)` of the walk, `start` being `shaft_start` of
+the pixel (std.gfx3d.62) and `contact_share` the lesser of 1 and `n *
+CONTACT_STRIDE (2) / pixels`. The places so lie at most 2 pixels apart from
+the walk's start, and a walk that covers more pixels than that is cut short:
+a shadow is at most `2 * contact_steps` pixels long however near it is. The
+first place that lies more
+than `0.004 + CONTACT_SKIN (0.004) * far` and less than `contact *
+CONTACT_THICK (0.25) + CONTACT_DEEP (0.01) * far` behind what the frame
+showed there, `far` its distance from that camera, and where the walk is
+more than `far * MIRROR_CLEAR / (2 h)` (1 pixel of a frame `h` high) above
+the surface it left, puts the pixel in shadow: the sun's light and its
+highlight are multiplied by `1 - much * contact_end(p)`, `contact_end`
+being 1 less a smooth step of `p = (i + start) / n` from `CONTACT_END` (0.6)
+to 1. `much`, from `contact_places`, is a smooth step
+of the pixels the walk covers from `CONTACT_LEAST` (1.5) to `CONTACT_FULL`
+(3): a surface so far that the walk covers under 1.5 pixels asks nothing,
+and the shadow comes in smoothly as it nears. A place outside the frame ends
+the walk. Nothing is shaded where a camera of that frame was behind either
+end of the walk, or where that frame did not show the pixel's own place:
+where its depth there differs by more than `0.01 + CONTACT_SAME (0.01) *
+far`, as behind something that has moved away or at the edge a turning
+camera has just brought in. Only the sun is shaded, not ambient light,
+lamps or what is mirrored; light that comes through a leaf from behind
+(std.gfx3d.55) is not; veils (std.gfx3d.68) are not; nor is an item drawn
+with a `cutoff` (std.gfx3d.25), whose thin edges would speckle, though it
+still shades what stands beside it. There is no frame before on the first
+frame, after the size changes and after a frame drawn without `contact` or
+`mirror_frame`: those frames have no contact shadows, so neither has a
+single picture drawn once. The frame after the camera jumps has them only
+where it still shows what the frame before showed.
+`light.contact_walk()` is 0 when it is off, which it also is at
+`contact_steps` under 1 and without sun (`diffuse` 0), and else the steps
+plus an eighth of the length: the last number of `Scene.mirror_block`,
+which with `contact` alone has a `reach` of 0. A scene without it is drawn
+by shaders without this code (`EXTRA_CONTACT`) and keeps no depths, as
+before to the bit. With it the frame's depths are kept as for ambient
+occlusion (std.gfx3d.45), and a cut-out's depth is exact (std.gfx3d.25).
+The renderers agree as closely as on the mirrored frame. A far view, whose
+walks are too short to ask anything, still pays for the kept depths and the
+larger shader: about 0.2 ms on an RTX 3070 and 0.35 ms on an M2 at 1920x1080.
+So a program leaves `contact` 0 in far views and where a frame's time is
+tight. *(ADR 1801)*
+
+```ail rules=std.gfx3d.90
+use std.gfx3d
+
+fn main()
+    mut sun := gfx3d.Light(dir: gfx3d.v3(-0.5, -0.7, -0.3), ambient: 0.3, diffuse: 0.9)
+    print(sun.contact_walk())
+    sun.contact = 0.4
+    sun.contact_steps = 12
+    print(sun.contact_walk())
+    print(gfx3d.contact_places(sun.contact_walk(), 1.0).0)
+    print(gfx3d.contact_places(sun.contact_walk(), 7.5).0)
+    print(gfx3d.contact_places(sun.contact_walk(), 90.0).0)
+    print(gfx3d.contact_end(0.25))
 ```
 
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds

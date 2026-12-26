@@ -114,7 +114,9 @@ SHADERS := """
         o.dir = float3(d.n0.w, d.n1.w, d.n2.w);
         o.tint = tint;
         o.sun = rgb_of(d.bones.y);
-        o.ambient = (d.color.w - d.bones.w) * rgb_of(d.bones.z) + d.bones.w;
+        // color.w is the ambient light and the glow, or -1 less that for an
+        // item that takes no shade (std.gfx3d.112).
+        o.ambient = (max(d.color.w, -1.0 - d.color.w) - d.bones.w) * rgb_of(d.bones.z) + d.bones.w;
         return o;
     }
     // Where a vertex's four joints take it, each times its weight (std.gfx3d.26).
@@ -305,6 +307,37 @@ SHADERS := """
         float far = f.glass[5].x * z / (1.0 + f.glass[5].y * z);
         float was = deep.read(uint2(int(xi), int(yi))).x;
         return float4(xi, yi, far - f.glass[5].x * was / (1.0 + f.glass[5].y * was), far);
+    }
+    // The share of the sun's light that reaches `from` past the small things
+    // the frame before showed (std.gfx3d.90, soft.contact_lit): a walk of
+    // `Light.contact` units along `sunward`, its places two pixels apart.
+    static float contact_lit(constant Frame& f, texture2d<float> deep, float3 from, float3 sunward,
+                             float facing, float start) \{
+        float walk = f.glass[5].w;
+        float length = (walk - floor(walk)) * 8.0;
+        float3 to = from + sunward * length;
+        float4 a = f.glass[0] * from.x + f.glass[1] * from.y + f.glass[2] * from.z + f.glass[3];
+        float4 e = f.glass[0] * to.x + f.glass[1] * to.y + f.glass[2] * to.z + f.glass[3];
+        if (a.w <= 0.05 || e.w <= 0.05) return 1.0;
+        float4 own = glass_at(f, deep, a, e, 0.0);
+        if (own.x < 0.0 || abs(own.z) > 0.01 + 0.01 * own.w) return 1.0;
+        float2 across = (e.xy / e.w - a.xy / a.w) * 0.5 * f.glass[4].zw;
+        float pixels = sqrt(dot(across, across));
+        float much = smoothstep(1.5, 3.0, pixels);
+        if (much <= 0.0) return 1.0;
+        int places = max(min(int(ceil(pixels)), int(walk)), 1);
+        float lift = length * facing;
+        // The share of the walk its places cover, gfx3d.CONTACT_STRIDE apart.
+        float covered = min(float(places) * 2.0 / pixels, 1.0);
+        for (int i = 0; i < places; i++) \{
+            float part = (float(i) + start) / float(places);
+            float t = part * covered;
+            float4 g = glass_at(f, deep, a, e, t);
+            if (g.x < 0.0) break;
+            if (g.z > 0.004 + 0.004 * g.w && g.z < length * 0.25 + 0.01 * g.w && t * lift > g.w * f.glass[5].z * 0.5)
+                return 1.0 - much * (1.0 - smoothstep(0.6, 1.0, part));
+        }
+        return 1.0;
     }
     // What the frame before showed where the line from `from` along `way`
     // meets it, and in w how much of it counts (std.gfx3d.84).
@@ -581,6 +614,17 @@ SHADERS := """
                 for (int i = -1; i <= 1; i++)
                     seen += near <= map.read(uint2(clamp(x + i, ends.x, ends.z), clamp(y + j, ends.y, ends.w))) ? across[i + 1] * down[j + 1] : 0.0;
             share = seen * 0.25;
+        }
+        if ((fx_set & 262144) != 0 && veil == 0 && cut <= 0.0 && in.color.w > -0.75 && f.glass[5].w > 0.0 && sun_facing > 0.0 && share > 0.0) \{
+            // The small shadows the map cannot hold (std.gfx3d.90); where
+            // the pixel asks first is gfx3d.shaft_start.
+            int cx = int(in.pos.x);
+            int cy = int(in.pos.y);
+            int cm = cx ^ cy;
+            int cturn = ((cm & 1) << 3) | ((cy & 1) << 2) | (cm & 2) | ((cy & 2) >> 1);
+            float strength = length(in.dir);
+            share *= contact_lit(f, was_deep, in.world, -in.dir / strength, sun_facing / strength,
+                                 (float(cturn) + 0.5) / 16.0);
         }
         // A sky's light: less of it from below (std.gfx3d.44).
         lit = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y) + in.sun * (lambert * share);
@@ -977,6 +1021,57 @@ SHADERS := """
             float far_out = min(wide / max(per, 1.0e-20), 48.0);
             float faded = min(max((far_out - 2.0) / 4.0, 0.0), 1.0);
             if (faded <= 0.0) continue;
+            if (pass == 0 && c.more.w > 0.0) \{
+                // The shade by horizons (std.gfx3d.91), as std.gfx3d.soft has
+                // it in horizon_shade: two lines a quarter turn apart, four
+                // places each way, and gfx3d.horizon_open of the two tops.
+                float3 v = -line;
+                // gfx3d.horizon_start.
+                float first = float(((((turn_x & 3) * 4 + (turn_y & 3)) * 5) & 15) + 1) * 0.0625;
+                float open = 0.0;
+                float whole = 0.0;
+                for (int s = 0; s < 2; s++) \{
+                    float angle = turn * 0.5 + float(s) * 1.57079633;
+                    float2 dir = float2(cos(angle), sin(angle));
+                    float3 ahead = crease_place(c, pos + dir, d) - p;
+                    float3 level = ahead - v * dot(ahead, v);
+                    float level_size = length(level);
+                    float3 side = level / max(level_size, 1.0e-20);
+                    float3 axis = cross(side, v);
+                    float3 inside = n - axis * dot(n, axis);
+                    float weight = length(inside);
+                    if (!(level_size > 0.0 && weight > 0.0)) continue;
+                    float lean = acos(min(max(dot(inside, v) / weight, -1.0), 1.0));
+                    if (dot(inside, side) < 0.0) lean = -lean;
+                    float arcs = 0.0;
+                    for (int way = 0; way < 2; way++) \{
+                        float sign = way == 0 ? 1.0 : -1.0;
+                        float low = cos(lean + sign * 1.57079633);
+                        float top = low;
+                        for (int j = 0; j < 4; j++) \{
+                            float share = (float(j) + first) * 0.25;
+                            float t = max(far_out * share * share, 3.0) * sign;
+                            int tx = int(floor(pos.x + dir.x * t));
+                            int ty = int(floor(pos.y + dir.y * t));
+                            if (tx < 0 || ty < 0 || tx > last_x || ty > last_y) continue;
+                            float there = deep.read(uint2(tx, ty)).x;
+                            if (there >= 1.0) continue;
+                            float3 seen = crease_place(c, float2(float(tx) + 0.5, float(ty) + 0.5), there) - p;
+                            float far = length(seen);
+                            if (!(far > 0.0)) continue;
+                            float near = min(max((wide - far) / (0.6 * wide), 0.0), 1.0);
+                            top = max(top, low + (dot(seen, v) / far - low) * near);
+                        }
+                        float edge = sign * acos(min(max(top, -1.0), 1.0));
+                        edge = lean + min(max(edge - lean, -1.57079633), 1.57079633);
+                        arcs += cos(lean) + 2.0 * edge * sin(lean) - cos(2.0 * edge - lean);
+                    }
+                    open += weight * arcs * 0.25;
+                    whole += weight * (cos(lean) + lean * sin(lean));
+                }
+                if (whole > 0.0) shade += max(1.0 - open / whole, 0.0) * strong * faded;
+                continue;
+            }
             float bias = per + 0.02 * wide;
             float least = 0.0001 * wide * wide;
             float co = cos(turn) * far_out;
@@ -1685,8 +1780,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 131071
-FX_TOLD := 131071 - 256
+FX_FULL := 393215
+FX_TOLD := 393215 - 256
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -1723,6 +1818,9 @@ pub struct Metal
     back_pso int
     depth int
     clear_depth int
+    ## For an item that takes no shade of the corners, drawn once more
+    ## (std.gfx3d.112): where it is as near as the depth, which is not written.
+    bare_depth int
     library int
     ## The shadow map and its pipeline, made for the first frame with shadows.
     map_pso int
@@ -2218,7 +2316,7 @@ fn pipeline(
     covered bool = false,
     whole bool = false,
     veil bool = false,
-    effects int = 131071,
+    effects int = 393215,
 ) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
     vf := msg1(library, "newFunctionWithName:", ns_string(vertex))
@@ -2409,6 +2507,9 @@ pub fn open() Metal ! MetalError
     # See-through surfaces are hidden by nearer ones and hide nothing.
     msg1(depth_desc, "setDepthWriteEnabled:", 0)
     clear_depth := msg1(device, "newDepthStencilStateWithDescriptor:", depth_desc)
+    # MTLCompareFunctionLessEqual is 3: the same pipeline gives the same depth.
+    msg1(depth_desc, "setDepthCompareFunction:", 3)
+    bare_depth := msg1(device, "newDepthStencilStateWithDescriptor:", depth_desc)
     msg0(depth_desc, "release")
     Metal(
         device: device,
@@ -2419,6 +2520,7 @@ pub fn open() Metal ! MetalError
         back_pso: back_pso,
         depth: depth,
         clear_depth: clear_depth,
+        bare_depth: bare_depth,
         library: library,
         flake_over: 0,
         flake_add: 0,
@@ -4332,6 +4434,7 @@ fn Metal.resume_main(
     frame int,
     swap bool,
     bare bool = false,
+    air bool = true,
 ) int
     creases := scene.occlusion_block(self.w, self.h) else []
     shafts := scene.shaft_pass(self.w, self.h) else []
@@ -4363,6 +4466,19 @@ fn Metal.resume_main(
             self.deep,
             creases,
         )
+    if air
+        self.air_over(enc, scene, swap)
+    else
+        self.start_main(enc, scene)
+    enc
+
+## The light of the air and the lamps' halos added to the frame, already
+## worked out (`resume_main`), and the main pass's state set again. Apart from
+## `resume_main` it follows the items drawn once more because they take no
+## shade of the corners (std.gfx3d.112): the air lies over them too.
+fn Metal.air_over(self, enc int, scene gfx3d.Scene, swap bool)
+    shafts := scene.shaft_pass(self.w, self.h) else []
+    halos := scene.halo_pass(self.w, self.h) else []
     if shafts.len() > 0
         over_frame(self.spare, enc, self.air_psos[1], self.air, self.deep, air_values(shafts, swap))
     if halos.len() > 0
@@ -4375,7 +4491,6 @@ fn Metal.resume_main(
             haze_values(halos, swap),
         )
     self.start_main(enc, scene)
-    enc
 
 # ---- Bloom (std.gfx3d.46) ----
 
@@ -4612,6 +4727,9 @@ fn Metal.run(
         self.moved_vp = scene.camera.view_proj
     # A frame kept for the next to mirror (std.gfx3d.84) is copied from there.
     mirroring := scene.mirror_frame != none
+    # Contact shadows walk through this frame's depths in the next
+    # (std.gfx3d.90).
+    walking := scene.light.contact_walk() > 0.0
     after := settling
         or look != none
         or adapt != none
@@ -4632,11 +4750,11 @@ fn Metal.run(
     hazy := scene.halo_pass(w, h) != none
     # The veils that fade where they meet a surface read the depths too
     # (std.gfx3d.68).
-    # Smoothing, focus, motion blur and the mirrored frame read only the
-    # depths the finished frame has. The see-through items write none, so
+    # Smoothing, focus, motion blur, the mirrored frame and the next frame's
+    # contact shadows read only the depths the finished frame has. The see-through items write none, so
     # those are the solid items' depths, and they are written out after the
     # pass: the color stays on the chip and nothing is taken up again.
-    late := settling or lens != none or streak != none or mirroring
+    late := settling or lens != none or streak != none or mirroring or walking
     mut owed := scene.occlusion_block(
         w,
         h,
@@ -4817,9 +4935,52 @@ fn Metal.run(
         # By number, and the item's and the mesh's fields read in place: a
         # copy of the item, with its pose, and of the mesh's record for every
         # draw were two blocks each for the collector.
-        for q in 0..plan.main.len()
+        # The runs in turn, and after the solid ones those that take no shade
+        # of the corners once more (std.gfx3d.112), counted from `runs` up.
+        runs := plan.main.len()
+        mut steps := List[int]()
+        mut plain_ones := List[int]()
+        for q in 0..runs
+            if owed and scene.items[plan.main[q].item].unshaded()
+                plain_ones.push(q + runs)
+            if scene.items[plan.main[q].item].clear() and plain_ones.len() > 0
+                for again in plain_ones
+                    steps.push(again)
+                plain_ones.clear()
+            steps.push(q)
+        for again in plain_ones
+            steps.push(again)
+        mut redrawing := false
+        for step in steps
+            q := step % runs
             run := plan.main[q]
             on := scene.items[run.item].mesh
+            if step >= runs and not redrawing
+                # The shade over the frame, then these items as they were.
+                redrawing = true
+                owed = false
+                msg0(enc, "endEncoding")
+                put_floats(f, frame_values(
+                    scene,
+                    lm,
+                    swap,
+                    1.0,
+                    slots,
+                    last: last_copy,
+                    vp: shaken,
+                    eye: self.eye_used,
+                ))
+                enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap, air: false)
+                msg1(enc, "setDepthStencilState:", self.bare_depth)
+                current = 0
+                written = -1.0
+                bound = unbound()
+            if step < runs and redrawing
+                redrawing = false
+                self.air_over(enc, scene, swap)
+                current = 0
+                written = -1.0
+                bound = unbound()
             if scene.items[run.item].clear() and not blending
                 blending = true
                 if owed
@@ -4943,6 +5104,8 @@ fn Metal.run(
             send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
             draws += 1
             indices += self.loaded[on].count * run.count
+        if redrawing
+            self.air_over(enc, scene, swap)
         if owed
             msg0(enc, "endEncoding")
             put_floats(f, frame_values(
@@ -5001,15 +5164,18 @@ fn Metal.run(
         self.encode_creases(command, [])
     if block := glow
         self.encode_glow(command, block, resolve)
-    if mirroring
-        # This frame for the next to mirror (std.gfx3d.84): its colors and
-        # the depths the passes between wrote, copied by the GPU.
-        if self.glass == 0
+    if mirroring or walking
+        # This frame for the next to mirror (std.gfx3d.84) or to walk
+        # through (std.gfx3d.90): its colors, for a mirror only, and the
+        # depths the passes between wrote, copied by the GPU.
+        if mirroring and self.glass == 0
             self.glass = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+        if self.glass_deep == 0
             self.glass_deep = texture(self.device, 55, self.w, self.h, 1, read: true)
-        if self.glass != 0 and self.glass_deep != 0 and self.deep != 0
+        if (self.glass != 0 or not mirroring) and self.glass_deep != 0 and self.deep != 0
             copy := msg0(command, "blitCommandEncoder")
-            msg2(copy, "copyFromTexture:toTexture:", resolve, self.glass)
+            if mirroring
+                msg2(copy, "copyFromTexture:toTexture:", resolve, self.glass)
             msg2(copy, "copyFromTexture:toTexture:", self.deep, self.glass_deep)
             msg0(copy, "endEncoding")
             self.glass_vp = shaken

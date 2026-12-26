@@ -578,6 +578,10 @@ struct Post
     first int
     middle int
     last int
+    ## Like `middle`, but it keeps the color's samples and the depth: for the
+    ## items drawn once more between the shade of the corners and the light
+    ## of the air (std.gfx3d.112), after which `middle` takes the frame up.
+    between int
 
 ## The device and what does not depend on the frame size.
 pub struct Vulkan
@@ -2051,12 +2055,18 @@ fn Vulkan.overlay_last(mut self, target Target) ! VulkanError
 ## of its colors, with the camera matrix it was drawn with. Its depths are
 ## the picture the passes between its parts made.
 fn Vulkan.glass_frame(mut self, scene gfx3d.Scene, target Target) ! VulkanError
-    if scene.mirror_frame == none
-        # A frame drawn without it is not mirrored later.
-        self.glass_vp = none
-        return
     w := target.w
     h := target.h
+    if scene.mirror_frame == none
+        # A frame drawn without it is not mirrored later. Contact shadows
+        # (std.gfx3d.90) walk through its depths alone, which the passes
+        # between its parts kept.
+        self.glass_vp = none
+        if scene.light.contact_walk() > 0.0
+            self.glass_w = w
+            self.glass_h = h
+            self.glass_vp = scene.shaken(self.smooth_count, w, h)
+        return
     if self.glass.len() != 3 or self.glass_w != w or self.glass_h != h
         self.drop_glass()
         # Usage: sampled 4 and transfer destination 2.
@@ -3256,6 +3266,7 @@ LIT_FULL := gfx3d.EXTRA_LAMP_SHADOWS
     + gfx3d.EXTRA_COVER
     + gfx3d.EXTRA_CONES
     + gfx3d.EXTRA_MANY
+    + gfx3d.EXTRA_CONTACT
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Vulkan.lit_set(mut self, mask int) int
@@ -4002,7 +4013,15 @@ fn Vulkan.record(
     beams := if parts := post then parts.beams else none
     hazes := if parts := post then parts.hazes else none
     mut owed := creases != none
+    # The runs that take no shade of the corners, and what each is drawn with:
+    # drawn once more after that shade (std.gfx3d.112).
+    takes := creases != none and scene.occlusion != none
+    mut bare_runs := List[int]()
+    mut bare_pipes := List[int]()
     middle := if parts := post then parts.middle else 0
+    # 0 with no light of the air: the items drawn once more are then in
+    # `middle` itself.
+    between := if parts := post then parts.between else 0
     if parts := post
         i64_at(pass_info, 16, parts.first)
     unsafe
@@ -4021,7 +4040,8 @@ fn Vulkan.record(
         deep := self.cut_runs.len() > 0 and self.cut_ahead(scene, lamps)
         ## The frame mirrored in the next reads this frame's depth, so it gets
         ## the cut-outs' exact depth after their colors (`cut_exact`).
-        exact := self.cut_exact == 1 or (self.cut_exact < 0 and scene.mirror_frame != none)
+        exact := self.cut_exact == 1
+            or (self.cut_exact < 0 and (scene.mirror_frame != none or scene.light.contact_walk() > 0.0))
         # The order of the runs: as planned, but with those cut-outs' colors
         # together where the first of them stood, last to first.
         mut turn := List[int]()
@@ -4163,10 +4183,39 @@ fn Vulkan.record(
                                 beams,
                                 hazes,
                                 pass_info,
-                                middle,
+                                if bare_runs.len() > 0 and between != 0 then between else middle,
                                 viewport,
                                 scissor,
+                                part: if bare_runs.len() > 0 then 1 else 0,
                             )
+                            if bare_runs.len() > 0
+                                vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
+                                if _ := shade
+                                    vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
+                                self.record_unshaded(
+                                    scene,
+                                    bare_runs,
+                                    bare_pipes,
+                                    layout,
+                                    instances,
+                                    lamps,
+                                    w,
+                                    h,
+                                )
+                                draws += bare_runs.len()
+                                if between != 0
+                                    self.record_creases(
+                                        made,
+                                        scene,
+                                        shade,
+                                        beams,
+                                        hazes,
+                                        pass_info,
+                                        middle,
+                                        viewport,
+                                        scissor,
+                                        part: 2,
+                                    )
                             owed = false
                             # The passes between bound their own of all these.
                             current = 0
@@ -4253,6 +4302,9 @@ fn Vulkan.record(
                     chosen = self.painted[at][which]
                     if now >= 0
                         chosen = self.lit_sets[now].pipes[5 + 4 * at + which]
+            if takes and n >= 0 and scene.items[n].unshaded()
+                bare_runs.push(q)
+                bare_pipes.push(chosen)
             if rear >= 0
                 chosen = self.cut_color
             if item_veiled and self.veil_pipes.len() == 2
@@ -4336,10 +4388,40 @@ fn Vulkan.record(
                     beams,
                     hazes,
                     pass_info,
-                    middle,
+                    if bare_runs.len() > 0 and between != 0 then between else middle,
                     viewport,
                     scissor,
+                    part: if bare_runs.len() > 0 then 1 else 0,
                 )
+                if bare_runs.len() > 0
+                    vkCmdSetScissor(cb, 0, 1, scissor)
+                    vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
+                    if _ := shade
+                        vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
+                    self.record_unshaded(
+                        scene,
+                        bare_runs,
+                        bare_pipes,
+                        layout,
+                        instances,
+                        lamps,
+                        w,
+                        h,
+                    )
+                    draws += bare_runs.len()
+                    if between != 0
+                        self.record_creases(
+                            made,
+                            scene,
+                            shade,
+                            beams,
+                            hazes,
+                            pass_info,
+                            middle,
+                            viewport,
+                            scissor,
+                            part: 2,
+                        )
                 vkCmdSetViewport(cb, 0, 1, viewport)
                 vkCmdSetScissor(cb, 0, 1, scissor)
         if not blending
@@ -4991,6 +5073,7 @@ fn Vulkan.record_creases(
     next int,
     viewport int,
     scissor int,
+    part int = 0,
 )
     cb := self.command
     block := scene.occlusion_block(made.w, made.h)
@@ -5018,7 +5101,7 @@ fn Vulkan.record_creases(
             (2, made.mix, made.mix_pipeline),
         ]
             # Without ambient occlusion only the depths are wanted.
-            if i > 0 and block == none
+            if (i > 0 and block == none) or part == 2
                 continue
             frame := made.frames[i]
             set := made.sets[i]
@@ -5053,23 +5136,87 @@ fn Vulkan.record_creases(
     if lit := beams
         if values := air
             if shaded := shade
-                self.record_beams(lit, made, values, shaded, viewport, scissor)
+                if part != 1
+                    self.record_beams(lit, made, values, shaded, viewport, scissor)
     if lit := hazes
         if values := scene.halo_pass(lit.w, lit.h)
             if shaded := shade
-                self.record_beams(
-                    lit,
-                    made,
-                    values,
-                    shaded,
-                    viewport,
-                    scissor,
-                    march: scene.halo_marches(),
-                )
+                if part != 1
+                    self.record_beams(
+                        lit,
+                        made,
+                        values,
+                        shaded,
+                        viewport,
+                        scissor,
+                        march: scene.halo_marches(),
+                    )
     unsafe
         i64_at(pass_info, 16, next)
         vkCmdBeginRenderPass(cb, pass_info, 0)
     for r in [push, flat, sets, small_view, small_cut]
+        release(r)
+
+## The solid items that take no shade of the corners (std.gfx3d.112), drawn
+## once more after that shade is laid over the frame and before the air's
+## light: run `runs[k]` of the plan with the pipeline `pipes[k]` it was drawn
+## with, so each puts back its own color where it is in sight. The depths are
+## asked a millionth nearer (`gfx3d.UNSHADED_NEARER`), so the pixels the item
+## won pass the same test again, and the positions are the same to the bit.
+fn Vulkan.record_unshaded(
+    self,
+    scene gfx3d.Scene,
+    runs List[int],
+    pipes List[int],
+    layout int,
+    instances int,
+    lamps bool,
+    w int,
+    h int,
+)
+    cb := self.command
+    nearer := rec(24)
+    f32_at(nearer, 8, w.to_float())
+    f32_at(nearer, 12, h.to_float())
+    f32_at(nearer, 20, 1.0 - gfx3d.UNSHADED_NEARER)
+    buffers := rec(48)
+    offsets := rec(48)
+    picture := rec(8)
+    unsafe
+        vkCmdSetViewport(cb, 0, 1, nearer)
+        for k in 0..runs.len()
+            run := self.planned.main[runs[k]]
+            item := scene.items[run.item]
+            mesh := item.mesh
+            vkCmdBindPipeline(cb, 0, pipes[k])
+            i64_at(buffers, 0, self.loaded[mesh].positions)
+            i64_at(buffers, 8, self.loaded[mesh].normals)
+            i64_at(buffers, 16, self.loaded[mesh].uvs)
+            i64_at(buffers, 24, instances)
+            i64_at(buffers, 32, self.loaded[mesh].colors)
+            i64_at(buffers, 40, self.loaded[mesh].skin)
+            self.stream_starts(offsets, mesh)
+            vkCmdBindVertexBuffers(cb, 0, if run.bends then 6 else 5, buffers, offsets)
+            vkCmdBindIndexBuffer(cb, self.loaded[mesh].indices, self.loaded[mesh].starts[4], 1)
+            ground := item.layers != none
+            for slot in 0..4
+                at := if slot == 0 then 0 else slot + 1
+                if slot > 0 and (not lamps or (at == 4 and not self.glows))
+                    continue
+                mut handle := item.emissive else ABSENT
+                if slot == 0
+                    handle = if ground then (item.layers else ABSENT) else (item.texture else ABSENT)
+                elif slot == 1
+                    handle = if ground then (item.weights else ABSENT) else (item.normals else ABSENT)
+                elif slot == 2
+                    handle = item.roughness else ABSENT
+                mut wanted := 0
+                if handle >= 0 and handle + 1 < self.textures.len()
+                    wanted = handle + 1
+                i64_at(picture, 0, self.textures[wanted])
+                vkCmdBindDescriptorSets(cb, 0, layout, at, 1, picture, 0, 0)
+            vkCmdDrawIndexed(cb, self.loaded[mesh].count, run.count, 0, 0, run.first)
+    for r in [nearer, buffers, offsets, picture]
         release(r)
 
 ## Between render passes: the air's light into the small picture, then added
@@ -6391,6 +6538,7 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
         or scene.veils_meet()
         or scene.smoothing != none
         or scene.mirror_frame != none
+        or scene.light.contact_walk() > 0.0
         or scene.focus_block(target.w, target.h) != none
         or scene.motion_block(self.moved_vp, target.w, target.h) != none
     lit := scene.bloom_block(target.w, target.h) != none
@@ -6401,6 +6549,7 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
     first := self.part(-1, -1, if shaded then 2 else 5, shaded, false)?
     middle := if shaded then self.part(2, 4, if lit then 5 else 2, false, not lit)? else 0
     last := if lit then self.part(2, -2, 2, false, true)? else 0
+    between := if shaded and (aired or hazy) then self.part(2, 4, 2, true, false)? else 0
     creases := if shaded then self.creased(target, scene.occlusion_half())? else none
     glow := if lit then self.glowing(target)? else none
     beams := if aired then self.beaming(target, false)? else none
@@ -6416,6 +6565,7 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
         first: first,
         middle: middle,
         last: last,
+        between: between,
     )
 
 # ---- Windows: frames presented by a swapchain, with no copy to the CPU ----

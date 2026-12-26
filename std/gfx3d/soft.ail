@@ -448,6 +448,23 @@ fn shade(
     mut lambert := light.diffuse * (if facing > 0.0 then facing else (0.0 - facing) * through)
     if map.len() > 0 and lambert > 0.0
         lambert = lambert * visible(map, slots, s, lambert)
+    # A cut-out takes none: its many thin edges would speckle. Nor does an
+    # item with `shade` off (std.gfx3d.112).
+    if facing > 0.0
+        and lambert > 0.0
+        and glass.len() > 0
+        and glass[23] > 0.0
+        and item.cutoff <= 0.0
+        and item.shade
+        # The small shadows the map cannot hold (std.gfx3d.90).
+        lambert = lambert * contact_lit(
+            glass,
+            glass_depth,
+            at,
+            light.dir.times(-1.0),
+            facing,
+            start,
+        )
     sun := rgb_of(light.sun_color)
     sky := rgb_of(light.ambient_color)
     # A sky's light: less of it from below (std.gfx3d.44).
@@ -535,7 +552,7 @@ fn shade(
             seen = surroundings(cube, back, as_gloss)
             if grade != none
                 seen = gfx3d.v3(seen.x.pow(2.2), seen.y.pow(2.2), seen.z.pow(2.2))
-        if glass.len() > 0 and unit.dot(sight) > 0.0
+        if glass.len() > 0 and glass[16] > 0.0 and unit.dot(sight) > 0.0
             # What the frame before showed where the mirrored line of sight
             # meets it (std.gfx3d.84), in place of the surroundings.
             sharp := gfx3d.mirror_sharp(material, polish, rough)
@@ -628,6 +645,54 @@ fn glass_at(
     yi := y.to_int().min(h - 1)
     far := glass[20] * z / (1.0 + glass[21] * z)
     (xi, yi, gfx3d.depth_gap((glass[20], glass[21]), deep[yi * w + xi], z), far)
+
+## The share of the sun's light that reaches `from` past the small things
+## the frame before showed (std.gfx3d.90): 0 where a walk of
+## `Light.contact` units along `sunward`, the unit vector to the sun, goes
+## behind one of them, more where that is near the walk's end, 1 where it is
+## free, where the walk covers too few pixels, and where the frame before did
+## not show `from` itself. `facing` is how squarely the surface faces the sun
+## and `start`, from 0 to 1, where between two places the walk asks first; a
+## place counts once the walk is half of `MIRROR_CLEAR` pixels above the
+## surface, or a surface seen at a low angle shades itself. After the
+## screen-space shadows of Bend Studio's "Days Gone" (SIGGRAPH 2023), walked
+## in the main pass over one frame's delay; none of its code is used.
+fn contact_lit(
+    glass List[float],
+    deep List[float],
+    from gfx3d.Vec3,
+    sunward gfx3d.Vec3,
+    facing float,
+    start float,
+) float
+    walk := glass[23]
+    length := (walk - walk.floor()) * 8.0
+    a := clip_of(glass, from)
+    e := clip_of(glass, from.plus(sunward.times(length)))
+    if a.3 <= 0.05 or e.3 <= 0.05
+        return 1.0
+    x0, _, gap0, far0 := glass_at(glass, deep, a, e, 0.0)
+    if x0 < 0 or gap0.abs() > 0.01 + gfx3d.CONTACT_SAME * far0
+        return 1.0
+    dx := (e.0 / e.3 - a.0 / a.3) * 0.5 * glass[18]
+    dy := (e.1 / e.3 - a.1 / a.3) * 0.5 * glass[19]
+    pixels := (dx * dx + dy * dy).sqrt()
+    places, much := gfx3d.contact_places(walk, pixels)
+    if places == 0
+        return 1.0
+    share := gfx3d.contact_share(places, pixels)
+    lift := length * facing
+    for i in 0..places
+        part := (i.to_float() + start) / places.to_float()
+        t := part * share
+        x, _, gap, far := glass_at(glass, deep, a, e, t)
+        if x < 0
+            break
+        if gap > 0.004 + gfx3d.CONTACT_SKIN * far
+            and gap < length * gfx3d.CONTACT_THICK + gfx3d.CONTACT_DEEP * far
+            and t * lift > far * glass[22] * 0.5
+            return 1.0 - much * gfx3d.contact_end(part)
+    1.0
 
 ## What the frame before showed where the line from `from` along `way`
 ## meets it, each channel from 0 to 1, and how much of it counts: 0 for a
@@ -1030,6 +1095,7 @@ fn fill_triangle(
                 or wetness > 0.0
                 or item.through > 0.0
                 or veil != none
+                or (glass.len() > 0 and glass[23] > 0.0)
                 sum := a.p.times(pa).plus(b.p.times(pb)).plus(c.p.times(pc))
                 at_world = sum.times(1.0 / (pa + pb + pc))
             # Water's ripples turn its normal (std.gfx3d.69).
@@ -1796,13 +1862,18 @@ pub fn draw_deep(
     mut hazes := scene.halo_pass(w, h)
     # Creases are shaded once the solid items are drawn (std.gfx3d.45).
     mut creases := scene.occlusion_block(w, h)
+    # The depths before the first solid item that takes no such shade
+    # (std.gfx3d.112): where such items are then nearer, the pixel is theirs.
+    mut shaded_depth := List[float]()
     for n in scene.draw_order()
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= meshes.len()
             continue
+        if creases != none and shaded_depth.len() == 0 and item.unshaded()
+            shaded_depth = depth
         if item.clear()
             if block := creases
-                occlude(mut px, depth, block, w, h)
+                occlude(mut px, depth, block, w, h, before: shaded_depth)
                 creases = none
             if block := beams
                 shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
@@ -1876,7 +1947,7 @@ pub fn draw_deep(
                     many: many,
                 )
     if block := creases
-        occlude(mut px, depth, block, w, h)
+        occlude(mut px, depth, block, w, h, before: shaded_depth)
     if block := beams
         shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
     if block := hazes
@@ -2019,6 +2090,16 @@ fn unprojected(block List[float], x int, y int, d float, shift float = 0.5) gfx3
     qw := block[3] * nx + block[7] * ny + block[11] * d + block[15]
     gfx3d.v3(qx / qw, qy / qw, qz / qw)
 
+## `unprojected` for a place in the picture that need not be a pixel's middle.
+fn unprojected_at(block List[float], fx float, fy float, d float) gfx3d.Vec3
+    nx := fx / block[18] * 2.0 - 1.0
+    ny := 1.0 - fy / block[19] * 2.0
+    qx := block[0] * nx + block[4] * ny + block[8] * d + block[12]
+    qy := block[1] * nx + block[5] * ny + block[9] * d + block[13]
+    qz := block[2] * nx + block[6] * ny + block[10] * d + block[14]
+    qw := block[3] * nx + block[7] * ny + block[11] * d + block[15]
+    gfx3d.v3(qx / qw, qy / qw, qz / qw)
+
 ## How much of its light the pixel `x`, `y` keeps (std.gfx3d.45), from the
 ## depths of the picture alone: 1 for the background.
 fn open_share(
@@ -2064,23 +2145,24 @@ fn open_share(
         return 1.0
     n := turned.times(1.0 / size)
     turn := gfx3d.occlusion_turn(turn_x, turn_y)
-    mut shade := ring_shade(
-        depth,
-        block,
-        ring,
-        w,
-        h,
-        x,
-        y,
-        p,
-        n,
-        per,
-        radius,
-        block[17],
-        turn,
-        0.0,
-        n,
-    )
+    mut shade := if block[23] > 0.0
+        horizon_shade(
+            depth,
+            block,
+            w,
+            h,
+            x,
+            y,
+            p,
+            n,
+            radius,
+            block[17],
+            reach,
+            turn,
+            gfx3d.horizon_start(turn_x, turn_y),
+        ) * fade
+    else
+        ring_shade(depth, block, ring, w, h, x, y, p, n, per, radius, block[17], turn, 0.0, n)
     if block[20] > 0.0
         # The tighter shade where things touch (std.gfx3d.61).
         # What stands on a floor hides its own underside, so what is seen
@@ -2105,6 +2187,83 @@ fn open_share(
             along_view,
         )
     1.0 - shade.max(0.0).min(1.0)
+
+## The light the place `p` at pixel `x`, `y` with normal `n` loses to what
+## rises above its horizon (std.gfx3d.91), at `strength`: along
+## `gfx3d.HORIZON_SLICES` lines through the pixel, the first at half of `turn`,
+## the highest place within `radius` each way, `gfx3d.HORIZON_STEPS` places a
+## side out to `reach` pixels, and `gfx3d.horizon_open` of the two, as a
+## share of `gfx3d.horizon_whole`.
+fn horizon_shade(
+    depth List[float],
+    block List[float],
+    w int,
+    h int,
+    x int,
+    y int,
+    p gfx3d.Vec3,
+    n gfx3d.Vec3,
+    radius float,
+    strength float,
+    reach float,
+    turn float,
+    start float,
+) float
+    cx := x.to_float() + 0.5
+    cy := y.to_float() + 0.5
+    d := depth[y * w + x]
+    from := p.minus(unprojected_at(block, cx, cy, 0.0))
+    long := from.length()
+    if not (long > 0.0)
+        return 0.0
+    # Towards the eye.
+    v := from.times(-1.0 / long)
+    mut open := 0.0
+    mut whole := 0.0
+    for s in 0..gfx3d.HORIZON_SLICES
+        angle := turn * 0.5 + s.to_float() * 3.14159265 / gfx3d.HORIZON_SLICES.to_float()
+        ax := angle.cos()
+        ay := angle.sin()
+        # The line's direction in the world, square to the line of sight.
+        along := unprojected_at(block, cx + ax, cy + ay, d).minus(p)
+        level := along.minus(v.times(along.dot(v)))
+        size := level.length()
+        if not (size > 0.0)
+            continue
+        side := level.times(1.0 / size)
+        # The normal as the line's plane has it, and its angle from the eye.
+        axis := side.cross(v)
+        inside := n.minus(axis.times(n.dot(axis)))
+        weight := inside.length()
+        if not (weight > 0.0)
+            continue
+        cos_n := (inside.dot(v) / weight).max(-1.0).min(1.0)
+        lean := if inside.dot(side) < 0.0 then 0.0 -
+            gfx3d.horizon_angle(cos_n) else gfx3d.horizon_angle(cos_n)
+        mut tops := [(lean + 1.57079633).cos(), (lean - 1.57079633).cos()]
+        for way in 0..2
+            sign := if way == 0 then 1.0 else -1.0
+            low := tops[way]
+            for j in 0..gfx3d.HORIZON_STEPS
+                t := gfx3d.horizon_step(j, reach, start: start) * sign
+                tx := (cx + ax * t).floor().to_int()
+                ty := (cy + ay * t).floor().to_int()
+                if tx < 0 or ty < 0 or tx >= w or ty >= h
+                    continue
+                there := depth[ty * w + tx]
+                if there >= 1.0
+                    continue
+                seen := unprojected(block, tx, ty, there).minus(p)
+                far := seen.length()
+                if not (far > 0.0)
+                    continue
+                near := ((radius - far) / (gfx3d.HORIZON_FALL * radius)).max(0.0).min(1.0)
+                tops[way] = tops[way].max(low + (seen.dot(v) / far - low) * near)
+        open += gfx3d.horizon_open(weight, lean, tops[0], tops[1])
+        whole += gfx3d.horizon_whole(weight, lean)
+    if not (whole > 0.0)
+        return 0.0
+    (1.0 - open / whole).max(0.0) * strength
 
 ## How much of what lies within `radius` of the place `p`, at pixel `x`, `y`
 ## with normal `n`, rises in front of it: the shade of one ring of
@@ -2157,10 +2316,17 @@ fn ring_shade(
 
 ## Darkens the picture's creases (std.gfx3d.45): each pixel's share as a byte,
 ## then the mean of the 4 by 4 shares around it times its color.
-fn occlude(mut px List[u8], depth List[float], block List[float], w int, h int)
+fn occlude(
+    mut px List[u8],
+    depth List[float],
+    block List[float],
+    w int,
+    h int,
+    before List[float] = [],
+)
     ring := gfx3d.occlusion_ring()
     if block[22] > 0.0
-        occlude_half(mut px, depth, block, ring, w, h)
+        occlude_half(mut px, depth, block, ring, w, h, before: before)
         return
     mut shares := [255.to_u8() for _ in 0..w * h]
     for y in 0..h
@@ -2173,6 +2339,10 @@ fn occlude(mut px List[u8], depth List[float], block List[float], w int, h int)
                 for i in -2..2
                     sum += shares[(y + j).max(0).min(h - 1) * w + (x + i).max(0).min(w - 1)].to_int()
             if sum == 16 * 255
+                continue
+            # An item that takes no shade is nearer here than what was drawn
+            # before it (std.gfx3d.112).
+            if before.len() > 0 and depth[y * w + x] < before[y * w + x]
                 continue
             share := sum.to_float() / (16.0 * 255.0)
             at := (y * w + x) * 4
@@ -2190,6 +2360,7 @@ fn occlude_half(
     ring List[float],
     w int,
     h int,
+    before List[float] = [],
 )
     hw := (w + 1) / 2
     hh := (h + 1) / 2
@@ -2201,7 +2372,7 @@ fn occlude_half(
     for y in 0..h
         for x in 0..w
             d := depth[y * w + x]
-            if d >= 1.0
+            if d >= 1.0 or (before.len() > 0 and d < before[y * w + x])
                 continue
             own := block[24] * d / (1.0 + block[25] * d)
             x0 := (x - 1).max(0) / 2

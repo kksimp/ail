@@ -1,0 +1,111 @@
+## Contact shadows (std.gfx3d.90): with `Light.contact` a lit place walks
+## that far towards the sun through the depths of the frame before and is in
+## shadow where something small stood in the way. The first frame has none
+## to walk through, and a scene without it is drawn as before.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## How many pixels of the two pictures differ.
+fn apart(a image.Image, b image.Image) int
+    mut count := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if a.pixel(x, y) != b.pixel(x, y)
+                count += 1
+    count
+
+## How many pixels of `b` are darker than in `a`, left of the column `x0`
+## and from it on.
+fn darker(a image.Image, b image.Image, x0 int)(int, int)
+    mut left := 0
+    mut right := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if ((b.pixel(x, y) >> 16) & 255) + 8 < ((a.pixel(x, y) >> 16) & 255)
+                if x < x0
+                    left += 1
+                else
+                    right += 1
+    (left, right)
+
+fn main() ! render.RenderError
+    off := gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.3, diffuse: 0.8)
+    print("off: walk {off.contact_walk()}")
+    on := gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.3, diffuse: 0.8, contact: 0.4)
+    print("on: 8 places and 0.4 units {(on.contact_walk() - 8.05).abs() < 0.000001}")
+    many := gfx3d.Light(
+        dir: gfx3d.v3(0.0, -1.0, 0.0),
+        ambient: 0.3,
+        diffuse: 0.8,
+        contact: 9.0,
+        contact_steps: 99,
+    )
+    print("at most {many.contact_walk().to_int()} places, under {gfx3d.CONTACT_REACH} units {(many.contact_walk() - 16.0) * 8.0 < gfx3d.CONTACT_REACH}")
+    print("a walk of 1 pixel asks {gfx3d.contact_places(8.05, 1.0).0}, of 5 pixels {gfx3d.contact_places(8.05, 5.0).0}, of 40 {gfx3d.contact_places(8.05, 40.0).0}")
+    print("a shadow counts in full from 3 pixels {gfx3d.contact_places(8.05, 3.0).1 == 1.0}, half at {gfx3d.contact_places(8.05, 2.25).1}")
+    print("and fades at the walk's end {gfx3d.contact_end(0.5)}, half at 0.8 {(gfx3d.contact_end(0.8) - 0.5).abs() < 0.000001}, {gfx3d.contact_end(1.0)}")
+    mut r := render.software()
+    ground := r.add_mesh(gfx3d.box(40.0, 0.2, 40.0))
+    stone := r.add_mesh(gfx3d.box(0.3, 0.2, 0.3))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.6, 2.4), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [
+            gfx3d.Instance(mesh: ground, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xb0b0b0),
+            gfx3d.Instance(mesh: stone, at: gfx3d.v3(0.0, 0.1, 0.0), color: 0xb0b0b0),
+        ],
+        0x000000,
+    )
+    # The sun stands to the right: the shadow falls to the left.
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.7, -0.7, 0.0).unit(), ambient: 0.3, diffuse: 0.8)
+    print("off: extras {scene.lit_extras()}, block {scene.mirror_block(cam.view_proj, 96, 96) == none}")
+    plain := r.render(scene, 96, 96)?
+    scene.light.contact = 0.4
+    scene.light.contact_steps = 16
+    print("on: extras {scene.lit_extras()}, no block without a frame {scene.mirror_block(none, 96, 96) == none}")
+    block := scene.mirror_block(cam.view_proj, 96, 96) else []
+    print("block {block.len()} numbers, no mirror {block[16]}, size {block[18]} {block[19]}, walk {block[23]}")
+    mut fresh := render.software()
+    _ := fresh.add_mesh(gfx3d.box(40.0, 0.2, 40.0))
+    _ := fresh.add_mesh(gfx3d.box(0.3, 0.2, 0.3))
+    first := fresh.render(scene, 96, 96)?
+    print("the first frame has nothing to walk through {apart(plain, first) == 0}")
+    second := fresh.render(scene, 96, 96)?
+    left, right := darker(plain, second, 48)
+    print("the second has a shadow left of the stone {left > 20}, none right of it {right == 0}")
+    third := fresh.render(scene, 96, 96)?
+    print("and the picture stays {apart(second, third) == 0}")
+    # The sun from the other side.
+    scene.light.dir = gfx3d.v3(0.7, -0.7, 0.0).unit()
+    _ := fresh.render(scene, 96, 96)?
+    scene.light.contact = 0.0
+    turned := fresh.render(scene, 96, 96)?
+    scene.light.contact = 0.4
+    _ := fresh.render(scene, 96, 96)?
+    left2, right2 := darker(turned, fresh.render(scene, 96, 96)?, 48)
+    print("with the sun on the left the shadow is on the right {right2 > 20 and left2 == 0}")
+    # A frame of another size has none before it.
+    scene.light.contact = 0.0
+    small := fresh.render(scene, 64, 64)?
+    scene.light.contact = 0.4
+    print("another size starts again {apart(small, fresh.render(scene, 64, 64)?) == 0}")
+    # A short walk covers too few pixels to ask anything.
+    scene.light.contact = 0.01
+    _ := fresh.render(scene, 96, 96)?
+    print("a walk under two pixels shades nothing {apart(turned, fresh.render(scene, 96, 96)?) == 0}")
+    # The places lie two pixels apart, and a longer walk is cut short.
+    print("8 places cover {gfx3d.contact_share(8, 40.0)} of 40 pixels, 5 places all of 10 {gfx3d.contact_share(5, 10.0) == 1.0}")
+    # A cut-out takes no contact shadow: here the ground is one.
+    scene.light.contact = 0.0
+    scene.items[0].cutoff = 0.5
+    bare := fresh.render(scene, 96, 96)?
+    scene.light.contact = 0.4
+    _ := fresh.render(scene, 96, 96)?
+    print("a cut-out takes none {apart(bare, fresh.render(scene, 96, 96)?) == 0}")
+    scene.items[0].cutoff = 0.0
+    # No sun, no shadow.
+    scene.light.contact = 0.4
+    scene.light.diffuse = 0.0
+    print("without the sun it is off {scene.lit_extras() == 0}")

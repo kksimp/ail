@@ -20,14 +20,17 @@
 ## patches 8 times their size), `veils` (200 puffs of smoke that fade where
 ## they meet the land), `water` (one rippled sheet over the land), `smooth`
 ## (each frame smoothed with the one before), `halfocclusion` (ambient
-## occlusion worked out at half size), `look` (the frame's colors graded) and
+## occlusion worked out at half size), `horizons` and `halfhorizons` (ambient
+## occlusion by horizons, std.gfx3d.91, at full and at half size), `look` (the frame's colors graded) and
 ## `eye` (the exposure follows how bright the frames come out) turns one more
 ## effect on; `sharpen` sharpens the finished frame and `enlarge=2560x1440`
 ## draws WIDTH by HEIGHT and enlarges each frame to that size (std.gfx3d.99); `materials` makes every item a material (std.gfx3d.81), one in
 ## four a metal; `puddles` puts puddles on the wet ground (std.gfx3d.82), `rings` rings
 ## of raindrops in them (std.gfx3d.83), `reflections` makes them mirror
-## the frame before (std.gfx3d.84), and `cover` keeps the rain off what lies
-## under something (std.gfx3d.85).
+## the frame before (std.gfx3d.84), `cover` keeps the rain off what lies
+## under something (std.gfx3d.85), and `small` gives the sun contact shadows
+## (std.gfx3d.90; `small4`, `small8`, `small12` and `small16` with that many
+## places a walk, best seen with `close`).
 ## With `walkers` as well, 300 props spread over the land walk to and fro in
 ## every frame, as figures in a game do: what stands still is then all that a
 ## renderer can keep from the frame before.
@@ -356,6 +359,17 @@ fn main() ! render.RenderError
         if scene.puddles == none
             scene.puddles = gfx3d.Puddles()
         scene.mirror_frame = gfx3d.MirrorFrame()
+    for word, steps in [
+        ("small", 8),
+        ("small4", 4),
+        ("small8", 8),
+        ("small12", 12),
+        ("small16", 16),
+    ]
+        if extras.contains(word)
+            # The sun's contact shadows (std.gfx3d.90), with that many places.
+            scene.light.contact = 0.5
+            scene.light.contact_steps = steps
     if extras.contains("materials")
         # Every item a material (std.gfx3d.81), one in four a metal.
         for n in 0..scene.items.len()
@@ -378,6 +392,13 @@ fn main() ! render.RenderError
         scene.light.bounce = 0.4
     if extras.contains("contact")
         scene.occlusion = gfx3d.Occlusion(radius: 0.6, contact: 1.5)
+    if extras.contains("horizons") or extras.contains("halfhorizons")
+        # The shade by horizons (std.gfx3d.91), at full or at half size.
+        scene.occlusion = gfx3d.Occlusion(
+            radius: 0.6,
+            horizon: true,
+            half: extras.contains("halfhorizons"),
+        )
     if extras.contains("shafts")
         scene.light.shadows = true
         scene.light.shafts = 0.2

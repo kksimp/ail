@@ -228,6 +228,19 @@ pub struct Light
     ## where the sun comes past what casts shadows, and haze in the open. It
     ## needs `shadows` (std.gfx3d.62).
     pub shafts float = 0.0
+    ## Above 0, the sun's small shadows that its map cannot hold, as of a
+    ## stone, a collar or a blade of grass: each lit place walks this many
+    ## world units towards the sun through the depths of the frame before, and
+    ## is in shadow where something stood in the way (std.gfx3d.90). At most
+    ## `CONTACT_REACH`.
+    ## Leave it 0 in a far view, as from the air, or when a frame's time is
+    ## tight: a view too far to show these shadows still pays for them, about
+    ## 0.2 ms on an RTX 3070 and 0.35 ms on an M2 at 1920x1080.
+    pub contact float = 0.0
+    ## The most places one walk asks, 1 to `CONTACT_MOST`: a walk asks one a
+    ## pixel it covers, so a far surface asks fewer and one whose walk covers
+    ## under `CONTACT_LEAST` pixels none.
+    pub contact_steps int = 8
 
 pub fn default_light() Light
     Light(dir: v3(-0.4, -0.8, -0.45).unit(), ambient: 0.35, diffuse: 0.65)
@@ -447,6 +460,11 @@ pub struct Instance
     ## The number in `Scene.veils` of the veil the item is drawn as
     ## (std.gfx3d.68): see-through and soft, as smoke, snow or a glow.
     pub veil int? = none
+    ## Whether the item takes the shade of the frame's corners and the sun's
+    ## contact shadows (std.gfx3d.45, .90, .112): not for a thing lit from
+    ## inside, as a lampshade, or cards of hair, which they would grey or
+    ## speckle. It gives both either way.
+    pub shade bool = true
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints.
@@ -1468,6 +1486,8 @@ pub EXTRA_COVER := 16384
 pub EXTRA_CONES := 32768
 ## Many lamps, found by the cell a place is in (std.gfx3d.87).
 pub EXTRA_MANY := 65536
+## Contact shadows (std.gfx3d.90). 131072 is the finishes' (std.gfx3d.89).
+pub EXTRA_CONTACT := 262144
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -1522,6 +1542,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
             out += EXTRA_FRAME
     if (found & ITEMS_MATERIAL) != 0
         out += EXTRA_MATERIAL
+    if self.light.contact_walk() > 0.0
+        out += EXTRA_CONTACT
     if self.wetness > 0.0
         out += EXTRA_WET
         if self.puddle_block().0 > 0.0
@@ -1782,28 +1804,92 @@ pub MIRROR_SHARP := 256.0
 pub MIRROR_SMOOTH := 0.1
 pub MIRROR_ROUGH := 0.35
 
-## What mirroring the frame before needs (std.gfx3d.84), or `none` when it is
-## off, cut, or there is no such frame: the 16 numbers of the camera matrix
-## `before` that frame was drawn with, then `reach`, `thick`, the width and
-## height, and that camera's `curve_of` with two zeros.
+## The longest walk of `Light.contact`, in world units, and the most places
+## one may ask (std.gfx3d.90).
+pub CONTACT_REACH := 4.0
+pub CONTACT_MOST := 16
+## A walk that covers under `CONTACT_LEAST` pixels asks nothing and shades
+## nothing; from `CONTACT_FULL` pixels it shades in full.
+pub CONTACT_LEAST := 1.5
+pub CONTACT_FULL := 3.0
+## A place of the walk is behind something when it lies more than
+## `CONTACT_SKIN` of its distance from the eye, and 0.004 units, behind what
+## the frame showed, and no more than the walk's length and `CONTACT_DEEP` of
+## the distance: what stands further in front is taken to be too thin to
+## reach it.
+pub CONTACT_SKIN := 0.004
+pub CONTACT_THICK := 0.25
+pub CONTACT_DEEP := 0.01
+## The frame before showed the walk's own place when their distances differ
+## by under 0.01 units and `CONTACT_SAME` of the distance; a place it did not
+## show, as behind something that has moved away, is not shaded.
+pub CONTACT_SAME := 0.01
+## Past this share of the places asked a shadow fades out, to nothing at
+## the last.
+pub CONTACT_END := 0.6
+## How many pixels apart the places of a walk lie.
+pub CONTACT_STRIDE := 2.0
+
+## What `contact` and `contact_steps` come to as one number: the steps, 1 to
+## `CONTACT_MOST`, plus an eighth of the walk's length, which is under
+## `CONTACT_REACH`; 0 when contact shadows are off (std.gfx3d.90). It is the
+## last float of `Scene.mirror_block`.
+pub fn Light.contact_walk(self) float
+    if self.contact <= 0.0 or self.diffuse <= 0.0 or self.contact_steps < 1
+        return 0.0
+    self.contact_steps.min(CONTACT_MOST).to_float() + self.contact.min(CONTACT_REACH - 0.01) / 8.0
+
+## How many places a walk that covers `pixels` pixels asks, with `walk` from
+## `contact_walk`, and how much of its shadow counts (std.gfx3d.90).
+pub fn contact_places(walk float, pixels float)(int, float)
+    much := smooth_step(CONTACT_LEAST, CONTACT_FULL, pixels)
+    if much <= 0.0
+        return (0, 0.0)
+    (pixels.ceil().to_int().min(walk.to_int()).max(1), much)
+
+## The share of a walk over `pixels` pixels that its `places` cover
+## (std.gfx3d.90): they lie `CONTACT_STRIDE` pixels apart from the walk's
+## start, so that nothing a pixel wide slips between two of them, and a walk
+## that is longer on the screen is cut short.
+pub fn contact_share(places int, pixels float) float
+    if pixels <= 0.0
+        return 1.0
+    (places.to_float() * CONTACT_STRIDE / pixels).min(1.0)
+
+## How much of a shadow found at the share `t` of a walk counts.
+pub fn contact_end(t float) float
+    1.0 - smooth_step(CONTACT_END, 1.0, t)
+
+## What following a line through the frame before needs (std.gfx3d.84, .90),
+## or `none` when neither `mirror_frame` nor `Light.contact` asks for it or
+## there is no such frame: the 16 numbers of the camera matrix `before` that
+## frame was drawn with, then `reach` (0 without a mirrored frame), `thick`,
+## the width and height, that camera's `curve_of`, `MIRROR_CLEAR` pixels as a
+## share of the distance, and `Light.contact_walk`.
 pub fn Scene.mirror_block(self, before Mat4?, w int, h int) List[float]?
-    how := self.mirror_frame else return none
     was := before else return none
-    if how.cut or how.reach <= 0.0
+    walk := self.light.contact_walk()
+    mut reach := 0.0
+    mut thick := 0.0
+    if how := self.mirror_frame
+        if not how.cut and how.reach > 0.0
+            reach = how.reach
+            thick = how.thick.max(0.0)
+    if reach <= 0.0 and walk <= 0.0
         return none
     curve := curve_of(was)
     if curve.0 == 0.0
         return none
     mut out := was.m
     out.extend([
-        how.reach,
-        how.thick.max(0.0),
+        reach,
+        thick,
         w.to_float(),
         h.to_float(),
         curve.0,
         curve.1,
         MIRROR_CLEAR / h.max(1).to_float(),
-        0.0,
+        walk,
     ])
     out
 
@@ -2074,7 +2160,8 @@ pub fn sky_mirror(facing float, up float, sight_up float, gloss float)(float, fl
 
 ## Whether drawing the scene needs where each pixel is in the world: it has
 ## point lights, a shiny item, a normal, roughness or emissive map, layers, or the scene has fog
-## or a grade (std.gfx3d.21 to .24, .33, .34, .38 and .39).
+## or a grade, or the sun has contact shadows (std.gfx3d.21 to .24, .33, .34,
+## .38, .39 and .90).
 ##
 ## `uses` is `item_uses()`, when the caller has it.
 pub fn Scene.needs_lamps(self, uses int? = none) bool
@@ -2082,6 +2169,7 @@ pub fn Scene.needs_lamps(self, uses int? = none) bool
         or self.light.ground_color != none
         or self.light.bounce > 0.0
         or self.wetness > 0.0
+        or self.light.contact_walk() > 0.0
         or self.shadow_steps() > 1
         or (self.sky and self.environment != none)
         or self.fog != none
@@ -2160,6 +2248,18 @@ pub fn Scene.veil_of(self, n int) Veil?
 ## with `alpha` below 1.
 pub fn Instance.clear(self) bool
     self.alpha < 1.0 or self.veil != none
+
+## How much nearer, as a share of its depth, a GPU asks an item that takes no
+## shade of the corners when it draws it once more (std.gfx3d.112): four of
+## the smallest steps a depth near 1 can hold, so the item passes its own
+## depth again and shows through nothing that the depths can tell from it.
+pub UNSHADED_NEARER := 0.00000024
+
+## Whether the item is a solid one that takes no shade of the frame's corners
+## (std.gfx3d.112): a renderer draws it once more after the shade is laid
+## over the solid items. A see-through item never takes that shade.
+pub fn Instance.unshaded(self) bool
+    not self.shade and not self.clear()
 
 ## The slot of item `n`'s veil as a GPU's record holds it: 0 for none, 1 more
 ## than its number, 7 for a veil with no fades.
@@ -2411,6 +2511,7 @@ pub fn Camera.towards(self, p Vec3) Vec3
 ## alpha are left out.
 pub fn Scene.draw_order(self) List[int]
     mut solid := List[int]()
+    mut bare := List[int]()
     mut clear := List[int]()
     for i in 0..self.items.len()
         item := self.items[i]
@@ -2418,8 +2519,14 @@ pub fn Scene.draw_order(self) List[int]
             continue
         if item.clear()
             clear.push(i)
-        else
+        elif item.shade
             solid.push(i)
+        else
+            bare.push(i)
+    # The solid items that take no shade of the corners come last among the
+    # solid ones (std.gfx3d.112).
+    for i in bare
+        solid.push(i)
     clear.sort(by: |i| 0.0 - self.camera.depth_of(self.items[i].at))
     for i in clear
         solid.push(i)
@@ -2512,6 +2619,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
             + (if item.cutoff > 0.0 and not stand then 1 else 0)
             + (if bends then 2 else 0)
             + (if item.shine > 0.0 or item.material() then 4 else 0)
+            + (if item.unshaded() then 8 else 0)
         if not item.clear()
             and item.emissive == none
             and item.layers == none
@@ -2650,7 +2758,11 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     out.push_f32_le((item.color / 65536 % 256).to_float() / 255.0)
     out.push_f32_le((item.color / 256 % 256).to_float() / 255.0)
     out.push_f32_le((item.color % 256).to_float() / 255.0)
-    out.push_f32_le(self.light.ambient + item.glow)
+    # The ambient light and the glow together, never under -0.5; for an item
+    # that takes no shade (std.gfx3d.112) as -1 less that, which is -1 or
+    # under: a shader finds the light back as `max(v, -1 - v)`.
+    lit := (self.light.ambient + item.glow).max(-0.5)
+    out.push_f32_le(if item.shade then lit else -1.0 - lit)
     # The fourth and fifth floats (std.gfx3d.25, .81): `shine` and `gloss`,
     # or a material's `metal` and `rough`. The fifth says which, and whether
     # the back of a cut-out keeps its normal: `look_code`.
@@ -5706,8 +5818,69 @@ pub struct Occlusion
     pub contact float = 0.0
     ## Worked out for every second pixel each way and spread over the others
     ## by how well their distances fit (std.gfx3d.71): about a third of the
-    ## work, a slightly softer shade.
+    ## work, a slightly softer shade. Worth setting on Apple's chips, where
+    ## the shade at full size is the dearest part of a frame.
     pub half bool = false
+    ## The shade by horizons (std.gfx3d.91) in place of the ring of
+    ## std.gfx3d.45: along a few lines through each pixel the highest thing
+    ## within `radius` each way, and the share of the sky's light that is left
+    ## between the two. Creases get their shade and a thing in front of a far
+    ## wall leaves no dark rim on it. The same number of places are read.
+    pub horizon bool = false
+
+## How many lines through a pixel `Occlusion.horizon` follows, and how many
+## places it reads each way along one (std.gfx3d.91).
+pub HORIZON_SLICES := 2
+pub HORIZON_STEPS := 4
+
+## The last share of `radius` over which a place counts for less and less
+## as a horizon (std.gfx3d.91).
+pub HORIZON_FALL := 0.6
+
+## The least distance of a place from its pixel, in pixels (std.gfx3d.91):
+## nearer, the place's own pixel lies too far off the line for its height
+## above the surface to be told, and an open floor would be shaded a little.
+pub HORIZON_LEAST := 3.0
+
+## How many pixels along its line the place `j` of `HORIZON_STEPS` is, for a
+## line of `reach` pixels (std.gfx3d.91) and a pixel that asks first at the
+## share `start` of the way to the next place: closer together near the
+## pixel, and never under `HORIZON_LEAST`.
+pub fn horizon_step(j int, reach float, start float = 1.0) float
+    share := (j.to_float() + start) / HORIZON_STEPS.to_float()
+    (reach * share * share).max(HORIZON_LEAST)
+
+## Where between two places the lines of the pixel `x`, `y` ask first
+## (std.gfx3d.91): one of 16 shares up to 1, each once in any 4 by 4 pixels
+## and in another order than `occlusion_turn`, so that the mean of 4 by 4
+## shades has asked at 64 distances along 16 lines.
+pub fn horizon_start(x int, y int) float
+    ((x % 4 * 4 + y % 4) * 5 % 16 + 1).to_float() / 16.0
+
+## The angle whose cosine is `c`, from 0 to half a turn.
+pub fn horizon_angle(c float) float
+    k := c.max(-1.0).min(1.0)
+    (1.0 - k * k).sqrt().atan2(k)
+
+## The share of the sky's light that reaches a surface between two horizons
+## (std.gfx3d.91), on one line through it. `lean` is the angle of the surface's
+## normal from the line to the eye, in the line's plane, and `weight` the
+## length of the normal's part in that plane; `top_fore` and `top_back` are
+## the cosines of the angles from the line to the eye to the highest thing
+## each way. With nothing above the surface's own plane it is
+## `horizon_whole`, which is 1 only for a surface that faces the eye: a
+## renderer divides the sum over its lines by the sum of those.
+pub fn horizon_open(weight float, lean float, top_fore float, top_back float) float
+    quarter := 1.57079633
+    fore := lean + (horizon_angle(top_fore) - lean).max(0.0 - quarter).min(quarter)
+    back := lean + (0.0 - horizon_angle(top_back) - lean).max(0.0 - quarter).min(quarter)
+    arc_fore := lean.cos() + 2.0 * fore * lean.sin() - (2.0 * fore - lean).cos()
+    arc_back := lean.cos() + 2.0 * back * lean.sin() - (2.0 * back - lean).cos()
+    weight * (arc_fore + arc_back) * 0.25
+
+## What `horizon_open` gives with nothing above the surface's own plane.
+pub fn horizon_whole(weight float, lean float) float
+    weight * (lean.cos() + lean * lean.sin())
 
 ## How wide the tighter shade of `Occlusion.contact` is, as a share of `radius`.
 pub CONTACT_SHARE := 0.25
@@ -5876,10 +6049,10 @@ pub fn Scene.occlusion_block(self, w int, h int) List[float]?
                 out[c * 4 + r] -= from[r] * back.m[c * 4 + 3]
     out.extend([how.radius, how.strength, w.to_float(), h.to_float()])
     # The tighter shade (std.gfx3d.61): its strength and its radius. Then 1
-    # for `half` (std.gfx3d.71), a zero, and the camera's `depth_curve`.
+    # for `half` (std.gfx3d.71), 1 for `horizon` (std.gfx3d.91), and the camera's `depth_curve`.
     out.extend([how.contact.max(0.0), how.radius * CONTACT_SHARE])
     curve := self.camera.depth_curve()
-    out.extend([if how.half then 1.0 else 0.0, 0.0, curve.0, curve.1])
+    out.extend([if how.half then 1.0 else 0.0, if how.horizon then 1.0 else 0.0, curve.0, curve.1])
     out.extend([0.0 for _ in 0..6])
     out
 
