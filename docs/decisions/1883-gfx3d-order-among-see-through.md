@@ -78,8 +78,8 @@ item whose mesh has a `solid` box hid what was behind it.
 ## Consequences
 
 - A long pane or a lake counts as standing at its `at`: smoke before its near
-  end can still be drawn as if behind it. A game will be able to say the order
-  itself (`Instance.order`, issue 3210).
+  end can still be drawn as if behind it. A game says the order itself with
+  `Instance.order` ([ADR 1886](1886-gfx3d-order-set-by-the-game.md)).
 - Each item with a soft edge close enough to show is a draw of its own, where
   items of one mesh shared one before: their order would else be the mesh's.
 - Pictures with see-through things and particles, or see-through things and

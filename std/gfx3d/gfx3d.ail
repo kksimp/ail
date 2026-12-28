@@ -855,6 +855,11 @@ pub struct Instance
     ## a `shader` or a `veil`; `emissive` and `patches` do nothing on such an
     ## item.
     pub dye_row int? = none
+    ## When the item is drawn among the see-through ones (std.gfx3d.154): the
+    ## lowest number first, and those of one number by distance. -1 for a lake
+    ## under all that stands on it, 1 for a glow over everything. Particles
+    ## count as 0. Of a solid item only a soft edge follows it.
+    pub order int = 0
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints, `stemmed` whether it has `sway`
@@ -2370,6 +2375,8 @@ pub struct Cut
     pub before int
     pub parts List[Part]
 
+FAR_OFF := 1.0e300
+
 pub AT_END := -1
 pub AT_LAST := -2
 
@@ -2389,7 +2396,8 @@ pub fn Swarm.farther(self, group int, depth float, most int) int
 ## Where the particles of `swarm` and the soft edges go among the see-through
 ## items of `seen` (std.gfx3d.152), which is in the order of `draw_order` and
 ## holds what the camera sees: each before the first see-through item that is
-## nearer than it. `height` is the picture's, in pixels. Nothing for a frame
+## nearer than it, after all of a lower `order` and before all of a higher one
+## (std.gfx3d.154). `height` is the picture's, in pixels. Nothing for a frame
 ## without either; one cut at the end where there are no see-through items.
 ##
 ## Particles are drawn in at most `CUTS_MOST` places. The places nearest the
@@ -2409,17 +2417,22 @@ pub fn Scene.cuts(self, seen List[int], swarm Swarm, height float) List[Cut]
     mut far := List[float]()
     mut next := 0
     while at < seen.len() or next < edges.len()
-        there := if at < seen.len() then self.camera.depth_of(self.items[seen[at]].at) else 0.0
-        edge := if next < edges.len() then self.camera.depth_of(self.items[edges[next]].at) else 0.0
-        if next >= edges.len() or (at < seen.len() and there >= edge)
-            row.push(seen[at])
-            soft.push(false)
-            far.push(there)
+        mut item_next := next >= edges.len()
+        if at < seen.len() and next < edges.len()
+            a := self.items[seen[at]].order
+            b := self.items[edges[next]].order
+            item_next = a < b
+                or (a == b and self.camera.depth_of(self.items[seen[at]].at) >= self.camera.depth_of(self.items[edges[next]].at))
+        n := if item_next then seen[at] else edges[next]
+        row.push(n)
+        soft.push(not item_next)
+        # Every particle is nearer than what has a lower order than theirs, 0,
+        # and farther than what has a higher one.
+        turn := self.items[n].order
+        far.push(if turn < 0 then FAR_OFF elif turn > 0 then 0.0 - FAR_OFF else self.camera.depth_of(self.items[n].at))
+        if item_next
             at += 1
         else
-            row.push(edges[next])
-            soft.push(true)
-            far.push(edge)
             next += 1
     # The particles from the nearest place back: before which of the row, and
     # which. `left` is how many of each group are not placed yet.
@@ -5251,7 +5264,7 @@ fn Scene.fringed_of(self, among List[int], height float) List[int]
         if self.fringe_of(n) <= 0.0 or self.fringe_gone(n, height)
             continue
         out.push(n)
-    out.sort(by: |i| 0.0 - self.camera.depth_of(self.items[i].at))
+    self.sort_clear(mut out)
     out
 
 ## The color `0xRRGGBB` as three floats from 0 to `k`.
@@ -5745,12 +5758,23 @@ pub fn Scene.draw_order(self) List[int]
     # solid ones (std.gfx3d.112).
     for i in bare
         solid.push(i)
-    clear.sort(by: |i| 0.0 - self.camera.depth_of(self.items[i].at))
+    self.sort_clear(mut clear)
     for i in laid
         solid.push(i)
     for i in clear
         solid.push(i)
     solid
+
+## Puts the see-through items `clear` in the order they are drawn in: the lowest
+## `Instance.order` first (std.gfx3d.154), and of one order the farthest first.
+pub fn Scene.sort_clear(self, mut clear List[int])
+    clear.sort(by: |i| 0.0 - self.camera.depth_of(self.items[i].at))
+    mut ordered := false
+    for i in clear
+        ordered = ordered or self.items[i].order != 0
+    # Items of one order stay as they are, by distance.
+    if ordered
+        clear.sort(by: |i| self.items[i].order)
 
 # ---- Shaders (std.gfx3d.41) ----
 

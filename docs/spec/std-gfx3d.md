@@ -99,7 +99,7 @@ show through: the color counts `alpha` and what is behind `1 - alpha`; 0 draws
 nothing and cannot be picked. See-through instances are drawn after the opaque
 ones, the farthest `at` first (`scene.draw_order()`), are hidden by nearer
 opaque surfaces and hide nothing; particles and soft edges come between them
-by distance (std.gfx3d.152). Of a see-through mesh only the front faces
+by distance (std.gfx3d.152), and `order` changes the order (std.gfx3d.154). Of a see-through mesh only the front faces
 show: those whose corners run anticlockwise on screen, as `box` and `extrude`
 build them. Two see-through instances that pass through each other are not
 sorted within. Opaque instances may be drawn in any order, so that those of one
@@ -4503,4 +4503,31 @@ fn main() ! render.RenderError
         scene.particles = [gfx3d.Particles(points: [dot])]
         img := r.render(scene, 64, 64)?
         print("{z}: red {(img.pixel(32, 32) >> 24) & 255}")
+```
+
+**std.gfx3d.154** — `Instance.order`, 0 by default, is when an item is drawn
+among the see-through ones: those with the lowest number first, and those of one
+number by distance (std.gfx3d.11). It is for an item whose `at` says too little:
+a lake at -1 is under all the glass, smoke and particles that stand on it, near
+or far, and a glow at 1 is over them. Particles count as 0: they come after
+every item under 0 and before every one over 0. A soft edge (std.gfx3d.113) takes
+its item's number; a solid item is otherwise drawn as without one, and so is an
+item laid on others (`Veil.laid`). Solid surfaces still hide what is behind them,
+whatever its number. With every number 0 the picture is the same as before.
+`scene.sort_clear(mut items)` puts numbers of see-through items in this order.
+*(ADR 1886)*
+
+```ail rules=std.gfx3d.154
+use std.gfx3d
+
+fn main()
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    # The middle of a long lake is nearer than a pane at its far end.
+    lake := gfx3d.Instance(mesh: 0, at: origin, color: 0x204060, alpha: 0.8)
+    pane := gfx3d.Instance(mesh: 1, at: gfx3d.v3(0.0, 1.0, -20.0), color: 0xffffff, alpha: 0.3)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 30.0), origin, 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [lake, pane], 0x000000)
+    print("by distance: {scene.draw_order()}")
+    scene.items[0].order = -1
+    print("the lake first: {scene.draw_order()}")
 ```
