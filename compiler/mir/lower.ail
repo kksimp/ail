@@ -565,6 +565,7 @@ RT_ROOTS := [
     "rt.alloc_fast_roots",
     "rt.free_roots",
     "rt.list_copy_deep_data",
+    "rt.listmove_take",
 ]
 
 ## Lower the runtime functions the program reaches, and those they reach
@@ -881,6 +882,7 @@ fn Lower.user_call(mut self, name str, args List[int], ty Ty, pos ast.Pos, shown
     self.facts.called = name
     i.name = ct_call(name, pos)
     i.site = self.site("err.trap.1", "call", shown, pos)
+    note_call_passes(args, i.site)
     # The call position for a trap's stack (trace.frame.1). A constant's
     # initialiser runs before `main` here, but is lazy in the interpreter,
     # whose stack has no frame for it.
@@ -1144,9 +1146,18 @@ fn Lower.end_fn(mut self, name str, pos ast.Pos)
             blocks: self.blocks,
             vals: self.vals,
             names: self.names,
+            notes: self.take_copy_notes(name),
+            reads: self.params_read(),
         ),
         self.facts.moves,
     )
+    # A variable read where it has no value would become one more parameter, which no caller gives.
+    if func.params != [k for k in 0..func.params.len()]
+        self.problems.push(Problem(
+            rule: "native.build.2",
+            pos: pos,
+            message: "internal error: a variable of `{name}` is read where it has no value",
+        ))
     simplify_in(mut func)
     fold_in(mut func)
     simplify_in(mut func)
@@ -1699,12 +1710,13 @@ fn Lower.lower_for(
     self.seal(inner)
     self.cur = inner
     if list >= 0
+        from := self.for_var_from(iter, elem, copied or mutable, body)
         self.declare(var, elem, self.elem_get(list, i, elem))
         self.borrowed.add(self.lookup(var) else "")
         if mutable
             note_elem(var, elem, list, i, fpos)
         else
-            note_for_var(var, iter, elem, copied, body)
+            note_for_var(var, elem, from)
     else
         self.declare(var, Ty.Int, i)
     self.loops.push(Loop(cont: latch, exit: exit, at: fpos))
@@ -2037,13 +2049,10 @@ fn Lower.lower_if(
         self.cur = yes
         self.scopes.push(Map[str, str]())
         if bound != ""
-            u := if failable then bval else self.bound_apart(br.cond, unwrap(self.opt_bound(
-                br.cond,
-                bval,
-                br.body,
-            )))
+            u := if failable then bval else self.bound_apart(br.cond, unwrap(bval))
+            from := self.bound_origin(br.cond)
             self.declare(bound, u.ty, u.id)
-            self.note_bound_borrowed(bound, br.cond, failable)
+            self.note_bound_borrowed(bound, br.cond, failable, from)
             uniq_bound(br.cond)
         self.tail_want = if value and not rty.is_unknown() then rty else none
         v := self.lower_block(br.body, value)
@@ -2438,6 +2447,8 @@ fn Lower.lower_method(
         if l := self.lane_module_call(m, name, args, npos)
             return l
         return struct_call("{m}.{name}", none, args, expr_pos(recv))
+    if held := self.read_in_turn(recv, name, args)
+        return self.lower_method(held.0, name, npos, held.1, want)
     if name == "sum" and args.len() == 0
         if ws := tensor_widen_sum(recv)
             return ws

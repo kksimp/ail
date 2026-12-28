@@ -193,7 +193,7 @@ host's. A host with no target of its own and no `--target`, or a failure to
 write the file, is reported under this rule. A natively built compiler takes the
 same command line (`NATIVE build FILE [-o OUT] [--target T] [--unsafe driver] [--timeout MS]
 [--max-memory MB]`) and writes OUT itself; `AIL_NATIVE_COMPILER=PATH ail build ...`
-checks the program, then runs PATH with the same arguments. In a checkout `./ail` builds the CLI it runs as stage 2 (the seed builds stage 1, stage 1 builds the tree); `AIL_USE_SEED=1` keeps stage 1. *(ADRs 0387, 0388, 0389, 1208)*
+checks the program, then runs PATH with the same arguments. In a checkout `./ail` builds the CLI it runs as stage 2 (the seed builds stage 1, stage 1 builds the tree); `AIL_USE_SEED=1` keeps stage 1. When the compiler ends without a message while `ail run` builds the program (killed, or it never started), `ail` names the file and the exit status it ended with, and exits with 1. *(ADRs 0387, 0388, 0389, 1208)*
 
 ```ail rules=native.build.3
 fn main()
@@ -622,16 +622,17 @@ fn main()
 **native.bce.21** — In a counted loop (native.bce.1), the test of a `bytes` read
 (`b.u8(at)`, `b.u32_le(at)` and the other reads of `type.bytes.15`) is one more
 access the guard covers, when `b` is defined outside the loop and `at` is the
-counter `i`, a value `a` fixed in the loop, a constant, `a + i`, or a second
+counter `i`, a value `a` fixed in the loop, a constant, `a + i`, `a + i * s` with `a` and `s`
+fixed in the loop and not negative (the samples of one channel, the fields of one column; ADR 1795), or a second
 loop-carried value that grows by a constant each pass (`at += 8`, as native.bce.19). The guard
 tests `0 <= at` and `at + w <= b.len()` (`w` the read's width in bytes) for
 every pass the loop's bound allows, and the copy of the loop runs without the
-test and without the overflow check of `a + i`. A loop that would read past
+test and without the overflow checks of `a + i` and `a + i * s`. A loop that would read past
 the end, or below 0, runs with its tests and traps (`type.bytes.15`) where it
 did, with the same range in the message, after the same effects.
 The same holds for a read of a `List[u8]` `b` that the loop does not pass to a
 call or push to (it may set its bytes): its length can't change in the loop.
-`AIL_OPT_OFF=bytesbce` keeps the tests. *(ADRs 1330, 1474)*
+`AIL_OPT_OFF=bytesbce` keeps the tests (`bytesaffine`: those of `a + i * s` only). *(ADRs 1330, 1474, 1795)*
 
 ```ail rules=native.bce.21
 fn row(a bytes, b bytes, base int, n int) int

@@ -1,0 +1,74 @@
+## Where a renderer keeps the words of each ground (std.gfx3d.95): a ground
+## added, replaced or let go moves no other, and its place is free again two
+## frames later.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn land(across int, level float) gfx3d.Ground
+    gfx3d.ground([level for _ in 0..across * across], across, 64.0)
+
+fn main() !
+    side := 700
+    mut grounds := [land(side, 0.0), land(9, 1.0), land(side, 2.0)]
+    mut places := gfx3d.ground_places()
+    print("a new buffer at first: {places.put(grounds, [0, 1, 2])}, of the least size {places.room == gfx3d.GROUND_ROOM}")
+    big := side * side
+    print("starts {places.starts == [0, big, big + 81]}")
+    # One replaced: a new place for it, the others where they were.
+    places.turn()
+    grounds[1] = land(17, 1.0)
+    print("one replaced, all written again: {places.put(grounds, [1])}, moved {places.starts == [0, big * 2 + 81, big + 81]}")
+    # Let go: the place rests for two frames, so a new ground goes behind.
+    places.turn()
+    grounds[0] = gfx3d.no_ground()
+    grounds.push(land(side, 3.0))
+    end := big * 2 + 81 + 289
+    print("while it rests: {places.put(grounds, [0, 3])}, behind {places.starts[3] == end}")
+    places.turn()
+    grounds.push(land(9, 3.0))
+    print("a frame on, the small one's place: {places.put(grounds, [4])}, {places.starts[4] == big}")
+    places.turn()
+    grounds.push(land(side, 4.0))
+    print("two frames on, the large one's: {places.put(grounds, [5])}, {places.starts[5]}")
+    # Plots that come and go for long: never a new buffer, never two on one
+    # place.
+    mut fresh := 0
+    mut apart := true
+    for n in 0..200
+        places.turn()
+        handle := [0, 1, 2, 3, 4][n * 7 % 5]
+        grounds[handle] = if n % 3 == 0 then gfx3d.no_ground() else land(100 + n % 40, n.to_float())
+        if places.put(grounds, [handle])
+            fresh += 1
+        for i, a in grounds.enumerate()
+            for j, b in grounds.enumerate()
+                if i < j and a.word_count() > 0 and b.word_count() > 0
+                    if places.starts[i] < places.starts[j] + b.word_count()
+                        and places.starts[j] < places.starts[i] + a.word_count()
+                        apart = false
+    print("after 200 changes: {fresh} new buffers, all apart {apart}")
+    # More than fits: a larger buffer, with room to go on.
+    places.turn()
+    for _ in 0..4
+        grounds.push(land(side, 5.0))
+    print("no room: {places.put(grounds, [6, 7, 8, 9])}, larger {places.room > gfx3d.GROUND_ROOM}")
+
+    # A ground's words are its parts, as `ground_words` has them.
+    mut px := List[u8]()
+    for n in 0..4 * 4 * 4
+        px.push((n * 3 % 256).to_u8())
+    cover := image.image(4, 4, bytes.from_list(px))?
+    dressed := gfx3d.ground([0.5 for _ in 0..81], 9, 64.0, cover: cover, growth: cover)
+    words, _ := gfx3d.ground_words([dressed])
+    mut whole := List[u8]()
+    for part in dressed.parts()
+        whole.extend(part.to_list())
+    print("words {dressed.word_count()}: {words.len() == dressed.word_count() * 4}, the same {words == whole}")
+
+    # The processor's renderer draws the ground that is there.
+    mut world := render.software()
+    first := world.add_ground(land(9, 0.0))
+    world.release_ground(first)
+    print("handles are not given again: {world.add_ground(land(9, 0.0)) != first}")

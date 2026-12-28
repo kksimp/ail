@@ -41,18 +41,19 @@ fn Lower.bytes_index(mut self, l Val, index ast.Expr, pos ast.Pos) Val?
     Val(id: call("rt.bytes_at", [l.id, i.id], Ty.Int), ty: Ty.Sized("u8"))
 
 fn Lower.bytes_slice(mut self, l Val, lo ast.Expr?, hi ast.Expr?, inclusive bool, rpos ast.Pos) Val?
-    n := op("len", [l.id], Ty.Int)
     zero := konst(0, Ty.Int)
     mut a := zero
     if x := lo
         a = lower_value(x, Ty.Int)?.id
-    mut b := n
-    mut end := n
+    mut last := zero
     if y := hi
-        b = lower_value(y, Ty.Int)?.id
-        end = b
-        if inclusive
-            end = op("add", [b, konst(1, Ty.Int)], Ty.Int)
+        last = lower_value(y, Ty.Int)?.id
+    # After the ends: a call in one may have changed the list.
+    n := op("len", [l.id], Ty.Int)
+    b := if hi != none then last else n
+    mut end := b
+    if hi != none and inclusive
+        end = op("add", [b, konst(1, Ty.Int)], Ty.Int)
     fail := new_block()
     check(op("le", [zero, a], Ty.Bool), fail)
     if inclusive and hi != none

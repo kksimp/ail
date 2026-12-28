@@ -1,0 +1,27 @@
+# std.io.1: tasks that read standard input at once each get whole lines, and every line goes to one task.
+
+use std.io
+
+fn reader() List[str]
+    mut got := List[str]()
+    while true
+        line := io.read_line() else
+            break
+        got.push(line)
+    got
+
+fn main() !
+    g := TaskGroup[List[str]]()
+    for _ in 0..4
+        g.add(spawn reader())
+    parts := g.wait_all()?
+    mut seen := Map[str, int]()
+    mut total := 0
+    mut bad := 0
+    for p in parts
+        for line in p
+            total += 1
+            seen[line] = 1
+            if not line.starts_with("line-") or not line.ends_with("-end")
+                bad += 1
+    print("lines {total} distinct {seen.len()} garbled {bad}")

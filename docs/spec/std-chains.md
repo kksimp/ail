@@ -131,3 +131,29 @@ fn main()
     _, sag, _ := cloth.point(rope, 0, 0)
     print("{x} {y} {sag < 1.9}")   # 1.0 2.0 true
 ```
+
+**std.chains.13** — In a `linked` garment with bodies, `Garment.between` (0)
+places on the way from each point to its neighbour in the next chain, evenly
+spaced, are kept out of the bodies as well. One that is inside goes towards
+where it is at rest until it is out, or there, and takes the two points with
+it by how near it is to each. It is done after the distances of std.chains.7
+and before the lengths. *(ADR 1843)*
+
+```ail rules=std.chains.13
+use std.chains
+
+fn main()
+    # Two chains 40 cm apart, and a post that comes at the cloth between them.
+    mut deep := List[bool]()
+    for places in [0, 3]
+        mut cloth := chains.chains()
+        flag := cloth.add(chains.Garment(chains: 2, points: 1, length: 0.5, linked: true, between: places))
+        for f in 0..60
+            z := -0.3 + f.to_float() * 0.005
+            post := [0.2, 0.0, z, 0.2, 2.0, z, 0.1, 0.1]
+            cloth.set(flag, [0.0, 1.0, 0.0, 0.4, 1.0, 0.0], [0.0, 0.5, 0.0, 0.4, 0.5, 0.0], bodies: post)
+            cloth.step(1.0 / 60.0, chains.Air(wz: -4.0))
+        _, _, a := cloth.point(flag, 0, 0)
+        deep.push(a < -0.01)
+    print("{deep}")   # [true, false]
+```

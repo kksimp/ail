@@ -1512,7 +1512,7 @@ fn main()
 
 **std.crypto.12** — `aead_seal(suite str, key bytes, nonce bytes, plaintext bytes, aad bytes) bytes` encrypts with the caller's 12-byte `nonce` and gives the ciphertext and the 16-byte tag, nothing else; `aead_open(suite, key, nonce, sealed, aad) bytes?` reverses it. `suite` names the AEAD as TLS 1.3 does: `"TLS_AES_128_GCM_SHA256"` (a 16-byte key), `"TLS_AES_256_GCM_SHA384"` or `"TLS_CHACHA20_POLY1305_SHA256"` (32-byte keys). `aead_open` gives `none` when `sealed` is shorter than 16 bytes or its tag doesn't match, checking the tag in constant time before it decrypts. Another suite name, a key of the wrong length, a nonce that is not 12 bytes or a plaintext over 68719476704 bytes traps. This is the AEAD of QUIC and TLS records (RFC 9001 section 5.3), where the nonce is the IV xored with the packet number: **a nonce must never repeat under one key**, which `seal` (std.crypto.9) makes impossible and this does not. No effects; unaudited, as std.crypto.9. *(ADR 1504)*
 
-**std.crypto.13** — `hp_mask(suite str, key bytes, sample bytes) bytes` is the five-byte QUIC header protection mask of RFC 9001 section 5.4 for the 16-byte `sample`. It is the first five bytes of AES-128 or AES-256 of the sample as one block, or for `"TLS_CHACHA20_POLY1305_SHA256"` five bytes of ChaCha20 key stream with the sample's first four bytes (little-endian) as the block counter and its other twelve as the nonce. Suites, key lengths and traps are as std.crypto.12's; a sample that is not 16 bytes traps. No effects. *(ADR 1504)*
+**std.crypto.13** — `hp_mask(suite str, key bytes, sample bytes) bytes` is the five-byte QUIC header protection mask of RFC 9001 section 5.4 for the 16-byte `sample`. It is the first five bytes of AES-128 or AES-256 of the sample as one block, or for `"TLS_CHACHA20_POLY1305_SHA256"` five bytes of ChaCha20 key stream with the sample's first four bytes (little-endian) as the block counter and its other twelve as the nonce. Suites, key lengths and traps are as std.crypto.12's; a sample that is not 16 bytes traps. `quic_seal(suite str, key bytes, hp_key bytes, nonce bytes, head bytes, pn_len int, parts List[bytes]) bytes` makes a whole protected packet with both steps: `head`, whose last `pn_len` bytes are the packet number, then `parts`, one after another, sealed as by `aead_seal` with `head` as the associated data, then the mask on the packet number and on the low bits of the first byte (four when its top bit is set, a long header; else five). It gives what `aead_seal`, `hp_mask` and the xor give, with one copy of the parts. A `pn_len` outside 1 to 4, a `head` with nothing before the packet number, or parts of fewer than `4 - pn_len` bytes together (the sample would pass the packet's end) traps. No effects. *(ADR 1504, amendment 2026-12-26)*
 
 **std.crypto.14** — `hkdf_extract(hash str, salt bytes, ikm bytes) bytes` is HKDF-Extract (RFC 5869), as long as the hash. `hkdf_expand_label(hash str, secret bytes, label str, context bytes, length int) bytes` is TLS 1.3's HKDF-Expand-Label (RFC 8446 section 7.1), which puts `"tls13 "` before `label`; `hash` is `"sha256"` or `"sha384"`; an empty `salt` is a hash length of zeros, and another hash name, a `secret` that is not a hash length, a `label` over 249 bytes, a `context` over 255 bytes or a `length` outside 0 to 255 hash lengths traps. QUIC derives its keys with labels `"quic key"`, `"quic iv"`, `"quic hp"` and `"quic ku"`. No effects. *(ADR 1504)*
 
@@ -1535,6 +1535,10 @@ fn main()
     sealed := crypto.aead_seal("TLS_AES_128_GCM_SHA256", key, nonce, b"ping", b"header")
     back := crypto.aead_open("TLS_AES_128_GCM_SHA256", key, nonce, sealed, b"header") else b""
     print(back.to_str() else "")                          # ping
+    # A short header packet: its first byte, no connection ID, packet number 2 in 4 bytes.
+    head := bytes.from_hex("4300000002") else b""
+    packet := crypto.quic_seal("TLS_AES_128_GCM_SHA256", key, hp, nonce, head, 4, [b"pi", b"ng"])
+    print(packet.len())                                    # 25
     # A connection prepares its key once and uses it for every packet.
     ready := crypto.aead_key("TLS_AES_128_GCM_SHA256", key)
     print(crypto.aead_seal("TLS_AES_128_GCM_SHA256", ready, nonce, b"ping", b"header") == sealed)   # true
@@ -1544,7 +1548,7 @@ fn main()
 
 **std.io.1** — `read_line() str?` reads one line from standard input,
 without its line ending (`\n` or `\r\n`), or returns `none` at the end of
-input. Bytes that aren't UTF-8 become U+FFFD. *(ADR 0157)*
+input. Bytes that aren't UTF-8 become U+FFFD. Tasks that read standard input at once each get whole lines, and each line goes to one of them. *(ADR 0157)*
 
 ```ail rules=std.io.1
 use std.io
@@ -2430,7 +2434,7 @@ without its `\n` or `\r\n`, or absent at the end of the stream;
 how long a read, write or connect may make no progress before kind
 `timed_out`; `c.peer() str`; and `c.close()`. A `Conn` and a `Server`
 handle are used from one task at a time (`Server.accept` excepted; a `Conn`
-may be read in one task while another writes, `std.net.http2.19`). After
+may be read in one task while another writes, `std.net.http2.19`; a read by a second task waits for the first to return). After
 `close`, every operation fails with kind `closed`. `read_bytes` and
 `write_bytes` are the undecoded forms (`std.net.16`). *(ADR 0421)*
 
@@ -2796,18 +2800,19 @@ concern. *(ADR 1237)*
 
 **std.net.47** — The server speaks TLS 1.3 only (RFC 8446), with the
 client's choice among TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256 and
-TLS_AES_256_GCM_SHA384, X25519 key exchange (with a HelloRetryRequest when the
-client offered X25519 without a key share), and CertificateVerify by
+TLS_AES_256_GCM_SHA384, key exchange over X25519 when the client lists it and
+else secp256r1 (P-256), with a HelloRetryRequest when the client listed the group
+without a key share, and CertificateVerify by
 ECDSA P-256 with SHA-256 (deterministic nonces, RFC 6979) or RSASSA-PSS with
 SHA-256, SHA-384 or SHA-512. A client that offers only TLS 1.2 or older (on a listener that hasn't allowed
-TLS 1.2), none of these suites, no X25519 or none of these signature schemes gets an alert
+TLS 1.2), none of these suites, neither group or none of these signature schemes gets an alert
 and is dropped. A listener may hold several certificates, picked by the name
 the client asks for (`std.net.97`), and resumes sessions from its own
 tickets (`std.net.98`), may allow TLS 1.2 (`std.net.99`), answers ACME TLS-ALPN-01
 challenges (`std.net.100`), staples OCSP responses (`std.net.101`), and
 may ask clients for certificates (`std.net.102`). There is no
 early data and no client certificate. The signing code is AIL's own and unaudited; its private-key
-operations do not branch on the key. *(ADR 1237)*
+operations do not branch on the key. *(ADR 1237, ADR 1799)*
 
 **std.net.48** — `use std.net.http` gives `http.serve_tls(addr str, cert str,
 key str, handler fn(net.Request) net.Response) ! net.NetError | Trapped` and
@@ -3251,7 +3256,7 @@ fn main() !
 The tests are `tests/native/run/net_grpc.ail` (the protocol layer) and `tests/native/run/net_grpc_server.ail` (calls over raw HTTP/2 frames) and `tests/native/run/net_grpc_client.ail` (the client against the server); `tools/grpc-interop/run.sh` checks the server against Python grpcio (unary, all streaming kinds, errors, a 1 MB message).
 
 
-**std.net.73** — `udp(addr str) Udp ! NetError` opens a UDP socket bound to `addr`, `HOST:PORT` as for `listen` (`std.net.12`): port 0 takes a free port, host `0.0.0.0` every interface. `u.addr() str` is the bound `ip:port`. `u.close()` closes the socket; after it every call fails with kind `Closed`. Like the rest of `std.net` it is IPv4 only, and one task at a time receives on a `Udp`; any task may send on it, also while another receives, and each datagram goes out whole (ADR 1239 amendment). It is closed once, when no task uses it. The effects are `net` and `io` (`std.net.1`): a socket is a client until it sends. Under `--allow` (`eff.allow.4`) binding a port other than 0 needs `net.serve` for that port, since other programs send to it. *(ADR 1239)*
+**std.net.73** — `udp(addr str) Udp ! NetError` opens a UDP socket bound to `addr`, `HOST:PORT` as for `listen` (`std.net.12`): port 0 takes a free port, host `0.0.0.0` every interface. `u.addr() str` is the bound `ip:port`. `u.close()` closes the socket; after it every call fails with kind `Closed`. Like the rest of `std.net` it is IPv4 only, and one task at a time receives on a `Udp` (a second one waits for each datagram to be taken out whole); any task may send on it, also while another receives, and each datagram goes out whole (ADR 1239 amendment). It is closed once, when no task uses it. The effects are `net` and `io` (`std.net.1`): a socket is a client until it sends. Under `--allow` (`eff.allow.4`) binding a port other than 0 needs `net.serve` for that port, since other programs send to it. *(ADR 1239)*
 
 **std.net.74** — `u.send_to(addr str, data bytes) ! NetError` sends `data` as one datagram to `HOST:PORT`, the host resolved as for `connect`. A datagram holds at most 65507 bytes (more fails with kind `Other`) and may be empty. Sending does not mean arriving: a datagram can be lost, repeated or reordered, and a send to a port where nothing listens still succeeds. A name that has no address fails with kind `NotFound`, a malformed address with `BadUrl`. Under `--allow` the destination needs `net` for its host and port. *(ADR 1239)*
 
@@ -4064,7 +4069,7 @@ hi`. `float() float` returns a uniformly distributed float with `0 <= x <
 **std.random.3** — The functions draw from one generator. `seed(s int)`, or
 `ail run --seed S`, sets its state from `s`: the draws that follow are then a
 function of `s` and of the calls made, so a run repeats. Without a seed the
-generator starts from the clock. The sequence for a given seed is not
+generator starts from the clock. Tasks share the generator: no two draws use the same state of it. The sequence for a given seed is not
 specified across releases. `--seed` needs an integer (exit status 2
 otherwise). *(ADR 0206, ADR 0207)*
 

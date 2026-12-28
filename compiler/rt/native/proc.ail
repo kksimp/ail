@@ -735,6 +735,9 @@ fn chan_pump(ch int)
         return
     seen := load64(ps + PS_PROG)
     while load64(ps + PS_PROG) == seen
+        # A cancelled task's receive gives up (conc.cancel.2); the caller sees the cancel.
+        if task_cancelled()
+            return
         if ps_reap(ps)
             return
         ps_check_deadline(ps)
@@ -771,6 +774,27 @@ fn chan_ready(ch int) bool
     unlock(ch + C_LOCK)
     ready
 
+## The lock of a child's input, held across a write that may wait for the child: taken and let go
+## like a TLS write lock (`tc_wlock`, tls_client.ail), so that the task holding it can park and one
+## that waits for it parks too.
+fn ps_inlock(ps int)
+    w := ps + PS_INLOCK
+    mut c := atomic_cas(w, 0, 1)
+    while c != 0
+        if det_on()
+            det_relax()
+        elif c == 2 or atomic_cas(w, 1, 2) != 0
+            park_lock_wait(w, 2, 20)
+        c = atomic_cas(w, 0, 2)
+    park_hold(1)
+
+fn ps_inunlock(ps int)
+    w := ps + PS_INLOCK
+    if atomic_add(w, -1) != 1
+        atomic_store(w, 0)
+        futex_wake(w, 1)
+    park_hold(-1)
+
 ## `c.stdin.send(text)` (std.proc.5): write it all, polling the output
 ## meanwhile so a child that writes as it reads is never stuck. A child that
 ## has gone is not an error.
@@ -780,9 +804,7 @@ fn chan_source_send(ch int, s int)
         return
     p := s
     n := load64(p)
-    lock(ps + PS_INLOCK)
-    # `ps_round` below must not park while the lock is held (park_hold).
-    park_hold(1)
+    ps_inlock(ps)
     mut off := 0
     while off < n
         fd := load64(ps + PS_IN)
@@ -800,12 +822,15 @@ fn chan_source_send(ch int, s int)
         if w > 0
             off += w
         elif w == 0 - os_pick(11, 11, 35)
+            # The task parks while the child takes nothing, the lock still its own. Not once it
+            # is cancelled: its wait would end at once, over and over.
+            held := if task_cancelled() then 0 else park_unhold()
             ps_round(ps, true, 100)
+            park_hold(held)
         elif w != -4
             os_close(fd)
             store64(ps + PS_IN, -1)
-    park_hold(-1)
-    unlock(ps + PS_INLOCK)
+    ps_inunlock(ps)
 
 ## `c.stdin.close()`: end the child's input.
 fn chan_source_close(ch int)
@@ -817,7 +842,7 @@ fn chan_source_close(ch int)
         return
     if load64(ps + PS_PTY) != 0
         pty_type_end(ch)
-    lock(ps + PS_INLOCK)
+    ps_inlock(ps)
     fd := load64(ps + PS_IN)
     if fd >= 0
         if target() == 3 and load64(ps + PS_PTY) != 0
@@ -827,7 +852,7 @@ fn chan_source_close(ch int)
         else
             os_close(fd)
         store64(ps + PS_IN, -1)
-    unlock(ps + PS_INLOCK)
+    ps_inunlock(ps)
 
 ## `start(cmd, args, timeout_ms)` (std.proc.4): the `Child` object (pid, then
 ## the channels `stdin`, `out` and `err`), or 0 with the error slot set.
@@ -930,7 +955,13 @@ fn ps_close(ps int)
 ## the child wrote stays readable from `out` and `err`.
 fn proc_wait_child(c int, at str) int
     ps := load64(load64(c + 8) + CH_SOURCE)
-    while not ps_reap(ps)
+    while true
+        if task_cancelled()
+            # std.proc.6: in a cancelled task the child is killed, then the wait fails.
+            proc_end_child(ps)
+            return proc_fail(str_at(load64(ps + PS_CMD)), "cancelled", at)
+        if ps_reap(ps)
+            break
         ps_check_deadline(ps)
         ps_round(ps, false, ps_poll_ms(ps))
     ps_close(ps)
@@ -944,13 +975,17 @@ fn proc_wait_child(c int, at str) int
 ## status (137 on Unix).
 fn proc_kill_child(c int) int
     ps := load64(load64(c + 8) + CH_SOURCE)
+    proc_end_child(ps)
+    ps_code(load64(ps + PS_STATUS))
+
+## End the child of `ps` at once if it still runs, reap it and close its pipes.
+fn proc_end_child(ps int)
     if load64(ps + PS_DONE) == 0
         mw_job_end(ps + PS_MW)
         proc_kill9(load64(ps + PS_PID))
     while not ps_reap(ps)
         ps_round(ps, false, 10)
     ps_close(ps)
-    ps_code(load64(ps + PS_STATUS))
 
 # ---- options (std.proc.11-15, ADR 1213) ----
 #

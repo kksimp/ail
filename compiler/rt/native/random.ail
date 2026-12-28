@@ -4,15 +4,26 @@
 ## `std.random` (std.random.1-4, ADR 0614): one splitmix64 generator for the
 ## program, in global slots 62 (state) and 63 (set once seeded). Without a
 ## seed it starts from the clock (std.random.3); the sequence for a seed is
-## not specified across releases. A call `random.NAME(...)` is a call of
+## not specified across releases. Tasks share the generator: each draw moves
+## the state by one atomic step, so no two draws take the same state; which task
+## gets which number depends on scheduling. A call `random.NAME(...)` is a call of
 ## `random_NAME` here; the lowering checks `lo <= hi` (std.random.2).
 
 RAND_STATE := 62
 RAND_SEEDED := 63
 
+## What one draw adds to the state.
+RAND_STEP := -7046029254386353131
+
 fn random_seed(s int)
-    store64(global(RAND_STATE), s)
-    store64(global(RAND_SEEDED), 1)
+    atomic_store(global(RAND_STATE), s)
+    atomic_store(global(RAND_SEEDED), 1)
+
+## Set the first state. Tasks that draw first at once all come here: only one of
+## their states is kept, so none of them takes the sequence back to its start.
+fn random_first()
+    _ := atomic_cas(global(RAND_STATE), 0, random_start())
+    atomic_store(global(RAND_SEEDED), 1)
 
 ## The first state: `AIL_SEED` when `ail run --seed S` set it (std.random.3), else the clock.
 fn random_start() int
@@ -27,10 +38,14 @@ fn random_start() int
 
 ## The next 64 random bits.
 fn random_next() int
-    if load64(global(RAND_SEEDED)) == 0
-        random_seed(random_start())
-    s := load64(global(RAND_STATE)) + -7046029254386353131
-    store64(global(RAND_STATE), s)
+    if atomic_load(global(RAND_SEEDED)) == 0
+        random_first()
+    mut s := 0
+    if load64(global(MULTI)) == 0
+        s = load64(global(RAND_STATE)) + RAND_STEP
+        store64(global(RAND_STATE), s)
+    else
+        s = atomic_add(global(RAND_STATE), RAND_STEP) + RAND_STEP
     mut z := s
     z = z.bit_xor(z.shr(30).bit_and(17179869183)) * -4658895280553007687
     z = z.bit_xor(z.shr(27).bit_and(137438953471)) * -7723592293110705685

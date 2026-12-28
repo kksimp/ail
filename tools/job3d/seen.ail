@@ -1,0 +1,528 @@
+## Whether a change of level is seen while you walk (std.gfx3d.106): a walk
+## at 1.4 m/s towards a figure, a tree and a house, past the place where each
+## goes to a finer level, one picture a frame at 60 frames a second. The
+## picture is the middle of one 1440 pixels high with an angle of 62 degrees.
+##
+##     ./ail run tools/job3d/seen.ail [NEAR.glb [CLIP]] [strips] [people|tree|house]
+##
+## Each change is walked past with no change at all (near all the way), at once,
+## and with fades of 0.15 to 0.5 s, for levels off by 1 and 2 pixels. What
+## the change adds from one frame to the next is set against what the walk
+## alone changes in the item, over 8 by 8 pixels, as an eye sees it, and pixel
+## by pixel; 1.00 is as much as the walk itself. `no change` is the coarser level
+## for as many frames before the change: a level flickers in its own way, so a
+## change is seen by what it adds to that line. The second pair is the worst
+## tile. `strips` writes the worst place of each as seen-*.png, four times its
+## size: the frames before and after the greatest step, near all the way above and
+## the change below. A model given as a file comes from whoever made it.
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.model
+use std.gfx3d.render
+use std.gfx3d.simplify
+use std.image
+use std.image.png
+
+DT := 1.0 / 60.0
+PACE := 1.4
+TILE := 8
+
+## One mesh of a thing with what it is drawn with, and its levels.
+struct Part
+    meshes List[int]
+    color int
+    texture int? = none
+    cutoff float = 0.0
+    ## Which joints it moves with; none for a still one.
+    pose List[gfx3d.Mat4] = []
+
+struct Thing
+    name str
+    tall float
+    from List[float]
+    parts List[Part]
+
+fn quad(
+    mut m gfx3d.Mesh,
+    a gfx3d.Vec3,
+    b gfx3d.Vec3,
+    c gfx3d.Vec3,
+    d gfx3d.Vec3,
+    n gfx3d.Vec3,
+    paint List[float],
+)
+    first := m.vertex_count()
+    for p in [a, b, c, d]
+        m.positions.extend([p.x, p.y, p.z])
+        m.normals.extend([n.x, n.y, n.z])
+        m.colors.extend(paint)
+    m.indices.extend([first, first + 1, first + 2, first, first + 2, first + 3])
+
+## A box from `low` to `high`.
+fn block(mut m gfx3d.Mesh, low gfx3d.Vec3, high gfx3d.Vec3, paint List[float])
+    a := gfx3d.v3(low.x, low.y, high.z)
+    b := gfx3d.v3(high.x, low.y, high.z)
+    c := high
+    d := gfx3d.v3(low.x, high.y, high.z)
+    e := low
+    f := gfx3d.v3(high.x, low.y, low.z)
+    g := gfx3d.v3(high.x, high.y, low.z)
+    h := gfx3d.v3(low.x, high.y, low.z)
+    quad(mut m, a, b, c, d, gfx3d.v3(0.0, 0.0, 1.0), paint)
+    quad(mut m, f, e, h, g, gfx3d.v3(0.0, 0.0, -1.0), paint)
+    quad(mut m, b, f, g, c, gfx3d.v3(1.0, 0.0, 0.0), paint)
+    quad(mut m, e, a, d, h, gfx3d.v3(-1.0, 0.0, 0.0), paint)
+    quad(mut m, d, c, g, h, gfx3d.v3(0.0, 1.0, 0.0), paint)
+    quad(mut m, e, f, b, a, gfx3d.v3(0.0, -1.0, 0.0), paint)
+
+## A house of beams on plaster with set-in windows, a door, a roof of rows of
+## tiles and a chimney, 7 m tall.
+fn house() gfx3d.Mesh
+    mut m := gfx3d.empty_mesh()
+    wall := [0.8, 0.74, 0.6]
+    wood := [0.25, 0.16, 0.1]
+    glass := [0.12, 0.15, 0.2]
+    tile := [0.5, 0.2, 0.14]
+    block(mut m, gfx3d.v3(-4.0, 0.0, -3.0), gfx3d.v3(4.0, 4.0, 3.0), wall)
+    for i in 0..9
+        x := -4.0 + i.to_float()
+        block(mut m, gfx3d.v3(x - 0.08, 0.0, 2.95), gfx3d.v3(x + 0.08, 4.0, 3.06), wood)
+    for y in [0.0, 1.9, 3.84]
+        block(mut m, gfx3d.v3(-4.08, y, 2.95), gfx3d.v3(4.08, y + 0.16, 3.08), wood)
+    for x, y in [(-2.5, 2.3), (-0.5, 2.3), (1.5, 2.3), (-2.5, 0.5), (1.5, 0.5)]
+        block(mut m, gfx3d.v3(x + 0.12, y, 2.9), gfx3d.v3(x + 0.88, y + 1.2, 3.02), glass)
+        block(mut m, gfx3d.v3(x + 0.47, y, 3.0), gfx3d.v3(x + 0.53, y + 1.2, 3.05), wood)
+        block(mut m, gfx3d.v3(x + 0.12, y + 0.57, 3.0), gfx3d.v3(x + 0.88, y + 0.63, 3.05), wood)
+        block(mut m, gfx3d.v3(x + 0.04, y - 0.1, 3.0), gfx3d.v3(x + 0.96, y, 3.2), wood)
+    block(mut m, gfx3d.v3(-0.45, 0.0, 3.0), gfx3d.v3(0.45, 1.9, 3.07), wood)
+    # Each row of tiles lies a little over the one below it.
+    for side in [1.0, -1.0]
+        for r in 0..16
+            t := r.to_float() / 16.0
+            u := (r + 1).to_float() / 16.0
+            z0 := side * (3.5 - 3.5 * t)
+            z1 := side * (3.5 - 3.5 * u)
+            y0 := 3.9 + 3.1 * t + 0.07
+            y1 := 3.9 + 3.1 * u
+            shade := 0.9 + 0.1 * (r % 3).to_float()
+            paint := [c * shade for c in tile]
+            a := gfx3d.v3(-4.4, y0, z0)
+            b := gfx3d.v3(4.4, y0, z0)
+            c := gfx3d.v3(4.4, y1, z1)
+            d := gfx3d.v3(-4.4, y1, z1)
+            n := gfx3d.v3(0.0, 0.75, side * 0.66)
+            low := gfx3d.v3(0.0, -0.07, 0.0)
+            if side > 0.0
+                quad(mut m, a, b, c, d, n, paint)
+                quad(mut m, a.plus(low), b.plus(low), b, a, gfx3d.v3(0.0, 0.0, 1.0), paint)
+            else
+                quad(mut m, b, a, d, c, n, paint)
+    block(mut m, gfx3d.v3(2.2, 4.5, -0.9), gfx3d.v3(3.0, 7.6, -0.2), [0.45, 0.4, 0.38])
+    m
+
+## A figure of 1.75 m in folds, for when no model is given: body, arms, head.
+fn figure() gfx3d.Mesh
+    mut m := gfx3d.empty_mesh()
+    for part in 0..5
+        rows := 90
+        cols := 60
+        first := m.vertex_count()
+        for r in 0..rows + 1
+            t := r.to_float() / rows.to_float()
+            for s in 0..cols + 1
+                a := s.to_float() * 6.283185307179586 / cols.to_float()
+                mut at := gfx3d.v3(0.0, 0.0, 0.0)
+                mut rad := 0.0
+                mut paint := [0.25, 0.32, 0.5]
+                if part == 0
+                    at = gfx3d.v3(0.0, 0.35 + 1.1 * t, 0.0)
+                    rad = (0.25 - 0.12 * t) * (1.0 + 0.07 * (1.0 - t) * (a * 9.0).sin())
+                    if t > 0.96
+                        rad *= (1.0 - t) / 0.04
+                    if t > 0.5 and t < 0.55
+                        paint = [0.6, 0.45, 0.15]
+                elif part == 1
+                    at = gfx3d.v3(0.0, 1.45 + 0.3 * t, 0.0)
+                    rad = (t * (1.0 - t)).max(0.0).sqrt() * 0.21
+                    paint = if a.sin() > 0.2 and t < 0.75 then [
+                        0.85, 0.65, 0.5,
+                    ] else [0.3, 0.17, 0.08]
+                elif part < 4
+                    side := if part == 2 then 1.0 else -1.0
+                    at = gfx3d.v3(side * (0.32 - 0.14 * t), 0.75 + 0.65 * t, 0.05)
+                    rad = 0.05 * (1.0 + 0.1 * (t * 40.0).sin())
+                    if t < 0.12
+                        paint = [0.85, 0.65, 0.5]
+                else
+                    at = gfx3d.v3(0.0, 0.4 * t, 0.0)
+                    rad = 0.09
+                    paint = [0.15, 0.12, 0.1]
+                p := at.plus(gfx3d.v3(a.cos() * rad, 0.0, a.sin() * rad))
+                m.positions.extend([p.x, p.y, p.z])
+                n := gfx3d.v3(a.cos(), if part == 1 then t * 2.0 - 1.0 else 0.1, a.sin()).unit()
+                m.normals.extend([n.x, n.y, n.z])
+                m.colors.extend(paint)
+        for r in 0..rows
+            for s in 0..cols
+                i := first + r * (cols + 1) + s
+                j := i + cols + 1
+                m.indices.extend([i, j, i + 1, i + 1, j, j + 1])
+    m
+
+## A spray of leaves on a clear ground, `size` pixels each way.
+fn spray(size int) image.Image ! image.ImageError
+    mut px := List[u8]()
+    for y in 0..size
+        for x in 0..size
+            u := x.to_float() / size.to_float() * 2.0 - 1.0
+            v := y.to_float() / size.to_float() * 2.0 - 1.0
+            mut inside := 0.0
+            mut shade := 0.8
+            for leaf in 0..14
+                k := leaf.to_float()
+                along := 0.1 + 0.045 * k
+                turn := k * 2.4
+                dx := u - turn.cos() * along
+                dy := v - turn.sin() * along
+                a := dx * turn.cos() + dy * turn.sin()
+                b := dy * turn.cos() - dx * turn.sin()
+                far := (a * a / 0.045 + b * b / 0.009).sqrt()
+                here := ((1.0 - far) * 6.0 + 0.5).max(0.0).min(1.0)
+                if here > inside
+                    inside = here
+                    shade = 0.6 + 0.03 * k
+            px.extend([
+                (90.0 * shade).to_int().to_u8(),
+                (150.0 * shade).to_int().to_u8(),
+                (50.0 * shade).to_int().to_u8(),
+                (inside * 255.0).to_int().to_u8(),
+            ])
+    image.image(size, size, bytes.from_list(px))?
+
+fn part_of(x float) float
+    x - x.floor()
+
+## A crown of `count` cards in a ball of 2 m round 4 m up.
+fn crown(count int) gfx3d.Mesh
+    mut m := gfx3d.empty_mesh()
+    for i in 0..count
+        t := i.to_float() + 0.5
+        y := 1.0 - 2.0 * t / count.to_float()
+        out := (1.0 - y * y).sqrt()
+        far := 0.5 + 0.5 * part_of(t * 0.618034)
+        z := 1.0 - 2.0 * part_of(t * 0.754878)
+        flat := (1.0 - z * z).sqrt()
+        n := gfx3d.v3((t * 5.3).cos() * flat, z, (t * 5.3).sin() * flat)
+        side := if z.abs() < 0.9 then gfx3d.v3(0.0, 1.0, 0.0) else gfx3d.v3(1.0, 0.0, 0.0)
+        u := side.cross(n).unit()
+        v := n.cross(u)
+        lit := gfx3d.v3((t * 2.4).cos() * out, y, (t * 2.4).sin() * out)
+        at := lit.times(far)
+        first := m.vertex_count()
+        for sx, sy in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            p := at.plus(u.times(sx * 0.2)).plus(v.times(sy * 0.2)).times(2.0)
+            m.positions.extend([p.x, p.y + 4.2, p.z])
+            m.normals.extend([lit.x, lit.y, lit.z])
+            m.uvs.extend([sx * 0.5 + 0.5, 0.5 - sy * 0.5])
+        m.indices.extend([first, first + 1, first + 2, first, first + 2, first + 3])
+    m
+
+## Puts `mesh` and the levels made of it, off by `off` pixels, in `r`.
+fn with_levels(
+    mut r render.Renderer,
+    mesh gfx3d.Mesh,
+    from List[float],
+    tall float,
+    off float,
+    opaque bool,
+)(List[int], List[int])
+    mut out := [r.add_mesh(mesh)]
+    mut counts := [mesh.triangle_count()]
+    for c in simplify.levels(mesh, from, off: off, height: tall, opaque: opaque)
+        out.push(r.add_mesh(c.mesh))
+        counts.push(c.mesh.triangle_count())
+    (out, counts)
+
+## The brightness of each pixel, 0 to 255.
+fn bright(img image.Image) List[f32]
+    n := img.width * img.height
+    [
+        (img.pixels[i * 4].to_float() * 0.3 + img.pixels[i * 4 + 1].to_float() * 0.59 + img.pixels[i * 4 + 2].to_float() * 0.11).to_f32()
+        for i in 0..n
+    ]
+
+## The root of the mean square and the greatest of `a - b - (c - d)`, or of
+## `a - b` alone, in tiles of `tile` pixels that hold something of the item.
+fn stirred(
+    a List[f32],
+    b List[f32],
+    c List[f32],
+    d List[f32],
+    held List[bool],
+    wide int,
+    tile int,
+)(float, float, int)
+    mut sum := 0.0
+    mut n := 0
+    mut most := 0.0
+    mut at := 0
+    rows := wide / tile
+    for ty in 0..rows
+        for tx in 0..rows
+            mut here := 0.0
+            mut some := false
+            for y in ty * tile..(ty + 1) * tile
+                for i in y * wide + tx * tile..y * wide + (tx + 1) * tile
+                    here += a[i].to_float() - b[i].to_float() - c[i].to_float() + d[i].to_float()
+                    if held[i]
+                        some = true
+            if not some
+                continue
+            here = here.abs() / (tile * tile).to_float()
+            sum += here * here
+            n += 1
+            if here > most
+                most = here
+                at = ty * tile * wide + tx * tile
+    ((sum / n.max(1).to_float()).sqrt(), most, at)
+
+fn median(xs List[float]) float
+    mut s := xs
+    s.sort()
+    s[s.len() / 2]
+
+fn main() !
+    args := env.args()
+    strips := args.contains("strips")
+    mut path := ""
+    mut clip := "stand"
+    mut only := ""
+    for i, a in args.enumerate()
+        if a.ends_with(".glb")
+            path = a
+            if i + 1 < args.len() and not [
+                "strips",
+                "people",
+                "tree",
+                "house",
+            ].contains(args[i + 1])
+                clip = args[i + 1]
+        if ["people", "tree", "house"].contains(a)
+            only = a
+    for off in [1.0, 2.0]
+        mut r := render.open()
+        mut things := List[Thing]()
+        if only == "" or only == "people"
+            from := [113.0, 41.0, 8.0]
+            mut parts := List[Part]()
+            mut total := [0, 0, 0]
+            mut tall := 1.75
+            if path != ""
+                m := model.glb(fs.read_bytes(path)?)?
+                pictures := [r.add_texture(p) for p in m.pictures]
+                pose := m.pose(m.clip(clip) else 0, 1.0)
+                for p in m.parts
+                    meshes, counts := with_levels(mut r, p.mesh, from, tall, off, p.cutoff == 0.0)
+                    for k in 0..3
+                        total[k] += counts[k]
+                    parts.push(Part(
+                        meshes: meshes,
+                        color: p.color,
+                        texture: if n := p.picture then pictures[n] else none,
+                        cutoff: p.cutoff,
+                        pose: pose,
+                    ))
+            else
+                meshes, counts := with_levels(mut r, figure(), from, tall, off, true)
+                total = counts
+                parts.push(Part(meshes: meshes, color: 0xffffff))
+            print("a person, off by {off}: triangles {total}")
+            things.push(Thing(name: "person", tall: tall, from: from, parts: parts))
+        if only == "" or only == "tree"
+            from := [400.0, 120.0, 20.0]
+            leaves := r.add_texture(spray(256)?)
+            meshes, counts := with_levels(mut r, crown(700), from, 6.2, off, false)
+            mut bark := gfx3d.box(0.3, 4.2, 0.3)
+            for i in 0..bark.vertex_count()
+                bark.positions[i * 3 + 1] += 2.1
+            trunk := r.add_mesh(bark)
+            print("a tree, off by {off}: triangles {counts}")
+            things.push(Thing(name: "tree", tall: 6.2, from: from, parts: [
+                Part(meshes: meshes, color: 0xffffff, texture: leaves, cutoff: 0.5),
+                Part(meshes: [trunk, trunk, trunk], color: 0x5a4632),
+            ]))
+        if only == "" or only == "house"
+            from := [500.0, 150.0, 20.0]
+            meshes, counts := with_levels(mut r, house(), from, 7.6, off, true)
+            print("a house, off by {off}: triangles {counts}")
+            things.push(Thing(
+                name: "house",
+                tall: 7.6,
+                from: from,
+                parts: [Part(meshes: meshes, color: 0xffffff)],
+            ))
+        ground := r.add_mesh(gfx3d.box(600.0, 0.1, 600.0))
+        for thing in things
+            for fine in 0..2
+                walk(mut r, thing, fine, ground, off, strips)?
+
+## The walk past the change from level `fine + 1` to `fine`.
+fn walk(mut r render.Renderer, thing Thing, fine int, ground int, off float, strips bool) !
+    # The change comes 15% past the limit (detail.MARGIN).
+    size := thing.from[fine] * 1.15
+    unit := 720.0 / (62.0 * float.PI / 360.0).tan()
+    near := thing.tall * unit / size
+    # The middle of the picture that holds the thing, in whole tiles.
+    side := ((size * 1.5 / 64.0).ceil() * 64.0).max(192.0).to_int()
+    fov := (side.to_float() / 2.0 / unit).atan() * 360.0 / float.PI
+    before := 31
+    frames := before + 40
+    mut bare := List[List[f32]]()
+    mut plain := List[List[f32]]()
+    mut shown := List[image.Image]()
+    for kind in 0..2
+        for f in 0..frames
+            img := frame(
+                mut r,
+                thing,
+                ground,
+                near,
+                f - before,
+                side,
+                fov,
+                if kind == 0 then [] else [(0, 0.0)],
+            )?
+            if kind == 0
+                bare.push(bright(img))
+            else
+                plain.push(bright(img))
+                shown.push(img)
+    held := [
+        [(plain[f][i].to_float() - bare[f][i].to_float()).abs() > 1.0 for i in 0..side * side]
+        for f in 0..frames
+    ]
+    mut own := List[float]()
+    mut own_px := List[float]()
+    mut own_most := List[float]()
+    for f in 1..frames
+        a, m, _ := stirred(plain[f], plain[f - 1], bare[f], bare[f - 1], held[f], side, TILE)
+        own.push(a)
+        own_most.push(m)
+        p, _, _ := stirred(plain[f], plain[f - 1], bare[f], bare[f - 1], held[f], side, 1)
+        own_px.push(p)
+    base := median(own)
+    base_most := median(own_most)
+    base_px := median(own_px)
+    print("{thing.name}, level {fine + 1} to {fine} at {size:.0} pixels ({near:.1} m), off {off}: the walk {base:.2}, worst tile {base_most:.1}, a pixel {base_px:.2} of 255")
+    for fade in [0.0, 0.15, 0.25, 0.3, 0.5]
+        mut last := List[f32]()
+        mut still := 0.0
+        mut still_most := 0.0
+        mut still_px := 0.0
+        mut worst := 0.0
+        mut worst_most := 0.0
+        mut worst_px := 0.0
+        mut at := 0
+        mut place := 0
+        mut pictures := List[image.Image]()
+        for f in 0..frames
+            t := (f - before).to_float() * DT
+            mix := if t < 0.0 then 0.0 elif fade == 0.0 then 1.0 else (t / fade).min(1.0)
+            draws := if t < 0.0 then [(fine + 1, 0.0)] elif mix >= 1.0 then [(fine, 0.0)] else [
+                (fine + 1, mix),
+                (fine, mix - 1.0),
+            ]
+            img := frame(mut r, thing, ground, near, f - before, side, fov, draws)?
+            now := bright(img)
+            if f > 0
+                a, m, where := stirred(now, plain[f], last, plain[f - 1], held[f], side, TILE)
+                p, _, _ := stirred(now, plain[f], last, plain[f - 1], held[f], side, 1)
+                if f < before
+                    still = still.max(a)
+                    still_most = still_most.max(m)
+                    still_px = still_px.max(p)
+                else
+                    worst = worst.max(a)
+                    worst_px = worst_px.max(p)
+                    if m > worst_most
+                        worst_most = m
+                        at = f
+                        place = where
+            last = now
+            pictures.push(img)
+        if fade == 0.0
+            print("  no change: tiles {still / base:.2}, worst tile {still_most / base_most:.2} ({still_most:.1} of 255), pixels {still_px / base_px:.2}")
+        print("  {if fade == 0.0 then "at once" else "{fade:.2} s"}: tiles {worst / base:.2}, worst tile {worst_most / base_most:.2} ({worst_most:.1} of 255), pixels {worst_px / base_px:.2}")
+        if strips
+            _ := strip(
+                shown,
+                pictures,
+                at,
+                place,
+                side,
+                "seen-{thing.name}-{fine}-off{off:.0}-{(fade * 100.0).round().to_int()}.png",
+            ) else err
+                print("{err}")
+                ""
+
+## One frame of the walk, `f` frames after the change, with `draws` of the
+## thing's levels.
+fn frame(
+    mut r render.Renderer,
+    thing Thing,
+    ground int,
+    near float,
+    f int,
+    side int,
+    fov float,
+    draws List[(int, float)],
+) image.Image ! render.RenderError
+    far := near - f.to_float() * DT * PACE
+    mid := thing.tall * 0.5
+    eye := gfx3d.v3(far * 0.4, 1.65, far * 0.9165)
+    mut scene := gfx3d.scene(gfx3d.camera(eye, gfx3d.v3(0.0, mid, 0.0), fov, 1.0), [], 0x9db4c8)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.5, -1.0, -0.6).unit(), ambient: 0.4, diffuse: 0.7)
+    scene.items.push(gfx3d.Instance(mesh: ground, at: gfx3d.v3(0.0, -0.05, 0.0), color: 0x7c8560))
+    for level, fade in draws
+        for p in thing.parts
+            scene.items.push(gfx3d.Instance(
+                mesh: p.meshes[level],
+                at: gfx3d.v3(0.0, 0.0, 0.0),
+                color: p.color,
+                texture: p.texture,
+                cutoff: p.cutoff,
+                fade: fade,
+                pose: p.pose,
+            ))
+    r.render(scene, side, side)
+
+## Six frames round the worst step, near all the way above and the change
+## below, 48 pixels about the worst tile at four times the size.
+fn strip(
+    above List[image.Image],
+    below List[image.Image],
+    at int,
+    place int,
+    side int,
+    name str,
+) !str
+    part := 48
+    large := 4
+    x0 := (place % side + 4 - part / 2).max(0).min(side - part)
+    y0 := (place / side + 4 - part / 2).max(0).min(side - part)
+    first := (at - 2).max(0).min(above.len() - 6)
+    cell := part * large + 4
+    wide := cell * 6
+    mut px := [255.to_u8() for _ in 0..wide * cell * 2 * 4]
+    for n in 0..6
+        for row in 0..2
+            img := if row == 0 then above[first + n] else below[first + n]
+            for y in 0..part * large
+                for x in 0..part * large
+                    s := ((y0 + y / large) * side + x0 + x / large) * 4
+                    d := ((row * cell + y) * wide + n * cell + x) * 4
+                    for k in 0..3
+                        px[d + k] = img.pixels[s + k]
+    fs.write_bytes(name, png.encode(image.image(wide, cell * 2, bytes.from_list(px))?)?)?
+    ""

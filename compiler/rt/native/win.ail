@@ -417,6 +417,20 @@ fn win_fstat(fd int, buf int) int
     store64(buf + 96, ft % 10000000 * 100)
     0
 
+## `stat` for `fs.metadata`: `win_fstat` of the NUL-terminated UTF-8 `path`, links followed. The file is opened for
+## no access and shares all, so a file another program holds open for itself still answers.
+fn win_stat(path int, buf int) int
+    w := os_scratch(OS_WIN_A)
+    if not win_wide(w, WIN_PATH_UNITS, path)
+        return -36
+    # FILE_FLAG_BACKUP_SEMANTICS, so a directory opens too.
+    h := import_call("CreateFileW", w, 0, 7, 0, 3, 33554432, 0)
+    if h == -1
+        return win_err_at(w)
+    r := win_fstat(h, buf)
+    import_call("CloseHandle", h, 0, 0, 0)
+    r
+
 ## The facts `fs.scan` needs about the NUL-terminated UTF-8 `path`, links not
 ## followed (a reparse point is opened as itself), as seven words at `out`:
 ## length, allocated bytes (the length rounded up to 4096 bytes, 0 for a
@@ -1322,6 +1336,17 @@ fn win_wait(a int, v int, ms int)
 ## The longest one `WaitOnAddress` sleeps (`win_wait`).
 WIN_WAIT_CAP_MS := 50
 
+## `win_wait` without a time limit for a thread that has no slot of its own (a mark helper,
+## gc_help.ail): the same call with the frame and compare word at `fr` (`G_STEP` bytes of the
+## caller's), `f` being `WaitOnAddress` or 0.
+fn gch_win_wait(f int, fr int, a int, v int)
+    if f == 0
+        win_poll(a, v, -1)
+        return
+    cmp := fr + 224
+    store64(cmp, v.bit_and(4294967295))
+    win_call4(fr, f, a, cmp, 4, WIN_WAIT_CAP_MS)
+
 ## Wake one (`n` 1) or every waiter of `win_wait` on the word at `a`.
 fn win_wake(a int, n int)
     f := win_sync(if n > 1 then 2 else 1)
@@ -1383,9 +1408,17 @@ fn win_cname(buf int, s str)
     copy_bytes(buf, a + 16, n)
     store8(buf + n, 0)
 
-## Call the Win64 function at `f` with four integer arguments.
+## Call the Win64 function at `f` with four integer arguments, from this thread's slot.
+## A mark helper shares the main thread's slot, so it must not come here (gc_help.ail).
 fn win_sync_call(f int, a int, b int, c int, d int) int
-    fr := os_scratch(OS_VFRAME)
+    if gch_is_helper(import_call("GetCurrentThreadId", 0, 0, 0, 0))
+        out_str("runtime fault: a mark helper used the main thread's call frame\n")
+        flush_to(2)
+        sys_exit(70)
+    win_call4(os_scratch(OS_VFRAME), f, a, b, c, d)
+
+## The same with the call frame at `fr`.
+fn win_call4(fr int, f int, a int, b int, c int, d int) int
     store64(fr, f)
     store64(fr + 8 * FW_INT, a)
     store64(fr + 8 * (FW_INT + 1), b)

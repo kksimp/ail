@@ -1,0 +1,158 @@
+## own.val.1: `t := place` is a value of its own. It is read in place, but holds what the place held when it was
+## bound, whatever changes the place later: a `ref` to the same object, a `mut` argument, a method, or the
+## statement after it.
+use std.task
+
+struct Part
+    xs List[int]
+    n int
+
+struct Whole
+    part Part
+    list List[Part]
+    pair(Part, int)
+    by Map[str, Part]
+    maybe Part?
+
+fn whole() Whole
+    p := Part(xs: [1], n: 2)
+    Whole(part: p, list: [p, p], pair: (p, 3), by: {"a": p}, maybe: p)
+
+fn text(p Part) str
+    "{p.xs} {p.n}"
+
+fn change(mut w Whole)
+    w.part.xs[0] = 100
+    w.part.n = 50
+    w.list[0].n = 50
+    w.pair.0.xs[0] = 100
+    w.by["a"].xs[0] = 100
+    w.maybe = none
+
+fn through(w ref Whole)
+    w.part.xs[0] = 100
+    w.part.n = 50
+    w.list[0].n = 50
+    w.pair.0.xs[0] = 100
+    w.by["a"].xs[0] = 100
+    w.maybe = none
+
+fn replace(w ref Whole) int
+    w.list = [Part(xs: [7], n: 7)]
+    1
+
+fn Whole.edit(mut self)
+    self.part.xs[0] = 100
+    self.part.n = 50
+    self.by["a"].xs[0] = 100
+
+# A method on what a `ref` holds.
+fn Whole.fields(self, w ref Whole) str
+    a := self.part
+    b := self.part.xs
+    c := self.list[0]
+    d := self.maybe else return ""
+    through(w)
+    "{text(a)} {b} {text(c)} {text(d)}"
+
+fn Whole.walk(self, w ref Whole) str
+    rows := self.list
+    mut sum := 0
+    for r in rows
+        _ := replace(w)
+        sum += r.n
+    "{sum} {rows.any(|r| replace(w) == 1 and r.n != 2)}"
+
+# A name for a name for a place.
+fn chain(w ref Whole) str
+    a := w.part
+    b := a
+    c := b.xs
+    through(w)
+    "{text(b)} {c}"
+
+fn chain_local() str
+    mut w := whole()
+    a := w.part
+    b := a.xs
+    w.part.xs[0] = 100
+    x := w.list[0]
+    y := x
+    change(mut w)
+    "{b} {text(y)} {w.part.n}"
+
+# The parts of a matched struct or tuple.
+fn parts() str
+    mut w := whole()
+    first := match w.pair
+        (p, k) =>
+            change(mut w)
+            "{text(p)} {k}"
+    v := ref whole()
+    match v.part
+        Part(xs: xs, n: n) =>
+            through(v)
+            "{first} {xs} {n}"
+
+# `m.get(k)` in a method that calls another by its bare name.
+fn Whole.entry(mut self) str
+    if p := self.by.get("a")
+        self.edit()
+        return text(p)
+    ""
+
+fn bump(mut w Whole) int
+    w.by["a"].xs[0] = 9
+    w.by["a"].n = 8
+    1
+
+fn labelled(p Part, k int) str
+    "{text(p)} {k}"
+
+# The write is by a call that is passed the whole struct with `mut`, in the branch that holds the name.
+fn passed() str
+    mut w := whole()
+    if p := w.by.get("a")
+        k := bump(mut w)
+        return labelled(p, k)
+    ""
+
+struct Page
+    lines List[int]
+    title str
+
+struct Screen
+    page Page
+    shown int
+
+fn Page.size(self) int
+    self.lines.len()
+
+# Nothing changes `page` here, so it isn't copied.
+fn Screen.draw(self, s ref Screen) int
+    page := self.page
+    again := page
+    s.shown += 1
+    page.size() + again.lines.len()
+
+fn frames(lines int) int
+    task.limit_alloc(8000000)
+    s := ref Screen(page: Page(lines: [i for i in 0..lines], title: "t"), shown: 0)
+    mut sum := 0
+    for _ in 0..1000
+        sum += s.draw(s)
+    sum + s.shown
+
+fn main()
+    a := ref whole()
+    print(a.fields(a))
+    b := ref whole()
+    print(b.walk(b))
+    print(chain(ref whole()))
+    print(chain_local())
+    print(parts())
+    mut w := whole()
+    print(w.entry())
+    print(passed())
+    t := spawn frames(100000)
+    print("{t.wait() else 0}")

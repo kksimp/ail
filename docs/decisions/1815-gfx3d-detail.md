@@ -31,6 +31,13 @@ and time, and nothing of what a level is. No new syntax; a program that does not
 - **Calm:** 15% past a limit to change, half a second at a level, at most 10 changes given out a frame and 16 fades
   at once, both largest thing first; a finer level only when the program says it is loaded. A camera put elsewhere
   settles everything in that frame, and the slots in the next.
+- **A fade of 0.3 s**, set by a walk at 1.4 m/s past each change, a picture a frame at 1440p, on software Vulkan
+  (`tools/job3d/seen.ail`): what a change adds to a frame over 8 by 8 pixels, against the most the coarser level
+  flickers by itself before it. With levels off by 2 pixels, at once: a villager 2.5 to 3.5 times that flicker, a tree
+  13, a house whose timbers come back 35. A fade of 0.15 s or more brings the villager level with it; the tree is at
+  1.8 and the house at 2.8 with 0.3 s. A quarter second was as good but for the house (4.5): its 15 frames give two of
+  the sixteen steps in one frame. 0.5 s is no better and draws both levels for longer. At once with levels off by 1
+  pixel is still seen (villager 1.3 to 1.5, tree 7), so a fade is not left out.
 - **Slots** go to the largest in view, a newcomer needing to be a quarter larger. They are given once a frame
   from the sizes of the frame before, so `pick` needs no order. First they went by size alone, and in a trial twelve
   people just behind the player kept the six in front from ever being at their best. One out of view now holds its
@@ -55,6 +62,11 @@ and time, and nothing of what a level is. No new syntax; a program that does not
   longest frame of half a second, so one long frame changes nothing. With frames in step with the screen there is
   no telling how much room is left, so a rise is a try: one that fails is taken back and not tried again for 30
   seconds, then 60, up to 300.
+- **Lowering that does not help is given back.** In The Living Chronicle, with a pace out of reach, the quality went
+  to 0.5 and saved 0.3 ms of 9: the time was the game's own. So the budget compares the frames with those from
+  before it began to lower and, when even the lowest quality would save less than a tenth, puts the quality back
+  and waits 30 seconds, doubled each time. The first second and frames that load are left out, since the same game
+  started at 0.90 with frames of 9 ms, and with much room the quality climbs a tenth each half second.
 - **The pace (30 or 60) stays the program's.** `cost_at` says what a frame would take at another quality, so a
   program at 30 can see whether 60 would fit.
 

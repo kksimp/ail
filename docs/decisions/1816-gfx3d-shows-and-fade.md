@@ -47,7 +47,7 @@ it works the same for cut-outs and for meshes that bend.
   holes for the length of the fade; `detail` only does that under the size where it is not worth drawing.
   Measured on puddles that mirror the frame before (`tools/job3d/fades.ail mirror`): two levels half way give the
   very picture of the whole thing, 0 of 61,440 floor pixels differ; a thing fading alone is mirrored as a broken
-  pattern, up to 21 of 255 off, for the quarter second of the fade.
+  pattern, up to 21 of 255 off, for the 0.3 s of the fade.
 - **Cost.** A shader that may throw a pixel away can lose the early depth test, so a frame full of large fading
   things costs more than the same things plain; `tools/job3d/fades.ail cost` measures 16 of them. `detail` lets at
   most 16 fade at once.

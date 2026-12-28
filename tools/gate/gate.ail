@@ -5,7 +5,7 @@
 ## `api_queries`, `replay`, `api_card`, `edit`, `git_deps`, `net` (starts tools/gate/net_server.py), `spec` (runs
 ## tools/gate/spec.ail), `crypto` (the TLS and crypto vectors, and the parser fuzzers, of tools/native-tls), `tools` (the editor, Garlic and the PDF reader), `std` (the AIL std sources check, format and are
 ## called), `agent_tools` (context, infer, probes, sanitize, leak, fuzz, mutate and the language server), `apicontract` (positions, fix edits and the MCP schemas as a contract, ADR 1117), `parity` (tools/gate/parity.ail:
-## one line per feature, the same on the three hosts but for tests/parity/expected-differences.txt), `selfhost` (tools/self-host/run.sh, or run.ps1 on Windows; only when named).
+## one line per feature, the same on the three hosts but for tests/parity/expected-differences.txt), `counts` (tools/gate/counts.ail: parallel loops, vector loops and copies of a fixed set of programs, ADR 1790), `selfhost` (tools/self-host/run.sh, or run.ps1 on Windows; only when named).
 ## The native run programs are tools/gate/goldens.ail and nativex.
 ## Run it through tools/gate/mac-gate.sh, or with AIL_APP_HOST set to a missing path: a std.app program
 ## (examples/app_todo.ail) would otherwise open the host's window and wait for ever.
@@ -91,6 +91,9 @@ fn alarm_for(stem str) int
     # The guide packages build the whole checker as a dependency (ADR 1472): 2.5 to 4.5 minutes cold on a quiet host.
     if stem.starts_with("guide_")
         return 600
+    # Five trees, each through `ail` with two builds behind it: over a minute on a busy Windows host.
+    if stem == "std_proc_tree_end"
+        return 300
     60
 
 fn first_lines(text str, n int) str
@@ -142,6 +145,12 @@ fn Gate.examples(mut self, tmp str)
                 "examples/{name}",
                 "exit {got.status}; output differs from {stem}.out (got {got.out.len()} bytes, want {want.len()})\n{got.out}{got.err}",
             )
+
+    for name in fs.list_dir("examples") else []
+        if name.ends_with(".ail") and slurp("examples/{name}").contains("\n@test ")
+            t := ail_run(["test", "examples/{name}"]) else return
+            if t.status != 0
+                self.red("ail test examples/{name}", "{t.out}{t.err}")
 
     # A program of several modules is a directory: `examples/NAME/main.ail` and `examples/NAME/expected.out` (ADR 1356).
     for name in fs.list_dir("examples") else []
@@ -371,7 +380,11 @@ fn case_run(args List[str], threads int) proc.Output ! proc.ProcError
     secs := alarm_for(path.stem(args.last() else ""))
     env := if threads > 0 then "AIL_THREADS={threads} " else ""
     script := "{env}perl -e 'alarm {secs}; exec @ARGV' \"$PWD/ail\" \"$@\""
-    proc.run("sh", cat(["-c", script, "sh"], args))
+    # `run` waits until nobody holds the child's output any more. A process the case left behind can hold it for ever
+    # (on Windows the alarm ends Git's perl, not what it started), and the whole suite then waits: name the case instead.
+    proc.run("sh", cat(["-c", script, "sh"], args), none, (secs + 60) * 1000) else err
+        print("STUCK {args.last() else ""}: after {secs + 60} s something it started still held its output")
+        return err
 
 ## tests/cases/native_only.txt: the stems of cases that use features only the native CLI has.
 fn native_only() List[str]
@@ -440,6 +453,9 @@ fn run_case(at str, exp str, threads int) str?
             threads,
         ) else return "could not start ail"
         if r.status != 0
+            # What it printed is shown when it gave no reason: a run that ends without one is hard to trace (batch 211).
+            if r.err == ""
+                return "exit {r.status}, nothing on standard error; it printed:\n{r.out}"
             return "exit {r.status}\n{r.err}"
         if r.out != want_out
             return "output differs\n--- expected\n{want_out}--- actual\n{r.out}"
@@ -3406,6 +3422,8 @@ STD_UNTESTABLE := [
         "it needs a Mac with a GPU; tools/job3d/metal.ail runs it",
     ],
     ["gfx3d/vulkan.ail", "replace_texture", "it needs a Vulkan device; tools/job3d/gpu.ail runs it"],
+    ["gfx3d/vulkan.ail", "hold_probes", "it needs a Vulkan device; tools/job3d/gpu.ail runs it"],
+    ["gfx3d/metal.ail", "hold_probes", "it needs a Mac with a GPU; tools/job3d/gpu.ail runs it"],
     [
         "gfx3d/metal.ail",
         "release_shared",
@@ -5892,6 +5910,18 @@ fn Gate.par_cores(mut self)
         or not (r.out.contains("par-cores: GREEN") or r.out.contains("par-cores: SKIPPED"))
         self.red("par-cores", "exit {r.status}\n{r.out}")
 
+## Programs that got slower with every answer right (gate.counts.1-3, ADR 1790): parallel loops, vector loops and copies of
+## a fixed set of programs against tests/counts/expected.txt (tools/gate/counts.ail).
+fn Gate.counts(mut self)
+    r := proc.run("./ail", ["run", "tools/gate/counts.ail"], "", 3600000) else
+        self.red("counts", "could not start tools/gate/counts.ail")
+        return
+    if r.status != 0
+        or not lf(r.out).contains("\nCOUNTS GREEN ") and not r.out.starts_with("COUNTS GREEN ")
+        self.red("counts", "exit {r.status}\n{r.out}{r.err}")
+    elif r.out.contains("NOTE counts")
+        print(r.out.trim())
+
 fn main() !
     args := env.args()
     all := [
@@ -5927,6 +5957,7 @@ fn main() !
         "stress",
         "ffi_abi",
         "par_cores",
+        "counts",
     ]
     suites := if args.len() == 0 then all else args
     tmp := temp_dir()
@@ -6004,6 +6035,7 @@ fn main() !
             "stress" => g.stress(tmp)
             "ffi_abi" => g.ffi_abi()
             "par_cores" => g.par_cores()
+            "counts" => g.counts()
             _ =>
                 io.eprint("unknown suite {s}; suites: {all.join(" ")} selfhost")
                 io.exit(2)
