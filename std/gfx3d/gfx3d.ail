@@ -13219,3 +13219,118 @@ pub fn Instance.at_level(mut self, level Level)
     self.relief_far = self.relief_far * level.relief
     if level.relief <= 0.0
         self.relief = 0.0
+
+## The places given out in blocks of a graphics card's memory, for a renderer
+## that puts many meshes in one allocation. It holds numbers only: the memory
+## itself is the renderer's. A place is its block, where it starts and its bytes.
+pub struct Rooms
+    blocks List[RoomBlock] = []
+
+pub fn rooms() Rooms
+    Rooms()
+
+struct RoomBlock
+    ## 0 once it is removed; its number is then given to the next block.
+    bytes int = 0
+    used int = 0
+    ## The free ranges by their starts: where each starts and ends. No two touch.
+    holes List[(int, int)] = []
+
+## The least and the most bytes of a block.
+ROOM_LEAST := 2 * 1024 * 1024
+ROOM_MOST := 32 * 1024 * 1024
+
+## A free place of `size` bytes that starts at a multiple of `align`, or `none`:
+## the first in the earliest block, so that the later blocks run empty.
+pub fn Rooms.take(mut self, size int, align int)(int, int, int)?
+    for b in 0..self.blocks.len()
+        if self.blocks[b].bytes - self.blocks[b].used < size
+            continue
+        for k in 0..self.blocks[b].holes.len()
+            low, high := self.blocks[b].holes[k]
+            at := (low + align - 1) / align * align
+            if at + size > high
+                continue
+            self.blocks[b].used += size
+            # What is left before it and after it.
+            if at > low
+                self.blocks[b].holes[k] = (low, at)
+                if at + size < high
+                    self.blocks[b].holes.insert(k + 1, (at + size, high))
+            elif at + size < high
+                self.blocks[b].holes[k] = (at + size, high)
+            else
+                _ := self.blocks[b].holes.remove_at(k)
+            return (b, at, size)
+    none
+
+## Gives `room` back, joined with the free ranges it touches.
+pub fn Rooms.give(mut self, room(int, int, int))
+    b, at, size := room
+    self.blocks[b].used -= size
+    mut k := 0
+    mut most := self.blocks[b].holes.len()
+    while k < most
+        mid := (k + most) / 2
+        if self.blocks[b].holes[mid].0 < at
+            k = mid + 1
+        else
+            most = mid
+    mut low := at
+    mut high := at + size
+    if k < self.blocks[b].holes.len() and self.blocks[b].holes[k].0 == high
+        high = self.blocks[b].holes[k].1
+        _ := self.blocks[b].holes.remove_at(k)
+    if k > 0 and self.blocks[b].holes[k - 1].1 == low
+        low = self.blocks[b].holes[k - 1].0
+        self.blocks[b].holes[k - 1] = (low, high)
+    else
+        self.blocks[b].holes.insert(k, (low, high))
+
+## The bytes of a new block with room for `size`: as many as are held already,
+## within limits, so that a small scene holds little.
+pub fn Rooms.next_block(self, size int) int
+    self.held().max(ROOM_LEAST).min(ROOM_MOST).max(size)
+
+## Notes a new block of `bytes` and returns its number.
+pub fn Rooms.add(mut self, bytes int) int
+    made := RoomBlock(bytes: bytes, holes: [(0, bytes)])
+    for b in 0..self.blocks.len()
+        if self.blocks[b].bytes == 0
+            self.blocks[b] = made
+            return b
+    self.blocks.push(made)
+    self.blocks.len() - 1
+
+## A block that may be removed: the last empty one when two are, or else -1.
+pub fn Rooms.spare(self) int
+    mut last := -1
+    mut empty := 0
+    for b in 0..self.blocks.len()
+        if self.blocks[b].bytes > 0 and self.blocks[b].used == 0
+            last = b
+            empty += 1
+    if empty > 1 then last else -1
+
+pub fn Rooms.remove(mut self, block int)
+    self.blocks[block] = RoomBlock()
+
+## The blocks there are, the bytes of all, and those given out.
+pub fn Rooms.count(self) int
+    mut n := 0
+    for b in 0..self.blocks.len()
+        if self.blocks[b].bytes > 0
+            n += 1
+    n
+
+pub fn Rooms.held(self) int
+    mut n := 0
+    for b in 0..self.blocks.len()
+        n += self.blocks[b].bytes
+    n
+
+pub fn Rooms.used(self) int
+    mut n := 0
+    for b in 0..self.blocks.len()
+        n += self.blocks[b].used
+    n

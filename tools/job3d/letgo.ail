@@ -1,0 +1,170 @@
+## Meshes and pictures that come and go while the card is still drawing them
+## (std.gfx3d.20). Run it under the validation layer, which sees a buffer freed
+## too early or placed over another:
+##
+##     tools/job3d/validate.sh tools/job3d/letgo.ail
+##
+## Meshes of odd sizes, from three vertices to one of 11 MB, are added,
+## replaced and removed for 400 steps. A side of a live environment that draws
+## them is under way at each step, and with `AIL_WINDOW=ID` (an X window on
+## `DISPLAY`) a frame of that window too. Then the picture must be the one a
+## new renderer draws that was only ever given what is left.
+use std.env
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+W := 320
+H := 200
+## How many handles take part.
+MANY := 90
+
+struct Dice
+    state int
+
+fn Dice.roll(mut self, most int) int
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    self.state / 256 % most
+
+## A strip of land of `n` by `m` points; an odd `kind` has colors.
+fn land(n int, m int, kind int) gfx3d.Mesh
+    mut at := List[float]()
+    mut up := List[float]()
+    mut uv := List[float]()
+    mut tint := List[float]()
+    mut tris := List[int]()
+    for z in 0..m
+        for x in 0..n
+            u := x.to_float() / (n - 1).to_float()
+            v := z.to_float() / (m - 1).to_float()
+            for one in [u - 0.5, ((x * 7 + z * 13 + kind) % 11).to_float() * 0.02, v - 0.5]
+                at.push(one)
+            for one in [0.0, 1.0, 0.0]
+                up.push(one)
+            uv.push(u)
+            uv.push(v)
+            if kind % 2 == 1
+                for one in [u, v, 0.5]
+                    tint.push(one)
+    for z in 0..m - 1
+        for x in 0..n - 1
+            a := z * n + x
+            for k in [a, a + n, a + 1, a + 1, a + n, a + n + 1]
+                tris.push(k)
+    gfx3d.Mesh(positions: at, normals: up, uvs: uv, indices: tris, colors: tint)
+
+fn some(mut dice Dice) gfx3d.Mesh
+    if dice.roll(6) == 0
+        return gfx3d.empty_mesh()
+    land(2 + dice.roll(29), 2 + dice.roll(31), dice.roll(100))
+
+## A picture of bars, some of them holes.
+fn bars(size int, seed int) image.Image ! render.RenderError
+    mut px := List[u8]()
+    for k in 0..size * size
+        for value in [(seed * 37) % 256, (seed * 91 + k) % 256, 120, if k % 8 < 5 then 255 else 0]
+            px.push(value.to_u8())
+    image.image(size, size, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+
+fn scene_of(mesh_of List[int], picture_of List[int]) gfx3d.Scene
+    mut items := List[gfx3d.Instance]()
+    for k in 0..MANY
+        mut item := gfx3d.Instance(
+            mesh: mesh_of[k],
+            at: gfx3d.v3((k % 10).to_float() * 1.1 - 5.0, 0.0, 0.0 - (k / 10).to_float() * 1.1),
+            color: 0x80a060 + k * 0x010203,
+        )
+        if k % 3 == 0
+            # Cut-outs enough for their depth to be drawn first.
+            item.texture = picture_of[k / 3 % picture_of.len()]
+            item.cutoff = 0.5
+        items.push(item)
+    # What mirrors the live environment, so that its sides are drawn.
+    items.push(gfx3d.Instance(
+        mesh: mesh_of[MANY],
+        at: gfx3d.v3(0.0, 1.0, 1.0),
+        color: 0xffffff,
+        metal: 1.0,
+        rough: 0.1,
+    ))
+    cam := gfx3d.camera(
+        gfx3d.v3(0.0, 5.0, 6.0),
+        gfx3d.v3(0.0, 0.0, -4.0),
+        60.0,
+        W.to_float() / H.to_float(),
+    )
+    mut scene := gfx3d.scene(cam, items, 0x8fb4d8)
+    scene.light.shadows = true
+    scene
+
+fn main() ! render.RenderError
+    mut r := render.open()
+    print("letgo: {r.backend()}")
+    mut dice := Dice(state: 20261228)
+    mut meshes := [some(mut dice) for _ in 0..MANY]
+    meshes.push(gfx3d.box(1.0, 1.0, 1.0))
+    mut handles := [r.add_mesh(mesh) for mesh in meshes]
+    mut seeds := [k for k in 0..12]
+    mut pictures := List[int]()
+    for seed in seeds
+        pictures.push(r.add_texture(bars(16, seed)?))
+    street := r.add_live_environment(size: 32)
+    window := (env.get("AIL_WINDOW") else "0").to_int() else 0
+    if window != 0
+        r.attach(window, env.get("DISPLAY") else ":0", W, H)?
+    big := land(400, 400, 1)
+    middle := gfx3d.v3(0.0, 1.0, 1.0)
+    for step in 0..400
+        if step == 150
+            r.set_load_limit(1.0)
+        mut scene := scene_of(handles, pictures)
+        scene.reflections = street
+        _ := r.refresh_environment(street, scene, middle, cut: step == 0)?
+        if window != 0
+            r.present(scene)?
+        elif step % 7 == 0
+            _ := r.render(scene, W, H)?
+        # Now a side draws them, and the window's frame.
+        for _ in 0..1 + dice.roll(12)
+            k := dice.roll(MANY)
+            mesh := if step % 97 == 50 then big else some(mut dice)
+            if dice.roll(2) == 0
+                r.update_mesh(handles[k], mesh)?
+            else
+                r.remove_mesh(handles[k])?
+                handles[k] = r.add_mesh(mesh)
+            meshes[k] = mesh
+        if step % 5 == 0
+            k := dice.roll(pictures.len())
+            seeds[k] = dice.roll(200)
+            made := bars(8 + dice.roll(3) * 8, seeds[k])?
+            if dice.roll(2) == 0
+                r.update_texture(pictures[k], made)?
+            else
+                r.remove_texture(pictures[k])?
+                pictures[k] = r.add_texture(made)
+            seeds[k] = seeds[k] * 100 + made.width
+    r.set_load_limit(0.0)
+    if window != 0
+        r.detach()
+    a := r.render(scene_of(handles, pictures), W, H)?
+    mut fresh := render.open()
+    mut again := List[int]()
+    for mesh in meshes
+        again.push(fresh.add_mesh(mesh))
+    mut shown := List[int]()
+    for seed in seeds
+        shown.push(fresh.add_texture(
+            if seed < 12 then bars(16, seed)? else bars(seed % 100, seed / 100)?,
+        ))
+    b := fresh.render(scene_of(again, shown), W, H)?
+    mut off := 0
+    mut drawn := 0
+    for y in 0..H
+        for x in 0..W
+            if a.pixel(x, y) != b.pixel(x, y)
+                off += 1
+            if b.pixel(x, y) != b.pixel(0, 0)
+                drawn += 1
+    print("after 400 steps {off} pixels differ from a new renderer's, {drawn} show something: {off == 0 and drawn > W * H / 10}")

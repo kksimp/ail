@@ -82,6 +82,7 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateMemory(
 ) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkFreeMemory(dev int, mem int, alloc int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetFenceStatus(dev int, fence int) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkBindBufferMemory(
     dev int,
@@ -326,14 +327,22 @@ struct Block
     map int
 
 ## A mesh in buffers the GPU reads.
+## A mesh's buffer in the GPU's memory: its place in `Vulkan.rooms`, which is
+## the block, the start and the bytes, or, of a large one, `memory` of its own.
+## An empty mesh has none of them.
+struct Home
+    buffer int = 0
+    room(int, int, int) = (-1, 0, 0)
+    memory int = 0
+
 struct Loaded
     positions int
     normals int
     uvs int
     indices int
     count int
-    ## The memory behind the four buffers.
-    memories List[int]
+    ## That buffer and where it lies.
+    home Home
     ## `Mesh.bounds`, to leave out what the camera cannot see.
     low gfx3d.Vec3
     high gfx3d.Vec3
@@ -364,6 +373,28 @@ struct Loaded
 ## an RTX 3070, and a device allows only some thousands of allocations. A
 ## replaced mesh's bytes are given out again once every mesh of the buffer is
 ## replaced.
+## What the program let go of and a frame under way may still read. `frame` and
+## `side` say whether the window's frame or a live environment's side may.
+struct Leaving
+    frame bool = false
+    side bool = false
+    ## A mesh's buffer, and the chunk of `Vulkan.backs` that holds its triangles
+    ## reversed.
+    home Home
+    chunk int = -1
+    ## A picture: its image, memory, view and descriptor pool.
+    image int = 0
+    memory int = 0
+    view int = 0
+    pool int = 0
+
+## Meshes larger than this have memory of their own: in a block they would
+## leave holes no other mesh fills.
+OWN_BYTES := 8 * 1024 * 1024
+
+## The bytes of a mesh with no vertices and no triangles, which has no buffer.
+NO_BYTES := 16
+
 struct BackChunk
     ## 0 once it is freed.
     buffer int
@@ -1034,6 +1065,14 @@ pub struct Vulkan
     ## The reversed triangle lists (`Loaded.back`), and a record kept for the
     ## copy regions of the next one with how many bytes it holds.
     backs List[BackChunk] = []
+    ## The places of the meshes' buffers in blocks of the GPU's memory, that
+    ## memory, a block each, and the memory type they all have. A driver allows
+    ## some 4,096 allocations, and a call that makes or frees one is slow.
+    rooms gfx3d.Rooms
+    room_memory List[int] = []
+    room_kind int = -1
+    ## What waits until no frame reads it (`let_go`).
+    leaving List[Leaving] = []
     back_regions int = 0
     back_regions_bytes int = 0
     cut_color int = 0
@@ -1212,15 +1251,22 @@ fn has_memory(physical int, allowed int, want int) bool
 
 fn allocate(device int, physical int, requirements int, want int) int ! VulkanError
     kind := memory_type(physical, read_u32(requirements, 16), want)?
+    memory_of(device, read_i64(requirements, 0), kind)?
+
+## `size` bytes of the memory type `kind`.
+fn memory_of(device int, size int, kind int) int ! VulkanError
     # VkMemoryAllocateInfo.
     a := info(5, 32)
-    i64_at(a, 16, read_i64(requirements, 0))
+    i64_at(a, 16, size)
     u32_at(a, 24, kind)
     cell := rec(8)
+    mut code := 0.to_i32()
     unsafe
-        check(vkAllocateMemory(device, a, 0, cell), "vkAllocateMemory")?
+        code = vkAllocateMemory(device, a, 0, cell)
     release(a)
-    take(cell)
+    made := take(cell)
+    check(code, "vkAllocateMemory")?
+    made
 
 ## A host-visible, coherent buffer of `size` bytes for `usage`, mapped. One the
 ## CPU reads back asks for cached memory: without it a graphics card's memory is
@@ -2972,6 +3018,7 @@ pub fn open() Vulkan ! VulkanError
         shade: none,
         target: none,
         loaded: [],
+        rooms: gfx3d.rooms(),
         word: [],
         samplers: make_samplers(device, aniso)?,
         texture_layout: texture_layout,
@@ -3779,12 +3826,57 @@ pub fn Vulkan.set_sky(mut self, mesh int)
 ## Frees the uploaded texture of `handle` and uploads `tex` in its place; one not
 ## yet uploaded is left for the next frame.
 pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanError
-    self.square_keep.forget()
+    at := handle + 1
+    if at <= 0 or at >= self.textures.len()
+        self.square_keep.forget()
+        return
+    self.redye(at, tex)?
+    self.unseen(self.held[at])
+    old := self.held[at]
+    size := tex.levels[0]
+    # A picture of the same size is written into the image there is (std.gfx3d.30),
+    # once no frame is under way (`begin`).
+    # The white one stands for every picture let go of, so it is not written.
+    if old[0] != self.held[0][0]
+        and old[4] == size.width
+        and old[5] == size.height
+        and old[6] == tex.levels.len()
+        if old[7] == tex.anisotropy
+            and old[8] == 1 + tex.more.len()
+            and (old[9] == 1) == tex.cube
+            and old[11] == tex.blocks
+            self.fill(old[0], tex, 5)?
+            self.held[at][10] = (tex.last_copy() * 4.0).to_int()
+            return
+    set, held := self.upload(tex)?
+    self.textures[at] = set
+    self.held[at] = held
+    self.drop_round(handle)?
+    self.leave_picture(old)
+
+## Lets go of the picture of `handle`: the white one takes its place, so that it
+## costs no memory, and nothing is waited for unless it had dyes or was live.
+pub fn Vulkan.remove_texture(mut self, handle int, blank gfx3d.Texture) ! VulkanError
     at := handle + 1
     if at <= 0 or at >= self.textures.len()
         return
-    self.redye(at, tex)?
+    self.redye(at, blank)?
+    self.drop_round(handle)?
     old := self.held[at]
+    self.unseen(old)
+    self.textures[at] = self.textures[0]
+    self.held[at] = self.held[0]
+    self.leave_picture(old)
+
+fn Vulkan.leave_picture(mut self, old List[int])
+    if old[0] == self.held[0][0]
+        return
+    self.leave(Leaving(home: Home(), image: old[0], memory: old[1], view: old[2], pool: old[3]))
+
+## Before the picture `old` changes: the frame's set, and that of the sides,
+## bind anew what they read of it.
+fn Vulkan.unseen(mut self, old List[int])
+    self.square_keep.forget()
     if old[2] == self.sky_view
         self.sky_view = 0
     if old[2] == self.back_view
@@ -3800,27 +3892,6 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
     self.aside.cloud_view = 0
     self.aside.deep_view = 0
     self.aside.glass_view = 0
-    size := tex.levels[0]
-    # A picture of the same size is written into the image there is (std.gfx3d.30),
-    # once no frame is under way (`begin`).
-    if old[4] == size.width and old[5] == size.height and old[6] == tex.levels.len()
-        if old[7] == tex.anisotropy
-            and old[8] == 1 + tex.more.len()
-            and (old[9] == 1) == tex.cube
-            and old[11] == tex.blocks
-            self.fill(old[0], tex, 5)?
-            self.held[at][10] = (tex.last_copy() * 4.0).to_int()
-            return
-    set, held := self.upload(tex)?
-    self.textures[at] = set
-    self.held[at] = held
-    self.drop_round(handle)?
-    unsafe
-        check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
-        vkDestroyDescriptorPool(self.device, old[3], 0)
-        vkDestroyImageView(self.device, old[2], 0)
-        vkDestroyImage(self.device, old[0], 0)
-        vkFreeMemory(self.device, old[1], 0)
 
 ## What the renderer keeps of `mesh` once `cur` has written it whole; its
 ## buffers are filled in by `own`.
@@ -3834,13 +3905,13 @@ fn loaded_of(mesh gfx3d.Mesh, form gfx3d.MeshShape, cur gfx3d.MeshFeed) Loaded
         uvs: 0,
         indices: 0,
         count: if ok then mesh.indices.len() else 0,
-        memories: [],
         joints: form.joints,
         stemmed: mesh.stemmed(),
         skin: 0,
         colors: 0,
         starts: form.starts,
         bytes: form.bytes,
+        home: Home(),
         # Prepared with its triangles last to first: `back` is set with the buffer.
         back_at: form.back,
     )
@@ -3871,34 +3942,193 @@ fn write_mesh(mesh gfx3d.Mesh, form gfx3d.MeshShape, at int) Loaded
 ## the staging buffer keeps between uploads.
 LOAD_BYTES := 8 * 1024 * 1024
 
+## A buffer of `size` bytes in the GPU's own memory for a mesh, in `rooms` or, a
+## large one, with memory of its own. When the driver refuses, what waits to be
+## let go may be room enough.
+fn Vulkan.mesh_buffer(mut self, size int) Home ! VulkanError
+    # TRANSFER_SRC is 1 (`back_triangles`), TRANSFER_DST 2, VERTEX_BUFFER 0x80, INDEX_BUFFER 0x40.
+    a := info(12, 56)
+    i64_at(a, 24, size)
+    u32_at(a, 32, 0xc3)
+    cell := rec(8)
+    unsafe
+        check(vkCreateBuffer(self.device, a, 0, cell), "vkCreateBuffer")?
+    release(a)
+    buffer := take(cell)
+    requirements := rec(24)
+    unsafe
+        vkGetBufferMemoryRequirements(self.device, buffer, requirements)
+    mut why := ""
+    mut home := Home()
+    for turn in 0..2
+        why = ""
+        home = self.mesh_room(requirements) else err
+            why = err.why
+            Home()
+        if why == "" or turn == 1 or self.leaving.len() == 0
+            break
+        self.idle()?
+        self.let_go(all: true)
+    release(requirements)
+    home.buffer = buffer
+    if why == ""
+        memory := if home.memory != 0 then home.memory else self.room_memory[home.room.0]
+        unsafe
+            check(
+                vkBindBufferMemory(self.device, buffer, memory, home.room.1),
+                "vkBindBufferMemory",
+            ) else err
+                why = err.why
+    if why != ""
+        self.give_home(home)
+        return VulkanError(why: "{why}: no room for a mesh of {size} bytes, with {self.rooms.used()} bytes of meshes in {self.rooms.count()} blocks of memory")
+    home
+
+## Room for what `requirements` asks: a place in a block, a new block's when
+## none has one, or else memory of its own.
+fn Vulkan.mesh_room(mut self, requirements int) Home ! VulkanError
+    size := read_i64(requirements, 0)
+    align := read_i64(requirements, 8)
+    allowed := read_u32(requirements, 16)
+    # DEVICE_LOCAL is 1.
+    if self.room_kind < 0
+        self.room_kind = memory_type(self.physical, allowed, 1)?
+    if size <= OWN_BYTES and (allowed & (1 << self.room_kind)) != 0
+        if found := self.rooms.take(size, align)
+            return Home(room: found)
+        bytes := self.rooms.next_block(size)
+        # A card almost full may still have what this mesh needs.
+        memory := memory_of(self.device, bytes, self.room_kind) else 0
+        if memory != 0
+            k := self.rooms.add(bytes)
+            while self.room_memory.len() <= k
+                self.room_memory.push(0)
+            self.room_memory[k] = memory
+            if found := self.rooms.take(size, align)
+                return Home(room: found)
+    Home(memory: allocate(self.device, self.physical, requirements, 1)?)
+
+## Frees a mesh's buffer and gives its place back. Nothing may read it any more.
+fn Vulkan.give_home(mut self, home Home)
+    unsafe
+        if home.buffer != 0
+            vkDestroyBuffer(self.device, home.buffer, 0)
+        if home.memory != 0
+            vkFreeMemory(self.device, home.memory, 0)
+    if home.room.0 >= 0
+        self.rooms.give(home.room)
+
+## Notes that `one` is let go of. What names it from now on is drawn by no frame,
+## but the one under way may still read it.
+fn Vulkan.leave(mut self, one Leaving)
+    mut held := one
+    held.frame = self.window != none
+    held.side = self.side_fence != 0
+    self.leaving.push(held)
+
+fn Vulkan.done(self, fence int) bool
+    if fence == 0
+        return true
+    unsafe
+        # VK_NOT_READY is 1; a lost device reads nothing any more.
+        return vkGetFenceStatus(self.device, fence).to_int() != 1
+
+## Frees what was let go of and no frame reads any more, a part of a long list
+## at a time so that no frame waits long for it; `all` of it when the caller
+## has waited for the frames. Called before commands are recorded.
+fn Vulkan.let_go(mut self, all bool = false)
+    if self.leaving.len() == 0 and self.rooms.spare() < 0
+        return
+    mut frame := true
+    if win := self.window
+        frame = self.done(win.drawn)
+    side := self.done(self.side_fence)
+    # An allocation costs the driver more to free than a buffer.
+    mut left := if all then self.leaving.len() * 8 else (self.leaving.len() / 4).max(64)
+    mut stay := 0
+    for k in 0..self.leaving.len()
+        if frame or all
+            self.leaving[k].frame = false
+        if side or all
+            self.leaving[k].side = false
+        one := self.leaving[k]
+        if one.frame or one.side or left <= 0
+            self.leaving[stay] = one
+            stay += 1
+            continue
+        left -= if one.memory + one.home.memory != 0 then 8 else 1
+        unsafe
+            if one.image != 0
+                vkDestroyDescriptorPool(self.device, one.pool, 0)
+                vkDestroyImageView(self.device, one.view, 0)
+                vkDestroyImage(self.device, one.image, 0)
+                vkFreeMemory(self.device, one.memory, 0)
+        self.give_home(one.home)
+        if one.chunk >= 0
+            self.leave_chunk(one.chunk)
+    while self.leaving.len() > stay
+        _ := self.leaving.pop()
+    # One empty block is kept for the next meshes.
+    empty := self.rooms.spare()
+    if empty >= 0
+        unsafe
+            vkFreeMemory(self.device, self.room_memory[empty], 0)
+        self.room_memory[empty] = 0
+        self.rooms.remove(empty)
+
+## One mesh fewer has its reversed triangles in the chunk `k`.
+fn Vulkan.leave_chunk(mut self, k int)
+    self.backs[k].live -= 1
+    if self.backs[k].live > 0
+        return
+    # Nothing reads it: the last one is filled again from its start, an
+    # earlier one is freed.
+    self.backs[k].used = 0
+    if k < self.backs.len() - 1
+        unsafe
+            vkDestroyBuffer(self.device, self.backs[k].buffer, 0)
+            vkFreeMemory(self.device, self.backs[k].memory, 0)
+        self.backs[k].buffer = 0
+        self.backs[k].bytes = 0
+
+## Has `made` read the streams of its mesh from the buffer of `home`.
+fn housed(mut made Loaded, home Home)
+    buffer := home.buffer
+    made.positions = buffer
+    made.normals = buffer
+    made.uvs = buffer
+    made.indices = buffer
+    if made.back_at > 0
+        made.back = buffer
+    made.colors = buffer
+    if made.joints > 0
+        made.skin = buffer
+    made.home = home
+
 ## Makes a buffer in the GPU's own memory for each of `made`, whose bytes follow
 ## each other in `staging`, and copies them there with one command for all. A
 ## graphics card reads the vertices of every frame from its own memory; from the
 ## computer's they cross the bus each time, and filling them there is slow too.
+## An empty mesh gets none. When there is no room for all, none is made.
 fn Vulkan.own(mut self, mut made List[Loaded], staging Block) ! VulkanError
+    for k in 0..made.len()
+        if made[k].bytes <= NO_BYTES
+            continue
+        home := self.mesh_buffer(made[k].bytes) else err
+            for j in 0..k
+                self.give_home(made[j].home)
+            return err
+        housed(mut made[k], home)
     self.begin()?
     region := rec(24)
     mut from := 0
     for k in 0..made.len()
-        size := made[k].bytes
-        # TRANSFER_SRC is 1 (`back_triangles`), TRANSFER_DST 2, VERTEX_BUFFER 0x80, INDEX_BUFFER 0x40.
-        buffer, memory := own_block(self.device, self.physical, size, 0xc3)?
         i64_at(region, 0, from)
-        i64_at(region, 8, 0)
-        i64_at(region, 16, size)
-        unsafe
-            vkCmdCopyBuffer(self.command, staging.buffer, buffer, 1, region)
-        made[k].positions = buffer
-        made[k].normals = buffer
-        made[k].uvs = buffer
-        made[k].indices = buffer
-        if made[k].back_at > 0
-            made[k].back = buffer
-        made[k].colors = buffer
-        if made[k].joints > 0
-            made[k].skin = buffer
-        made[k].memories = [memory]
-        from += size
+        i64_at(region, 16, made[k].bytes)
+        if made[k].positions != 0
+            unsafe
+                vkCmdCopyBuffer(self.command, staging.buffer, made[k].positions, 1, region)
+        from += made[k].bytes
     release(region)
     unsafe
         check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
@@ -3961,11 +4191,10 @@ struct Batch
     fed int = 0
     copied int = 0
     ## The meshes that are whole in the GPU's memory and drawn, where the next
-    ## one starts in `staging`, and its buffer and memory once it has them.
+    ## one starts in `staging`, and its buffer once it has one.
     passed int = 0
     base int = 0
-    buffer int = 0
-    memory int = 0
+    home Home
 
 ## The next meshes not yet on the GPU, with room for their bytes.
 fn Vulkan.open_batch(self, meshes List[gfx3d.Mesh]) Batch ! VulkanError
@@ -3978,7 +4207,7 @@ fn Vulkan.open_batch(self, meshes List[gfx3d.Mesh]) Batch ! VulkanError
         forms.push(form)
     # TRANSFER_SRC is 1.
     staging := block(self.device, self.physical, total, 1)?
-    Batch(first: first, forms: forms, staging: staging, cur: gfx3d.MeshFeed())
+    Batch(first: first, forms: forms, staging: staging, cur: gfx3d.MeshFeed(), home: Home())
 
 ## Copies what `b` has written since the last call to the GPU's memory and
 ## waits for it; a mesh whose last byte is there joins `loaded` and is drawn
@@ -3986,39 +4215,47 @@ fn Vulkan.open_batch(self, meshes List[gfx3d.Mesh]) Batch ! VulkanError
 fn Vulkan.pass_on(mut self, mut b Batch) ! VulkanError
     if b.copied >= b.fed
         return
+    # The buffers of the meshes these bytes are part of, before any command.
+    # With no room for one, the meshes before it are handed over all the same.
+    mut why := ""
+    mut homes := List[Home]()
+    mut ends := b.base
+    mut most := b.passed
+    while ends < b.fed and most < b.forms.len()
+        size := b.forms[most].bytes
+        if most == b.passed and b.home.buffer != 0
+            homes.push(b.home)
+        elif size <= NO_BYTES
+            homes.push(Home())
+        else
+            home := self.mesh_buffer(size) else err
+                why = err.why
+                break
+            homes.push(home)
+        ends += size
+        most += 1
+    if homes.len() == 0
+        return VulkanError(why: why)
     self.begin()?
     region := rec(24)
     mut whole := 0
     mut j := b.passed
-    while b.copied < b.fed and j < b.forms.len()
+    while b.copied < b.fed and j < most
         size := b.forms[j].bytes
-        if b.buffer == 0
-            # TRANSFER_SRC is 1 (`back_triangles`), TRANSFER_DST 2, VERTEX_BUFFER 0x80, INDEX_BUFFER 0x40.
-            buffer, memory := own_block(self.device, self.physical, size, 0xc3)?
-            b.buffer = buffer
-            b.memory = memory
+        b.home = homes[j - b.passed]
         upto := b.fed.min(b.base + size)
         i64_at(region, 0, b.copied)
         i64_at(region, 8, b.copied - b.base)
         i64_at(region, 16, upto - b.copied)
-        unsafe
-            vkCmdCopyBuffer(self.command, b.staging.buffer, b.buffer, 1, region)
+        if b.home.buffer != 0
+            unsafe
+                vkCmdCopyBuffer(self.command, b.staging.buffer, b.home.buffer, 1, region)
         b.copied = upto
         if upto < b.base + size
             break
         # Its last byte: it was written whole, so `made` has it.
-        b.made[j].positions = b.buffer
-        b.made[j].normals = b.buffer
-        b.made[j].uvs = b.buffer
-        b.made[j].indices = b.buffer
-        if b.made[j].back_at > 0
-            b.made[j].back = b.buffer
-        b.made[j].colors = b.buffer
-        if b.made[j].joints > 0
-            b.made[j].skin = b.buffer
-        b.made[j].memories = [b.memory]
-        b.buffer = 0
-        b.memory = 0
+        housed(mut b.made[j], b.home)
+        b.home = Home()
         b.base += size
         j += 1
         whole += 1
@@ -4029,13 +4266,14 @@ fn Vulkan.pass_on(mut self, mut b Batch) ! VulkanError
     for _ in 0..whole
         self.loaded.push(b.made[b.passed])
         b.passed += 1
+    if why != ""
+        return VulkanError(why: why)
 
 ## Frees what a batch holds besides the meshes it has handed to `loaded`.
-fn Vulkan.close_batch(self, b Batch)
+fn Vulkan.close_batch(mut self, b Batch)
+    # No frame has drawn it, and its copies were waited for.
+    self.give_home(b.home)
     unsafe
-        if b.buffer != 0
-            vkDestroyBuffer(self.device, b.buffer, 0)
-            vkFreeMemory(self.device, b.memory, 0)
         vkDestroyBuffer(self.device, b.staging.buffer, 0)
         vkFreeMemory(self.device, b.staging.memory, 0)
 
@@ -4141,9 +4379,10 @@ pub fn Vulkan.loading(self, count int) int
         return 0
     (count - self.loaded.len()).max(0)
 
-## Frees the buffers of an uploaded mesh and uploads `mesh` in its place; a mesh
-## not yet uploaded is left for the next frame. No frame is in flight between
-## calls, as each one waits for the queue.
+## Uploads `mesh` in the place of an uploaded one, whose buffer is freed once no
+## frame reads it; a mesh not yet uploaded is left for the next frame. An empty
+## one takes no memory and waits for nothing. When there is no room for the new
+## one, the old one stays as it was.
 pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
     if handle < 0 or handle >= self.loaded.len()
         # One on its way starts again, from the mesh it is now.
@@ -4151,32 +4390,21 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
             self.close_batch(found)
             self.batch = none
         return
+    form := gfx3d.mesh_shape(mesh)
+    mut made := List[Loaded]()
+    if form.bytes <= NO_BYTES
+        made.push(loaded_of(mesh, form, gfx3d.MeshFeed()))
+    else
+        staging := self.staged(form.bytes)?
+        made.push(write_mesh(mesh, form, staging.map))
+        self.own(mut made, staging)?
     self.square_keep.forget()
-    self.idle()?
     old := self.loaded[handle]
     if old.count == 0 or mesh.vertex_count() == 0
         self.hollowed += 1
-    unsafe
+    if old.positions != 0
         # One buffer holds every stream.
-        vkDestroyBuffer(self.device, old.positions, 0)
-        for memory in old.memories
-            vkFreeMemory(self.device, memory, 0)
-    if old.back_chunk >= 0
-        self.backs[old.back_chunk].live -= 1
-        if self.backs[old.back_chunk].live == 0
-            # Nothing reads it: the last one is filled again from its start,
-            # an earlier one is freed.
-            self.backs[old.back_chunk].used = 0
-            if old.back_chunk < self.backs.len() - 1
-                unsafe
-                    vkDestroyBuffer(self.device, self.backs[old.back_chunk].buffer, 0)
-                    vkFreeMemory(self.device, self.backs[old.back_chunk].memory, 0)
-                self.backs[old.back_chunk].buffer = 0
-                self.backs[old.back_chunk].bytes = 0
-    form := gfx3d.mesh_shape(mesh)
-    staging := self.staged(form.bytes)?
-    mut made := [write_mesh(mesh, form, staging.map)]
-    self.own(mut made, staging)?
+        self.leave(Leaving(home: old.home, chunk: old.back_chunk))
     self.loaded[handle] = made[0]
     self.relist(handle)
 
@@ -7162,6 +7390,7 @@ fn Vulkan.drop_semaphores(self, all List[int])
 fn Vulkan.begin(mut self) ! VulkanError
     # The command buffer is the frame's too.
     self.own_idle()?
+    self.let_go()
     begin := info(42, 32)
     # ONE_TIME_SUBMIT is 1.
     u32_at(begin, 16, 1)
