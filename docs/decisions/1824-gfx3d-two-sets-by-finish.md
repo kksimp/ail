@@ -37,6 +37,14 @@ Measured in that game, milliseconds a frame (the card's time, middle frame),
 | Street | 16.5 | 20.8 | 16.6 |
 | Feast | 11.4 | 13.2 | 11.0 |
 
+The same on an RTX 3070 at 2560x1440:
+
+| Scene | Two sets | One set | No finishes |
+|---|---|---|---|
+| Walk | 3.96 | 4.36 | 3.95 |
+| Feast, 112 people | 4.57 | 4.67 | 4.26 |
+| Handover | 0.96 | 0.99 | 0.99 |
+
 ## Rejected alternatives
 
 - **Choose by distance** (`Scene.ask_spared`, PR 3518): a draw does without
