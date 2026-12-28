@@ -2646,6 +2646,7 @@ mirrored, where they may pick neighbouring pixels. A game that turns this
 on, or rain, puddles or rings (std.gfx3d.49, .82, .83), in the middle of
 play calls `renderer.prepare` (std.gfx3d.63) while it loads with a scene
 that has them set, or the first frames with them wait for their shaders.
+Where water stands on the surface it asks as std.gfx3d.145 has it.
 *(ADR 1781)*
 
 ```ail rules=std.gfx3d.84
@@ -3740,6 +3741,31 @@ fn main()
     print(seen > 100)
 ```
 
+**std.gfx3d.117** — What wears no finish does without the finishes' code.
+`Scene.batches` never puts an item that has a finish the scene holds
+(`Scene.finished`) into one batch with an item that has none, though they have
+the same mesh and pictures, nor one with a soft edge (std.gfx3d.113) with one
+that has none; the batches of the shadow map stay whole. On a GPU a draw of
+items without a finish takes the frame's shaders without the code of
+finishes, strands, fine relief and drops, so it costs what it does in a scene
+with no finish; the picture is the same. `renderer.prepare` (std.gfx3d.63)
+makes both sets. *(ADR 1824)*
+
+```ail rules=std.gfx3d.117
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 9.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    plain := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)
+    mut skin := plain
+    skin.finish = 0
+    mut scene := gfx3d.scene(cam, [plain, skin, plain, skin], 0)
+    print(scene.batches([0, 1, 2, 3]).len())
+    scene.finishes = [gfx3d.Finish(scatter: 0x7a3320)]
+    print([batch.items for batch in scene.batches([0, 1, 2, 3])])
+    print(scene.batches([0, 1, 2, 3], map: true).len())
+```
+
 **std.gfx3d.118** — `Mesh.flutter`, empty by default, is for each vertex of a
 mesh with `sway` (std.gfx3d.114) how far it shakes in the wind, in the
 world's units and at most 0.5, held in steps of `FLUTTER_STEP` (0.002): 0 for
@@ -4317,4 +4343,110 @@ fn main()
     mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 0.0), gfx3d.v3(0.0, 20.0, -90.0), 55.0, 1.0), [], 0x90b0d0)
     scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), cover: 0.4, height: 500.0, size: 2400.0, thick: 400.0)
     print(scene.heaped())
+```
+
+**std.gfx3d.145** — Where rain leaves water standing, a surface mirrors the
+frame before (std.gfx3d.84) as evenly as water does (std.gfx3d.120). That is
+where `gfx3d.water_stands(wetness, up)` holds, for a unit normal of height
+`up`: the larger of `film^4 * pool * (1 - soak)` and `puddle` is more than
+`WATER_STANDS` (0.01), `film` being how wet the surface is after its height,
+and what of it a cut-out (`leaf`), grass (`lawn`) or cloth (`soak`) leaves;
+`puddle` the pixel's share of a puddle (std.gfx3d.82); and `pool` that share in
+a scene with puddles, 1 in one without. There every pixel asks at the same
+places, `((i + 0.5) / n)²` of the line, with `n` from `WATER_FEWEST` (4) to
+`WATER_STEPS` (24) as for water, and at none after the first that counts. It
+reads the color smoothed between the four nearest pixels, and its share fades
+to 0 where the line goes by behind something, from half of `thick + 0.03 * far`
+to all of it. The depths and the camera are the frame before's, and its share
+is `mirror_sharp`, as for any surface. It needs `MirrorFrame.solids`.
+*(ADR 1863)*
+
+```ail rules=std.gfx3d.145
+use std.gfx3d
+
+fn main()
+    print(gfx3d.water_stands(1.0, 1.0))
+    print(gfx3d.water_stands(1.0, 0.1))
+    print(gfx3d.water_stands(0.4, 1.0, pool: 0.0))
+```
+
+**std.gfx3d.146** — A `Level` says how much of what a scene asks for is drawn.
+`gfx3d.low()`, `medium()`, `high()` and `ultra()` give one, `gfx3d.levels()`
+all four with the lightest first, and `gfx3d.level_named(name)` the one with
+that `name`, or `none`. It is a plain value; any field may be changed.
+`scene.at_level(level)` applies it, and turns nothing on:
+
+- `Scene.quality` is multiplied by `quality`, and `Scene.shrink` becomes
+  `drawn` where that is larger; a renderer draws only sizes named to
+  `prepare_shrinks` (std.gfx3d.133).
+- Of the light, `shadows` stays on only where both have it, `shadow_reach` is
+  multiplied, `shadow_turns` is at least the level's and `lamp_shadows` at most
+  the level's. `contact` false makes `Light.contact` 0.
+- `occlusion`, `bloom`, `smoothing`, `probes` and `mirror` false make the
+  scene's field `none`. `occlusion_half` sets `Occlusion.half`, and
+  `mirror_solids` false clears `MirrorFrame.solids`.
+- `cloud_volume` false makes `Clouds.thick` 0.
+- Every `Grass` has at most `grass_density` and `grass_reach`; with a
+  `grass_reach` of 0 there is no grass.
+- Every `Finish.near` is at least `finish_near`; `fine` false makes
+  `Finish.fine` 0, and `hair` false `fringe` and `strand`.
+- Every item's `relief_far` is multiplied by `relief`, and at 0 its `relief` is
+  0. An item that joins later takes `item.at_level(level)`.
+
+`live_reach` is for the program, as the `reach` it gives `refresh_environment`
+(std.gfx3d.136), 0 for surroundings drawn once. Weather, puddles, marks, fog,
+the number of lamps and `reflections` are as they were. Some of it multiplies,
+so a scene takes a level once. *(ADR 1864)*
+
+```ail rules=std.gfx3d.146
+use std.gfx3d
+
+fn main()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0), [], 0x203040)
+    scene.bloom = gfx3d.Bloom()
+    scene.occlusion = gfx3d.Occlusion()
+    mut level := gfx3d.medium()
+    level.bloom = false
+    scene.at_level(level)
+    print(scene.bloom == none)
+    print(scene.occlusion == none)
+```
+
+**std.gfx3d.147** — `renderer.level_for(scenes, w, h, ms)` returns the number of
+the first of `scenes` this computer draws `w` by `h` in time. `scenes` is one
+view of the game at each of its levels, the best first, and `ms` the time from
+one frame to the next, 16.7 for 60 a second.
+
+- Each scene but the last is drawn off screen, its `time` moving on by a
+  sixtieth of a second a frame. The first 200 ms and the first frames of each
+  are not counted. It is in time when at least nine in ten of 30 frames take
+  under `render.LEVEL_ROOM`, 0.7, of `ms`.
+- A frame takes the longer of the card's time and the program's, as in a window
+  where one frame is drawn while the next is made.
+- When none is in time the last is the answer. It is also the answer when there
+  is only one, and on the software renderer, with nothing drawn.
+- What the game does itself in a frame is not in it, `refresh_environment`
+  included.
+
+It is for the loading screen, after `prepare_all` with the same scenes: before
+that, frames wait for shaders. `renderer.card()` is the graphics card's name as
+its driver gives it, or `software`. A game saves it with the level and measures
+again on another card or at another size. *(ADR 1865)*
+
+```ail rules=std.gfx3d.147
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.open()
+    view := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0), [], 0x203040)
+    levels := [gfx3d.ultra(), gfx3d.high(), gfx3d.medium(), gfx3d.low()]
+    mut scenes := List[gfx3d.Scene]()
+    for level in levels
+        mut scene := view
+        scene.at_level(level)
+        scenes.push(scene)
+    r.prepare_all(scenes, 320, 180)?
+    level := levels[r.level_for(scenes, 320, 180, 16.7)?]
+    print("{level.name} on {r.card()}")
 ```

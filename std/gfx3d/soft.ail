@@ -777,6 +777,15 @@ fn shade(
                     start,
                     reach,
                     now: water,
+                    stands: water.len() == 0 and wetness > 0.0 and gfx3d.water_stands(
+                        wetness,
+                        unit.y,
+                        pool: pool,
+                        leaf: leaf,
+                        lawn: lawn_share,
+                        soak: soak,
+                        puddle: puddle,
+                    ),
                 )
                 if much > 0.0
                     mut exposure := 1.0
@@ -956,10 +965,14 @@ fn marched(
     start float,
     lift float,
     now List[float] = [],
+    stands bool = false,
 )(gfx3d.Vec3, float)
     nothing := gfx3d.v3(0.0, 0.0, 0.0)
     # Water asks this frame's depths, `deep`, by its camera, `now`, and only
-    # the color of the frame before (std.gfx3d.120).
+    # the color of the frame before (std.gfx3d.120). Water that stands on a
+    # surface, `stands`, asks at the same places as water, all of it of the
+    # frame before (std.gfx3d.145).
+    even := stands or now.len() > 0
     seen := if now.len() > 0 then now else glass
     a := clip_of(seen, from)
     mut e := clip_of(seen, from.plus(way.times(seen[16])))
@@ -978,7 +991,7 @@ fn marched(
     mut gone := false
     mut last := 0.0
     mut steps := gfx3d.MIRROR_STEPS
-    if now.len() > 0
+    if even
         wide := (e.0 / e.3 - a.0 / a.3) * 0.5 * seen[18] / seen[19]
         tall := (e.1 / e.3 - a.1 / a.3) * 0.5
         span := (wide * wide + tall * tall).sqrt() * gfx3d.WATER_SPACING
@@ -987,7 +1000,7 @@ fn marched(
             .max(gfx3d.WATER_FEWEST.to_float())
             .min(gfx3d.WATER_STEPS.to_float())
             .to_int()
-    first := if now.len() > 0 then 0.5 else start
+    first := if even then 0.5 else start
     for i in 0..steps
         part := (i.to_float() + first) / steps.to_float()
         t := part * part
@@ -1015,7 +1028,7 @@ fn marched(
         return (nothing, 0.0)
     mut sure := 1.0
     mut found := none
-    if now.len() > 0
+    if even
         # Towards a miss it fades into what it mirrors without the frame.
         most := seen[17] + 0.03 * far
         sure = 1.0 - gfx3d.smooth_step(most * 0.5, most, gap)

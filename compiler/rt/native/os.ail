@@ -29,7 +29,10 @@ OS_PATH_B := 4096
 OS_TMP := 8192
 OS_DENTS := 12288
 OS_DENTS_SIZE := 32768
-OS_AREA_SIZE := 66560
+# Per-thread error words (conc.race.1): a mutex's trap message and what `ffi_addr` failed on.
+OS_FAULT := 66560
+OS_FFI_ST := 66568
+OS_AREA_SIZE := 66576
 # The single-precision scores' scratch (nn32.ail): its address and size, its heads block (`s32_heads`) and third-level
 # cache size (`s32_share`), after
 # win_net.ail's `WSADATA` and before the status words (the vDSO call frame at `OS_VFRAME` runs on into its stack words).
@@ -182,8 +185,10 @@ fn os_fstat(fd int, buf int) int
     syscall(os_pick(5, 80, 189), fd, buf, 0, 0, 0, 0)
 
 ## `stat` of the NUL-terminated `path` into `buf`, without opening it (fs.metadata
-## needs no read access, ADR 1387); the same layout as `os_fstat`. Not on Windows.
+## needs no read access, ADR 1387); the same layout as `os_fstat`.
 fn os_stat(path int, buf int) int
+    if target() == 3
+        return win_stat(path, buf)
     if target() == 2
         return syscall(188, path, buf, 0, 0, 0, 0)
     if os_pick(1, 0, 0) == 1
@@ -1060,25 +1065,41 @@ fn time_sleep_ms(ms int)
     # A task gives its worker back while it sleeps (conc.task.12, park.ail).
     if park_sleep(ms)
         return
-    # Parked for the collector (native-abi.md §10), as in a network wait
-    # (native.task.2): a collection another thread asks for must not wait
-    # for the sleep to end.
     multi := load64(global(MULTI)) != 0
-    # The thread's own timespec, allocated before parking.
-    ts := if target() == 3 then 0 else alloc_raw(16, KIND_BYTES)
     # A pool worker asleep here stops counting as running, as in a network wait (native.task.2,
     # conc.task.2): a task queued meanwhile gets a thread instead of waiting for the sleep to end.
     lend := multi and worker_index() >= 0
     if lend
         wait_enter()
-    mut parked := 0
-    if multi
-        parked = blocked_enter()
-    time_sleep_raw(ms, ts)
-    if multi
-        blocked_leave(parked)
+    time_sleep_held(ms)
     if lend
         wait_leave()
+
+## Sleep `ms` milliseconds (positive) holding the thread, parked for the collector
+## (native-abi.md §10): a collection another thread asks for must not wait for the
+## sleep to end. In a task the wait is on the task's cancel word, so a cancel ends
+## it (conc.cancel.2); `futex_wait_timed` parks the thread itself, so this parks
+## only around the other sleep. A thread must not park twice: the inner leave
+## would mark it running while the outer one waits for the collection to end.
+fn time_sleep_held(ms int)
+    w := cancel_word()
+    if w == 0
+        multi := load64(global(MULTI)) != 0
+        # The thread's own timespec, allocated before parking.
+        ts := if target() == 3 then 0 else alloc_raw(16, KIND_BYTES)
+        mut parked := 0
+        if multi
+            parked = blocked_enter()
+        time_sleep_raw(ms, ts)
+        if multi
+            blocked_leave(parked)
+        return
+    due := time_mono_ns() + ms * 1000000
+    while atomic_load(w) == 0
+        left := (due - time_mono_ns() + 999999) / 1000000
+        if left <= 0
+            return
+        futex_wait_timed(w, 0, left)
 
 ## Sleep `ms` milliseconds (positive) with the two words at `ts` as the
 ## timeout's room. Nothing here allocates: the caller may be parked.
@@ -1150,7 +1171,36 @@ fn err_end()
     flush_to(2)
     store64(global(OUT_FD), 1)
 
-## Refill the standard-input buffer; false at the end of input.
+# Global slot 70: held while a task reads standard input, so that a line, a count of bytes or the rest
+# goes to one task whole: the buffer and its two offsets are the program's.
+IN_LOCK := 70
+
+## Hold standard input for one read; nothing to do with one thread. The word is 0 free, 1 held, 2 held and
+## someone may wait, as `tc_wlock`'s: a task that waits parks, and the holder keeps its thread.
+fn in_lock()
+    if load64(global(MULTI)) == 0
+        return
+    w := global(IN_LOCK)
+    mut c := atomic_cas(w, 0, 1)
+    while c != 0
+        if det_on()
+            det_relax()
+        elif c == 2 or atomic_cas(w, 1, 2) != 0
+            park_futex_for(w, 2, 20)
+        c = atomic_cas(w, 0, 2)
+    park_hold(1)
+
+fn in_unlock()
+    if load64(global(MULTI)) == 0
+        return
+    w := global(IN_LOCK)
+    if atomic_add(w, -1) != 1
+        atomic_store(w, 0)
+        futex_wake(w, 1)
+    park_hold(-1)
+
+## Refill the standard-input buffer; false at the end of input. The caller holds standard input
+## (`in_lock`).
 fn os_in_fill(rule str) bool
     proc_flush()
     mut b := load64(global(IN_BUF))
@@ -1177,6 +1227,8 @@ fn os_in_fill(rule str) bool
             continue
         if r < 0 and r != -9
             # A read error that isn't a closed standard input (EBADF is the end of input): a directory, say.
+            # Given back first: a trap ends only this task.
+            in_unlock()
             trap_begin("trap[")
             out_str(rule)
             out_str("]: can't read standard input")
@@ -1364,6 +1416,12 @@ fn os_line_buffered() int
 ## `io.read_line()` (std.io.1): the next line without `\n` or `\r\n`;
 ## `os_ok()` is false at the end of input.
 fn os_io_read_line() str
+    in_lock()
+    s := os_read_line_held()
+    in_unlock()
+    s
+
+fn os_read_line_held() str
     r := os_line_buffered()
     if r != 0
         os_succeed()
@@ -1389,6 +1447,7 @@ fn io_write_bytes(b str)
 
 ## `io.read_bytes()`: the rest of standard input, undecoded (std.io.1).
 fn io_read_bytes() str
+    in_lock()
     mut cap := 4096
     mut s := str_new(cap, 0)
     mut n := 0
@@ -1408,6 +1467,7 @@ fn io_read_bytes() str
         copy_bytes(s + 16 + n, b + pos, take)
         n += take
         store64(global(IN_POS), pos + take)
+    in_unlock()
     store64(s, n)
     os_succeed()
     str_at(s)
@@ -1422,10 +1482,12 @@ fn io_read_exact(n int) str
         out_str("byte count out of range")
         trap_end("")
     r := bytes_new(n)
+    in_lock()
     mut got := 0
     while got < n
         if load64(global(IN_POS)) >= load64(global(IN_LEN))
             if not os_in_fill("std.io.7")
+                in_unlock()
                 return str_at(0)
         b := load64(global(IN_BUF))
         pos := load64(global(IN_POS))
@@ -1434,6 +1496,7 @@ fn io_read_exact(n int) str
         copy_bytes(r + 16 + got, b + pos, take)
         got += take
         store64(global(IN_POS), pos + take)
+    in_unlock()
     str_at(r)
 
 ## `io.input_ready(ms)` (std.io.8): whether a read of standard input would not wait: input is
@@ -1665,17 +1728,7 @@ fn fs_metadata(path str, at str) int
         os_error(path, os_kind(), at)
         return 0
     buf := os_scratch(OS_TMP)
-    mut r := 0
-    if target() == 3
-        fd := os_open(p, 0, 0)
-        if fd < 0
-            os_fail_errno(fd)
-            os_error(path, os_kind(), at)
-            return 0
-        r = os_fstat(fd, buf)
-        os_close(fd)
-    else
-        r = os_stat(p, buf)
+    r := os_stat(p, buf)
     if r < 0
         os_fail_errno(r)
         os_error(path, os_kind(), at)
@@ -1937,10 +1990,13 @@ fn env_home() str
     str_at(0)
 
 fn io_read_line() str
+    in_lock()
     r := os_line_buffered()
     if r != 0
+        in_unlock()
         return str_at(r)
-    s := os_io_read_line()
+    s := os_read_line_held()
+    in_unlock()
     if os_ok()
         return s
     str_at(0)

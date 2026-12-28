@@ -1,0 +1,52 @@
+# own.val.1: a vector method reads the list it is called on, and each list it is given, before a later argument
+# shortens that list; one that writes its list reaches it after its arguments.
+struct C
+    fs List[float]
+    q List[float]
+    bs List[u8]
+
+fn made() C
+    C(fs: [1.0 for _ in 0..200000], q: [1.0 for _ in 0..200000], bs: [3 for _ in 0..200000])
+
+fn cut(c ref C, r int) int
+    c.fs = [1.0]
+    c.q = [2.0]
+    c.bs = [1]
+    r
+
+fn cut_list(c ref C) List[float]
+    _ := cut(c, 0)
+    [1.0 for _ in 0..200000]
+
+fn cut_bytes(c ref C) List[u8]
+    _ := cut(c, 0)
+    [5 for _ in 0..200000]
+
+fn cut_own(mut xs List[float], r int) int
+    xs = [2.0]
+    r
+
+fn main()
+    mut c := ref made()
+    print(c.fs.dot(cut_list(c)))
+    c = ref made()
+    print(c.fs[0..200000].dot(cut_list(c)))
+    c = ref made()
+    print(c.q.dot_rows(c.fs, cut(c, 0), 1))
+    c = ref made()
+    print(c.bs.u16_le(cut(c, 150000)))
+    c = ref made()
+    print(c.bs.common_prefix(0, 1000, cut(c, 100000)))
+    mut xs := [1.0 for _ in 0..200000]
+    print(xs.dot_rows(xs, cut_own(mut xs, 0), 1))
+    print(xs)
+    # Each of these writes its list.
+    mut out := [1.0, 2.0, 3.0, 4.0]
+    out.softmax_rows(cut_own(mut out, 1))
+    print(out)
+    c = ref made()
+    c.fs.softmax_rows(cut(c, 1))
+    print(c.fs)
+    c = ref made()
+    c.bs.extend(cut_bytes(c))
+    print(c.bs.len())

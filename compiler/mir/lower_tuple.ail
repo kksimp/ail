@@ -143,13 +143,16 @@ fn Lower.assign_tuple_elem(
 
 ## `a, b := e` (type.tuple.4), and the first statement of the body of
 ## `for a, b in xs` (type.tuple.5): each name takes its element, copied when
-## `e` is a place that stays alive.
+## `e` is a place that stays alive. An `e` that may give a place's tuple from a branch (`if c then t else u`) or
+## behind an `else` (`xs.last() else t`) is read in place, or copied once when something writes it meanwhile.
 fn Lower.lower_let_tuple(mut self, binders List[ast.Binder], value ast.Expr, pos ast.Pos)
-    v := lower_value(value, none) else
+    given := lower_value(value, none) else
         # Reported; uses of the names stay quiet.
         for b in binders
             declare(b.name, Ty.Unknown, -1)
         return
+    v := self.matched_apart(value, given)
+    lent := self.is_matched_place(value, v.ty)
     xs := tuple_elems(v.ty) else
         problem(pos, "taking apart a `{v.ty.name()}` isn't in the native subset yet")
         return
@@ -162,9 +165,12 @@ fn Lower.lower_let_tuple(mut self, binders List[ast.Binder], value ast.Expr, pos
         if b.name == "_"
             continue
         mut x := load(v.id, k, xs[k])
-        if place and needs_copy(xs[k])
+        if (place or lent and b.mutable) and needs_copy(xs[k])
             x = copy_value(Val(id: x, ty: xs[k]))
         declare(b.name, xs[k], x)
+        if lent and not b.mutable
+            borrowed.add(lookup(b.name) else "")
+            continue
         # An element of a fresh tuple (a call's, a copied place's) is the binding's own:
         # its last use moves, as `bind_let`'s does (own.val.1, #2499).
         self.note_owned(b.name, value)

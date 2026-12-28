@@ -1,0 +1,84 @@
+## Standing water mirrors the frame before evenly (std.gfx3d.145): the
+## reflection of a post ends in no pattern of dots, as it does on a polished
+## floor, where each pixel starts at another place of the line.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## How many pixels of the lower half are unlike both the pixel to the left and
+## the one to the right, while those two are alike: the dots of a pattern.
+fn dots(a image.Image) int
+    mut count := 0
+    for y in a.height / 2..a.height
+        for x in 1..a.width - 1
+            left := red(a, x - 1, y)
+            here := red(a, x, y)
+            right := red(a, x + 1, y)
+            if (left - right).abs() < 6 and (here - left).abs() > 12
+                count += 1
+    count
+
+fn red(a image.Image, x int, y int) int
+    (a.pixel(x, y) >> 24) & 255
+
+## How many pixels of two pictures differ.
+fn apart(a image.Image, b image.Image) int
+    mut count := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if a.pixel(x, y) != b.pixel(x, y)
+                count += 1
+    count
+
+fn settled(mut r render.Renderer, scene gfx3d.Scene) image.Image ! render.RenderError
+    _ := r.render(scene, 128, 128)?
+    r.render(scene, 128, 128)?
+
+fn main() ! render.RenderError
+    print("water stands on level ground {gfx3d.water_stands(1.0, 1.0)}, on a wall {gfx3d.water_stands(1.0, 0.0)}, in the dry {gfx3d.water_stands(0.0, 1.0)}")
+    print("with puddles only in them: {gfx3d.water_stands(1.0, 1.0, pool: 0.0)} {gfx3d.water_stands(0.4, 1.0, pool: 0.5, puddle: 0.5)}")
+    print("none on a leaf {gfx3d.water_stands(1.0, 1.0, leaf: true)}, in full grass {gfx3d.water_stands(1.0, 1.0, lawn: 1.0)} or on cloth {gfx3d.water_stands(1.0, 1.0, soak: 1.0)}")
+    mut r := render.software()
+    ground := r.add_mesh(gfx3d.box(40.0, 0.2, 40.0))
+    post := r.add_mesh(gfx3d.box(0.35, 2.2, 0.35))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.2, 5.0), gfx3d.v3(0.0, 0.3, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [
+            gfx3d.Instance(
+                mesh: ground,
+                at: gfx3d.v3(0.0, -0.1, 0.0),
+                color: 0x303030,
+                shine: 0.9,
+                gloss: 512.0,
+            ),
+            gfx3d.Instance(mesh: post, at: gfx3d.v3(-0.8, 1.3, -1.0), color: 0xff2010),
+            gfx3d.Instance(mesh: post, at: gfx3d.v3(0.9, 1.3, 0.0), color: 0xff2010),
+        ],
+        0x405060,
+    )
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.3, -0.8, -0.5),
+        ambient: 0.6,
+        diffuse: 0.5,
+        mirror: 1.0,
+    )
+    dry_plain := r.render(scene, 128, 128)?
+    scene.mirror_frame = gfx3d.MirrorFrame()
+    dry := settled(mut r, scene)?
+    # The same floor, dull, under standing water.
+    scene.items[0].shine = 0.0
+    scene.items[0].gloss = 8.0
+    scene.wetness = 1.0
+    scene.mirror_frame = none
+    wet_plain := r.render(scene, 128, 128)?
+    scene.mirror_frame = gfx3d.MirrorFrame()
+    wet := settled(mut r, scene)?
+    scene.puddles = gfx3d.Puddles(amount: 1.0)
+    scene.mirror_frame = none
+    pool_plain := r.render(scene, 128, 128)?
+    scene.mirror_frame = gfx3d.MirrorFrame()
+    pool := settled(mut r, scene)?
+    print("the posts show in the floor {apart(dry, dry_plain) > 200}, in the wet {apart(wet, wet_plain) > 200}, in puddles {apart(pool, pool_plain) > 200}")
+    print("polished stone has dots {dots(dry) > 20}, the wet ground none {dots(wet) < 4}, puddles none {dots(pool) < 4}")

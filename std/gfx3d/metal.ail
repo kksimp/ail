@@ -562,9 +562,10 @@ SHADERS := """
     // What the frame before showed where the line from `from` along `way`
     // meets it, and in w how much of it counts (std.gfx3d.84).
     static float4 glass_found(constant Frame& f, texture2d<float> was, texture2d<float> deep,
-                              float3 from, float3 way, float start, float lift, bool now, sampler smooth) \{
+                              float3 from, float3 way, float start, float lift, bool now, bool even, sampler smooth) \{
         // Water asks this frame's depths by its camera, f.now, and only the
-        // color of the frame before (std.gfx3d.120).
+        // color of the frame before (std.gfx3d.120). Water that stands on a
+        // surface asks as evenly, all of the frame before (std.gfx3d.145).
         constant float4* b = now ? f.now : f.glass;
         float whole = 1.0;
         float3 to = from + way * b[4].x;
@@ -583,7 +584,7 @@ SHADERS := """
         bool met = false;
         bool gone = false;
         int steps = 12;
-        if (now) \{
+        if (even) \{
             // Fewer places on a line that is short in the picture.
             float2 span = (float2(e.x, e.y) / e.w - float2(a.x, a.y) / a.w) * float2(0.5 * b[4].z / b[4].w, 0.5);
             steps = int(clamp(ceil(length(span) * 90.0), 4.0, 24.0));
@@ -591,7 +592,7 @@ SHADERS := """
         for (int i = 0; i < steps; i++) \{
             float part = (float(i) + start) / float(steps);
             float t = part * part;
-            if (now && (met || gone)) break;
+            if (even && (met || gone)) break;
             if (!met && !gone) \{
                 float4 g = glass_at(b, deep, a, e, t);
                 if (g.x < 0.0) \{
@@ -615,7 +616,7 @@ SHADERS := """
         if (g.x < 0.0 || g.z > b[4].y + 0.03 * g.w) return float4(0.0);
         float sure = 1.0;
         float2 spot = float2(0.0);
-        if (now) \{
+        if (even) \{
             // Towards a miss it fades into what it mirrors without the frame.
             float most = b[4].y + 0.03 * g.w;
             sure = 1.0 - smoothstep(most * 0.5, most, g.z);
@@ -634,7 +635,7 @@ SHADERS := """
         float v = (g.y + 0.5) / b[4].w;
         float edge = smoothstep(0.0, 0.08, min(min(u, 1.0 - u), min(v, 1.0 - v)));
         float much = edge * (1.0 - smoothstep(0.8, 1.0, high)) * sure;
-        float4 c = now ? was.sample(smooth, spot, level(0.0)) : was.read(uint2(int(g.x), int(g.y)));
+        float4 c = even ? was.sample(smooth, spot, level(0.0)) : was.read(uint2(int(g.x), int(g.y)));
         return float4(c.x, c.y, c.z, much);
     }
     // Light probes (std.gfx3d.94): the same sums as `probes.Probes.blend`,
@@ -1675,7 +1676,10 @@ SHADERS := """
         // A leaf darkens half as much (gfx3d.WET_LEAF).
         wet *= 1.0 - 0.5 * (leaf ? 1.0 - soak : leafy);
         shine += max(0.5 - 0.25 * soak - shine, 0.0) * film;
-        gloss += max(48.0 + 464.0 * film * film * film * film * pool * (1.0 - soak) - gloss, 0.0) * film;
+        float pools = film * film * film * film * pool * (1.0 - soak);
+        gloss += max(48.0 + 464.0 * pools - gloss, 0.0) * film;
+        // gfx3d.water_stands: it mirrors the way water does.
+        bool stands = max(pools, puddle) > 0.01;
         // Standing water's shine and gloss (std.gfx3d.82).
         shine += max(0.9 - shine, 0.0) * puddle;
         gloss += max(512.0 - gloss, 0.0) * puddle;
@@ -1872,9 +1876,9 @@ SHADERS := """
                         int gm = gx ^ gy;
                         int turn = ((gm & 1) << 3) | ((gy & 1) << 2) | (gm & 2) | ((gy & 2) >> 1);
                         float4 found = pond
-                            ? glass_found(f, was, behind, in.world, way, 0.5, f.now[4].x * facing_eye, true, smooth)
-                            : glass_found(f, was, was_deep, in.world, way, (float(turn) + 0.5) / 16.0,
-                                          f.glass[4].x * facing_eye, false, smooth);
+                            ? glass_found(f, was, behind, in.world, way, 0.5, f.now[4].x * facing_eye, true, true, smooth)
+                            : glass_found(f, was, was_deep, in.world, way, stands ? 0.5 : (float(turn) + 0.5) / 16.0,
+                                          f.glass[4].x * facing_eye, false, stands, smooth);
                         if (found.w > 0.0) \{
                             // A frame kept for reading back has red and blue exchanged.
                             float3 shown = f.flags.y > 0.5 ? found.zyx : found.xyz;
@@ -3750,6 +3754,10 @@ struct Loaded
     joints int
     skin int
     colors int
+    ## `Mesh.stemmed`, asked once, as the mesh is handed over: asked of every
+    ## mesh every frame it was most of what placing a frame cost with thousands
+    ## held.
+    stemmed bool = false
 
 ## A mesh on its way to the GPU under a load limit (std.gfx3d.73): its buffers,
 ## made at their full size, and how far they are written.
@@ -3783,6 +3791,13 @@ FX_FULL := 131071
     + gfx3d.EXTRA_SNOW
 
 FX_TOLD := FX_FULL - 256
+
+## The effects only an item with a finish of its own shows (std.gfx3d.117,
+## `gfx3d.Scene.finished`): what wears none draws by the set without them.
+FX_WORN := gfx3d.EXTRA_FINISH + gfx3d.EXTRA_STRAND + gfx3d.EXTRA_FINE + gfx3d.EXTRA_BEADS
+
+## Added to a place in a `LitSet`: that place in the set without `FX_WORN`.
+BARE := 0x100000
 
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
@@ -3914,6 +3929,12 @@ pub struct Metal
     w int
     h int
     loaded List[Loaded]
+    ## Of each mesh of `loaded`: its box, whether it has joints, and how many.
+    boxes List[(gfx3d.Vec3, gfx3d.Vec3)]
+    bent List[bool]
+    jointed List[int]
+    ## How often a mesh was replaced by or with one of nothing.
+    hollowed int = 0
     ## The textures uploaded, after the plain white one that untextured items use.
     textures List[int]
     ## The buffer of the frame's instance records, 0 before the first, and its size.
@@ -3970,6 +3991,8 @@ pub struct Metal
     ## the set this frame draws with.
     lit_sets List[LitSet] = []
     lit_now int = 0
+    ## The same set without `FX_WORN`; the same one when nothing wears a finish.
+    lit_bare int = 0
     ## What stands in for the pipelines that set lacks in this frame: the
     ## place in it and the pipeline.
     lit_lent List[(int, int)] = []
@@ -5136,6 +5159,9 @@ pub fn open() Metal ! MetalError
         w: 0,
         h: 0,
         loaded: [],
+        boxes: [],
+        bent: [],
+        jointed: [],
         textures: [],
         instances: 0,
         instance_bytes: 0,
@@ -5649,6 +5675,7 @@ fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
         skin = float_buffer(device, both)
     Loaded(
         joints: joints,
+        stemmed: mesh.stemmed(),
         skin: skin,
         colors: float_buffer(device, mesh.tints()),
         low: low,
@@ -5701,6 +5728,7 @@ fn Metal.from_ready(self, mesh gfx3d.Mesh, held gfx3d.Prepared) Loaded
         begins = ends[k]
     Loaded(
         joints: held.form.joints,
+        stemmed: mesh.stemmed(),
         skin: c.skin,
         colors: c.colors,
         low: gfx3d.v3(held.cur.low[0], held.cur.low[1], held.cur.low[2]),
@@ -5768,6 +5796,7 @@ fn Metal.load_some(mut self, meshes List[gfx3d.Mesh])
             if whole
                 self.loaded.push(Loaded(
                     joints: c.form.joints,
+                    stemmed: meshes[handle].stemmed(),
                     skin: c.skin,
                     colors: c.colors,
                     low: gfx3d.v3(c.cur.low[0], c.cur.low[1], c.cur.low[2]),
@@ -5819,6 +5848,29 @@ fn Metal.load(mut self, meshes List[gfx3d.Mesh])
         else
             self.loaded.push(buffers_of(self.device, mesh))
 
+## Lists what each mesh handed over since the last frame is placed by. The
+## lists are kept: made anew each frame they read every mesh held and were a
+## good part of a frame's garbage.
+fn Metal.list_meshes(mut self)
+    for k in self.boxes.len()..self.loaded.len()
+        self.boxes.push((self.loaded[k].low, self.loaded[k].high))
+        self.bent.push(self.loaded[k].joints > 0)
+        self.jointed.push(self.loaded[k].joints)
+    for k in self.places[0].stemmed.len()..self.loaded.len()
+        self.places[0].stemmed.push(self.loaded[k].stemmed)
+
+## Lists the mesh of `handle` anew after it was replaced, and has every item
+## placed again, as its box may differ.
+fn Metal.relist(mut self, handle int)
+    if handle < self.boxes.len()
+        self.boxes[handle] = (self.loaded[handle].low, self.loaded[handle].high)
+        self.bent[handle] = self.loaded[handle].joints > 0
+        self.jointed[handle] = self.loaded[handle].joints
+    for set in 0..2
+        if handle < self.places[set].stemmed.len()
+            self.places[set].stemmed[handle] = self.loaded[handle].stemmed
+        self.places[set].from.clear()
+
 ## Frees the buffers of an uploaded mesh and uploads `mesh` in its place; a mesh
 ## not yet uploaded is left for the next frame.
 pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
@@ -5834,16 +5886,16 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
             self.coming = none
         return
     old := self.loaded[handle]
+    if old.count == 0 or mesh.vertex_count() == 0
+        self.hollowed += 1
     for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]
         if buffer != 0
             msg0(buffer, "release")
     if held := mesh.made_ready()
         self.loaded[handle] = self.from_ready(mesh, held)
-        return
-    self.loaded[handle] = buffers_of(self.device, mesh)
-    # Its box may differ: every item is placed again.
-    self.places[0].from.clear()
-    self.places[1].from.clear()
+    else
+        self.loaded[handle] = buffers_of(self.device, mesh)
+    self.relist(handle)
 
 ## A texture holding `tex` and all its sizes.
 fn upload(device int, tex gfx3d.Texture) int
@@ -6419,6 +6471,9 @@ fn Metal.choose_lit(mut self, scene gfx3d.Scene, slots List[int]) ! MetalError
     mask := scene.lit_extras() & FX_TOLD
     at := self.set_of(mask)
     self.lit_now = at
+    bare_mask := mask - (mask & FX_WORN)
+    bare := self.set_of(bare_mask)
+    self.lit_bare = bare
     self.lit_lent.clear()
     mut wanted := List[(int, int)]()
     mut later := List[(int, int)]()
@@ -6426,31 +6481,35 @@ fn Metal.choose_lit(mut self, scene gfx3d.Scene, slots List[int]) ! MetalError
         # The four that any scene may ask for next are made the first time.
         for slot in 0..4
             self.want_lit(mut wanted, 0, slot)
-    for slot in slots
-        if not self.lit_lacks(at, slot)
+    for named in slots
+        slot := named % BARE
+        set := if named >= BARE then bare else at
+        if not self.lit_lacks(set, slot)
             continue
-        from := self.cover(mask, slot)
+        from := self.cover(if named >= BARE then bare_mask else mask, slot)
         if from < 0
             if not self.told.any
                 self.want_lit(mut wanted, 0, slot)
-            self.want_lit(mut wanted, at, slot)
+            self.want_lit(mut wanted, set, slot)
         else
-            self.lit_lent.push((slot, self.lit_sets[from].pipes[slot]))
+            self.lit_lent.push((named, self.lit_sets[from].pipes[slot]))
             if not covers(self.told.mask, self.lit_sets[from].mask & FX_TOLD)
-                later.push((at, slot))
+                later.push((set, slot))
     if wanted.len() == 0 and later.len() > 0
         wanted.push(later[0])
     if wanted.len() > 0
         self.build_lit(wanted)?
 
 ## The pipeline this frame draws the kind of item at `slot` with.
-fn Metal.lit_pipe(self, slot int) int
-    if self.lit_lacks(self.lit_now, slot)
+fn Metal.lit_pipe(self, named int) int
+    slot := named % BARE
+    set := if named >= BARE then self.lit_bare else self.lit_now
+    if self.lit_lacks(set, slot)
         for i in 0..self.lit_lent.len()
             place, lent := self.lit_lent[i]
-            if place == slot
+            if place == named
                 return lent
-    self.lit_sets[self.lit_now].pipes[slot]
+    self.lit_sets[set].pipes[slot]
 
 ## Makes the passes over the frame that `run` would make for `scene`, when
 ## they are not there yet.
@@ -6554,18 +6613,28 @@ fn Metal.scene_ready(mut self, mut wanted List[(int, int)], scene gfx3d.Scene) !
     if scene.grass.len() > 0
         self.grass_ready(scene)?
     mut slots := List[int]()
+    mut worn := List[int]()
     for k in 0..scene.items.len()
         slot := lit_slot(scene.items[k], scene.items[k].is_posed(), self.paint_libs.len())
         if not slots.contains(slot)
             slots.push(slot)
+        if scene.finished(scene.items[k]) and not worn.contains(slot)
+            worn.push(slot)
         edge := fringe_slot(scene.items[k].is_posed())
         if scene.fringe_of(k) > 0.0 and not slots.contains(edge)
             slots.push(edge)
+            # Only a finish gives a soft edge.
+            worn.push(edge)
     mask := scene.lit_extras() & FX_TOLD
     self.told.mask = self.told.mask | mask
     at := self.set_of(mask)
+    bare := self.set_of(mask - (mask & FX_WORN))
     for slot in slots
-        self.want_lit(mut wanted, at, slot)
+        # Its other items wear none, now or in a later frame.
+        if bare == at or worn.contains(slot)
+            self.want_lit(mut wanted, at, slot)
+        if bare != at and slot != FRINGE_SLOT and slot != FRINGE_SLOT + 1
+            self.want_lit(mut wanted, bare, slot)
         if not self.told.slots.contains(slot)
             self.told.slots.push(slot)
 
@@ -8063,16 +8132,18 @@ fn Metal.run(
     self.fill_order(scene)
     # Where the frame's items are, worked out once for its shadow map, its
     # culling and its records.
-    boxes := [(mesh.low, mesh.high) for mesh in self.loaded]
-    bent := [mesh.joints > 0 for mesh in self.loaded]
     # Kept from frame to frame: only what moved is placed again, and the
     # records of what stood still are copied (`Scene.plan_kept`).
-    self.places[0].stemmed = [k < meshes.len() and meshes[k].stemmed() for k in 0..boxes.len()]
-    scene.place(mut self.places[0], boxes, bent)
+    self.list_meshes()
+    scene.place(mut self.places[0], self.boxes, self.bent)
     shadows := scene.light.shadows
     scene.hold_sun(mut self.square_keep, mut self.places[0])
     if shadows
-        scene.reach(mut self.places[0], meshes)
+        scene.reach(mut self.places[0], meshes, held: gfx3d.held_key(
+            meshes.len(),
+            self.loaded.len(),
+            self.hollowed,
+        ))
     # A later side of a round reads the map its first side drew.
     mut kept_map := none
     if to := side
@@ -8091,11 +8162,11 @@ fn Metal.run(
     # With the map already drawn nothing is planned for it.
     casters := if kept_map != none then List[int]() elif shadows then scene.casters(
         self.order,
-        boxes,
-        bent,
+        self.boxes,
+        self.bent,
         placed: self.places[0],
         spans: self.places[0].reach,
-    ) else scene.casters(self.order, boxes, bent, placed: self.places[0])
+    ) else scene.casters(self.order, self.boxes, self.bent, placed: self.places[0])
     self.lamps_now = scene.lamps_in_order()
     if shadows and self.keeps_lamps
         # A lamp that still casts keeps its squares of the map.
@@ -8124,22 +8195,22 @@ fn Metal.run(
     self.lamps_kept = lamps_held.count(|h| h)
     lm := if round := kept_map then round.lm elif shadows then scene.light_matrix(
         meshes,
-        boxes: boxes,
+        boxes: self.boxes,
         placed: self.places[0],
         spans: self.places[0].reach,
     ) else gfx3d.identity()
     mut squares := if round := kept_map then round.squares elif shadows then scene.shadow_squares(
         lm,
         meshes,
-        boxes: boxes,
+        boxes: self.boxes,
         placed: self.places[0],
         spans: self.places[0].reach,
-    ) else scene.shadow_squares(lm, meshes, boxes: boxes, placed: self.places[0])
+    ) else scene.shadow_squares(lm, meshes, boxes: self.boxes, placed: self.places[0])
     plan := scene.plan_kept(
         mut self.places[0],
         self.order,
         self.seen,
-        [mesh.joints for mesh in self.loaded],
+        self.jointed,
         casters,
         ordered: self.lamps_now,
         lamps_held: lamps_held,
@@ -8150,7 +8221,11 @@ fn Metal.run(
     self.hold_bones(plan.joints)?
     mut kinds := List[int]()
     for q in 0..plan.main.len()
-        slot := lit_slot(scene.items[plan.main[q].item], plan.main[q].bends, self.paint_libs.len())
+        slot := lit_slot(
+            scene.items[plan.main[q].item],
+            plan.main[q].bends,
+            self.paint_libs.len(),
+        ) + (if scene.finished(scene.items[plan.main[q].item]) then 0 else BARE)
         if not kinds.contains(slot)
             kinds.push(slot)
     if scene.fringes()
@@ -8363,11 +8438,13 @@ fn Metal.run(
                 bound.skin = on
                 send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
                 send3(enc, self.hot.buffer, self.bones, 0, 7)
-            chosen := self.lit_pipe(lit_slot(
-                scene.items[run.item],
-                run.bends,
-                self.paint_libs.len(),
-            ))
+            chosen := self.lit_pipe(
+                lit_slot(
+                    scene.items[run.item],
+                    run.bends,
+                    self.paint_libs.len(),
+                ) + (if scene.finished(scene.items[run.item]) then 0 else BARE),
+            )
             # A veil shows both sides (std.gfx3d.68): cull none is 0.
             veiled := scene.items[run.item].veil != none
             if blending and veiled != unculled
@@ -9108,6 +9185,20 @@ fn Metal.settle(mut self) ! MetalError
 ## The command buffer of the frame under way, or 0 (std.gfx3d.64).
 pub fn Metal.under_way(self) int
     self.flight
+
+## Waits for the frame under way `command`, which stays its owner's; 0 is none.
+pub fn finish(command int)
+    if command != 0
+        msg0(command, "waitUntilCompleted")
+
+## The card's name.
+pub fn Metal.card(self) str
+    ns := msg0(self.device, "name")
+    if ns == 0
+        return "unknown"
+    utf := msg0(ns, "UTF8String")
+    unsafe
+        mem.from_cstr(ptr_of(utf))
 
 ## Keeps the command buffer `command` of a frame under way for a second owner,
 ## which `landed` lets go of.

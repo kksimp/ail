@@ -179,6 +179,7 @@ tools/
   gate/win-gate.ps1        the same gate on Windows (ADR 0925)
   gate/suites.txt          the suites both gates run, one per line
   gate/parity.ail          the parity probe: one line per feature, the same on the three hosts (suite `parity`)
+  gate/counts.ail         the suite `counts`: parallel loops, vector loops and copies of 39 programs against tests/counts/expected.txt; `--write` after a meant change (ADR 1790)
   gate/test-select.sh      tests which suites the gate picks and its limits, in about a second; builds nothing (ADR 1658)
   gate/test-stale-cli.sh   tests that `./ail` rebuilds its CLI when the compiler or std sources are not the ones it was built from (`.native/ail.src`); test-stale-cli.ps1 is the Windows twin, on the real tree (two builds)
   gate/test-two-checkouts.ps1  tests that two checkouts in one PowerShell session each build with their own compiler folder and leave the caller's AIL variables alone (stand-in seed; win-gate.ps1 runs it)
