@@ -389,7 +389,7 @@ static class WindowTest
         Array.Resize(ref half, half.Length / 2);
         Fonts.Store("late", Convert.ToBase64String(half));
         // And one that lists its tables, all of them empty: Windows is asked and refuses it.
-        byte[] blank = File.ReadAllBytes(first);
+        byte[] blank = File.ReadAllBytes(second);
         int body = 12 + 16 * (blank[4] << 8 | blank[5]);
         Array.Clear(blank, body, blank.Length - body);
         for (int n = 0; n < 3; n++) { blank[blank.Length - 1] = (byte)n; Fonts.Store("late", Convert.ToBase64String(blank)); }
@@ -401,8 +401,13 @@ static class WindowTest
         Fonts.Store("late", Convert.ToBase64String(File.ReadAllBytes(first)));
         Check("the same file sent again changes nothing", ReferenceEquals(before, Fonts.Get("web:late", 24, false, false, false)), "a new font");
         Fonts.Store("late", Convert.ToBase64String(File.ReadAllBytes(second)));
+        // The second has a bold face alone. Windows may call it regular when it is asked for that, so what counts
+        // is what is drawn.
         Font f = Fonts.Get("web:late", 24, false, false, true);
-        Check("another file under the same id takes its place", f.Name == "Arial" && f.Bold && f.Underline && Fonts.Get("web:late", 24, false, false, false).Name == "Arial", f.Name + " " + f.Style);
+        byte[] now = Picture(Fonts.Get("web:late", 24, false, false, false));
+        long bold = Apart(now, Picture(new Font("Arial", 24, FontStyle.Bold, GraphicsUnit.Pixel)));
+        long plain = Apart(now, Picture(new Font("Arial", 24, FontStyle.Regular, GraphicsUnit.Pixel)));
+        Check("another file under the same id takes its place", f.Name == "Arial" && f.Underline && bold < plain, f.Name + " " + f.Style + ", " + bold + " from bold, " + plain + " from regular");
         Fonts.Store("late", Convert.ToBase64String(File.ReadAllBytes(first)));
         saw = Fonts.Get("web:late", 24, false, false, false).Name;
         Check("and the first file again takes its own", saw == "Tahoma", saw);
