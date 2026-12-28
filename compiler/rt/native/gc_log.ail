@@ -3,8 +3,10 @@
 ##
 ## `AIL_GC_LOG=1` (mem.tune.1, ADR 1872): after each stop of the collector one
 ## line on standard error, with the time each phase of the stop took. A line is
-## written once the threads run again, so the stop it describes is not longer
-## for it. Off, each phase costs one load and one branch per stop. Names here
+## made once the threads run again, so the stop it describes is not longer
+## for it, and with threads an idle worker writes it (`glog_flush`): the thread that
+## stopped the others still holds the allocation lock, and a write that waits for the
+## disk would hold up every thread that allocates. Off, each phase costs one load and one branch per stop. Names here
 ## start with `glog_`.
 
 # Word of the heap state block: the log's own block, 0 when the log is off.
@@ -24,7 +26,14 @@ GL_SWEPT := 13
 GL_LEN := 14
 GL_BYTES := 15
 GL_HARD := 16
+## Lines that wait to be written, in a ring of `GL_ROOM` bytes from byte `GL_RING`: `GL_IN` and `GL_OUT` count
+## the bytes put in and written, and `GL_WRITER` is 1 while a thread writes.
+GL_IN := 17
+GL_OUT := 18
+GL_WRITER := 19
 GL_TEXT := 256
+GL_RING := 4096
+GL_ROOM := 262144
 
 ## The phases, in the order of a line.
 GP_WAIT := 0
@@ -46,7 +55,7 @@ GK_WHOLE := 4
 
 ## `AIL_GC_LOG` is set: map the block (`limits_init`).
 fn glog_init()
-    b := sys_mmap(4096)
+    b := sys_mmap(GL_RING + GL_ROOM)
     if b > 0
         hset(H_GLOG, b)
 
@@ -122,7 +131,7 @@ fn glog_part(b int, k int, name str)
     glog_str(b, name)
     glog_ms(b, ns)
 
-## The threads run again (the allocation lock still held): write the line of this stop, of kind `kind`.
+## The threads run again (the allocation lock still held): make the line of this stop, of kind `kind`.
 fn glog_close(kind int)
     b := hs(H_GLOG)
     if b == 0
@@ -168,4 +177,64 @@ fn glog_close(kind int)
         glog_str(b, "; live MB ")
         glog_int(b, hs(H_LIVE) / 1048576)
     glog_str(b, "\n")
-    sys_write(2, b + GL_TEXT, load64(b + 8 * GL_LEN))
+    if load64(global(MULTI)) == 0
+        sys_write(2, b + GL_TEXT, load64(b + 8 * GL_LEN))
+        return
+    glog_queue(b, load64(b + 8 * GL_LEN))
+    # The start of a mark wakes the idle workers itself (gc_inc.ail).
+    if kind != GK_START
+        gc_inc_wake_helpers()
+
+## Put the line of `n` bytes behind those that wait. The caller holds the allocation lock, so lines go in one at a
+## time. When no worker has been idle for so long that the ring is full, this thread writes.
+fn glog_queue(b int, n int)
+    at := load64(b + 8 * GL_IN)
+    while at + n - atomic_load(b + 8 * GL_OUT) > GL_ROOM
+        glog_write(b)
+        yield_cpu()
+    first := n.min(GL_ROOM - at % GL_ROOM)
+    copy_bytes(b + GL_RING + at % GL_ROOM, b + GL_TEXT, first)
+    copy_bytes(b + GL_RING, b + GL_TEXT + first, n - first)
+    # The release store that hands the line over.
+    atomic_store(b + 8 * GL_IN, at + n)
+
+## Whether lines wait and no thread writes them.
+fn glog_waits() bool
+    b := hs(H_GLOG)
+    b != 0
+        and atomic_load(b + 8 * GL_WRITER) == 0
+        and atomic_load(b + 8 * GL_IN) != atomic_load(b + 8 * GL_OUT)
+
+## Write the lines that wait, unless a thread does so already.
+fn glog_write(b int)
+    if atomic_cas(b + 8 * GL_WRITER, 0, 1) != 0
+        return
+    mut at := load64(b + 8 * GL_OUT)
+    mut to := atomic_load(b + 8 * GL_IN)
+    while at < to
+        n := (to - at).min(GL_ROOM - at % GL_ROOM)
+        sys_write(2, b + GL_RING + at % GL_ROOM, n)
+        at += n
+        atomic_store(b + 8 * GL_OUT, at)
+        to = atomic_load(b + 8 * GL_IN)
+    atomic_store(b + 8 * GL_WRITER, 0)
+
+## An idle worker (`worker_main`), which holds no lock: write the lines that wait. It counts as parked meanwhile, so
+## a slow write holds no stop up.
+fn glog_flush()
+    s := blocked_enter()
+    glog_write(hs(H_GLOG))
+    blocked_leave(s)
+
+## The program ends (`sys_exit`): write what waits, after the lines a worker is writing. At most a second, since that
+## worker may be stuck. This may run inside a stop (a failed check of the collector), so it does not park.
+fn glog_end()
+    if load64(global(HEAP)) == 0
+        return
+    b := hs(H_GLOG)
+    if b == 0
+        return
+    t0 := hg_now()
+    while atomic_load(b + 8 * GL_IN) != atomic_load(b + 8 * GL_OUT) and hg_now() - t0 < 1000000000
+        glog_write(b)
+        yield_cpu()

@@ -15,8 +15,8 @@ finishes a sweep that is still owed (ADR 1540) before it answers.
 
 ## Decision
 
-With `AIL_GC_LOG=1` in the environment the runtime writes one line to standard error after each stop, once the
-threads run again:
+With `AIL_GC_LOG=1` in the environment the runtime makes one line for each stop, once the threads run again, and
+writes it to standard error:
 
 ```
 gc stop: start at 8123456.120 took 0.310 ms: wait 0.021, caches 0.004, owed sweep 0.090, roots 0.180, resume 0.015; swept by allocating threads since the last end 0.400
@@ -31,6 +31,15 @@ gc stop: end at 8123501.700 took 5.420 ms: wait 0.018, caches 0.006, mark 0.110,
 - What a stop does not show and a frame still pays: the time threads that allocate spent marking and sweeping between the stops.
 - `at its limit` means the allocation reached the mark's hard limit, so the stop marked what was left.
 
+**Who writes.** In a program with threads the thread that stopped the others still holds the allocation lock when it
+makes the line, so it only puts the line into a ring of 256 KiB, and an idle worker writes it, holding no lock and
+counted as parked. So a slow disk or a slow reader of standard error holds up neither the program nor the collector.
+Lines arrive in order and whole. They can come later than their stop while every worker is busy; the program's end writes
+what is left, waiting a second at most for a reader that has stopped. Only when the ring is full does the thread that
+made the line write itself, under the lock. A program with one thread writes at once. (The first version wrote every line
+under the allocation lock: a game on Windows then had frames of 14 to 700 ms with the log on and none over 12.5 ms in three
+walks without it. `tests/stress/gc_log_slow_reader.ail` holds the log's reader back and checks the longest step.)
+
 Off, a stop costs a load and a branch for each phase, and an allocation's own slice of marking or sweeping one more.
 No code the compiler emits changes.
 
@@ -41,3 +50,7 @@ The line is an aid for people, not an interface: its words may change with the c
 - **More keys in `gc.stats()`:** sums and maxima do not say which stop was long, and reading them often changes the sweep.
 - **A table at the program's end:** a game is often closed by its window, and a line at the time of the stop can be matched with a frame.
 - **Writing inside the stop:** the write would be part of what it measures.
+- **Writing under the allocation lock, after the stop:** a write that waits holds up the next allocation of every thread and
+  the end of the mark, so the log makes the pauses it is there to find.
+- **Writing by the thread that stopped the others, after the lock:** often that is the main thread of a game, which would
+  still wait for the write.
