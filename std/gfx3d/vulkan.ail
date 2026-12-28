@@ -3205,29 +3205,40 @@ fn Vulkan.overlay_last(mut self, target Target) ! VulkanError
     for r in [flat, viewport, scissor]
         release(r)
 
-## The finished frame, the image `frame` of the window's size, enlarged to the
-## overlay's size with the overlay drawn on it, so that text over a view of low
-## scale stays sharp (std.gfx3d.36). Gives the image to copy to the window,
-## left as a source of copies.
-fn Vulkan.enlarge(mut self, frame int) int ! VulkanError
-    mut shown := self.window else return frame
-    w := shown.ow
-    h := shown.oh
+## Makes, once for a window, the picture `enlarge` draws in and the overlay's
+## pipeline for it.
+fn Vulkan.enlarge_ready(mut self) ! VulkanError
+    mut shown := self.window else return
     if shown.enlarged.len() == 0
         # Usage: transfer source 1 and destination 2, color attachment 0x10.
-        image, memory, view := self.image(w, h, 37, 1, 0x13, 1)?
+        image, memory, view := self.image(shown.ow, shown.oh, 37, 1, 0x13, 1)?
         pass := make_flat_pass(self.device, 37, 1, 6, 6)?
-        shown.enlarged = [image, memory, view, pass, self.flat_frame(pass, view, w, h)?]
-    image := shown.enlarged[0]
-    pass := shown.enlarged[3]
+        shown.enlarged = [
+            image,
+            memory,
+            view,
+            pass,
+            self.flat_frame(pass, view, shown.ow, shown.oh)?,
+        ]
     if shown.flat_pipeline == 0
         shown.flat_pipeline = make_overlay_pipeline(
             self.device,
             shown.layout,
-            pass,
+            shown.enlarged[3],
             one_sample: true,
         )?
     self.window = shown
+
+## The finished frame, the image `frame` of the window's size, enlarged to the
+## overlay's size with the overlay drawn on it, so that text over a view of low
+## scale stays sharp (std.gfx3d.36). Gives the image to copy to the window,
+## left as a source of copies.
+fn Vulkan.enlarge(self, frame int) int
+    shown := self.window else return frame
+    w := shown.ow
+    h := shown.oh
+    image := shown.enlarged[0]
+    pass := shown.enlarged[3]
     cb := self.command
     blit := rec(80)
     u32_at(blit, 0, 1)
@@ -10635,7 +10646,10 @@ pub fn Vulkan.present(
     self.mark()
     mut picture := if last != 0 then last else target.images[1]
     if win.ow != win.w or win.oh != win.h
-        picture = self.enlarge(picture)?
+        # Made once: writing the window's record copies it.
+        if win.enlarged.len() == 0 or win.flat_pipeline == 0
+            self.enlarge_ready()?
+        picture = self.enlarge(picture)
         u32_at(blit, 28, win.ow)
         u32_at(blit, 32, win.oh)
     # Layouts: undefined 0, transfer destination 7, present 1000001002.
