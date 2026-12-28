@@ -5,7 +5,8 @@
 ## `densityN`, `reachN`, `nearN` (every blade up to N m), `thinN` (thinned again from N m on), `pointsN` (9, 5 or 3), `walk` (120 frames walking,
 ## prints the largest change between frames), `save` (writes grass-VIEW.png), `tuftsN` (0 to 1), `floorN` (0: the ground stays as drawn), `ahead` (Metal:
 ## 240 frames into shared surfaces, each recorded while the card draws the one before, as a game in a window
-## does; prints the middle frame's time on the clock).
+## does; prints the middle frame's time on the clock and the program's own part of it).
+## `postsN` (with `shadows`: N by N bushes over the meadow, in three squares of the map: a village's worth of casters).
 ## `long` (2,000 frames of a still view, not eight: prints the middle, the slowest 1% and every
 ## frame of over 1.5 times the middle on the card, with where in the frame it was slow).
 ## `feetN` (the share of low blades at the feet), `kinds` (a `growth` picture that
@@ -85,6 +86,7 @@ fn main() !
     mut save := false
     mut long := false
     mut ahead := false
+    mut posts := 0
     mut grown := ""
     for word in words
         if word == "none"
@@ -125,6 +127,10 @@ fn main() !
             field.density = v
         elif v := number(word, "reach")
             field.reach = v
+        elif v := number(word, "posts")
+            posts = v.to_int()
+            light.shadow_steps = 3
+            light.shadow_reach = 80.0
         elif v := number(word, "points")
             field.points = v.to_int()
         elif v := number(word, "detail")
@@ -170,6 +176,15 @@ fn main() !
             at: gfx3d.v3(mid + 2.0, hill(mid, mid) + 4.0, mid - 8.0),
             color: 0x8a8a8a,
         ))
+        bush := r.add_mesh(gfx3d.crown(1.6, 1.8, 120, 0.5))
+        for n in 0..posts * posts
+            px := (n % posts).to_float() * 160.0 / posts.to_float() + mid - 80.0
+            pz := (n / posts).to_float() * 160.0 / posts.to_float() + mid - 80.0
+            scene.items.push(gfx3d.Instance(
+                mesh: bush,
+                at: gfx3d.v3(px, hill(px, pz) + 0.7, pz),
+                color: 0x8a6f4d,
+            ))
     if ahead
         mut targets := List[metal.Shared]()
         for _ in 0..3
@@ -187,15 +202,21 @@ fn main() !
         )
         r.prepare(scene, w, h)?
         mut spans := List[int]()
+        mut own := List[float]()
         for f in 0..240
             scene.time = f.to_float() / 60.0
             start := time.mono_ns()
             r.render_shared(scene, w, h, targets[f % 3], ahead: true)?
             if f >= 20
                 spans.push(time.mono_ns() - start)
+                if times := r.timings()
+                    own.push(times.cpu_ms)
         spans.sort()
+        own.sort()
         print("grass: view {view} m, {w} x {h}, backend {r.backend()}")
         print("grass: frame on the clock: middle {spans[spans.len() / 2].to_float() / 1000000.0} ms, slowest tenth from {spans[spans.len() * 9 / 10].to_float() / 1000000.0} ms")
+        if own.len() > 0
+            print("grass: program {own[own.len() / 2]:.3} ms of it")
         return
     # As a game does before its first frame: the pipelines of the scene's
     # effects are made now, not one a frame while frames are timed.
