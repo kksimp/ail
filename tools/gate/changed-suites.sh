@@ -23,6 +23,7 @@ while IFS= read -r f; do
     tools/gate/spec.ail) add 'spec' ;;
     tools/gate/parity.ail) add 'parity' ;;
     tools/gate/globals.ail) add 'globals' ;;
+    tools/gate/counts.ail | tests/counts/*) add 'counts' ;;
     tools/gate/asm.ail) add 'asm' ;;
     tools/gate/pe.ail) add 'pe' ;;
     tools/gate/net_server.py | tools/gate/attach_server.py) add 'net|agent_tools' ;;
@@ -34,16 +35,16 @@ while IFS= read -r f; do
     docs/spec/*) add 'spec' ;;
     docs/* | *.md | llms*.txt | LICENSE | NOTICE) ;;
     corpus/* | tests/corpus/*) add 'corpus|corpus_sets' ;;
-    examples/*) add 'examples' ;;
+    examples/*) add 'examples|counts' ;;
     tests/cases/*) add 'cases' ;;
     tests/native/*) add 'nativex|native_misc'; extra=selfhost1 ;;
     tests/golden/*) add 'golden' ;;
     tests/*) add 'cases|misc' ;;
-    std/gpu/*) add 'std|cases|spec' ;;
-    std/net/* | std/tls/* | std/crypto/*) add 'std|cases|spec|net|crypto|cert' ;;
-    std/*) add 'std|cases|spec|native_matrix|agent_tools|apicontract' ;;
+    std/gpu/*) add 'std|cases|spec|counts' ;;
+    std/net/* | std/tls/* | std/crypto/*) add 'std|cases|spec|net|crypto|cert|counts' ;;
+    std/*) add 'std|cases|spec|native_matrix|agent_tools|apicontract|counts' ;;
     compiler/rt/* | compiler/mir/* | compiler/x64/* | compiler/a64/* | compiler/codegen/*)
-      add 'nativex|native_misc|native_matrix|cases|spec|std|examples|golden|stress|asm|limits|globals|ffi_abi|pe|sched|net|crypto|checkfuzz'
+      add 'nativex|native_misc|native_matrix|cases|spec|std|examples|golden|stress|asm|limits|globals|ffi_abi|pe|sched|net|crypto|checkfuzz|counts'
       extra=selfhost1 ;;
     compiler/check/* | compiler/parse/* | compiler/load/* | compiler/syntax/*)
       add 'cases|spec|checkbench|check_tests|mistakes|golden|examples|explain|fix|checkfuzz|contracts'; extra=selfhost1 ;;

@@ -3752,6 +3752,31 @@ fn main()
     print(seen > 100)
 ```
 
+**std.gfx3d.117** — What wears no finish does without the finishes' code.
+`Scene.batches` never puts an item that has a finish the scene holds
+(`Scene.finished`) into one batch with an item that has none, though they have
+the same mesh and pictures, nor one with a soft edge (std.gfx3d.113) with one
+that has none; the batches of the shadow map stay whole. On a GPU a draw of
+items without a finish takes the frame's shaders without the code of
+finishes, strands, fine relief and drops, so it costs what it does in a scene
+with no finish; the picture is the same. `renderer.prepare` (std.gfx3d.63)
+makes both sets. *(ADR 1824)*
+
+```ail rules=std.gfx3d.117
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 9.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    plain := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)
+    mut skin := plain
+    skin.finish = 0
+    mut scene := gfx3d.scene(cam, [plain, skin, plain, skin], 0)
+    print(scene.batches([0, 1, 2, 3]).len())
+    scene.finishes = [gfx3d.Finish(scatter: 0x7a3320)]
+    print([batch.items for batch in scene.batches([0, 1, 2, 3])])
+    print(scene.batches([0, 1, 2, 3], map: true).len())
+```
+
 **std.gfx3d.118** — `Mesh.flutter`, empty by default, is for each vertex of a
 mesh with `sway` (std.gfx3d.114) how far it shakes in the wind, in the
 world's units and at most 0.5, held in steps of `FLUTTER_STEP` (0.002): 0 for

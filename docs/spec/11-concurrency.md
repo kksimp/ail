@@ -818,10 +818,10 @@ rooted at names declared in the body (including the loop variable). Calls
 with a `mut` argument and methods with `mut self` write their place. A
 write through a `ref` declared outside the body (`c.n = i`) is shared by every
 iteration and is an error in a `par for`. A body that may write through any
-other `ref` — one held in a struct, optional, enum, list, map or tuple, reached by a
-call or a trait implementation, or through a function value where the program writes
-through a `ref` — is not independent either, since two iterations may reach the same
-cell; `par for` asserts that they don't. *(ADR 0236, ADR 0358)*
+other `ref` that comes from outside the iteration — one held in a struct, optional,
+enum, list, map or tuple, reached by a call or a trait implementation, or through a
+function value — is not independent either, since two iterations may reach the same
+cell, and is an error in a `par for` too (`conc.par.33`). *(ADR 0236, ADR 0358, ADR 1775)*
 
 **conc.par.3** — In a loop over a range, a write to `r[i]` (optionally
 followed by more fields or indexes), where `r` is declared outside the body,
@@ -853,9 +853,10 @@ checker can decide still apply, and a `par for` that provably fails one is a
 compile-time error. The assertion covers only what the checker can't
 decide: that writes `r[e]` with another index pick distinct elements, that
 reads of other elements of `r` don't meet those writes, and that an
-accumulator is an `int`. A checked build MAY trap when two iterations write
-the same element. `par` is reserved (`lex.kw.1`) and is followed only by
-`for`. *(ADR 0237)*
+accumulator is an `int`. It covers no `ref`: a body that may write through a
+`ref` from outside the iteration is an error (`conc.par.33`). A checked build
+MAY trap when two iterations write the same element. `par` is reserved
+(`lex.kw.1`) and is followed only by `for`. *(ADR 0237, ADR 1775)*
 
 ```ail error=conc.par.5
 fn main()
@@ -1288,6 +1289,67 @@ fn main() ! Trapped
 
 fn count(seen List[Atomic[int]])
     seen[task.worker()].add(1)
+```
+
+**conc.par.33** — The body of a `par for`, and the element and filter of a `par for`
+comprehension, MUST NOT write through a `ref` that comes from outside the iteration,
+directly or through the functions and function values they call. One that may is a
+compile-time error (`conc.par.5`, `conc.par.12`): the cell behind a `ref` is shared, and
+two iterations that grow one list or assign one string through it can stop the program,
+which no assertion may allow (`conc.race.1`). The checker decides by names and refuses
+when it can't tell:
+
+1. A function *writes through* a parameter when a write through a `ref` in it, or in a
+   function it calls, starts at a value the parameter may have brought in. A local is
+   followed to the names its value was read from and to every value stored into it. A
+   parameter whose type holds no `ref` (a number, `bool`, `str`, `bytes`, `char`, or a
+   list, set, map, optional or tuple of those) brings none in.
+2. A cell made in the iteration is the iteration's own: a name bound once by
+   `c := ref e` and never assigned, or `ref e` written as an argument. A write that
+   changes only the cell such a name holds (`c.n = 1`, `c.xs.push(v)`; not
+   `c.inner.n = 1` through a second `ref`), in the body or in a function that is given
+   `c`, is allowed whatever `e` read.
+3. Calling a function value writes nothing when the value is a parameter the function
+   never rebinds, and every call in the program gives that parameter a function literal
+   that writes through no `ref`, a function that writes through none and takes no
+   function, or the caller's own such parameter. Any other function value from outside
+   the iteration counts as writing through everything it is given and everything it
+   copied, as soon as one function value of the program writes through a `ref`.
+
+Reading through a `ref` from outside is allowed. A loop that needs one changeable value
+for each iteration keeps the values in a list it takes as a `mut` parameter and lends
+each as `mut xs[i]` (`conc.par.3`). *(ADR 1775)*
+
+```ail rules=conc.par.33
+struct Buf
+    xs List[int]
+
+fn fill(mut b Buf, i int) int
+    b.xs.push(i)
+    b.xs.len()
+
+fn run(mut bufs List[Buf], n int) List[int]
+    mut out := [0 for _i in 0..n]
+    par for i in 0..n
+        out[i] = fill(mut bufs[i], i)
+    out
+
+fn main()
+    mut bufs := [Buf(xs: []) for _i in 0..4]
+    print(run(mut bufs, 4))
+```
+
+```ail error=conc.par.12
+struct Buf
+    xs List[int]
+
+fn fill(b ref Buf, i int) int
+    b.xs.push(i)
+    b.xs.len()
+
+fn main()
+    bufs := [ref Buf(xs: []) for _i in 0..4]
+    print([fill(bufs[i], i) par for i in 0..4])
 ```
 
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start

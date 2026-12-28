@@ -1,0 +1,69 @@
+# conc.par.33: what a `par for` may still do with a `ref`: write a cell the iteration made, read
+# through one from outside, lend one element of a `mut` list, and call function values that write nothing.
+struct Buf
+    n int
+    xs List[int]
+
+struct State
+    table List[int]
+    acc int
+
+fn fill(b ref Buf, i int) int
+    b.xs.push(i)
+    b.n += i
+    b.n + b.xs.len()
+
+fn step(st ref State, i int) int
+    st.acc += st.table[i % st.table.len()]
+    st.acc
+
+fn peek(b ref Buf, i int) int
+    b.n + i
+
+fn copy_then_write(b ref Buf, i int) int
+    c := ref Buf(n: b.n, xs: [])
+    c.n += i
+    c.n
+
+fn made_in_the_body(table List[int], k int) List[int]
+    mut out := [0 for _i in 0..k]
+    par for i in 0..k
+        st := ref State(table: table, acc: 0)
+        out[i] = step(st, i) + step(st, i + 1)
+    out
+
+fn made_in_a_call(i int) int
+    b := ref Buf(n: 0, xs: [])
+    fill(b, i) + fill(b, i)
+
+fn fill_own(mut b Buf, i int) int
+    b.xs.push(i)
+    b.n += i
+    b.n
+
+fn one_each(mut bs List[Buf], k int) List[int]
+    mut out := [0 for _i in 0..k]
+    par for i in 0..k
+        out[i] = fill_own(mut bs[i], i + 1)
+    out
+
+fn apply(f fn(int) int, k int) List[int]
+    [f(i) par for i in 0..k]
+
+fn twice(i int) int
+    i * 2
+
+fn main()
+    b := ref Buf(n: 5, xs: [])
+    table := [1, 2, 3]
+    print(made_in_the_body(table, 4))
+    print(table.len())
+    print([made_in_a_call(i) par for i in 0..4])
+    print([fill(ref Buf(n: 1, xs: []), i) par for i in 0..4])
+    print([peek(b, i) + copy_then_write(b, i) par for i in 0..4])
+    mut bs := [Buf(n: 0, xs: []) for _i in 0..4]
+    print(one_each(mut bs, 4))
+    print(bs[3].xs)
+    m := 3
+    print(apply(|i| i * m, 4))
+    print(apply(twice, 4))

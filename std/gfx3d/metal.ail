@@ -3794,6 +3794,13 @@ FX_FULL := 131071
 
 FX_TOLD := FX_FULL - 256
 
+## The effects only an item with a finish of its own shows (std.gfx3d.117,
+## `gfx3d.Scene.finished`): what wears none draws by the set without them.
+FX_WORN := gfx3d.EXTRA_FINISH + gfx3d.EXTRA_STRAND + gfx3d.EXTRA_FINE + gfx3d.EXTRA_BEADS
+
+## Added to a place in a `LitSet`: that place in the set without `FX_WORN`.
+BARE := 0x100000
+
 ## The mesh pipelines whose shader has the code of only the effects in `mask`
 ## (`gfx3d.Scene.lit_extras`), so that a frame without an effect runs none of
 ## its code. Each is made when `Metal.prepare` or a frame first has an item
@@ -3986,6 +3993,8 @@ pub struct Metal
     ## the set this frame draws with.
     lit_sets List[LitSet] = []
     lit_now int = 0
+    ## The same set without `FX_WORN`; the same one when nothing wears a finish.
+    lit_bare int = 0
     ## What stands in for the pipelines that set lacks in this frame: the
     ## place in it and the pipeline.
     lit_lent List[(int, int)] = []
@@ -6462,6 +6471,9 @@ fn Metal.choose_lit(mut self, scene gfx3d.Scene, slots List[int]) ! MetalError
     mask := scene.lit_extras() & FX_TOLD
     at := self.set_of(mask)
     self.lit_now = at
+    bare_mask := mask - (mask & FX_WORN)
+    bare := self.set_of(bare_mask)
+    self.lit_bare = bare
     self.lit_lent.clear()
     mut wanted := List[(int, int)]()
     mut later := List[(int, int)]()
@@ -6469,31 +6481,35 @@ fn Metal.choose_lit(mut self, scene gfx3d.Scene, slots List[int]) ! MetalError
         # The four that any scene may ask for next are made the first time.
         for slot in 0..4
             self.want_lit(mut wanted, 0, slot)
-    for slot in slots
-        if not self.lit_lacks(at, slot)
+    for named in slots
+        slot := named % BARE
+        set := if named >= BARE then bare else at
+        if not self.lit_lacks(set, slot)
             continue
-        from := self.cover(mask, slot)
+        from := self.cover(if named >= BARE then bare_mask else mask, slot)
         if from < 0
             if not self.told.any
                 self.want_lit(mut wanted, 0, slot)
-            self.want_lit(mut wanted, at, slot)
+            self.want_lit(mut wanted, set, slot)
         else
-            self.lit_lent.push((slot, self.lit_sets[from].pipes[slot]))
+            self.lit_lent.push((named, self.lit_sets[from].pipes[slot]))
             if not covers(self.told.mask, self.lit_sets[from].mask & FX_TOLD)
-                later.push((at, slot))
+                later.push((set, slot))
     if wanted.len() == 0 and later.len() > 0
         wanted.push(later[0])
     if wanted.len() > 0
         self.build_lit(wanted)?
 
 ## The pipeline this frame draws the kind of item at `slot` with.
-fn Metal.lit_pipe(self, slot int) int
-    if self.lit_lacks(self.lit_now, slot)
+fn Metal.lit_pipe(self, named int) int
+    slot := named % BARE
+    set := if named >= BARE then self.lit_bare else self.lit_now
+    if self.lit_lacks(set, slot)
         for i in 0..self.lit_lent.len()
             place, lent := self.lit_lent[i]
-            if place == slot
+            if place == named
                 return lent
-    self.lit_sets[self.lit_now].pipes[slot]
+    self.lit_sets[set].pipes[slot]
 
 ## Makes the passes over the frame that `run` would make for `scene`, when
 ## they are not there yet.
@@ -6597,18 +6613,28 @@ fn Metal.scene_ready(mut self, mut wanted List[(int, int)], scene gfx3d.Scene) !
     if scene.grass.len() > 0
         self.grass_ready(scene)?
     mut slots := List[int]()
+    mut worn := List[int]()
     for k in 0..scene.items.len()
         slot := lit_slot(scene.items[k], scene.items[k].is_posed(), self.paint_libs.len())
         if not slots.contains(slot)
             slots.push(slot)
+        if scene.finished(scene.items[k]) and not worn.contains(slot)
+            worn.push(slot)
         edge := fringe_slot(scene.items[k].is_posed())
         if scene.fringe_of(k) > 0.0 and not slots.contains(edge)
             slots.push(edge)
+            # Only a finish gives a soft edge.
+            worn.push(edge)
     mask := scene.lit_extras() & FX_TOLD
     self.told.mask = self.told.mask | mask
     at := self.set_of(mask)
+    bare := self.set_of(mask - (mask & FX_WORN))
     for slot in slots
-        self.want_lit(mut wanted, at, slot)
+        # Its other items wear none, now or in a later frame.
+        if bare == at or worn.contains(slot)
+            self.want_lit(mut wanted, at, slot)
+        if bare != at and slot != FRINGE_SLOT and slot != FRINGE_SLOT + 1
+            self.want_lit(mut wanted, bare, slot)
         if not self.told.slots.contains(slot)
             self.told.slots.push(slot)
 
@@ -8185,7 +8211,11 @@ fn Metal.run(
     self.hold_bones(plan.joints)?
     mut kinds := List[int]()
     for q in 0..plan.main.len()
-        slot := lit_slot(scene.items[plan.main[q].item], plan.main[q].bends, self.paint_libs.len())
+        slot := lit_slot(
+            scene.items[plan.main[q].item],
+            plan.main[q].bends,
+            self.paint_libs.len(),
+        ) + (if scene.finished(scene.items[plan.main[q].item]) then 0 else BARE)
         if not kinds.contains(slot)
             kinds.push(slot)
     if scene.fringes()
@@ -8389,11 +8419,13 @@ fn Metal.run(
                 bound.skin = on
                 send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
                 send3(enc, self.hot.buffer, self.bones, 0, 7)
-            chosen := self.lit_pipe(lit_slot(
-                scene.items[run.item],
-                run.bends,
-                self.paint_libs.len(),
-            ))
+            chosen := self.lit_pipe(
+                lit_slot(
+                    scene.items[run.item],
+                    run.bends,
+                    self.paint_libs.len(),
+                ) + (if scene.finished(scene.items[run.item]) then 0 else BARE),
+            )
             # A veil shows both sides (std.gfx3d.68): cull none is 0.
             veiled := scene.items[run.item].veil != none
             if blending and veiled != unculled

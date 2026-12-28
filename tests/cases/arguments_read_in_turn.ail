@@ -1,0 +1,127 @@
+# expr.call.3, own.val.1, ADR 1796: arguments are evaluated in order, so one read from a place keeps its value when a
+# later argument changes the place.
+struct C
+    xs List[int]
+    n int
+    at(int, List[int])
+
+struct Pair
+    a List[int]
+    b int
+
+struct Log
+    seen List[str]
+
+enum Shape
+    Path(at List[int], k int)
+    Dot
+
+fn C.change(mut self) int
+    self.xs[0] = 40
+    self.xs.push(9)
+    self.at.1.push(8)
+    self.n = 50
+    2
+
+fn C.inside(mut self) str
+    show(self.xs, self.change())
+
+fn C.bare(mut self) str
+    show(self.xs, self.change())
+
+fn C.whole(mut self) str
+    all_of(self, self.change())
+
+fn C.kept(mut self, ys List[int], k int) str
+    self.n += k
+    "{ys} {self.n} {self.xs}"
+
+fn made() C
+    C(xs: [1, 2, 3], n: 7, at: (0, [5]))
+
+fn show(xs List[int], k int) str
+    "{xs} {k}"
+
+fn all_of(c C, k int) str
+    "{c.xs} {c.n} {c.at} {k}"
+
+fn three(a List[int], k int, b List[int], j int) str
+    "{a} {k} {b} {j}"
+
+fn any_of[T](x T, k int) str
+    "{x} {k}"
+
+fn later(k int, xs List[int]) str
+    "{k} {xs}"
+
+fn maybe(xs List[int]?, k int) str
+    "{xs} {k}"
+
+fn grow(mut xs List[int]) int
+    xs.push(xs.len() * 10)
+    xs.len()
+
+fn Log.add(mut self, xs List[int], k int)
+    self.seen.push("{xs} {k}")
+
+fn Log.text(self, xs List[int], k int) str
+    "{self.seen.len()} {xs} {k}"
+
+fn main()
+    mut c := made()
+    print(show(c.xs, c.change()))
+    c = made()
+    print(all_of(c, c.change()))
+    c = made()
+    print(show(c.at.1, c.change()))
+    c = made()
+    print(any_of(c.xs, c.change()))
+    c = made()
+    print(maybe(c.xs, c.change()))
+    c = made()
+    print(show(k: c.change(), xs: c.xs))
+    c = made()
+    print(later(c.change(), c.xs))
+    c = made()
+    print(show(if c.n > 0 then c.xs else [], c.change()))
+    c = made()
+    print(show(c.xs, 1 + c.change() * 2))
+    c = made()
+    print(c.inside())
+    c = made()
+    print(c.bare())
+    c = made()
+    print(c.whole())
+    c = made()
+    print(c.kept(c.xs, c.change()))
+    mut xs := [1]
+    print(three(xs, grow(mut xs), xs, grow(mut xs)))
+    print(xs)
+    f := show
+    c = made()
+    print(f(c.xs, c.change()))
+    mut log := Log(seen: [])
+    c = made()
+    log.add(c.xs, c.change())
+    c = made()
+    print(log.text(c.xs, c.change()))
+    print(log.seen)
+    c = made()
+    p := Pair(a: c.xs, b: c.change())
+    print("{p.a} {p.b}")
+    c = made()
+    print(Shape.Path(c.xs, c.change()))
+    c = made()
+    print((c.xs, c.change()))
+    c = made()
+    print([c.xs, [c.change()], c.xs])
+    c = made()
+    t := spawn show(c.xs, c.change())
+    print(t.wait() else "")
+    c = made()
+    ys := c.xs
+    print(show(ys, c.change()))
+    mut m := {"a": [1]}
+    print(show(m["a"], grow(mut m["a"])))
+    mut rows := [[1], [2]]
+    print(show(rows[0], grow(mut rows[0])))
