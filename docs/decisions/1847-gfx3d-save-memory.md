@@ -11,7 +11,8 @@ the card's (issue #3249). On a machine whose CPU and GPU share memory both count
 
 ## Decision
 `renderer.save_memory()` (std.gfx3d.138): from then on the renderer keeps of a
-mesh its points, triangles, joints, weights and solid box, and of a texture
+mesh its points, triangles, joints, weights, wind heights (`sway`, `flutter`)
+and solid box, and of a texture
 nothing but what a frame asks of it. Picking and culling answer as before.
 Off by default.
 

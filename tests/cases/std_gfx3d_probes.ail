@@ -1,0 +1,184 @@
+## Probes that walls stop (std.gfx3d.94): a closed box that gives off light
+## settles at what can be worked out by hand, a room lit from one side has no
+## bright edges, and saved probes load as they were.
+use std.gfx3d
+use std.gfx3d.probes
+use std.gfx3d.render
+
+fn slab(
+    x float,
+    y float,
+    z float,
+    sx float,
+    sy float,
+    sz float,
+    color int,
+    glow float = 0.0,
+) gfx3d.Instance
+    gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(x, y, z),
+        color: color,
+        scale: gfx3d.v3(sx, sy, sz),
+        glow: glow,
+    )
+
+## A room 4 by 4 by 4 inside, walls 0.4 thick, with the +x wall open when
+## `open` is true.
+fn room(color int, glow float, open bool) List[gfx3d.Instance]
+    mut items := [
+        slab(0.0, -0.2, 0.0, 4.8, 0.4, 4.8, color, glow: glow),
+        slab(0.0, 4.2, 0.0, 4.8, 0.4, 4.8, color, glow: glow),
+        slab(-2.2, 2.0, 0.0, 0.4, 4.0, 4.8, color, glow: glow),
+        slab(0.0, 2.0, -2.2, 4.0, 4.0, 0.4, color, glow: glow),
+        slab(0.0, 2.0, 2.2, 4.0, 4.0, 0.4, color, glow: glow),
+    ]
+    if not open
+        items.push(slab(2.2, 2.0, 0.0, 0.4, 4.0, 4.0, color, glow: glow))
+    items
+
+fn filled(items List[gfx3d.Instance], light gfx3d.Light, rounds int) probes.Probes
+    meshes := [gfx3d.box(1.0, 1.0, 1.0)]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 1.0), gfx3d.v3(0.0, 2.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, items, 0)
+    scene.light = light
+    world := probes.world(meshes, scene)
+    mut held := probes.probes([probes.grid(
+        gfx3d.v3(-1.5, 0.5, -1.5),
+        gfx3d.v3(1.0, 1.0, 1.0),
+        4,
+        4,
+        4,
+    )])
+    for _ in 0..rounds
+        held.changed_all()
+        while held.fill(world, scene, 64) > 0
+            continue
+        _ := held.settle(10.0)
+    held
+
+## How far what `held` gives on the back wall is from what is traced there, on
+## average, and the most it goes up and down along one row of it.
+fn against_traced(held probes.Probes, items List[gfx3d.Instance], light gfx3d.Light)(float, int)
+    meshes := [gfx3d.box(1.0, 1.0, 1.0)]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 1.0), gfx3d.v3(0.0, 2.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, items, 0)
+    scene.light = light
+    world := probes.world(meshes, scene)
+    normal := gfx3d.v3(0.0, 0.0, 1.0)
+    nothing := gfx3d.v3(0.0, 0.0, 0.0)
+    mut off := 0.0
+    mut sum := 0.0
+    mut turns := 0
+    for j in 0..3
+        mut row := List[float]()
+        for i in 0..12
+            p := gfx3d.v3(-1.8 + i.to_float() * 0.33, 0.8 + j.to_float() * 1.2, -2.0)
+            got := held.blend(p, normal, nothing).x
+            want := held.gather(world, scene, p, normal, rays: 512).x
+            off += (got - want).abs()
+            sum += want
+            row.push(got)
+        mut way_ := 0
+        mut here := 0
+        for i in 1..row.len()
+            step := row[i] - row[i - 1]
+            now := if step > 0.002 then 1 elif step < -0.002 then -1 else way_
+            if way_ != 0 and now != way_
+                here += 1
+            way_ = now
+        turns = turns.max(here)
+    (off / sum, turns)
+
+fn main()
+    nothing := gfx3d.v3(0.0, 0.0, 0.0)
+    # Every face of a closed box gives off 0.25 and is 128/255 grey: the light
+    # in it is a e / (1 - a).
+    dark := gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.0, diffuse: 0.0)
+    white := filled(room(0x808080, 0.25, false), dark, 14)
+    a := 128.0 / 255.0
+    want := a * 0.25 / (1.0 - a)
+    mut most_off := 0.0
+    for p in [gfx3d.v3(0.0, 0.0, 0.0), gfx3d.v3(1.9, 0.0, 1.9), gfx3d.v3(-1.0, 0.0, 0.5)]
+        got := white.blend(p, gfx3d.v3(0.0, 1.0, 0.0), nothing).x
+        most_off = most_off.max((got / want - 1.0).abs())
+    print("box within 3 of 100: {most_off < 0.03}")
+    # Open on one side under the sky: no place by an edge is much brighter than
+    # the wall beside it.
+    sky := gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.35, diffuse: 0.0)
+    lit := filled(room(0xc0c0c0, 0.0, true), sky, 10)
+    back := gfx3d.v3(0.0, 0.0, 1.0)
+    mut strip := false
+    for x in [-1.5, 0.0, 1.0]
+        for edge in [(0.01, 0.6), (3.99, 3.4)]
+            near := lit.blend(gfx3d.v3(x, edge.0, -2.0), back, sky_of(sky)).x
+            beside := lit.blend(gfx3d.v3(x, edge.1, -2.0), back, sky_of(sky)).x
+            if near > beside * 1.3 + 0.005
+                strip = true
+    print("bright edges: {strip}")
+    near := lit.blend(gfx3d.v3(1.5, 0.0, 0.0), gfx3d.v3(0.0, 1.0, 0.0), nothing).x
+    far := lit.blend(gfx3d.v3(-1.5, 0.0, 0.0), gfx3d.v3(0.0, 1.0, 0.0), nothing).x
+    print("brighter by the opening: {near > far * 1.2}")
+    # Evened out, what a wall shows is near what is traced there, without
+    # patches.
+    meshes := [gfx3d.box(1.0, 1.0, 1.0)]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 1.0), gfx3d.v3(0.0, 2.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, room(0xc0c0c0, 0.0, true), 0)
+    scene.light = sky
+    world := probes.world(meshes, scene)
+    mut even_ := probes.probes([probes.grid(
+        gfx3d.v3(-1.8, 0.2, -1.8),
+        gfx3d.v3(0.9, 0.9, 0.9),
+        5,
+        5,
+        5,
+    )])
+    while even_.fill(world, scene, 64) > 0 or even_.refining_left() > 0
+        _ := even_.settle(10.0)
+    _ := even_.settle(10.0)
+    off, turns := against_traced(even_, scene.items, sky)
+    print("near the traced light: {off < 0.1} without patches: {turns <= 2}")
+    # A change at the opening: those near wait, the rest even out after.
+    even_.changed(gfx3d.v3(2.0, 0.0, -0.5), gfx3d.v3(2.4, 2.0, 0.5))
+    print("after a change: {even_.pending()} wait, {even_.refining_left()} even out")
+    camera_ := gfx3d.camera(gfx3d.v3(1.5, 1.6, 0.0), gfx3d.v3(-2.0, 1.0, 0.0), 70.0, 1.5)
+    even_.order(camera_)
+    print("taken first: {even_.take(4).len()}")
+    print("way and texel: {probes.texel_of(probes.way(3, 5))}")
+    print("shut box outside a probe box: {white.blend(gfx3d.v3(20.0, 0.0, 0.0), back, gfx3d.v3(0.5, 0.5, 0.5)).x}")
+    kept := lit.save()
+    again := probes.load(kept) else probes.probes([probes.grid(
+        nothing,
+        gfx3d.v3(1.0, 1.0, 1.0),
+        1,
+        1,
+        1,
+    )])
+    same := again.blend(gfx3d.v3(1.5, 0.0, 0.0), gfx3d.v3(0.0, 1.0, 0.0), nothing).x
+    print("loaded: {again.len()} {(same - near).abs() < 0.0001} {again.pending()}")
+    print("broken bytes: {probes.load(kept.take(100)) == none}")
+    # The two halves of a fill, as a task would use them.
+    ids := even_.take(3)
+    traced_ := even_.trace(world, scene, ids)
+    even_.put(ids, traced_)
+    print("traced apart: {ids.len()} {traced_.len() == ids.len() * probes.TRACED}")
+    # A renderer takes a copy and draws with it.
+    packed := even_.packed()
+    print("packed: {packed.len() == (probes.HEAD + even_.len() * probes.EACH) * 4}")
+    wide, high, deep, texels := even_.sampled()
+    print("sampled: {wide} {high} {deep} {texels.len() == wide * high * deep * 8}")
+    mut r := render.software()
+    _ := r.add_mesh(meshes[0])
+    handle := r.add_probes(even_)
+    r.update_probes(handle, again) else err
+        print(err.why)
+    scene.probes = handle
+    drawn := r.render(scene, 16, 16) else return
+    scene.probes = none
+    bare := r.render(scene, 16, 16) else return
+    fitted := probes.inside(gfx3d.v3(-2.0, 0.0, -2.0), gfx3d.v3(2.0, 4.0, 2.0), 1.0)
+    print("inside a room: {fitted.len()} {fitted.origin.x} {fitted.spacing.y}")
+    print("drawn with probes: {drawn.pixel(8, 8) != bare.pixel(8, 8)}")
+
+fn sky_of(l gfx3d.Light) gfx3d.Vec3
+    gfx3d.v3(l.ambient, l.ambient, l.ambient)
