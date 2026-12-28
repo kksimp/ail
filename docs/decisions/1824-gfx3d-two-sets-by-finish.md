@@ -52,6 +52,7 @@ Measured in that game, milliseconds a frame (the card's time, middle frame),
 
 - A scene with finishes has up to twice the lit pipelines, and a draw more
   for each mesh that is worn both with a finish and without.
-- On Vulkan a cut-out with a finish is no longer drawn after its own depth
-  (std.gfx3d.25); the other cut-outs are.
+- On Vulkan the cut-outs with a finish have a second color pipeline too, for
+  the frames that draw the depth of cut-outs first (std.gfx3d.25). The trial
+  left them out, which made hair cards in a crowd dearer.
 - A finish still costs its shader far away.
