@@ -108,10 +108,12 @@ fn hg_now() int
     ts := heap_state() + 8 * HG_TS
     t := target()
     if t == 3
+        # Threads that mark read the clock at the same time, all through these words. The frequency never changes and the
+        # counter only by a moment, so a word another thread wrote is as good. One word for both gave times days off.
         import_call("QueryPerformanceFrequency", ts, 0, 0, 0)
         f := load64(ts)
-        import_call("QueryPerformanceCounter", ts, 0, 0, 0)
-        c := load64(ts)
+        import_call("QueryPerformanceCounter", ts + 8, 0, 0, 0)
+        c := load64(ts + 8)
         if f <= 0
             return 0
         return c / f * 1000000000 + c % f * 1000000000 / f
