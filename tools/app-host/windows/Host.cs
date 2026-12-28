@@ -441,7 +441,7 @@ static class Fonts
 
     /// Web fonts sent as `Font` ops (std.app.3): the file bytes live in memory for the process,
     /// and `web:<id>` draws in the family found in them.
-    static readonly PrivateFontCollection web = new PrivateFontCollection();
+    static readonly List<PrivateFontCollection> web = new List<PrivateFontCollection>();
     static readonly Dictionary<string, FontFamily> webFamilies = new Dictionary<string, FontFamily>();
 
     public static void Store(string id, string b64)
@@ -450,31 +450,17 @@ static class Fonts
         try
         {
             byte[] bytes = Convert.FromBase64String(b64);
-            // The family's name is read from a collection that holds this file alone. `web.Families` is in
-            // order of name, so its last entry is not the newest, and a second face of a family already
-            // there adds no entry at all.
-            string name = "";
-            IntPtr alone = Marshal.AllocCoTaskMem(bytes.Length);
-            try
-            {
-                Marshal.Copy(bytes, 0, alone, bytes.Length);
-                using (PrivateFontCollection one = new PrivateFontCollection())
-                {
-                    one.AddMemoryFont(alone, bytes.Length);
-                    FontFamily[] its = one.Families;
-                    if (its.Length > 0) name = its[0].Name;
-                    foreach (FontFamily f in its) f.Dispose();
-                }
-            }
-            finally { Marshal.FreeCoTaskMem(alone); }
-            if (name.Length == 0) return;
+            // Each file has a collection of its own, which stays with its bytes for the whole process: Windows goes
+            // on using both for as long as anything is drawn in the font.
+            IntPtr mem = Marshal.AllocCoTaskMem(bytes.Length);
+            Marshal.Copy(bytes, 0, mem, bytes.Length);
+            PrivateFontCollection one = new PrivateFontCollection();
+            one.AddMemoryFont(mem, bytes.Length);
             lock (web)
             {
-                IntPtr mem = Marshal.AllocCoTaskMem(bytes.Length);
-                Marshal.Copy(bytes, 0, mem, bytes.Length);
-                web.AddMemoryFont(mem, bytes.Length);
-                foreach (FontFamily f in web.Families)
-                    if (f.Name == name) { webFamilies[id] = f; break; }
+                web.Add(one);
+                FontFamily[] its = one.Families;
+                if (its.Length > 0) webFamilies[id] = its[0];
             }
         }
         catch (Exception) { }
