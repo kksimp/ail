@@ -34,13 +34,17 @@ macOS, then on Linux. On Windows every start still computed them, mostly the tab
 
 Under Wine 9 on cloud Linux x86-64, median of 150 starts, each program built by one Windows compiler with the image and
 with `AIL_OPT_OFF=constimage`. Wine itself takes about 34 of the milliseconds (the start of a program with no constant),
-so only the difference counts. Nothing was measured on Windows itself yet; the job for it is linked in the pull request.
+so only the difference counts.
 
 | Program | Start, without | Start, image | Executable, without | Executable, image |
 |---|---|---|---|---|
 | hello (no constant) | 33.9 ms | the same bytes | 161 KB | |
 | one call of `unicode.nfc` | 40.0 ms | 36.0 ms | 580 KB | 1.27 MB |
 | Lyric Studio's tool | 83.2 ms | 76.4 ms | 23.7 MB | 25.6 MB |
+
+On Windows 10.0.26200 (4 cores), median of 60 starts: `unicode.nfc` once 22.5 to 17.4 ms. The tests `const_image.ail` (78.7 to
+79.3), `regex.ail`, `http_router.ail` and `json.ail` start as fast as before: they have almost no constants to compute
+(0.1 ms at most). Windows' own scanner reported nothing.
 
 484 of the 498 test programs and examples whose constants an image holds were built both ways and run under Wine: the
 same output and exit status, except for one that `ail check` refuses. ARM64 Windows is written by the same code and was
