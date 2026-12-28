@@ -73,7 +73,9 @@ splitter that knows quotes (three tests).
 **Slower:** text with a hit every 2 to 4 bytes that is also short, because each call tries a pass or two before it stops.
 The CSV fields of a 580-byte text of 1 to 3-byte fields went from 0.49 to 0.50 ns a byte (2%; the best runs from 0.45 to
 0.48), those of one line of 12 bytes from 0.56 to 0.58, a quarter of a nanosecond a call (the best runs 0.6 ns).
-`head_end_at` on that line of 12 bytes costs 2 ns more a call (0.27 to 0.47 ns a byte).
+`head_end_at` on that line of 12 bytes costs 2 ns more a call (0.27 to 0.47 ns a byte). A later run, while the
+machine ran at a third of that speed, gave 9% on the 580-byte text (1.77 to 1.92), 9% for `line_bounds` on the line of 12
+bytes (4.07 to 4.42) and 71% for `head_end_at` on it (1.01 to 1.74); the gains above had the same proportions.
 
 `tests/native/run/vskip_scans.ail` compares seven scans (bytes, `List[u8]`, `List[i32]`, `List[int]`, a struct field that
 changes at a hit, a list that grows and shrinks at a hit, two buffers) with the same loops at a step the compiler does
