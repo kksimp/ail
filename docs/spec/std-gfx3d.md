@@ -3220,6 +3220,20 @@ lit items, items with a shader included. A scene without probes is drawn as
 before. A place in a cell that is not clean costs a graphics card more, so a
 game lays its grids inside its rooms where it can. *(ADR 1806)*
 
+**std.gfx3d.149** — `probes.in_the_open(grid, sides, share)` is the probes of
+one box with nothing between them, for a program that works their light out
+itself: `sides` holds 18 numbers for each probe, red, green and blue from +x,
+-x, +y, -y, +z and -z, and `share`, over 0 and up to 1, how much of the ambient
+light they replace. None waits to be traced and every cell is clean, where the
+box fits a graphics card's picture (`grid.fits_card()`: at most 341 probes
+along x and 2048 along y and z). `renderer.update_open_probes(handle, grid,
+sides, share)` draws as `update_probes(handle, in_the_open(grid, sides,
+share))` does, at the cost of one look at each number and without making the
+probes, so a frame can call it; the box may differ in size and place from the
+one the handle had. It fails with std.gfx3d.149 where `sides` or `share` have
+another length or the box does not fit, and with std.gfx3d.94 for a handle
+there is none of. *(ADR 1875)*
+
 **std.gfx3d.95** — `Scene.grass` is a list of `Grass` fields, empty by
 default; a scene without one is drawn as before, to the bit and at the cost
 it had. A field grows on a `Ground`, kept by `renderer.add_ground(ground)`
