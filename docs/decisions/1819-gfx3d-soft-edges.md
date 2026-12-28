@@ -58,6 +58,11 @@ their hair should be visible but doesn't need every strand perfect".
   pictures to draw into and to read; the M2 is the machine to plan for.
 - **Changing `add_texture` to spread color itself.** Every picture with
   see-through pixels would change in its smaller copies.
+- **Throwing holes away before the light on Vulkan as well**, for every
+  cut-out. Built and timed on 2026-12-28: an RTX 3070 at 2560x1440 gains
+  nothing with leaves, grass cards, fences or hair (1.34 ms before and after),
+  and every later look at a neighbouring pixel would have to come before that
+  point. Only software Vulkan got faster.
 
 ## Consequences
 
