@@ -4494,3 +4494,18 @@ fn main()
         d.spent(work, work_ms: work)
     print("{d.shrink()} {d.quality()} {d.at_least()}")   # 1.25 1.0 false
 ```
+
+**std.gfx3d.150** — `gfx3d.level_steps()` gives the levels to try on a computer
+the game does not know, the best first: `ultra`, `high`, `high` with a `drawn`
+of 1.25, `medium`, `medium` with 1.25 and with 1.5, and `low`. But for `drawn`
+each is the level of its `name`. They are for `level_for` (std.gfx3d.147) in
+place of the four of `levels()`; 1.25 and 1.5 are named to `prepare_shrinks`
+first. A game saves `name` and `drawn`. *(ADR 1878)*
+
+```ail rules=std.gfx3d.150
+use std.gfx3d
+
+fn main()
+    for step in gfx3d.level_steps()
+        print("{step.name} {step.drawn}")
+```
