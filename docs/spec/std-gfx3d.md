@@ -3229,8 +3229,8 @@ one the handle had. It fails with std.gfx3d.149 where `sides` or `share` have
 another length or the box does not fit, and with std.gfx3d.94 for a handle
 there is none of. *(ADR 1875)*
 
-**std.gfx3d.153** — A graphics card draws probes whose cells are all clean
-(std.gfx3d.94) with a mesh shader that does not hold the sum for the other
+**std.gfx3d.153** — On Metal, probes whose cells are all clean
+(std.gfx3d.94) are drawn with a mesh shader that does not hold the sum for the other
 cells, which costs a card time by being there. `probes.walled()` says whether
 a cell is not clean, or not yet traced; the renderer asks it of the probes it
 is given and picks the shader by itself, and both show the same picture for

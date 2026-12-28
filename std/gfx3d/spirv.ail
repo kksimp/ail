@@ -3251,7 +3251,7 @@ fn mesh_fragment(
     m.op(253, [])
     m.op(56, [])
     if probing
-        probed_function(mut m, b, d, probed, glsl, (extras & gfx3d.EXTRA_WALLS) != 0)
+        probed_function(mut m, b, d, probed, glsl)
     finish(m)
 
 ## The numbers the code of a fade needs: 2, 4, a quarter, 16.5, 32 and 0.5.
@@ -11760,7 +11760,7 @@ fn Sums.read(self, mut m Module, at int) int
 
 ## Writes the function `r.light`: what `probes.Probes.blend` gives for a place,
 ## a way of length 1 and the light to leave where no box reaches.
-fn probed_function(mut m Module, b Base, d Depth, r Probed, glsl int, walls bool)
+fn probed_function(mut m Module, b Base, d Depth, r Probed, glsl int)
     s := Sums(
         f: b.float_t,
         int_t: b.int_t,
@@ -11891,13 +11891,8 @@ fn probed_function(mut m Module, b Base, d Depth, r Probed, glsl int, walls bool
     every := m.id()
     joined := m.id()
     clean := emit(mut m, 166, d.bool_t, [open_, s.more(mut m, flag, c[2])])
-    # Without `walls` every cell is clean, and the slow sum is not written
-    # (std.gfx3d.153).
-    if walls
-        m.op(247, [joined, 0])
-        m.op(250, [clean, nearby, every])
-    else
-        m.op(249, [nearby])
+    m.op(247, [joined, 0])
+    m.op(250, [clean, nearby, every])
     m.op(248, [nearby])
     head4 := s.read(mut m, b.c0)
     deep := s.part(mut m, n4, 3)
@@ -11927,180 +11922,164 @@ fn probed_function(mut m Module, b Base, d Depth, r Probed, glsl int, walls bool
     m.op(62, [v_total, b.one])
     m.op(62, [v_best, b.one])
     m.op(249, [joined])
-    if walls
-        m.op(248, [every])
-        c_head := m.id()
-        c_check := m.id()
-        c_body := m.id()
-        c_step := m.id()
-        c_done := m.id()
-        m.op(249, [c_head])
-        m.op(248, [c_head])
-        m.op(246, [c_done, c_step, 0])
-        m.op(249, [c_check])
-        m.op(248, [c_check])
-        corner := emit(mut m, 61, b.int_t, [v_corner])
-        in_corners := emit(mut m, 177, d.bool_t, [corner, k[2]])
-        m.op(250, [in_corners, c_body, c_done])
-        m.op(248, [c_body])
-        # OpShiftRightArithmetic is 195, OpBitwiseAnd 199, OpConvertSToF 111.
-        mut bit := List[int]()
-        for shift in [b.c0, b.c1, b.c2]
-            bit.push(emit(mut m, 111, f, [emit(mut m, 199, b.int_t, [
-                emit(mut m, 195, b.int_t, [corner, shift]),
-                b.c1,
-            ])]))
-        mut cell := List[int]()
-        mut where := List[int]()
-        mut to := List[int]()
-        mut from := List[int]()
-        for a in 0..3
-            cell.push(s.min(mut m, s.add(mut m, first_[a], bit[a]), s.sub(mut m, count[a], b.one)))
-            where.push(s.add(mut m, origin[a], s.mul(mut m, cell[a], spacing[a])))
-            to.push(s.sub(mut m, where[a], pos[a]))
-            from.push(s.sub(mut m, q[a], where[a]))
-        number := s.add(mut m, cell[0], s.mul(mut m, count[0], s.add(mut m, cell[1], s.mul(
+    m.op(248, [every])
+    c_head := m.id()
+    c_check := m.id()
+    c_body := m.id()
+    c_step := m.id()
+    c_done := m.id()
+    m.op(249, [c_head])
+    m.op(248, [c_head])
+    m.op(246, [c_done, c_step, 0])
+    m.op(249, [c_check])
+    m.op(248, [c_check])
+    corner := emit(mut m, 61, b.int_t, [v_corner])
+    in_corners := emit(mut m, 177, d.bool_t, [corner, k[2]])
+    m.op(250, [in_corners, c_body, c_done])
+    m.op(248, [c_body])
+    # OpShiftRightArithmetic is 195, OpBitwiseAnd 199, OpConvertSToF 111.
+    mut bit := List[int]()
+    for shift in [b.c0, b.c1, b.c2]
+        bit.push(emit(mut m, 111, f, [emit(mut m, 199, b.int_t, [
+            emit(mut m, 195, b.int_t, [corner, shift]),
+            b.c1,
+        ])]))
+    mut cell := List[int]()
+    mut where := List[int]()
+    mut to := List[int]()
+    mut from := List[int]()
+    for a in 0..3
+        cell.push(s.min(mut m, s.add(mut m, first_[a], bit[a]), s.sub(mut m, count[a], b.one)))
+        where.push(s.add(mut m, origin[a], s.mul(mut m, cell[a], spacing[a])))
+        to.push(s.sub(mut m, where[a], pos[a]))
+        from.push(s.sub(mut m, q[a], where[a]))
+    number := s.add(mut m, cell[0], s.mul(mut m, count[0], s.add(mut m, cell[1], s.mul(
+        mut m,
+        count[1],
+        cell[2],
+    ))))
+    at := s.iadd(mut m, k[0], s.imul(mut m, s.iadd(mut m, start, s.whole(mut m, number)), k[1]))
+    ready_ := s.part(mut m, s.read(mut m, at), 3)
+    to_v := s.vec(mut m, to[0], to[1], to[2])
+    from_v := s.vec(mut m, from[0], from[1], from[2])
+    # GLSL.std.450 Length is 66.
+    away := s.max(mut m, emit(mut m, 12, f, [glsl, 66, to_v]), c[6])
+    far := s.max(mut m, emit(mut m, 12, f, [glsl, 66, from_v]), c[6])
+    lean := emit(mut m, 148, f, [to_v, way])
+    # Well behind the surface's own plane, as past a wall: nothing more of the
+    # probe is read. OpFOrdLessThanEqual is 188, the continue a branch to the
+    # loop's step.
+    past := emit(mut m, 188, d.bool_t, [lean, emit(mut m, 127, f, [s.mul(mut m, c[4], least)])])
+    ahead := m.id()
+    skip := m.id()
+    m.op(247, [ahead, 0])
+    m.op(250, [past, skip, ahead])
+    m.op(248, [skip])
+    m.op(249, [c_step])
+    m.op(248, [ahead])
+    half := s.add(mut m, c[2], s.mul(mut m, c[2], s.div(mut m, lean, away)))
+    mut w := s.add(mut m, s.mul(mut m, half, half), c[3])
+    behind := s.add(mut m, b.one, s.div(mut m, lean, s.mul(mut m, c[4], least)))
+    w = s.mul(mut m, w, s.min(mut m, s.max(mut m, behind, b.zero), b.one))
+    # The Chebyshev test, with the map's four texels around the way to `q`.
+    dir := emit(mut m, 142, b.v3, [from_v, s.div(mut m, b.one, far)])
+    dx := s.part(mut m, dir, 0)
+    dy := s.part(mut m, dir, 1)
+    dz := s.part(mut m, dir, 2)
+    sum := s.add(mut m, s.add(mut m, s.abs(mut m, dx), s.abs(mut m, dy)), s.abs(mut m, dz))
+    u0 := s.div(mut m, dx, sum)
+    w0 := s.div(mut m, dz, sum)
+    under := emit(mut m, 184, d.bool_t, [dy, b.zero])
+    sign_u := s.pick(
+        mut m,
+        emit(mut m, 190, d.bool_t, [u0, b.zero]),
+        b.one,
+        emit(mut m, 127, f, [b.one]),
+    )
+    sign_w := s.pick(
+        mut m,
+        emit(mut m, 190, d.bool_t, [w0, b.zero]),
+        b.one,
+        emit(mut m, 127, f, [b.one]),
+    )
+    fold_u := s.mul(mut m, s.sub(mut m, b.one, s.abs(mut m, w0)), sign_u)
+    fold_w := s.mul(mut m, s.sub(mut m, b.one, s.abs(mut m, u0)), sign_w)
+    mu := s.pick(mut m, under, fold_u, u0)
+    mw := s.pick(mut m, under, fold_w, w0)
+    mut texel := List[int]()
+    for side in [mu, mw]
+        along := s.sub(
             mut m,
-            count[1],
-            cell[2],
-        ))))
-        at := s.iadd(mut m, k[0], s.imul(mut m, s.iadd(mut m, start, s.whole(mut m, number)), k[1]))
-        ready_ := s.part(mut m, s.read(mut m, at), 3)
-        to_v := s.vec(mut m, to[0], to[1], to[2])
-        from_v := s.vec(mut m, from[0], from[1], from[2])
-        # GLSL.std.450 Length is 66.
-        away := s.max(mut m, emit(mut m, 12, f, [glsl, 66, to_v]), c[6])
-        far := s.max(mut m, emit(mut m, 12, f, [glsl, 66, from_v]), c[6])
-        lean := emit(mut m, 148, f, [to_v, way])
-        # Well behind the surface's own plane, as past a wall: nothing more of the
-        # probe is read. OpFOrdLessThanEqual is 188, the continue a branch to the
-        # loop's step.
-        past := emit(mut m, 188, d.bool_t, [lean, emit(mut m, 127, f, [s.mul(mut m, c[4], least)])])
-        ahead := m.id()
-        skip := m.id()
-        m.op(247, [ahead, 0])
-        m.op(250, [past, skip, ahead])
-        m.op(248, [skip])
-        m.op(249, [c_step])
-        m.op(248, [ahead])
-        half := s.add(mut m, c[2], s.mul(mut m, c[2], s.div(mut m, lean, away)))
-        mut w := s.add(mut m, s.mul(mut m, half, half), c[3])
-        behind := s.add(mut m, b.one, s.div(mut m, lean, s.mul(mut m, c[4], least)))
-        w = s.mul(mut m, w, s.min(mut m, s.max(mut m, behind, b.zero), b.one))
-        # The Chebyshev test, with the map's four texels around the way to `q`.
-        dir := emit(mut m, 142, b.v3, [from_v, s.div(mut m, b.one, far)])
-        dx := s.part(mut m, dir, 0)
-        dy := s.part(mut m, dir, 1)
-        dz := s.part(mut m, dir, 2)
-        sum := s.add(mut m, s.add(mut m, s.abs(mut m, dx), s.abs(mut m, dy)), s.abs(mut m, dz))
-        u0 := s.div(mut m, dx, sum)
-        w0 := s.div(mut m, dz, sum)
-        under := emit(mut m, 184, d.bool_t, [dy, b.zero])
-        sign_u := s.pick(
-            mut m,
-            emit(mut m, 190, d.bool_t, [u0, b.zero]),
-            b.one,
-            emit(mut m, 127, f, [b.one]),
+            s.mul(mut m, s.add(mut m, s.mul(mut m, side, c[2]), c[2]), c[12]),
+            c[2],
         )
-        sign_w := s.pick(
-            mut m,
-            emit(mut m, 190, d.bool_t, [w0, b.zero]),
-            b.one,
-            emit(mut m, 127, f, [b.one]),
-        )
-        fold_u := s.mul(mut m, s.sub(mut m, b.one, s.abs(mut m, w0)), sign_u)
-        fold_w := s.mul(mut m, s.sub(mut m, b.one, s.abs(mut m, u0)), sign_w)
-        mu := s.pick(mut m, under, fold_u, u0)
-        mw := s.pick(mut m, under, fold_w, w0)
-        mut texel := List[int]()
-        for side in [mu, mw]
-            along := s.sub(
-                mut m,
-                s.mul(mut m, s.add(mut m, s.mul(mut m, side, c[2]), c[2]), c[12]),
-                c[2],
-            )
-            texel.push(s.min(mut m, s.max(mut m, along, b.zero), c[13]))
-        ti := s.min(mut m, s.floor(mut m, texel[0]), c[14])
-        tj := s.min(mut m, s.floor(mut m, texel[1]), c[14])
-        fx := s.sub(mut m, texel[0], ti)
-        fy := s.sub(mut m, texel[1], tj)
-        map := s.iadd(mut m, at, k[4])
-        corner_at := s.whole(mut m, s.add(mut m, s.mul(mut m, tj, c[12]), ti))
-        mut mean := b.zero
-        mut square := b.zero
-        for four in 0..4
-            step_ := [b.c0, b.c1, k[2], k[2]][four]
-            mut here := s.iadd(mut m, corner_at, step_)
-            if four == 3
-                here = s.iadd(mut m, here, b.c1)
-            read_ := s.read(mut m, s.iadd(mut m, map, emit(mut m, 195, b.int_t, [here, b.c1])))
-            # The texel is the first or the second half of its four.
-            odd := s.more(
-                mut m,
-                emit(mut m, 111, f, [emit(mut m, 199, b.int_t, [here, b.c1])]),
-                b.zero,
-            )
-            first_half := s.part(mut m, read_, 0)
-            first_sq := s.part(mut m, read_, 1)
-            second_half := s.part(mut m, read_, 2)
-            second_sq := s.part(mut m, read_, 3)
-            share_x := if four % 2 == 1 then fx else s.sub(mut m, b.one, fx)
-            share_y := if four / 2 == 1 then fy else s.sub(mut m, b.one, fy)
-            share := s.mul(mut m, share_x, share_y)
-            mean = s.add(mut m, mean, s.mul(
-                mut m,
-                s.pick(mut m, odd, second_half, first_half),
-                share,
-            ))
-            square = s.add(mut m, square, s.mul(
-                mut m,
-                s.pick(mut m, odd, second_sq, first_sq),
-                share,
-            ))
-        spread := s.max(
-            mut m,
-            s.abs(mut m, s.sub(mut m, square, s.mul(mut m, mean, mean))),
-            s.mul(mut m, c[7], s.mul(mut m, least, least)),
-        )
-        gap := s.sub(mut m, far, mean)
-        seen := s.div(mut m, spread, s.add(mut m, spread, s.mul(mut m, gap, gap)))
-        cubed := s.mul(mut m, seen, s.mul(mut m, seen, seen))
-        blocked := emit(mut m, 167, d.bool_t, [
-            s.more(mut m, far, mean),
-            s.more(mut m, ready_, b.zero),
-        ])
-        w = s.mul(mut m, w, s.pick(mut m, blocked, s.max(mut m, cubed, b.zero), b.one))
-        # OpFOrdNotEqual is 182: a buried probe counts for nothing.
-        used := emit(mut m, 182, d.bool_t, [ready_, b.zero])
-        w = s.pick(mut m, used, w, b.zero)
-        m.op(62, [v_best, s.max(mut m, emit(mut m, 61, f, [v_best]), w)])
-        crushed := s.mul(mut m, s.mul(mut m, w, w), s.mul(mut m, w, c[10]))
-        w = s.pick(mut m, emit(mut m, 184, d.bool_t, [w, c[9]]), crushed, w)
-        mut near := b.one
-        for a in 0..3
-            towards := s.pick(mut m, s.more(mut m, bit[a], b.zero), t[a], s.sub(mut m, b.one, t[a]))
-            near = s.mul(mut m, near, towards)
-        w = s.mul(mut m, w, s.max(mut m, near, c[11]))
-        m.op(62, [v_total, s.add(mut m, emit(mut m, 61, f, [v_total]), w)])
-        w = s.mul(mut m, w, s.max(mut m, ready_, b.zero))
-        m.op(62, [v_ripe, s.add(mut m, emit(mut m, 61, f, [v_ripe]), w)])
-        # The side of the probe that looks the way the surface does, by the
-        # square of the way's part along it.
-        mut light := emit(mut m, 61, b.v3, [v_acc])
-        for a in 0..3
-            minus := emit(mut m, 184, d.bool_t, [nor[a], b.zero])
-            side := emit(mut m, 169, b.int_t, [minus, [b.c1, b.c3, k[5]][a], [b.c0, b.c2, b.c4][a]])
-            four := s.read(mut m, s.iadd(mut m, at, side))
-            rgb := emit(mut m, 79, b.v3, [four, four, 0, 1, 2])
-            share := s.mul(mut m, s.mul(mut m, nor[a], nor[a]), w)
-            light = emit(mut m, 129, b.v3, [light, emit(mut m, 142, b.v3, [rgb, share])])
-        m.op(62, [v_acc, light])
-        m.op(249, [c_step])
-        m.op(248, [c_step])
-        m.op(62, [v_corner, s.iadd(mut m, corner, b.c1)])
-        m.op(249, [c_head])
-        m.op(248, [c_done])
-        m.op(249, [joined])
+        texel.push(s.min(mut m, s.max(mut m, along, b.zero), c[13]))
+    ti := s.min(mut m, s.floor(mut m, texel[0]), c[14])
+    tj := s.min(mut m, s.floor(mut m, texel[1]), c[14])
+    fx := s.sub(mut m, texel[0], ti)
+    fy := s.sub(mut m, texel[1], tj)
+    map := s.iadd(mut m, at, k[4])
+    corner_at := s.whole(mut m, s.add(mut m, s.mul(mut m, tj, c[12]), ti))
+    mut mean := b.zero
+    mut square := b.zero
+    for four in 0..4
+        step_ := [b.c0, b.c1, k[2], k[2]][four]
+        mut here := s.iadd(mut m, corner_at, step_)
+        if four == 3
+            here = s.iadd(mut m, here, b.c1)
+        read_ := s.read(mut m, s.iadd(mut m, map, emit(mut m, 195, b.int_t, [here, b.c1])))
+        # The texel is the first or the second half of its four.
+        odd := s.more(mut m, emit(mut m, 111, f, [emit(mut m, 199, b.int_t, [here, b.c1])]), b.zero)
+        first_half := s.part(mut m, read_, 0)
+        first_sq := s.part(mut m, read_, 1)
+        second_half := s.part(mut m, read_, 2)
+        second_sq := s.part(mut m, read_, 3)
+        share_x := if four % 2 == 1 then fx else s.sub(mut m, b.one, fx)
+        share_y := if four / 2 == 1 then fy else s.sub(mut m, b.one, fy)
+        share := s.mul(mut m, share_x, share_y)
+        mean = s.add(mut m, mean, s.mul(mut m, s.pick(mut m, odd, second_half, first_half), share))
+        square = s.add(mut m, square, s.mul(mut m, s.pick(mut m, odd, second_sq, first_sq), share))
+    spread := s.max(
+        mut m,
+        s.abs(mut m, s.sub(mut m, square, s.mul(mut m, mean, mean))),
+        s.mul(mut m, c[7], s.mul(mut m, least, least)),
+    )
+    gap := s.sub(mut m, far, mean)
+    seen := s.div(mut m, spread, s.add(mut m, spread, s.mul(mut m, gap, gap)))
+    cubed := s.mul(mut m, seen, s.mul(mut m, seen, seen))
+    blocked := emit(mut m, 167, d.bool_t, [s.more(mut m, far, mean), s.more(mut m, ready_, b.zero)])
+    w = s.mul(mut m, w, s.pick(mut m, blocked, s.max(mut m, cubed, b.zero), b.one))
+    # OpFOrdNotEqual is 182: a buried probe counts for nothing.
+    used := emit(mut m, 182, d.bool_t, [ready_, b.zero])
+    w = s.pick(mut m, used, w, b.zero)
+    m.op(62, [v_best, s.max(mut m, emit(mut m, 61, f, [v_best]), w)])
+    crushed := s.mul(mut m, s.mul(mut m, w, w), s.mul(mut m, w, c[10]))
+    w = s.pick(mut m, emit(mut m, 184, d.bool_t, [w, c[9]]), crushed, w)
+    mut near := b.one
+    for a in 0..3
+        towards := s.pick(mut m, s.more(mut m, bit[a], b.zero), t[a], s.sub(mut m, b.one, t[a]))
+        near = s.mul(mut m, near, towards)
+    w = s.mul(mut m, w, s.max(mut m, near, c[11]))
+    m.op(62, [v_total, s.add(mut m, emit(mut m, 61, f, [v_total]), w)])
+    w = s.mul(mut m, w, s.max(mut m, ready_, b.zero))
+    m.op(62, [v_ripe, s.add(mut m, emit(mut m, 61, f, [v_ripe]), w)])
+    # The side of the probe that looks the way the surface does, by the
+    # square of the way's part along it.
+    mut light := emit(mut m, 61, b.v3, [v_acc])
+    for a in 0..3
+        minus := emit(mut m, 184, d.bool_t, [nor[a], b.zero])
+        side := emit(mut m, 169, b.int_t, [minus, [b.c1, b.c3, k[5]][a], [b.c0, b.c2, b.c4][a]])
+        four := s.read(mut m, s.iadd(mut m, at, side))
+        rgb := emit(mut m, 79, b.v3, [four, four, 0, 1, 2])
+        share := s.mul(mut m, s.mul(mut m, nor[a], nor[a]), w)
+        light = emit(mut m, 129, b.v3, [light, emit(mut m, 142, b.v3, [rgb, share])])
+    m.op(62, [v_acc, light])
+    m.op(249, [c_step])
+    m.op(248, [c_step])
+    m.op(62, [v_corner, s.iadd(mut m, corner, b.c1)])
+    m.op(249, [c_head])
+    m.op(248, [c_done])
+    m.op(249, [joined])
     m.op(248, [joined])
     ripe := emit(mut m, 61, f, [v_ripe])
     total := emit(mut m, 61, f, [v_total])

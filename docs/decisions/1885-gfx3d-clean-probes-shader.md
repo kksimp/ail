@@ -25,7 +25,7 @@ reason is a guess (the registers it holds).
 
 ## Decision
 
-The effect bit `gfx3d.EXTRA_WALLS` says that probes need the loop. A renderer
+On Metal only. The effect bit `gfx3d.EXTRA_WALLS` says that probes need the loop. A renderer
 adds it for probes where `walled()` is true, so the pipelines with and without
 the loop are two sets like those of any other effect: a set with the loop can
 stand in for one without. `prepare` of a scene with probes makes both, so that
@@ -36,6 +36,10 @@ holds the loop.
 
 Loading a scene with probes makes its mesh pipelines twice. A scene whose
 cells are not all clean runs the same shader as before.
+
+Vulkan keeps one shader. Built the same way there, an RTX 3070 drew each frame
+in the same time (probes 0.54 ms either way) and took 4.7 s where it took 3.3 s
+to make `levels.ail` high ready.
 
 ## Rejected alternatives
 

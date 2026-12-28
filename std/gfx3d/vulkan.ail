@@ -896,8 +896,6 @@ pub struct Vulkan
     probes_bytes int = 0
     probes_set int = 0
     probes_in int = -1
-    ## By handle, whether the probes need the slow sum (`Probes.walled`).
-    walls List[bool] = []
     ## Each handle's probes as a picture (`Probes.sampled`) with its size; the
     ## image in three dimensions bound at binding 10, its memory and view, its
     ## size, and the buffer it is filled from.
@@ -4347,11 +4345,7 @@ pub fn Vulkan.hold_probes(
     floats List[float],
     size (int, int, int),
     texels List[u8],
-    walls bool,
 )
-    while self.walls.len() <= handle
-        self.walls.push(false)
-    self.walls[handle] = walls
     while self.probed.len() <= handle
         self.probed.push([])
         self.pics.push(bytes.from_list([]))
@@ -4363,11 +4357,6 @@ pub fn Vulkan.hold_probes(
     self.probed[handle] = bytes_
     if self.probes_in == handle
         self.probes_in = -2
-
-## `gfx3d.EXTRA_WALLS` when `scene`'s probes need the slow sum, else 0.
-fn Vulkan.walls_of(self, scene gfx3d.Scene) int
-    want := scene.probes else return 0
-    if want >= 0 and want < self.walls.len() and self.walls[want] then gfx3d.EXTRA_WALLS else 0
 
 ## Puts `scene`'s probes where binding 9 of `set` reads them; no boxes for a
 ## scene without.
@@ -5082,7 +5071,6 @@ LIT_FULL := gfx3d.EXTRA_LAWN
     + gfx3d.EXTRA_BEADS
     + gfx3d.EXTRA_SNOW
     + gfx3d.EXTRA_FINE
-    + gfx3d.EXTRA_WALLS
 
 ## The effects only an item with a finish of its own shows (std.gfx3d.117,
 ## `gfx3d.Scene.finished`): what wears none draws by sets without them.
@@ -5456,7 +5444,7 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
                     self.dye_layout != 0,
                 )
         self.paint_ready(kinds)?
-    used := scene.lit_extras(uses: self.uses_now) + self.walls_of(scene)
+    used := scene.lit_extras(uses: self.uses_now)
     # Only the veils' shaders hold water's code (std.gfx3d.120).
     worn_mask := used - (used & gfx3d.EXTRA_WATER)
     # What wears no finish draws without the finishes' code.
@@ -5848,15 +5836,9 @@ fn Vulkan.scene_ready(mut self, mut lacks Lacks, scene gfx3d.Scene, target Targe
         self.shower = self.make_shower()?
     if scene.grass.len() > 0
         self.lawn = self.lawn_ready(scene)?
-    walls := self.walls_of(scene)
-    used := scene.lit_extras() + walls
+    used := scene.lit_extras()
     mask := used - (used & gfx3d.EXTRA_WATER)
     self.tell(scene, used)
-    # Both with and without the slow sum of the probes, so that a wall that
-    # goes up or comes down in play makes no pipeline (std.gfx3d.153).
-    other := mask + gfx3d.EXTRA_WALLS - walls - walls
-    if scene.probes != none
-        self.tell(scene, used + gfx3d.EXTRA_WALLS - walls - walls)
     if mask != 0
         or scene.needs_lamps()
         or scene.light.shadows
@@ -5874,8 +5856,6 @@ fn Vulkan.scene_ready(mut self, mut lacks Lacks, scene gfx3d.Scene, target Targe
     for one in kinds
         if self.paint_pipe(one) == 0 and not lacks.paints.contains(one)
             lacks.paints.push(one)
-    if scene.probes != none
-        self.set_wanted(mut lacks, scene, other)
     if mask != 0
         self.set_wanted(mut lacks, scene, mask)
     edged := if mask != 0 then mask else LIT_FULL
