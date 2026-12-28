@@ -367,3 +367,21 @@ worker (one of its own tasks resumed there), and one taken while no other thread
 parked task to another worker, which changes conc.task.12, or interrupting computing code at its safepoints.
 
 Decided by: AI (delegated, ADR 0076).
+
+## Amendment 2026-12-28: a pool with nothing to do keeps nothing its last tasks were given
+
+Decided by: AI (delegated, ADR 0076). mem.gc.1; no rule changes.
+
+A worker saves its context before it runs a task from the base (`PW_CTX`), and a register saved there names the task's
+record. The context stayed as it was until the worker ran its next task, so an idle worker kept the last task, its
+arguments, its result and all they lead to. A finished parallel loop could stay too: a sleeping worker's stack may still
+hold a stale word that names the loop's group, and the group or its chunks named what the loop's body read. A program that
+loads with tasks and then needs fewer workers kept the loading data for good, or not, depending on which worker slept.
+
+- A worker that is back in its loop clears the context it came back from (`park_ctx_drop`).
+- A task that has ended lets go of its arguments (`finish_task`): nothing reads them again, and a handle needs the result only.
+- A parallel loop that has ended lets go of what its body was given (`par_wait`, `chunk_keep`). The chunks' results stay.
+
+Each clearing goes through the barrier of a running mark. Rejected: **clearing the sleeping worker's stack**, since the
+stale word lies in a frame that is still in use; **scanning a sleeping worker's stack only in part**, which needs a promise
+about the compiler's frame layout.
