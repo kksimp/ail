@@ -1,0 +1,40 @@
+## What choosing detail costs a frame (std.gfx3d.detail): THINGS things of
+## one kind with 4 best places and 12 second best, picked once a frame for
+## 600 frames while the camera walks past them.
+##
+##     ./ail run tools/job3d/picks.ail [THINGS]
+use std.env
+use std.gfx3d
+use std.gfx3d.detail
+use std.time
+
+fn main()
+    args := env.args()
+    things := (args.get(args.len() - 1) else "").to_int() else 2000
+    mut d := detail.detail()
+    k := d.kind(detail.Kind(from: [150.0, 20.0, 12.0, 4.0], slots: [4, 12]))
+    mut at := List[gfx3d.Vec3]()
+    for i in 0..things
+        a := i.to_float() * 2.399963
+        r := 2.0 + (i.to_float()).sqrt() * 3.0
+        at.push(gfx3d.v3(a.cos() * r, 1.6, a.sin() * r))
+    mut in_view := 0
+    mut in_picks := 0
+    mut check := 0
+    for f in 0..600
+        x := f.to_float() * 0.02
+        scene := gfx3d.scene(
+            gfx3d.camera(gfx3d.v3(x, 1.6, 0.0), gfx3d.v3(x + 10.0, 1.6, 0.0), 62.0, 16.0 / 9.0),
+            [],
+            0,
+        )
+        t0 := time.mono_ns()
+        d.view(scene, 1080.0, 1.0 / 60.0)
+        t1 := time.mono_ns()
+        for i in 0..things
+            check += d.pick(k, i, at[i], 0.24).level
+        t2 := time.mono_ns()
+        if f >= 60
+            in_view += t1 - t0
+            in_picks += t2 - t1
+    print("{things} things: view {in_view / 540 / 1000} us a frame, picks {in_picks / 540 / 1000} us a frame, check {check}")

@@ -1,0 +1,84 @@
+## What moving garments cost a frame (std.chains): COATS coats of 6 chains of
+## 3 points, each on a figure that walks a circle with two legs to lie
+## against, in gusty wind, 300 frames of 1/60 s. With the word `light` every
+## coat takes the cheap step, with `linked` neighbouring chains hold together.
+##
+##     ./ail run tools/job3d/coats.ail [COATS [light|linked]]
+use std.chains
+use std.env
+use std.time
+
+fn main()
+    args := env.args()
+    count := if args.len() > 0 then (args[0].to_int() else 200) else 200
+    light := args.contains("light")
+    linked := args.contains("linked")
+    bare := args.contains("bare")
+    mut cloth := chains.chains()
+    mut ids := List[int]()
+    for _ in 0..count
+        ids.push(cloth.add(chains.Garment(
+            chains: 6,
+            points: 3,
+            length: 0.18,
+            linked: linked,
+            ring: linked,
+        )))
+        if light
+            cloth.effort(ids[ids.len() - 1], chains.LIGHT)
+    air := chains.Air(wx: 5.0, wz: 2.0)
+    mut roots := List[float]()
+    mut rest := List[float]()
+    mut legs := List[float]()
+    for _ in 0..18
+        roots.push(0.0)
+    for _ in 0..54
+        rest.push(0.0)
+    for _ in 0..16
+        legs.push(0.0)
+    mut set_ns := 0
+    mut step_ns := 0
+    mut sum := 0.0
+    frames := 300
+    for f in 0..frames + 10
+        t := f.to_float() / 60.0
+        t0 := time.mono_ns()
+        for n in 0..count
+            turn := t * 0.9 + n.to_float() * 0.37
+            x := turn.sin() * 2.0 + (n % 40).to_float() * 1.5
+            z := turn.cos() * 2.0 + (n / 40).to_float() * 1.5
+            for c in 0..6
+                a := c.to_float() * 1.0471975512
+                roots[c * 3] = x + a.cos() * 0.2
+                roots[c * 3 + 1] = 1.0
+                roots[c * 3 + 2] = z + a.sin() * 0.2
+                for p in 0..3
+                    k := (c * 3 + p) * 3
+                    rest[k] = roots[c * 3]
+                    rest[k + 1] = 1.0 - (p + 1).to_float() * 0.18
+                    rest[k + 2] = roots[c * 3 + 2]
+            swing := (t * 7.0 + n.to_float()).sin() * 0.1
+            for leg in 0..2
+                side := if leg == 0 then 0.07 else -0.07
+                b := leg * 8
+                legs[b] = x + side
+                legs[b + 1] = 0.95
+                legs[b + 2] = z
+                legs[b + 3] = x + side + (if leg == 0 then swing else 0.0 - swing)
+                legs[b + 4] = 0.45
+                legs[b + 5] = z
+                legs[b + 6] = 0.09
+                legs[b + 7] = 0.07
+            if bare
+                cloth.set(ids[n], roots, rest)
+            else
+                cloth.set(ids[n], roots, rest, bodies: legs)
+        t1 := time.mono_ns()
+        cloth.step(1.0 / 60.0, air)
+        t2 := time.mono_ns()
+        if f >= 10
+            set_ns += t1 - t0
+            step_ns += t2 - t1
+            hx, _, _ := cloth.point(ids[count - 1], 0, 2)
+            sum += hx
+    print("{count} coats, {count * 18} points{if light then ", light" else ""}{if linked then ", linked" else ""}: set {set_ns / frames / 1000} us (with the tool's own figures), step {step_ns / frames / 1000} us a frame, check {(sum * 1000.0).round().to_int()}")
