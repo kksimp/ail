@@ -811,6 +811,11 @@ fn gc_inc_take_all()
 fn gc_inc_help(head int) bool
     if hs(H_MARKING) == 0 and hs(H_SWTOP) != 0 and load64(head) == 0
         return gc_bg_step()
+    if hv_owed() and load64(head) == 0
+        if atomic_load(global(GC_REQ)) != 0
+            gc_park()
+            return true
+        return hv_step()
     if hs(H_MARKING) == 0 or hs(H_TBLK) == 0 or load64(head) != 0
         return false
     c := gc_inc_local()
