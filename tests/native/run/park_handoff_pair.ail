@@ -1,22 +1,36 @@
 ## conc.task.12: tasks queued together start on as many threads as are free, also when a thread
 ## that watches a socket for a parked task hands them on, and when the pool has yet to start
 ## threads. They used to be left to one free thread, each until the one before it ended.
+##
+## What is tested is whether a queued task gets a free thread at all while the tasks before it
+## keep theirs, not how fast: a task keeps its thread until its whole group has begun. Left
+## behind, the last one starts only when the thread watching the socket next wakes by itself,
+## so that wait is long (`WATCH_MS`) and the limit (`LIMIT_MS`) sits far below it and far above
+## the time a system takes to give a new thread a core. With 50 ms for both, the test measured
+## that time instead: its own tasks keep the cores busy, and on Windows beside three busy
+## processes a new thread waited longer than that for its first time slice (kksimp/ail#3606).
 use std.net
 use std.task
 use std.time
 
 PAIRS := 400
+## How long a task waits for the rest of its group, in milliseconds.
+LIMIT_MS := 2000
+## How long the watching task waits on its socket before it looks at `stop`.
+WATCH_MS := 20000
+## Pairs that may be late before the test gives up: each costs `LIMIT_MS`.
+LATE_MOST := 2
 
 fn watch(u net.Udp, stop Atomic[bool])
     while not stop.load()
-        _ := u.recv(50) else continue
+        _ := u.recv(WATCH_MS) else continue
 
-## Keeps its thread until all `n` tasks of the group run, for at most 50 ms.
+## Keeps its thread until all `n` tasks of the group run, for at most `LIMIT_MS`.
 fn one(begun Atomic[int], n int, late Atomic[int])
     begun.add(1)
     began := time.mono_ns()
     while begun.load() < n
-        if time.since_ms(began) >= 50
+        if time.since_ms(began) >= LIMIT_MS
             late.add(1)
             return
 
@@ -43,14 +57,21 @@ fn main() !
     late := Atomic(0)
     for i in 0..PAIRS
         pair(late)?
+        # Each task of a late pair counts itself.
+        if late.load() > 2 * LATE_MOST
+            break
         if i % 3 == 0
             time.sleep_ms(1)
-    # A busy machine may hold one back now and then; about 150 of the 400 did before.
-    print("pairs: {late.load() < PAIRS / 10}")
+    # About 150 of the 400 pairs ran one after the other before.
+    print("pairs: {late.load() <= 2 * LATE_MOST}")
     # Room for four, but only two threads run yet.
     task.set_threads(4)
     first := Atomic(0)
     group(4, first)
     print("a burst: {first.load() == 0}")
     stop.store(true)
+    # End the watcher's wait.
+    poke := net.udp("127.0.0.1:0")?
+    poke.send_to(u.addr(), b"x")?
+    poke.close()
     w.wait()?
