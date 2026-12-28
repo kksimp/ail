@@ -2834,6 +2834,21 @@ which is the float itself for an item with none. A `Finish` with no more than
 `near` set changes no picture: the skin, cloth and hair it can hold are rules
 of their own. *(ADR 1800, ADR 1820)*
 
+What one person costs near the eye, on an M2 at 1920x1080 under the sun and its
+shadows: a head of 10,000 triangles with 16,000 of long loose hair, in
+milliseconds a frame while frames overlap. Lamps, fog and mirrors add to it, as
+they do to every material.
+
+| | 1.5 m away | 0.6 m away |
+|---|---|---|
+| The head and its hair, no finish | 0.19 | 0.35 |
+| Skin (std.gfx3d.92) | + 0.04 | + 0.09 |
+| Soft hair edges (std.gfx3d.113) | + 0.09 | + 0.17 |
+| The shine of strands (std.gfx3d.119) | + 0.03 | + 0.08 |
+
+Hair that fills the whole picture is another matter: soft edges take about 3 ms
+there, and the shine 1.
+
 ```ail rules=std.gfx3d.89
 use std.gfx3d
 
