@@ -41,3 +41,23 @@ cryptography could not be written on `std.crypto`. The TLS runtime already had e
   SHA-256 whatever the suite.
 - **Failing with an error value on a bad length.** Lengths come from the suite the program already chose; a
   mismatch is a bug, which std.crypto traps elsewhere.
+
+## Amendment 2026-12-26: `crypto.quic_seal` seals a packet in one value
+
+**Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); not syntax
+
+A sender put a packet together with `aead_seal` and `hp_mask` in three copies of its payload: the frames joined into
+the plaintext, the sealed text, and the header in front of it, since a `bytes` value cannot be changed or grown in
+place. `crypto.quic_seal(suite, key, hp_key, nonce, head, pn_len, parts)` copies the parts once into the packet,
+encrypts them there and masks the header there (std.crypto.13).
+
+The packet's layout stays the program's, as decided above: it writes the header and the packet number, chooses the
+nonce and the keys, and splits its frames as it likes. The function only does the two steps that need the packet to
+be mutable.
+
+Rejected:
+
+- **`aead_seal` with a list of parts and a prefix.** The mask still needs a copy of the packet, for five bytes.
+- **Sealing onto a `List[u8]`.** The program could mask it in place, but a socket sends `bytes`, one more copy.
+- **`quic_open` as its mirror.** The first byte and packet number must be read before the nonce is known, so the
+  steps cannot be one call without the layout, and an opened packet is already copied once only.
