@@ -67,3 +67,10 @@ decide, and the guard bounds the cost in time: a program that collects a lot end
 - Not measured: the memory a program holds after a spike. The job could not read another process's resident size
   on the runner; the peak of the spike program fell from 333 MB to 294 MB.
 - Not done: page return on Windows, return while a program is idle.
+
+## Amendment 2026-12-28: the collector's clock on Windows
+
+Decided by: AI (delegated, ADR 0076). `hg_now` read the counter's frequency and then the counter through one word that
+all threads share. Threads that mark at once in a low-pause build could take one for the other and get a time that is
+days off, which counted as time spent collecting and let the goal widen. The two now have a word each. Rejected: words
+per thread, which the helper threads of a one-thread program do not have.
