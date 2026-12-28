@@ -5831,8 +5831,8 @@ fn stress_run(env str, exe str) proc.Output
 ## that end with `STRESS GREEN`. Each is built once (so the setting below does not reach the compiler) and run by default,
 ## on one thread (`AIL_THREADS=1`), with `AIL_GC_VERIFY=1` (every block's header checked at each collection, exit 70 on a
 ## bad one) and with a strided heap check during allocation. Each is also built with `--gc low-pause` and run three times
-## with `AIL_GC_VERIFY=snapshot-poison` (ADRs 1541, 1765). `conc_sched.ail` runs under random schedules instead
-## (`ail run --schedule=random:N`). Then every `par_*` case that has only an `.out` file must print it with
+## with `AIL_GC_VERIFY=snapshot-poison` (ADRs 1541, 1765), then once with `snapshot`. `conc_sched.ail`
+## runs under random schedules instead (`ail run --schedule=random:N`). Then every `par_*` case that has only an `.out` file must print it with
 ## `AIL_THREADS=1`, so a loop that auto-parallelised wrongly (or only gave the right answer on one thread) is red.
 fn Gate.stress(mut self, tmp str)
     modes := [
@@ -5860,7 +5860,8 @@ fn Gate.stress(mut self, tmp str)
         # with no barrier shows as a marked object that points to an unmarked one (native.reuse.3 was found so).
         # `snapshot-poison` also fills what a sweep frees and holds threads where the sweep beside the program
         # meets them (ADR 1765). Which allocation a mark starts at varies from run to run, so each program runs
-        # three times.
+        # three times. The filling also hides what a reused block still holds from before, so a last run goes
+        # without it (gc_lowpause_narrow_literal.ail fails only there).
         if stem == "conc_sched"
             continue
         low := "{exe}_lowpause"
@@ -5878,11 +5879,12 @@ fn Gate.stress(mut self, tmp str)
                 "did not build: {built.err.lines().first() else ""}",
             )
             continue
-        for turn in 1..4
-            r := stress_run("AIL_GC_VERIFY=snapshot-poison", low)
+        for turn in 1..5
+            check := if turn == 4 then "snapshot" else "snapshot-poison"
+            r := stress_run("AIL_GC_VERIFY={check}", low)
             if r.status != 0 or not lf(r.out).trim().ends_with("STRESS GREEN")
                 self.red(
-                    "stress {name} (low-pause, snapshot check, run {turn})",
+                    "stress {name} (low-pause, {check} check, run {turn})",
                     "exit {r.status}\n{r.out}",
                 )
     for seed in 1..9
