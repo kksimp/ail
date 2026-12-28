@@ -1,0 +1,108 @@
+## A sky's clouds, redrawn while the card is at work (std.gfx3d.20): two large
+## meshes are replaced every 30 frames, with a side of a live environment still
+## being drawn. Replacing must not wait for the card, so the longest time it
+## takes is far under that of a frame. No window opens.
+##
+##     ./ail run tools/job3d/clouds.ail [WIDTH HEIGHT SECONDS]
+use std.env
+use std.gfx3d
+use std.gfx3d.render
+use std.time
+
+## A field of `n` by `n` points, its waves moved on by `at`.
+fn field(n int, at float) gfx3d.Mesh
+    mut points := List[float]()
+    mut up := List[float]()
+    mut uv := List[float]()
+    mut tris := List[int]()
+    for z in 0..n
+        for x in 0..n
+            u := x.to_float() / (n - 1).to_float()
+            v := z.to_float() / (n - 1).to_float()
+            for one in [
+                u * 4.0 - 2.0,
+                (u * 40.0 + at).sin() * (v * 30.0 + at).cos() * 0.1,
+                v * 4.0 - 2.0,
+            ]
+                points.push(one)
+            for one in [0.0, 1.0, 0.0]
+                up.push(one)
+            uv.push(u)
+            uv.push(v)
+    for z in 0..n - 1
+        for x in 0..n - 1
+            a := z * n + x
+            for k in [a, a + n, a + 1, a + 1, a + n, a + n + 1]
+                tris.push(k)
+    gfx3d.Mesh(positions: points, normals: up, uvs: uv, indices: tris)
+
+fn tell(name str, times List[int])
+    mut order := times
+    order.sort()
+    if order.len() == 0
+        print("{name}: none")
+        return
+    print("{name}: {order.len()} times, middle {ms(order[order.len() / 2]):.3} ms, longest {ms(order[order.len() - 1]):.3} ms")
+
+fn ms(ns int) float
+    ns.to_float() / 1000000.0
+
+fn main() ! render.RenderError
+    args := env.args()
+    w := if args.len() > 2 then (args[0].to_int() else 1280) else 1280
+    h := if args.len() > 2 then (args[1].to_int() else 720) else 720
+    seconds := if args.len() > 2 then (args[2].to_int() else 10) else 10
+    mut r := render.open()
+    print("clouds: {r.backend()} {r.card()}, {w}x{h}, {seconds} s")
+    land := field(100, 0.0)
+    mut items := List[gfx3d.Instance]()
+    for k in 0..200
+        items.push(gfx3d.Instance(
+            mesh: r.add_mesh(land),
+            at: gfx3d.v3((k % 20).to_float() * 4.0 - 40.0, 0.0, 0.0 - (k / 20).to_float() * 4.0),
+            color: 0x608040 + k,
+        ))
+    skies := [field(130, k.to_float() * 0.3) for k in 0..8]
+    mut clouds := List[int]()
+    for k in 0..2
+        clouds.push(r.add_mesh(skies[k]))
+        items.push(gfx3d.Instance(
+            mesh: clouds[k],
+            at: gfx3d.v3(k.to_float() * 4.0 - 2.0, 5.0, -8.0),
+            color: 0xffffff,
+        ))
+    street := r.add_live_environment(size: 1024)
+    cam := gfx3d.camera(
+        gfx3d.v3(0.0, 3.0, 8.0),
+        gfx3d.v3(0.0, 2.0, -8.0),
+        60.0,
+        w.to_float() / h.to_float(),
+    )
+    mut scene := gfx3d.scene(cam, items, 0x8fb4d8)
+    scene.light.shadows = true
+    scene.reflections = street
+    middle := gfx3d.v3(0.0, 3.0, 0.0)
+    mut changes := List[int]()
+    mut changed := List[int]()
+    mut without := List[int]()
+    mut frame := 0
+    began := time.mono_ns()
+    while time.mono_ns() - began < seconds * 1000000000 or changes.len() < 3
+        start := time.mono_ns()
+        _ := r.refresh_environment(street, scene, middle)?
+        change := frame % 30 == 29
+        if change
+            handing := time.mono_ns()
+            for k in 0..2
+                r.update_mesh(clouds[k], skies[(frame / 30 + k) % skies.len()])?
+            changes.push(time.mono_ns() - handing)
+        _ := r.render(scene, w, h)?
+        spent := time.mono_ns() - start
+        if change
+            changed.push(spent)
+        elif frame > 3
+            without.push(spent)
+        frame += 1
+    tell("two clouds replaced, the call itself", changes)
+    tell("frames with that", changed)
+    tell("frames without", without)
