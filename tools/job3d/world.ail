@@ -83,6 +83,7 @@ use std.gfx3d
 use std.gfx3d.metal
 use std.gfx3d.render
 use std.image
+use std.io
 use std.mem
 use std.proc
 use std.time
@@ -282,8 +283,33 @@ fn frame(
         r.render_to(scene, w, h, dst)?
     (time.mono_ns() - start).to_float() / 1000000.0
 
+## The settings this program knows, besides `enlarge=WxH`.
+SETTINGS := [
+    "agx allmirror bloom bounce close cloth clothfar clouds cones contact cover detail dither",
+    "eye foam fog hair hairplain hairshine halfhorizons halfocclusion halos heaps horizons",
+    "keptframe lamps lamps4 lamps8 lamps16 lamps32 lamps128 lamps256 lampshadows lit look many",
+    "marks materials mirror moving neutral occlusion paint paintdrops patches puddles",
+    "reflections relief relieffar reliefshade rings shafts sharpen skin skinfar sky skylight",
+    "slow small small12 small16 small4 small8 smooth soak steps stones strands strandsfar",
+    "streaming street streetnear streetwalls tone unshared up veils walkers water waterbend",
+    "watermirror waterwind weave wholeheaps",
+]
+
+## Says which settings it was given, one after another with a comma, and stops at one it does not know: a script that hands
+## over "clouds slow" as one word would else time the plain world under that name.
+fn settings_known(asked List[str]) bool
+    print("settings: {asked.join(", ")}")
+    for word in asked
+        if not SETTINGS.any(|line| line.split(" ").contains(word))
+            and not word.starts_with("enlarge=")
+            print("no such setting: '{word}'")
+            return false
+    true
+
 fn main() ! render.RenderError
     args := env.args()
+    if args.len() > 4 and not settings_known(args.slice(4))
+        io.exit(2)
     count := if args.len() > 0 then args[0].to_int() else 20000 else 20000
     frames := if args.len() > 1 then args[1].to_int() else 60 else 60
     w := if args.len() > 3 then args[2].to_int() else 640 else 640
