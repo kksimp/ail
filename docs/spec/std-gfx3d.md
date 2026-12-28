@@ -1263,7 +1263,8 @@ angle `h` kept within 90° of `lean`, `weight / 4` times the sum over both of
 pixel's shade is `max(1 - sum of open / sum of whole, 0) * strength`, so a
 flat open surface has none whichever way it faces. Against the ring, a face
 with shallow steps beside it, as a neck under a chin, keeps its light, and a
-crease keeps its shade. *(ADR 1802)*
+crease keeps its shade. So the ring suits wide scenes seen from afar, and
+`horizon` faces and anything close. *(ADR 1802)*
 
 ```ail rules=std.gfx3d.91
 use std.gfx3d
