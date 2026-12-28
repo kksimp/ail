@@ -1,0 +1,334 @@
+## Coarser meshes from a finished one (std.gfx3d.simplify), judged by picture
+## and timed.
+##
+##     ./ail run tools/job3d/coarser.ail
+##     ./ail run tools/job3d/coarser.ail NEAR.glb [MADE.glb,PIXELS ...] [CLIP ...]
+##
+## The first times and draws a figure of its own, near and coarser in turn, as
+## `coarser-400.png`, `coarser-120.png` and `coarser-40.png`.
+##
+## For each `MADE.glb,PIXELS`, a model made by hand and how tall it is drawn at
+## most, a coarser NEAR.glb of as many triangles and one by size alone are set
+## beside it, in each CLIP one second in. Each goes to `coarser-PIXELS-CLIP-WHICH.png`
+## at 8 times the size and with no background, for tools/job3d/coarser.py to
+## compare. Nothing of a model is kept here: they come from whoever made them.
+use std.gfx3d
+use std.gfx3d.model
+use std.gfx3d.render
+use std.gfx3d.simplify
+
+LARGE := 8
+
+fn load(path str) !model.Model
+    model.glb(fs.read_bytes(path)?)?
+
+fn triangles(m model.Model, clothes bool) int
+    mut n := 0
+    for p in m.parts
+        n += if is_head(p) == clothes then 0 else p.mesh.triangle_count()
+    n
+
+fn is_head(p model.Part) bool
+    p.name.to_lower().contains("head") or p.cutoff > 0.0
+
+fn tall(m model.Model) float
+    mut low := 1.0e9
+    mut high := -1.0e9
+    for p in m.parts
+        a, b := p.mesh.posed(m.pose(0, 0.0)).bounds()
+        low = low.min(a.y)
+        high = high.max(b.y)
+    high - low
+
+fn draw(m model.Model, clip str, pixels int, name str) !
+    mut r := render.software()
+    mut pictures := List[int]()
+    for p in m.pictures
+        pictures.push(r.add_texture(p))
+    pose := m.pose(m.clip(clip) else 0, 1.0)
+    side := pixels * LARGE * 3 / 2
+    high := tall(m)
+    half := high * 0.75
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(
+            gfx3d.v3(20.0, 5.0, 40.0),
+            gfx3d.v3(0.0, high * 0.5, 0.0),
+            (half / 45.0).atan() * 360.0 / float.PI,
+            1.0,
+        ),
+        items: [],
+        light: gfx3d.default_light(),
+        background: 0xff00ff,
+    )
+    for p in m.parts
+        scene.items.push(gfx3d.Instance(
+            mesh: r.add_mesh(p.mesh),
+            at: gfx3d.v3(0.0, 0.0, 0.0),
+            color: p.color,
+            texture: if n := p.picture then pictures[n] else none,
+            cutoff: p.cutoff,
+            pose: pose,
+        ))
+    fs.write_bytes("{name}.png", png.encode(r.render(scene, side, side)?)?)?
+
+# The levels of `near` at the sizes at which its clothes, and then its head,
+# come to no more triangles than those of `like`.
+fn by_count(near model.Model, like model.Model) model.Model
+    mut out := near
+    high := tall(near)
+    for clothes in [true, false]
+        mut fine := 2000.0
+        mut coarse := 1.0
+        for _ in 0..12
+            middle := (fine * coarse).sqrt()
+            mut now := near
+            for mut p in now.parts
+                if is_head(p) != clothes
+                    p.mesh = simplify.simplify(p.mesh, pixels: middle, height: high).mesh
+            if triangles(now, clothes) > triangles(like, clothes)
+                fine = middle
+            else
+                coarse = middle
+                for i, p in now.parts.enumerate()
+                    if is_head(p) != clothes
+                        out.parts[i].mesh = p.mesh
+        print("  as many {if clothes then "clothes" else "head"} triangles as by hand: at {coarse:.0} pixels")
+    out
+
+SKIN := [0.85, 0.65, 0.5]
+COAT := [0.25, 0.32, 0.5]
+BELT := [0.75, 0.55, 0.15]
+HAIR := [0.3, 0.17, 0.08]
+
+fn vert(mut m gfx3d.Mesh, p gfx3d.Vec3, n gfx3d.Vec3, c List[float], j int, k int, share float)
+    m.positions.extend([p.x, p.y, p.z])
+    u := n.unit()
+    m.normals.extend([u.x, u.y, u.z])
+    m.colors.extend(c)
+    m.joints.extend([j, k, 0, 0])
+    m.weights.extend([1.0 - share, share, 0.0, 0.0])
+
+fn sheet(mut m gfx3d.Mesh, first int, rows int, cols int, both bool)
+    for r in 0..rows
+        for s in 0..cols
+            i := first + r * (cols + 1) + s
+            j := i + cols + 1
+            m.indices.extend([i, j, i + 1, i + 1, j, j + 1])
+            if both
+                m.indices.extend([i, i + 1, j, i + 1, j + 1, j])
+
+## A figure of its own, for when no model is given: folds, a belt and a hem in
+## vertex colors, arms on joints, 540 cards of hair and a cape of two sides.
+fn figure() gfx3d.Mesh
+    mut m := gfx3d.empty_mesh()
+    # Body with folds, a belt and a hem.
+    rows := 150
+    cols := 80
+    for r in 0..rows + 1
+        h := 1.4 * r.to_float() / rows.to_float()
+        for s in 0..cols + 1
+            a := s.to_float() * 6.283185307179586 / cols.to_float()
+            low := ((1.0 - h) * 1.0).max(0.0)
+            rad := (0.16 + 0.09 * low + 0.012 * low * (a * 11.0).sin())
+                * (if h > 1.3 then 1.0 - (h - 1.3) * 6.0 else 1.0)
+            c := if (h > 0.95 and h < 1.0) or h < 0.05 then BELT else COAT
+            vert(
+                mut m,
+                gfx3d.v3(a.cos() * rad * 1.2, h, a.sin() * rad),
+                gfx3d.v3(a.cos(), 0.05, a.sin() * 1.2),
+                c,
+                0,
+                0,
+                0.0,
+            )
+    sheet(mut m, 0, rows, cols, false)
+    # Arms, sleeve to the wrist, skin beyond.
+    for side in 0..2
+        way := if side == 0 then 1.0 else -1.0
+        first := m.positions.len() / 3
+        for r in 0..71
+            along := 0.7 * r.to_float() / 70.0
+            for s in 0..25
+                a := way * s.to_float() * 6.283185307179586 / 24.0
+                rad := if along > 0.55 then 0.03 else 0.05
+                shut := ((0.7 - along) * 30.0).min(1.0).max(0.02)
+                share := ((along - 0.25) / 0.1).max(0.0).min(1.0)
+                vert(
+                    mut m,
+                    gfx3d.v3(
+                        way * (0.15 + along),
+                        1.28 + a.cos() * rad * shut,
+                        a.sin() * rad * shut,
+                    ),
+                    gfx3d.v3(0.0, a.cos(), a.sin()),
+                    if along > 0.55 then SKIN else COAT,
+                    1 + side * 2,
+                    2 + side * 2,
+                    share,
+                )
+        sheet(mut m, first, 70, 24, false)
+    # Head.
+    head := m.positions.len() / 3
+    for r in 0..33
+        t := 3.141592653589793 * (1.0 - r.to_float() / 32.0)
+        for s in 0..49
+            a := s.to_float() * 6.283185307179586 / 48.0
+            n := gfx3d.v3(t.sin() * a.cos(), t.cos(), t.sin() * a.sin())
+            vert(mut m, gfx3d.v3(n.x * 0.09, 1.53 + n.y * 0.12, n.z * 0.1), n, SKIN, 0, 0, 0.0)
+    sheet(mut m, head, 32, 48, false)
+    # Hair: 600 cards.
+    for i in 0..600
+        a := i.to_float() * 2.399963
+        t := 0.15 + 0.9 * (i.to_float() / 600.0)
+        if a.sin() > 0.4 and t > 0.7
+            continue
+        first := m.positions.len() / 3
+        for r in 0..7
+            u := t + 0.17 * r.to_float()
+            drop := (u - 1.7).max(0.0)
+            v := u.min(1.7)
+            n := gfx3d.v3(v.sin() * a.cos(), v.cos(), v.sin() * a.sin())
+            for e in 0..2
+                off := (e.to_float() - 0.5) * 0.008
+                vert(
+                    mut m,
+                    gfx3d.v3(
+                        n.x * 0.105 - a.sin() * off,
+                        1.53 + n.y * 0.135 - drop * 0.12,
+                        n.z * 0.115 + a.cos() * off,
+                    ),
+                    n,
+                    [HAIR[0] * (0.8 + 0.4 * (i % 5).to_float() / 5.0), HAIR[1], HAIR[2]],
+                    0,
+                    0,
+                    0.0,
+                )
+        sheet(mut m, first, 6, 1, true)
+    # Cape, with a scalloped edge.
+    cape := m.positions.len() / 3
+    for r in 0..31
+        d := r.to_float() / 30.0
+        for s in 0..61
+            a := 3.3 + 2.8 * s.to_float() / 60.0
+            rad := 0.22 + 0.16 * d + 0.015 * d * (a * 14.0).sin()
+            vert(
+                mut m,
+                gfx3d.v3(
+                    a.cos() * rad * 1.1,
+                    1.36 - d * (1.0 + 0.02 * (a * 20.0).sin()),
+                    a.sin() * rad,
+                ),
+                gfx3d.v3(a.cos(), 0.1, a.sin()),
+                if r > 28 then BELT else [0.5, 0.12, 0.12],
+                0,
+                0,
+                0.0,
+            )
+    sheet(mut m, cape, 30, 60, true)
+    m
+
+fn about(p gfx3d.Vec3, a float) gfx3d.Mat4
+    mut m := gfx3d.identity()
+    c := a.cos()
+    s := a.sin()
+    m.m = [
+        c,
+        s,
+        0.0,
+        0.0,
+        0.0 - s,
+        c,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        p.x - c * p.x + s * p.y,
+        p.y - s * p.x - c * p.y,
+        0.0,
+        1.0,
+    ]
+    m
+
+fn pose(bend float) List[gfx3d.Mat4]
+    l := about(gfx3d.v3(0.15, 1.28, 0.0), -1.0)
+    r := about(gfx3d.v3(-0.15, 1.28, 0.0), 1.0)
+    [
+        gfx3d.identity(),
+        l,
+        l.mul(about(gfx3d.v3(0.45, 1.28, 0.0), bend)),
+        r,
+        r.mul(about(gfx3d.v3(-0.45, 1.28, 0.0), 0.0 - bend)),
+    ]
+
+fn own_figure() !
+    near := figure()
+    from := [400.0, 120.0, 40.0, 1.0]
+    mut far := List[simplify.Coarse]()
+    mut took := List[float]()
+    for _ in 0..9
+        start := time.mono_ns()
+        far = simplify.levels(near, from)
+        took.push((time.mono_ns() - start).to_float() / 1.0e6)
+    took.sort()
+    print("{near.triangle_count()} triangles, {far.len()} levels: {took[4]:.1} ms, best {took[0]:.1}, worst {took[8]:.1}")
+    mut r := render.software()
+    a := r.add_mesh(near)
+    for i, l in far.enumerate()
+        pixels := from[i].to_int()
+        print("  for {pixels} pixels: {l.mesh.triangle_count()} triangles, {l.mesh.vertex_count()} vertices, off {l.error * 1000.0:.2} mm, lines {l.line * 1000.0:.2} mm")
+        b := r.add_mesh(l.mesh)
+        high := pixels * 5 / 4
+        half := 1.0625
+        mut scene := gfx3d.Scene(
+            camera: gfx3d.camera(
+                gfx3d.v3(0.0, 0.85, 60.0),
+                gfx3d.v3(0.0, 0.85, 0.0),
+                (half / 60.0).atan() * 360.0 / float.PI,
+                6.0,
+            ),
+            items: [],
+            light: gfx3d.default_light(),
+            background: 0x9fb4c8,
+        )
+        for k in 0..6
+            scene.items.push(gfx3d.Instance(
+                mesh: if k % 2 == 0 then a else b,
+                at: gfx3d.v3((k.to_float() - 2.5) * 2.125, 0.0, 0.0),
+                color: 0xffffff,
+                turn: if k >= 4 then 3.4 else 0.4,
+                pose: pose(if k == 2 or k == 3 then 2.2 else 0.3),
+            ))
+        fs.write_bytes("coarser-{pixels}.png", png.encode(r.render(scene, high * 6, high)?)?)?
+
+fn main() !
+    args := env.args()
+    if args.is_empty()
+        own_figure()?
+        return
+    near := load(args[0])?
+    mut clips := [a for a in args.skip(1) if not a.contains(",")]
+    if clips.is_empty()
+        clips = ["stand"]
+    high := tall(near)
+    print("near: clothes {triangles(near, true)}, head {triangles(near, false)}, {high:.2} m, {near.parts.len()} parts")
+    made := [a.split(",") for a in args.skip(1) if a.contains(",")]
+    from := [(m[1].to_float() else 100.0) for m in made].concat([1.0])
+    mut levels := [near for _ in made]
+    mut took := List[float]()
+    for _ in 0..5
+        start := time.mono_ns()
+        for i, p in near.parts.enumerate()
+            for l, c in simplify.levels(p.mesh, from, height: high).enumerate()
+                levels[l].parts[i].mesh = c.mesh
+        took.push((time.mono_ns() - start).to_float() / 1.0e6)
+    print("levels for {from}: {took.sorted()[2]:.1} ms")
+    for l, m in made.enumerate()
+        hand := load(m[0])?
+        pixels := m[1].to_int() else 100
+        same := by_count(near, hand)
+        for which, it in {"near": near, "hand": hand, "count": same, "size": levels[l]}
+            print("  {pixels} pixels, {which}: clothes {triangles(it, true)}, head {triangles(it, false)}")
+            for clip in clips
+                draw(it, clip, pixels, "coarser-{pixels}-{clip}-{which}")?

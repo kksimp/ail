@@ -1,0 +1,94 @@
+## std.gfx3d.78 and std.gfx3d.106 together: a thing that steps in and out of
+## cover does not change level each time. The hider's list of one frame is
+## the `seen` of the next, as in a game.
+use std.gfx3d
+use std.gfx3d.detail
+
+## A run of frames: how often the hider's answer for the thing changed, how
+## often its level did, the most level changes in any 30 frames in a row, and
+## the finest and coarsest level it had after the first second.
+struct Run
+    flips int = 0
+    changes int = 0
+    burst int = 0
+    finest int = 9
+    coarsest int = 0
+
+## The thing `watched` is a crate at the wall's edge; `eye_x` gives where the
+## eye is in a frame. `behind` crates stand well behind the wall, `beside`
+## in the open.
+fn walk(frames int, behind int, beside int, eye_x fn(int) float) Run
+    all := [gfx3d.box(12.0, 5.0, 0.4).hiding_all(), gfx3d.box(0.8, 0.8, 0.8)]
+    watched := 1
+    mut items := [
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 2.5, -6.0), color: 0x999999),
+        gfx3d.Instance(mesh: 1, at: gfx3d.v3(7.5, 0.4, -8.0), color: 0xaa5500),
+    ]
+    for i in 0..behind
+        items.push(gfx3d.Instance(
+            mesh: 1,
+            at: gfx3d.v3((i % 8).to_float() - 4.0, 0.4, -9.0 - (i / 8).to_float()),
+            color: 0xaa5500,
+        ))
+    for i in 0..beside
+        items.push(gfx3d.Instance(
+            mesh: 1,
+            at: gfx3d.v3((i % 8).to_float() - 4.0, 0.4, -4.0),
+            color: 0xaa5500,
+        ))
+    mut hider := gfx3d.hider()
+    mut d := detail.detail()
+    kind := d.kind(detail.Kind(from: [60.0, 20.0, 5.0]))
+    mut run := Run()
+    mut changed_at := List[int]()
+    mut was_out := false
+    mut was := -1
+    for f in 0..frames
+        x := eye_x(f)
+        scene := gfx3d.scene(
+            gfx3d.camera(gfx3d.v3(x, 1.7, 0.0), gfx3d.v3(x, 1.5, -6.0), 90.0, 16.0 / 9.0),
+            items,
+            0,
+        )
+        # The frame before's list says what is seen.
+        out := hider.gone.contains(watched)
+        d.view(scene, 1080.0, 1.0 / 60.0)
+        c := d.pick(kind, 1, items[watched].at, 0.8, seen: not out)
+        if f > 0 and out != was_out
+            run.flips += 1
+        if f > 0 and c.level != was
+            run.changes += 1
+            changed_at.push(f)
+        was_out = out
+        was = c.level
+        if f >= 60
+            run.finest = run.finest.min(c.level)
+            run.coarsest = run.coarsest.max(c.level)
+        places := scene.placed([mesh.bounds() for mesh in all], [false for _ in all])
+        sight := scene.camera.sight()
+        mut seen := [n for n in 0..items.len() if places.seen(n, sight)]
+        hider.hide(scene, mut seen, places, all)
+    for i in 0..changed_at.len()
+        run.burst = run.burst.max(changed_at.count(|f| f >= changed_at[i] and f < changed_at[i] + 30))
+    run
+
+fn main()
+    # The eye where the crate shows past the wall's end, and where it doesn't.
+    out := 1.5
+    hid := -1.0
+    # Every frame the other way.
+    shaky := walk(300, 40, 0, |f| if f % 2 == 0 then out else hid)
+    print("in and out each frame: cover changed {shaky.flips} times, level {shaky.changes}, always level {shaky.finest}")
+    # Half a second each way.
+    slow := walk(300, 40, 0, |f| if f / 30 % 2 == 0 then out else hid)
+    print("half a second each: cover changed {slow.flips} times, level {slow.changes}")
+    # Two seconds in cover, then one frame out, six times.
+    peek := walk(121 * 6, 40, 0, |f| if f % 121 == 0 then out else hid)
+    print("two seconds in, one frame out: cover changed {peek.flips} times, level {peek.changes}, at most {peek.burst} in half a second")
+    # In cover for good, then out for good.
+    leave := walk(400, 40, 0, |f| if f < 200 then hid else out)
+    print("in cover, then out: levels {leave.coarsest} and {leave.finest}, {leave.changes} changes")
+    # So little hidden that the hider rests: the crate counts as seen, and
+    # the frames in which the hider looks do not coarsen it.
+    rests := walk(400, 0, 24, |_| hid)
+    print("while the hider rests: cover changed {rests.flips > 0}, level {rests.changes} times, level {rests.finest}")

@@ -1,0 +1,67 @@
+## Rain in the air (std.gfx3d.116): streaks that fall with the wind around the
+## eye, none under a roof with `rain_cover`, and nothing at all at 0.
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.spirv
+use std.image
+
+fn picture(rain float, wind gfx3d.Vec3?, time float, roof bool) image.Image ! render.RenderError
+    mut r := render.software()
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut items := [gfx3d.Instance(
+        mesh: cube,
+        at: gfx3d.v3(0.0, -1.0, -4.0),
+        color: 0x405060,
+        scale: gfx3d.v3(30.0, 1.0, 30.0),
+    )]
+    if roof
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(0.0, 6.0, 0.0),
+            color: 0x302820,
+            scale: gfx3d.v3(60.0, 0.5, 60.0),
+        ))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 1.2, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(camera, items, 0x203040)
+    scene.light.shadows = true
+    scene.rain = rain
+    scene.rain_cover = gfx3d.RainCover()
+    scene.wind = wind
+    scene.time = time
+    r.render(scene, 256, 256)
+
+fn changed(a image.Image, b image.Image) int
+    mut count := 0
+    for p in 0..a.width * a.height
+        if a.pixels[p * 4] != b.pixels[p * 4] or a.pixels[p * 4 + 2] != b.pixels[p * 4 + 2]
+            count += 1
+    count
+
+fn main() ! render.RenderError
+    print("the card's shaders are SPIR-V: {spirv.rain_vertex_words()[0] == 0x07230203} {spirv.rain_fragment_words()[0] == 0x07230203}")
+    dry := picture(0.0, none, 1.0, false)?
+    print("none at 0 changes nothing: {changed(dry, picture(0.0, gfx3d.v3(1.0, 0.0, 0.0), 7.0, false)?) == 0}")
+    full := changed(dry, picture(1.0, none, 1.0, false)?)
+    third := changed(dry, picture(0.3, none, 1.0, false)?)
+    print("some at 1: {full > 300}; fewer at 0.3: {third > 50 and third < full}")
+    still := picture(1.0, none, 1.0, false)?
+    print("a stopped clock rests it: {changed(still, picture(1.0, none, 1.0, false)?) == 0}")
+    print("time moves it: {changed(still, picture(1.0, none, 1.1, false)?) > 200}")
+    print("wind changes it: {changed(still, picture(1.0, gfx3d.v3(1.0, 0.0, 0.0), 1.0, false)?) > 200}")
+    covered := changed(picture(0.0, none, 1.0, true)?, picture(1.0, none, 1.0, true)?)
+    print("a roof over all leaves little: {covered * 20 < full}")
+    # The drops themselves: straight down in still air, leaning in wind.
+    camera := gfx3d.camera(gfx3d.v3(0.0, 1.5, 4.0), gfx3d.v3(0.0, 1.5, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(camera, [], 0x000000)
+    scene.rain = 1.0
+    for name, wind in {"still": gfx3d.v3(0.0, 0.0, 0.0), "windy": gfx3d.v3(1.0, 0.0, 0.0)}
+        scene.wind = wind
+        block := scene.rain_block(camera.view_proj, 256, 256)
+        mut seen := 0
+        mut lean := 0.0
+        for i in 0..scene.rain_drops()
+            drop := gfx3d.rain_drop(block, i) else continue
+            seen += 1
+            lean += (drop.bx - drop.ax) / (drop.by - drop.ay)
+        print("{name}: {seen > 100} {(lean / seen.to_float() * 20.0).abs() > 1.0}")
+    print("faint at the ends: {gfx3d.rain_along(0.0) == 0.0 and gfx3d.rain_along(0.5) == 1.0 and gfx3d.rain_along(1.0) == 0.0}")

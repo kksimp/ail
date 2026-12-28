@@ -1,0 +1,85 @@
+## Cloth that drinks the rain (std.gfx3d.126): wet on every side, darker, with
+## no mirror of water, the same far away, and as before without `soak`.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn near_to(a float, b float) bool
+    (a - b).abs() < 1.0e-6
+
+fn light(color int) int
+    ((color >> 24) & 255) + ((color >> 16) & 255) + ((color >> 8) & 255)
+
+fn main() ! render.RenderError
+    # How wet: water that runs off is on what faces up, drunk water all round.
+    print("runs off {gfx3d.soak_share(1.0, 0.5, 0.0)} {gfx3d.soak_share(1.0, -1.0, 0.0)}, drunk {gfx3d.soak_share(1.0, 0.0, 1.0)} {gfx3d.soak_share(0.5, 0.5, 0.5)}")
+    # What it does: `soaked` with no soak is what it was.
+    print("no soak the same {gfx3d.soaked(0.7, 0.6, 0.1, 9.0) == gfx3d.soaked(0.7, 0.6, 0.1, 9.0, soak: 0.0)}")
+    left, shine, gloss := gfx3d.soaked(1.0, 0.0, 0.0, 1.0, soak: 1.0)
+    print("soaked {near_to(left, 1.0 - gfx3d.SOAK_DARK)} {near_to(shine, gfx3d.SOAK_SHINE)} {gloss}")
+    leaf, _, dull := gfx3d.soaked(1.0, 1.0, 0.0, 1.0, leaf: true, soak: 1.0)
+    print("a cut-out that drinks {near_to(leaf, 1.0 - gfx3d.SOAK_DARK)} {dull}")
+    print("rough {near_to(gfx3d.soaked_rough(1.0, 1.0, 0.9), gfx3d.MATERIAL_WET)} {near_to(gfx3d.soaked_rough(1.0, 0.0, 0.9, soak: 1.0), gfx3d.SOAK_ROUGH)} {gfx3d.soaked_rough(1.0, 0.0, 0.2, soak: 1.0)}")
+    # Whose: the finish and the one over it, parted by the picture's red.
+    camera := gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    mut item := gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0x808080,
+        rough: 0.9,
+        finish: 1,
+        finish_over: 0,
+    )
+    mut scene := gfx3d.scene(camera, [item], 0)
+    scene.finishes = [gfx3d.Finish(soak: 2.0), gfx3d.Finish(soak: 0.4)]
+    both := scene.soaks(item)
+    print("of the item {near_to(both.0, 0.4)} {both.1}; by red {near_to(gfx3d.soak_at(both, 0.0), 0.4)} {gfx3d.soak_at(both, 0.5)} {gfx3d.soak_at(both, 1.0)}")
+    item.finish = none
+    item.finish_over = 7
+    print("of one with none {scene.soaks(item)}")
+    # The record: what is drunk rides on the color's red and green, in twos.
+    mut dry := List[u8]()
+    scene.put_instance(0, mut dry)
+    scene.wetness = 0.5
+    mut record := List[u8]()
+    scene.put_instance(0, mut record)
+    red := bytes.from_list(record).f32_le(gfx3d.TURNED_BYTES)
+    green := bytes.from_list(record).f32_le(gfx3d.TURNED_BYTES + 4)
+    print("record {(red / 2.0).floor()} {(green / 2.0).floor()} {(red - 204.0 - 128.0 / 255.0).abs() < 0.0001}, in a dry scene the color alone {bytes.from_list(dry).f32_le(gfx3d.TURNED_BYTES) < 1.0}")
+    # A picture: a wall that faces the eye, in the light of the sun and a lamp.
+    mut r := render.software()
+    wall := r.add_mesh(gfx3d.box(2.0, 2.0, 0.2))
+    mut shots := List[int]()
+    for wetness in [0.0, 1.0]
+        for near in [0.0, 1.0e9]
+            for soak in [0.0, 1.0]
+                scene.items = [gfx3d.Instance(
+                    mesh: wall,
+                    at: gfx3d.v3(0.0, -1.0, 0.0),
+                    color: 0x808080,
+                    rough: 0.9,
+                    finish: 0,
+                )]
+                scene.finishes = [gfx3d.Finish(soak: soak, near: near)]
+                scene.wetness = wetness
+                scene.light = gfx3d.Light(
+                    dir: gfx3d.v3(-0.6, -0.5, -0.6).unit(),
+                    ambient: 0.3,
+                    diffuse: 0.6,
+                )
+                shots.push(r.render(scene, 65, 65)?.pixel(32, 32))
+    print("dry: all the same {shots[0] == shots[1] and shots[0] == shots[2] and shots[0] == shots[3]}")
+    print("a wet wall: water that runs off changes nothing {shots[4] == shots[0]}, drunk water darkens it {light(shots[5]) * 10 < light(shots[4]) * 7}, far away the same {shots[7] == shots[5]}")
+    # Under a cover, or with no rain taken, it is dry.
+    scene.items[0].rain_take = 0.0
+    print("takes no rain: dry {r.render(scene, 65, 65)?.pixel(32, 32) == shots[0]}")
+    # Wet cloth loses its shine: at a slant the sheen is most of the light.
+    scene.items[0].rain_take = 1.0
+    scene.items[0].turn = 1.35
+    scene.items[0].color = 0x000000
+    mut bright := List[int]()
+    for soak in [0.0, 1.0]
+        for sheen in [0, 0xffffff]
+            scene.finishes = [gfx3d.Finish(soak: soak, near: 0.01, sheen: sheen)]
+            bright.push(light(r.render(scene, 65, 65)?.pixel(32, 32)))
+    print("sheen: there {bright[1] > bright[0]}, soaked it is gone {bright[3] == bright[2]}")
