@@ -1,0 +1,69 @@
+## Packs pictures into blocks for the card (std.gfx3d.110) and writes them to a
+## file a game loads without packing again (std.gfx3d.111).
+##
+##     ./ail run tools/job3d/pack.ail                     how long 2048 x 2048 takes
+##     ./ail run tools/job3d/pack.ail IN.png OUT [bc5]    a picture, BC7 unless bc5
+##
+## `AIL_THREADS=1` packs on one core.
+use std.env
+use std.gfx3d
+use std.image
+use std.image.png
+use std.time
+
+## A picture with what a painted one has: smooth change, grain and hard edges.
+## With `bumps` it is a normal map of rounded stones.
+fn picture(n int, bumps bool) image.Image
+    mut px := List[u8]()
+    px.reserve(n * n * 4)
+    mut state := 7
+    for y in 0..n
+        for x in 0..n
+            state = (state * 1103515245 + 12345) % 2147483648
+            grain := state / 65536 % 17 - 8
+            if bumps
+                u := ((x % 64).to_float() - 31.5) / 48.0
+                v := ((y % 64).to_float() - 31.5) / 48.0
+                out := (1.0 - u * u - v * v).max(0.0).sqrt()
+                unit := gfx3d.v3(u + grain.to_float() / 200.0, 0.0 - v, out).unit()
+                px.push((unit.x * 127.5 + 127.5).round().to_int().to_u8())
+                px.push((unit.y * 127.5 + 127.5).round().to_int().to_u8())
+                px.push((unit.z * 127.5 + 127.5).round().to_int().to_u8())
+            else
+                stone := (x / 96 + y / 64) % 3
+                px.push((60 + stone * 50 + grain + x % 96 / 4).max(0).min(255).to_u8())
+                px.push((50 + stone * 40 + grain + y % 64 / 4).max(0).min(255).to_u8())
+                px.push((45 + stone * 20 + grain).max(0).min(255).to_u8())
+            px.push(255.to_u8())
+    image.Image(width: n, height: n, pixels: bytes.from_list(px))
+
+## Peak signal to noise of `b` against `a` over `channels` channels, in dB.
+fn quality(a bytes, b bytes, channels int) float
+    mut sum := 0
+    for i in 0..a.len() / 4
+        for c in 0..channels
+            d := a[i * 4 + c].to_int() - b[i * 4 + c].to_int()
+            sum += d * d
+    if sum == 0
+        return 99.0
+    mean := sum.to_float() / (a.len() / 4 * channels).to_float()
+    10.0 * (65025.0 / mean).log10()
+
+fn main() ! fs.IoError | png.PngError
+    args := env.args()
+    if args.len() >= 2
+        img := png.decode(fs.read_bytes(args[0])?)?
+        blocks := if args.len() > 2 and args[2] == "bc5" then gfx3d.BC5 else gfx3d.BC7
+        data := gfx3d.texture_bytes(gfx3d.packed(gfx3d.texture(img), blocks))
+        fs.write_bytes(args[1], data)?
+        print("{args[1]}: {img.width} x {img.height}, {data.len()} bytes")
+        return
+    for blocks in [gfx3d.BC7, gfx3d.BC5]
+        tex := gfx3d.texture(picture(2048, blocks == gfx3d.BC5))
+        start := time.mono_ns()
+        made := gfx3d.packed(tex, blocks)
+        packed_at := time.mono_ns()
+        back := gfx3d.unpacked(made)
+        done := time.mono_ns()
+        channels := if blocks == gfx3d.BC5 then 2 else 3
+        print("BC{blocks} 2048 x 2048 and its sizes: packed in {(packed_at - start) / 1000000} ms, unpacked in {(done - packed_at) / 1000000} ms, {gfx3d.texture_bytes(tex).len()} to {gfx3d.texture_bytes(made).len()} bytes, {quality(tex.levels[0].pixels, back.levels[0].pixels, channels):.1} dB")
