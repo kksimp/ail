@@ -90,9 +90,16 @@ Linux x86-64, 4 cores, slowest single allocation of a 1.6 MB list after 1.9 GB w
 program that peaks six times in five seconds: 5.5 to 5.7 s before, 5.0 to 5.1 s after. The memory it settles at is the
 same.
 
+Apple M2, a third of the data: slowest allocation 3.0 to 3.2 ms before, 0.2 to 0.3 ms after (8 runs each). Four threads:
+up to 9.2 ms before, at most 1.3 ms after. The six-peak program took 2.28 to 2.32 s before and 2.40 to 2.41 s after in a
+first round of three runs, and 2.29 to 2.51 s before and 2.23 to 2.34 s after in a second one of six, with as many
+collections: no difference that lasts. The footprint it settles at is 714 MB in both (once 765 MB after, in seven runs).
+
 Rejected:
 
 - **Smaller calls inside the stop:** the sum is the same 51 ms.
+- **Pieces of 2 MB for idle workers, and counting the time of the calls as time spent collecting:** tried on the M2 alone
+  and together, no gain.
 - **Marking the pages as taken while they go:** every walk of the page table would need to know one more kind of page.
   Waiting for a piece costs a taker less than the page faults it then has.
 
