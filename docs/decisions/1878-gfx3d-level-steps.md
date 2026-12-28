@@ -28,6 +28,13 @@ name and `drawn`.
 
 A step too slow is dropped at its fourth late frame, so the longer list costs a slow card little.
 
+## Measured
+
+2026-12-28, the same street, with the two shader sets. An M2 at 1920x1080, ms a frame in a window: `low` 5.2, `medium`
+at 1.5 9.6, at 1.25 11.8, whole 15.0, `high` at 1.25 17.8, whole 23.0, `ultra` 23.6. At 60 frames a second it now gets
+`medium` at 1.5 where it got `low`, and misses `medium` at 1.25 by 0.1 ms; at 30 it gets `high` whole. `level_for` took
+1.4 s. An RTX 3070 at 2560x1440 gets `ultra` for both.
+
 ## Rejected alternatives
 
 - **`level_for` turning the size by itself.** Its answer would be two values, and the scenes `prepare_all` was given

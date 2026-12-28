@@ -128,39 +128,49 @@ A level is a plain value. To keep one thing, change it: `mut level := gfx3d.medi
 ## What a frame costs
 
 One village street in the rain: grass, four lamps, people, puddles, probes, clouds. In milliseconds, the longer of the
-card's time and the program's; 16.7 is 60 frames a second. Measured 2026-12-26 with `tools/job3d/levels.sh`.
+card's time and the program's, and on the M2 the time a frame takes in a window; 16.7 is 60 frames a second. Measured
+2026-12-28 with `tools/job3d/levels.sh`, the RTX 3070 at 1080p on 2026-12-26.
 
 | | `low` | `medium` | `high` | `ultra` |
 |---|---|---|---|---|
-| RTX 3070, 2560x1440 | 2.4 | 5.4 | 7.9 | 8.3 |
+| RTX 3070, 2560x1440 | 2.4 | 5.3 | 7.7 | 8.1 |
 | RTX 3070, 1920x1080 | 1.7 | 3.4 | 5.4 | 5.6 |
-| M2, 1920x1080 | not measured yet | not measured yet | not measured yet | not measured yet |
+| M2, 1920x1080 | 5.2 | 15.0 | 23.0 | 23.6 |
 | Card memory, RTX 3070, 2560x1440 | 390 MB | 419 MB | 528 MB | 528 MB |
 
-`level_for` took half a second on the RTX 3070 and chose `ultra`. A level far too slow is dropped after a few frames.
+The steps between them, drawn smaller each way:
+
+| | `medium` 1.5 | `medium` 1.25 | `high` 1.25 |
+|---|---|---|---|
+| RTX 3070, 2560x1440 | 3.6 | 4.4 | 6.3 |
+| M2, 1920x1080 | 9.6 | 11.8 | 17.8 |
+
+`level_for` took half a second on the RTX 3070 and chose `ultra`. On the M2 it took 1.4 seconds and chose `medium` drawn
+1.5 times smaller for 60 frames a second, and `high` at full size for 30. A level far too slow is dropped after a few
+frames.
 
 ## What each effect costs
 
-What the street at `ultra` takes less without it, in milliseconds of a frame at 2560x1440. Differences under 0.05 are
-noise. The prices do not add up exactly, since effects share work.
+What the street at `ultra` takes less without it, in milliseconds of a frame: the RTX 3070 at 2560x1440, the M2 at
+1920x1080 as time in a window. Differences under 0.05 are noise, on the M2 under 0.3. The prices do not add up exactly, since effects share work.
 
 | Effect | RTX 3070, card | RTX 3070, program | M2 | Without it |
 |---|---|---|---|---|
-| Shadows, all | 1.7 | 1.9 | not measured yet | Nothing stands on the ground |
-| ... of four lamps | 0.6 | 0.4 | not measured yet | Lamps shine through walls |
-| Grass | 0.8 | 0.1 | not measured yet | |
-| Clouds with volume | 0.7 | 0 | not measured yet | Flat painted clouds |
-| Live surroundings | 0.6 | 1.7 | not measured yet | Windows mirror a still picture |
-| Occlusion | 0.6 | 0.1 | not measured yet | Things float over the ground |
-| Bloom | 0.5 | 0.1 | not measured yet | Lamps do not glow |
-| Light probes | 0.5 | 0 | not measured yet | Rooms are flat |
-| Skin, cloth and hair | 0.45 | 0.1 | not measured yet | Skin like plastic |
-| Rain, puddles and cover | 0.4 | 0.1 | not measured yet | |
-| Relief | 0.3 | 0 | not measured yet | Stones look flat close by |
-| Mirrored frame | 0.3 | 0 | not measured yet | Wet streets mirror the surroundings only |
-| Contact shadows | 0.3 | 0 | not measured yet | No small shadows under stones |
-| Smoothing | 0.2 | 0.1 | not measured yet | Fine edges crawl |
-| Marks | 0.2 | 0.1 | not measured yet | |
+| Shadows, all | 1.7 | 1.9 | 2.8 | Nothing stands on the ground |
+| ... of four lamps | 0.6 | 0.4 | 0.9 | Lamps shine through walls |
+| Grass | 0.8 | 0.1 | 5.4 | |
+| Clouds with volume | 0.7 | 0 | 3.3 | Flat painted clouds |
+| Live surroundings | 0.6 | 1.7 | 0.5 | Windows mirror a still picture |
+| Occlusion | 0.6 | 0.1 | 2.5 | Things float over the ground |
+| Bloom | 0.5 | 0.1 | 0.3 | Lamps do not glow |
+| Light probes | 0.5 | 0 | 3.2 | Rooms are flat |
+| Skin, cloth and hair | 0.45 | 0.1 | 0.8 | Skin like plastic |
+| Rain, puddles and cover | 0.4 | 0.1 | 2.5 | |
+| Relief | 0.3 | 0 | 1.5 | Stones look flat close by |
+| Mirrored frame | 0.3 | 0 | 1.5 | Wet streets mirror the surroundings only |
+| Contact shadows | 0.3 | 0 | 0.6 | No small shadows under stones |
+| Smoothing | 0.2 | 0.1 | 0.8 | Fine edges crawl |
+| Marks | 0.2 | 0.1 | 1.0 | |
 
 To measure your own scene, read `renderer.timings()`: `gpu_ms` over `cpu_ms` means that the card is what is slow, and a
 smaller picture or fewer effects help. The other way round, draw fewer things.
