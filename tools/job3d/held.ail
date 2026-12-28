@@ -1,0 +1,91 @@
+## What holding many meshes costs a frame: `held.ail 2000` loads that many
+## small meshes and 65 pictures and draws 200 of the meshes, sun shadows in
+## three steps. Prints the program's own time for a frame and a number that
+## stands for every byte of the last picture, so that two builds can be
+## compared. Then a mesh gains a sway and another is emptied, and the picture
+## is compared with that of a renderer given those meshes from the start.
+## Nothing opens on the screen; every true or false should say true.
+##
+##     ./ail run tools/job3d/held.ail
+
+use std.env
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+use std.time
+
+fn mesh_of(n int) gfx3d.Mesh
+    gfx3d.box(0.6, 0.8 + (n % 5).to_float() * 0.2, 0.6)
+
+fn swaying(mesh gfx3d.Mesh) gfx3d.Mesh
+    mut out := mesh
+    out.sway = [0.4 + (i % 2).to_float() for i in 0..mesh.vertex_count()]
+    out
+
+fn street(mut r render.Renderer, held int, changed bool) gfx3d.Scene ! render.RenderError
+    mut meshes := List[int]()
+    for n in 0..held
+        mut mesh := mesh_of(n)
+        if n % 3 == 0 or (changed and n == 1)
+            mesh = swaying(mesh)
+        if changed and n == 2
+            mesh = gfx3d.empty_mesh()
+        meshes.push(r.add_mesh(mesh))
+    mut skins := List[int]()
+    for t in 0..65
+        img := image.solid(8, 8, 0x808060 + t * 200) else err
+            return render.RenderError(why: err.why)
+        skins.push(r.add_texture(img))
+    mut items := [gfx3d.Instance(
+        mesh: r.add_mesh(gfx3d.box(200.0, 0.2, 200.0)),
+        at: gfx3d.v3(0.0, -0.1, 0.0),
+        color: 0x406040,
+    )]
+    for n in 0..held.min(200)
+        angle := n.to_float() * 2.39996
+        out := 3.0 + n.to_float() * 0.2
+        items.push(gfx3d.Instance(
+            mesh: meshes[n],
+            at: gfx3d.v3(out * angle.cos(), 0.6, out * angle.sin()),
+            color: 0xc0c0a0,
+            texture: skins[n % skins.len()],
+        ))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 6.0, 14.0), gfx3d.v3(0.0, 0.5, 0.0), 60.0, 16.0 / 9.0)
+    mut scene := gfx3d.scene(camera, items, 0x203040)
+    scene.light.shadows = true
+    scene.light.shadow_reach = 96.0
+    scene.light.shadow_steps = 3
+    scene.wind = gfx3d.v3(0.3, 0.0, 0.1)
+    scene
+
+fn number(picture image.Image) int
+    mut out := 0
+    for i in 0..picture.pixels.len()
+        out = (out * 31 + picture.pixels[i].to_int()) % 1000000007
+    out
+
+fn main() ! render.RenderError
+    args := env.args()
+    held := if args.len() > 0 then (args[0].to_int() else 2000) else 2000
+    mut r := render.open()
+    print("held: {r.backend()} {r.refused()}")
+    if r.backend() == "software"
+        return
+    scene := street(mut r, held, false)?
+    mut spent := List[float]()
+    for n in 0..210
+        _ := r.render(scene, 64, 36)?
+        if n >= 10
+            if t := r.timings()
+                spent.push(t.cpu_ms)
+    sorted := spent.sorted()
+    before := r.render(scene, 320, 180)?
+    print("{held} meshes held: the program's time for a frame, middle {sorted[sorted.len() / 2]:.3} ms, picture {number(before)}")
+    # Meshes replaced after they were drawn: the frame must follow.
+    r.update_mesh(1, swaying(mesh_of(1)))?
+    r.remove_mesh(2)?
+    after := r.render(scene, 320, 180)?
+    mut fresh := render.open()
+    there := street(mut fresh, held, true)?
+    wanted := fresh.render(there, 320, 180)?
+    print("a sway given and a mesh emptied: the picture changed {after.pixels != before.pixels}, and is that of a fresh renderer {after.pixels == wanted.pixels}")

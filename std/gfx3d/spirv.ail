@@ -159,11 +159,13 @@ pub fn shadow_vertex_words(bends bool = false) List[int]
     mesh_vertex(true, false, bends)
 
 ## The vertex shader of a frame with lamps (std.gfx3d.21, .22): as with shadows,
-## and it also gives the place in the world.
-pub fn lit_vertex_words(bends bool = false) List[int]
-    mesh_vertex(true, true, bends)
+## and it also gives the place in the world. With `drinks` it reads what the
+## items' finishes drink of the rain (std.gfx3d.126), which only a wet scene
+## with a finish has.
+pub fn lit_vertex_words(bends bool = false, drinks bool = false) List[int]
+    mesh_vertex(true, true, bends, drinks: drinks)
 
-fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
+fn mesh_vertex(shadows bool, lit bool, bends bool, drinks bool = false) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     pos := m.id()
@@ -493,7 +495,7 @@ fn mesh_vertex(shadows bool, lit bool, bends bool) List[int]
     # (gfx3d.Scene.soaks, std.gfx3d.126), 2 for each step: carried there too,
     # 1 for each step of the first and 256 for the second's. Floor is 8.
     mut plainer := given[7]
-    for k in 0..2
+    for k in 0..(if drinks then 2 else 0)
         held_with := emit(mut m, 81, b.float_t, [given[7], k])
         steps := emit(mut m, 12, b.float_t, [glsl, 8, emit(
             mut m,
@@ -790,6 +792,7 @@ pub fn lit_fragment_words(
     extras int = 0,
     veiled bool = false,
     fringed bool = false,
+    dyed bool = false,
 ) List[int]
     mesh_fragment(
         true,
@@ -802,6 +805,7 @@ pub fn lit_fragment_words(
         # A material mirrors what is around it (std.gfx3d.81).
         extras: (if (extras & gfx3d.EXTRA_MATERIAL) != 0 then extras | gfx3d.EXTRA_MIRROR else extras),
         veiled: veiled,
+        dyed: dyed,
     )
 
 fn mesh_fragment(
@@ -814,6 +818,7 @@ fn mesh_fragment(
     extras int = 0,
     veiled bool = false,
     fringed bool = false,
+    dyed bool = false,
 ) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
@@ -824,8 +829,9 @@ fn mesh_fragment(
     in_v3 := m.id()
     out_v4_t := m.id()
     m.op(17, [1])
-    if lit and (extras & gfx3d.EXTRA_RELIEF) != 0 and not veiled and not layered
-        # ImageQuery, for the size of the picture of heights (std.gfx3d.125).
+    if dyed or (lit and (extras & gfx3d.EXTRA_RELIEF) != 0 and not veiled and not layered)
+        # ImageQuery, for the size of the picture of heights (std.gfx3d.125)
+        # and of a dyed one (std.gfx3d.142).
         m.op(17, [50])
     # OpExtInstImport "GLSL.std.450".
     m.op(11, [glsl, 0x4C534C47, 0x6474732E, 0x3035342E, 0])
@@ -882,6 +888,8 @@ fn mesh_fragment(
         # (std.gfx3d.90); a veil's depths are this frame's.
         lamps.contact = (extras & gfx3d.EXTRA_CONTACT) != 0 and not veiled
         lamps.framed = lamps.glassy or lamps.contact
+        # Water that stands on what the rain wets (std.gfx3d.145).
+        lamps.ponds = lamps.glassy and (extras & gfx3d.EXTRA_WET) != 0 and not veiled
         lamps.glass_at = if veiled or lamps.puddles then 10 else 9
         lamps.water_at = 10 + (if lamps.glassy then 1 else 0)
         lamps.cones = (extras & gfx3d.EXTRA_CONES) != 0
@@ -916,7 +924,10 @@ fn mesh_fragment(
         lamps.snowy = (extras & gfx3d.EXTRA_WET) != 0
             and (extras & gfx3d.EXTRA_SNOW) != 0
             and not veiled
-        lamps.many_at = lamps.snow_at + (if lamps.snowy then 1 else 0)
+        # The street around a live environment (std.gfx3d.140), then the lamps.
+        lamps.walled = (extras & gfx3d.EXTRA_MIRROR) != 0
+        lamps.walls_at = lamps.snow_at + (if lamps.snowy then 1 else 0)
+        lamps.many_at = lamps.walls_at + (if lamps.walled then 1 else 0)
         # Depth from a picture of heights (std.gfx3d.125).
         lamps.relief = (extras & gfx3d.EXTRA_RELIEF) != 0 and not veiled and not layered
         # Rings are in puddles and on water.
@@ -927,6 +938,7 @@ fn mesh_fragment(
     mirrors := (extras & (gfx3d.EXTRA_WET + gfx3d.EXTRA_SKY)) != 0
     probing := lit and (extras & gfx3d.EXTRA_PROBES) != 0
     probed := probed_ids(mut m)
+    dyer := dyer_ids(mut m)
     bumps := m.id()
     rough := m.id()
     given_off := m.id()
@@ -1063,10 +1075,14 @@ fn mesh_fragment(
         m.op(72, [lamps.frame_t, lamps.finish_at, 35, 2336])
     if lamps.snowy
         m.op(72, [lamps.frame_t, lamps.snow_at, 35, 1360])
+    if lamps.walled
+        # Three vectors: `gfx3d.walls_block`.
+        m.op(71, [lamps.walls_t, 6, 16])
+        m.op(72, [lamps.frame_t, lamps.walls_at, 35, 3296])
     if lamps.many
         # The rest of the block, in fours of floats: `gfx3d.many_block`.
         m.op(71, [lamps.many_t, 6, 16])
-        m.op(72, [lamps.frame_t, lamps.many_at, 35, 3296])
+        m.op(72, [lamps.frame_t, lamps.many_at, 35, 3344])
     if lamps.lawn
         # The grass's floats and the grounds' words: bindings 12 and 13 of
         # set 1 (`Scene.grass_block`, `gfx3d.ground_words`).
@@ -1101,6 +1117,11 @@ fn mesh_fragment(
         # The emissive map: binding 0 of set 4.
         m.op(71, [given_off, 34, 4])
         m.op(71, [given_off, 33, 0])
+    if dyed
+        # Bindings 0, 1 and 2 of set 4, where the emissive map would be.
+        for k, id in [dyer.far, dyer.slots, dyer.colors].enumerate()
+            m.op(71, [id, 34, 4])
+            m.op(71, [id, 33, k])
     if probing
         decorate_probed(mut m, probed)
     decorate_block(mut m, b)
@@ -1122,6 +1143,8 @@ fn mesh_fragment(
     m.op(25, [image_t, b.float_t, 1, 0, 0, 0, 1, 0])
     m.op(27, [sampled_t, image_t])
     m.op(32, [sampled_ptr, 0, sampled_t])
+    if dyed
+        declare_dyer(mut m, b, dyer, sampled_ptr)
     if layered
         # OpTypeImage, arrayed.
         m.op(25, [ground_image, b.float_t, 1, 0, 1, 0, 1, 0])
@@ -1191,7 +1214,7 @@ fn mesh_fragment(
         m.op(59, [flat_v4, coord, 1])
         m.op(59, [sampled_ptr, deep, 0])
         m.op(23, [int2, b.int_t, 2])
-    if lamps.relief and not lamps.glassy
+    if (lamps.relief or dyed) and not lamps.framed and not veiled
         m.op(23, [int2, b.int_t, 2])
     if veiled
         m.op(59, [flat_v4, coord, 1])
@@ -1221,7 +1244,7 @@ fn mesh_fragment(
         if lamps.glassy
             m.op(59, [lamps.f_v3, lamps.glass_rgb, 7])
             m.op(59, [lamps.f_float, lamps.glass_much, 7])
-            if lamps.watery
+            if lamps.watery or lamps.ponds
                 for id in lamps.waterv
                     m.op(59, [lamps.f_float, id, 7])
         if lamps.contact
@@ -2031,6 +2054,18 @@ fn mesh_fragment(
         if lamps.material
             lamps.mat_metal = emit(mut m, 133, b.float_t, [lamps.mat_metal, dry])
     if lit and mirrors
+        # What a live environment is mirrored by, gfx3d.live_gloss.
+        lamps.dry_gloss = emit(mut m, 169, b.float_t, [
+            emit(mut m, 186, d.bool_t, [shine, b.zero]),
+            gloss,
+            b.zero,
+        ])
+        if lamps.material
+            lamps.dry_gloss = emit(mut m, 169, b.float_t, [
+                lamps.mat_on,
+                material_gloss(mut m, b, lamps, glsl),
+                lamps.dry_gloss,
+            ])
         # Rain (std.gfx3d.49, gfx3d.soaked): the block's flags.w is the wetness.
         flags := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])])
         mut wetness := emit(mut m, 12, b.float_t, [
@@ -2141,6 +2176,12 @@ fn mesh_fragment(
                 lamps.puddle,
                 b.one,
             ])])
+        if lamps.ponds
+            # gfx3d.water_stands.
+            lamps.stands = emit(mut m, 186, d.bool_t, [
+                if lamps.puddles then larger(mut m, b, glsl, stands, lamps.puddle) else stands,
+                lamps.stand_least,
+            ])
         pooled := emit(mut m, 129, b.float_t, [lamps.sky[1], emit(
             mut m,
             133,
@@ -2433,7 +2474,15 @@ fn mesh_fragment(
             emit(mut m, 133, b.float_t, [slope_z, much]),
         ])
         unit = emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 131, b.v3, [unit, turn])])
-    color := emit(mut m, 61, b.v4, [in_color])
+    mut color := emit(mut m, 61, b.v4, [in_color])
+    mut row := 0
+    if dyed
+        # The blue holds twice the item's row of colors as well
+        # (std.gfx3d.142). Floor is 8.
+        blue := emit(mut m, 81, b.float_t, [color, 2])
+        row = emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 133, b.float_t, [blue, dyer.half])])
+        twice := emit(mut m, 129, b.float_t, [row, row])
+        color = emit(mut m, 82, b.v4, [emit(mut m, 131, b.float_t, [blue, twice]), color, 2])
     dir := emit(mut m, 61, b.v3, [in_dir])
     along := emit(mut m, 148, b.float_t, [unit, dir])
     facing := emit(mut m, 127, b.float_t, [along])
@@ -2654,6 +2703,56 @@ fn mesh_fragment(
         read_edge(mut m, b, d, lamps, glsl, sampled_t, picture, uv, ways, carved, front_uv)
     plain := emit(mut m, 79, b.v3, [color, color, 0, 1, 2])
     mut seen := emit(mut m, 79, b.v3, [texel, texel, 0, 1, 2])
+    if dyed
+        seen = dyed_seen(
+            mut m,
+            b,
+            d.bool_t,
+            glsl,
+            dyer,
+            emit(mut m, 61, sampled_t, [picture]),
+            sampled_t,
+            image_t,
+            v2,
+            int2,
+            uv,
+            ways,
+            row,
+        )
+        if front_uv != 0
+            # The edge of a stone in front, as `read_edge` has it.
+            covering := emit(mut m, 61, b.float_t, [lamps.reliefv[7]])
+            some := emit(mut m, 186, d.bool_t, [covering, b.zero])
+            start := m.id()
+            work := m.id()
+            end := m.id()
+            done := m.id()
+            m.op(249, [start])
+            m.op(248, [start])
+            m.op(247, [done, 0])
+            m.op(250, [some, work, done])
+            m.op(248, [work])
+            stone := dyed_seen(
+                mut m,
+                b,
+                d.bool_t,
+                glsl,
+                dyer,
+                emit(mut m, 61, sampled_t, [picture]),
+                sampled_t,
+                image_t,
+                v2,
+                int2,
+                front_uv,
+                ways,
+                row,
+            )
+            both := emit(mut m, 12, b.v3, [glsl, 46, seen, stone, thrice(mut m, b, covering)])
+            m.op(249, [end])
+            m.op(248, [end])
+            m.op(249, [done])
+            m.op(248, [done])
+            seen = emit(mut m, 245, b.v3, [seen, start, both, end])
     if lit and not layered and (extras & gfx3d.EXTRA_PATCHES) != 0
         # gfx3d.patch_tint: the picture `PATCH_SPAN` times larger over its
         # smallest copy (OpImageSampleExplicitLod 88 with a level past the
@@ -3966,6 +4065,8 @@ struct Lamps
     ## color, and the numbers MATERIAL_SMOOTHEST, MATERIAL_WET, 0.0001, 0.04,
     ## -9.28, 0.0425, 0.0275, 1.04, 0.572, 0.022, 0.01, 64.0 and 2.0.
     material bool = false
+    ## gfx3d.live_gloss at this pixel.
+    dry_gloss int = 0
     mat_on int = 0
     mat_metal int = 0
     mat_rough int = 0
@@ -4002,6 +4103,12 @@ struct Lamps
     ## 0.8, 0.4, `WATER_STEPS`, `WATER_FEWEST`,
     ## `WATER_SPACING`, `WATER_LEVEL` and `WATER_DOWN`.
     ## `glass_at` is the member of the mirrored frame.
+    ## Standing water (std.gfx3d.145): whether the shader holds its code,
+    ## whether it stands on the pixel, `WATER_STANDS` and 12.0.
+    ponds bool = false
+    stands int = 0
+    stand_least int = 0
+    stand_steps int = 0
     watery bool = false
     water_at int = 0
     water_t int = 0
@@ -4049,6 +4156,13 @@ struct Lamps
     ## the type of their part of the block, which member it is, and the
     ## numbers 4097, 4865, 63, 64.0 and 64.
     many bool = false
+    ## The street around a live environment (std.gfx3d.140), where the sky is
+    ## mirrored: the type of its part of the block, which member it is, and
+    ## its two constants.
+    walled bool = false
+    walls_t int = 0
+    walls_at int = 0
+    wallsc List[int] = []
     many_t int = 0
     many_at int = 0
     manyc List[int] = []
@@ -4197,6 +4311,8 @@ struct Lamps
     cube List[int]
     ## The cube the sky shows (std.gfx3d.57).
     back_cube int
+    ## gfx3d.LIVE_SCALE.
+    live_more int
     ## 1 / 255, for `through` (std.gfx3d.55).
     leaf int
     ## Shadows from lamps (std.gfx3d.58): a pointer to a float of the function,
@@ -4259,6 +4375,7 @@ fn lamp_ids(mut m Module) Lamps
         sky: [m.id() for _ in 0..7],
         cube: [m.id() for _ in 0..5],
         back_cube: m.id(),
+        live_more: m.id(),
         leaf: m.id(),
         f_float: m.id(),
         cast: [m.id() for _ in 0..4],
@@ -4285,6 +4402,8 @@ fn lamp_ids(mut m Module) Lamps
         water_n: m.id(),
         waterc: [m.id() for _ in 0..20],
         waterv: [m.id() for _ in 0..3],
+        stand_least: m.id(),
+        stand_steps: m.id(),
         glass_rgb: m.id(),
         glass_much: m.id(),
         glass_t: m.id(),
@@ -4309,6 +4428,8 @@ fn lamp_ids(mut m Module) Lamps
         bead_n: m.id(),
         bead_under: m.id(),
         bead_rough: m.id(),
+        walls_t: m.id(),
+        wallsc: [m.id() for _ in 0..2],
         manyc: [m.id() for _ in 0..5],
         coverc: [m.id() for _ in 0..2],
         ringi: [m.id() for _ in 0..8],
@@ -4809,6 +4930,15 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
             gfx3d.WATER_DOWN,
         ].enumerate()
             m.op(43, [b.float_t, l.waterc[k], float_bits32(v)])
+    if l.ponds
+        for id, v in [l.waterc[15], l.waterc[16], l.waterc[17], l.stand_least, l.stand_steps].zip([
+            gfx3d.WATER_STEPS.to_float(),
+            gfx3d.WATER_FEWEST.to_float(),
+            gfx3d.WATER_SPACING,
+            gfx3d.WATER_STANDS,
+            gfx3d.MIRROR_STEPS.to_float(),
+        ])
+            m.op(43, [b.float_t, id, float_bits32(v)])
     if l.puddles
         # (how much is under water, 1 over the pattern's size, how steep the
         # rings are, 1 over their square's size).
@@ -4918,8 +5048,14 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
             0.22,
         ].enumerate()
             m.op(43, [b.float_t, l.snowc[k], float_bits32(v)])
+    if l.walled
+        # After those: at 3296. Three vectors, and 0.000001 and WALLS_FAR.
+        m.op(28, [l.walls_t, b.v4, l.nth[3]])
+        members.push(l.walls_t)
+        m.op(43, [b.float_t, l.wallsc[0], float_bits32(0.000001)])
+        m.op(43, [b.float_t, l.wallsc[1], float_bits32(gfx3d.WALLS_FAR)])
     if l.many
-        # Last: at 3296, as many fours as the buffer holds. OpTypeRuntimeArray
+        # Last: at 3344, as many fours as the buffer holds. OpTypeRuntimeArray
         # is 29.
         m.op(29, [l.many_t, b.v4])
         members.push(l.many_t)
@@ -5017,6 +5153,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
     m.op(59, [l.cube[2], l.back_cube, 0])
     # 1 / 64 as bits.
     m.op(43, [b.float_t, l.cube[4], 0x3C800000])
+    m.op(43, [b.float_t, l.live_more, float_bits32(gfx3d.LIVE_SCALE)])
     # 1 / 255 as bits.
     m.op(43, [b.float_t, l.leaf, 0x3B808081])
     m.op(32, [l.frame_ptr, 2, l.frame_t])
@@ -5797,6 +5934,258 @@ fn strand_way(
         b.zero,
     ])
 
+## What a dyed item's shader reads beside its picture (std.gfx3d.142): its
+## rows' far pictures, its slots and the rows' colors.
+struct Dyer
+    far_image int
+    far_sampled int
+    far_ptr int
+    far int
+    slots int
+    colors int
+    half int
+    per_slot int
+    last int
+    light int
+    nearly int
+
+fn dyer_ids(mut m Module) Dyer
+    Dyer(
+        far_image: m.id(),
+        far_sampled: m.id(),
+        far_ptr: m.id(),
+        far: m.id(),
+        slots: m.id(),
+        colors: m.id(),
+        half: m.id(),
+        per_slot: m.id(),
+        last: m.id(),
+        light: m.id(),
+        nearly: m.id(),
+    )
+
+fn declare_dyer(mut m Module, b Base, y Dyer, picture_ptr int)
+    # OpTypeImage 25, arrayed; OpTypeSampledImage 27.
+    m.op(25, [y.far_image, b.float_t, 1, 0, 1, 0, 1, 0])
+    m.op(27, [y.far_sampled, y.far_image])
+    m.op(32, [y.far_ptr, 0, y.far_sampled])
+    m.op(59, [y.far_ptr, y.far, 0])
+    m.op(59, [picture_ptr, y.slots, 0])
+    m.op(59, [picture_ptr, y.colors, 0])
+    m.op(43, [b.float_t, y.half, float_bits32(0.5)])
+    m.op(43, [b.float_t, y.per_slot, float_bits32(255.0)])
+    m.op(43, [b.int_t, y.last, gfx3d.DYE_SLOTS - 1])
+    m.op(43, [b.float_t, y.light, float_bits32(255.0 / 128.0)])
+    m.op(43, [b.float_t, y.nearly, float_bits32(0.998)])
+
+## `soft.dyed`: the cloth `cut` in the colors of the row `row` (a float) at
+## `uv`. Near, the four nearest slots' colors blended, times the light, under
+## the dirt (`gfx3d.dyed_tint`); from half its size down the row's own
+## picture; between the two sizes both.
+fn dyed_seen(
+    mut m Module,
+    b Base,
+    bool_t int,
+    glsl int,
+    y Dyer,
+    cut int,
+    sampled_t int,
+    image_t int,
+    v2 int,
+    int2 int,
+    uv int,
+    ways List[int],
+    row int,
+) int
+    # OpImage 100, OpImageQuerySizeLod 103, OpConvertSToF 111, OpDPdx 207,
+    # OpDPdy 208, OpDot 148; GLSL.std.450 Log2 30, FMax 40.
+    slots := emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [y.slots])])
+    size := emit(mut m, 111, v2, [emit(mut m, 103, int2, [slots, b.c0])])
+    right := emit(mut m, 133, v2, [
+        if ways.len() > 0 then ways[0] else emit(mut m, 207, v2, [uv]),
+        size,
+    ])
+    down := emit(mut m, 133, v2, [
+        if ways.len() > 0 then ways[1] else emit(mut m, 208, v2, [uv]),
+        size,
+    ])
+    wide := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 148, b.float_t, [right, right]),
+        emit(mut m, 148, b.float_t, [down, down]),
+    ])
+    level := emit(mut m, 133, b.float_t, [
+        emit(mut m, 12, b.float_t, [glsl, 30, emit(mut m, 12, b.float_t, [glsl, 40, wide, b.one])]),
+        y.half,
+    ])
+    none_yet := emit(mut m, 80, b.v3, [b.zero, b.zero, b.zero])
+    # OpBranch 249, OpLabel 248, OpSelectionMerge 247, OpBranchConditional 250,
+    # OpPhi 245, OpFOrdGreaterThan 186, OpFOrdLessThan 184.
+    start := m.id()
+    far_in := m.id()
+    far_out := m.id()
+    near_in := m.id()
+    near_out := m.id()
+    m.op(249, [start])
+    m.op(248, [start])
+    small := emit(mut m, 186, bool_t, [level, b.zero])
+    m.op(247, [far_out, 0])
+    m.op(250, [small, far_in, far_out])
+    m.op(248, [far_in])
+    place := emit(mut m, 80, b.v3, [
+        emit(mut m, 81, b.float_t, [uv, 0]),
+        emit(mut m, 81, b.float_t, [uv, 1]),
+        row,
+    ])
+    # OpImageSampleExplicitLod 88 at a level (2), the pictures' first being the
+    # second size.
+    laid := emit(mut m, 88, b.v4, [
+        emit(mut m, 61, y.far_sampled, [y.far]),
+        place,
+        2,
+        emit(mut m, 131, b.float_t, [level, b.one]),
+    ])
+    far_read := emit(mut m, 79, b.v3, [laid, laid, 0, 1, 2])
+    m.op(249, [far_out])
+    m.op(248, [far_out])
+    far := emit(mut m, 245, b.v3, [far_read, far_in, none_yet, start])
+    large := emit(mut m, 184, bool_t, [level, b.one])
+    m.op(247, [near_out, 0])
+    m.op(250, [large, near_in, near_out])
+    m.op(248, [near_in])
+    near_read, near_end := dyed_near(
+        mut m,
+        b,
+        glsl,
+        y,
+        cut,
+        slots,
+        sampled_t,
+        image_t,
+        v2,
+        int2,
+        uv,
+        size,
+        row,
+        level,
+        bool_t,
+        near_in,
+    )
+    m.op(249, [near_out])
+    m.op(248, [near_out])
+    near := emit(mut m, 245, b.v3, [near_read, near_end, none_yet, far_out])
+    share := emit(mut m, 12, b.float_t, [glsl, 43, level, b.zero, b.one])
+    emit(mut m, 12, b.v3, [glsl, 46, near, far, emit(mut m, 80, b.v3, [share, share, share])])
+
+## The cloth near by and the block it is worked out in, which begins in
+## `block`. A pixel of the slot past the last (`gfx3d.DYE_FIXED`) shows the row's
+## picture: its color is clear, so the blend's alpha is how much is in a slot.
+fn dyed_near(
+    mut m Module,
+    b Base,
+    glsl int,
+    y Dyer,
+    cut int,
+    slots int,
+    sampled_t int,
+    image_t int,
+    v2 int,
+    int2 int,
+    uv int,
+    size int,
+    row int,
+    level int,
+    bool_t int,
+    block int,
+)(int, int)
+    # OpConvertFToS 110, OpImageFetch 95 of a level (2); GLSL.std.450 Floor 8,
+    # Fract 10, FMin 37, FMix 46.
+    colors := emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [y.colors])])
+    line := emit(mut m, 110, b.int_t, [row])
+    halves := emit(mut m, 80, v2, [y.half, y.half])
+    spot := emit(mut m, 131, v2, [
+        emit(mut m, 133, v2, [emit(mut m, 12, v2, [glsl, 10, uv]), size]),
+        halves,
+    ])
+    low := emit(mut m, 12, v2, [glsl, 8, spot])
+    part := emit(mut m, 131, v2, [spot, low])
+    mut corners := List[int]()
+    for at in [low, emit(mut m, 129, v2, [low, emit(mut m, 80, v2, [b.one, b.one])])]
+        # Around the picture's edge to the other side.
+        turns := emit(mut m, 12, v2, [glsl, 8, emit(mut m, 136, v2, [at, size])])
+        held := emit(mut m, 131, v2, [at, emit(mut m, 133, v2, [turns, size])])
+        whole := emit(mut m, 110, int2, [emit(mut m, 129, v2, [held, halves])])
+        corners.push(emit(mut m, 81, b.int_t, [whole, 0]))
+        corners.push(emit(mut m, 81, b.int_t, [whole, 1]))
+    mut lines := List[int]()
+    for down in 0..2
+        mut pair := List[int]()
+        for right in 0..2
+            at := emit(mut m, 80, int2, [corners[right * 2], corners[down * 2 + 1]])
+            code := emit(mut m, 81, b.float_t, [emit(mut m, 95, b.v4, [slots, at, 2, b.c0]), 0])
+            slot := emit(mut m, 110, b.int_t, [emit(mut m, 129, b.float_t, [
+                emit(mut m, 133, b.float_t, [code, y.per_slot]),
+                y.half,
+            ])])
+            pair.push(emit(mut m, 95, b.v4, [colors, emit(mut m, 80, int2, [slot, line]), 2, b.c0]))
+        lines.push(emit(mut m, 12, b.v4, [glsl, 46, pair[0], pair[1], alike4(mut m, b, part, 0)]))
+    dye := emit(mut m, 12, b.v4, [glsl, 46, lines[0], lines[1], alike4(mut m, b, part, 1)])
+    held := emit(mut m, 88, b.v4, [cut, uv, 2, b.zero])
+    light := emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [held, 0]), y.light])
+    much := emit(mut m, 81, b.float_t, [dye, 3])
+    cloth := emit(mut m, 12, b.v3, [
+        glsl,
+        37,
+        emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [dye, dye, 0, 1, 2]), light]),
+        emit(mut m, 80, b.v3, [much, much, much]),
+    ])
+    mud := emit(mut m, 95, b.v4, [colors, emit(mut m, 80, int2, [y.last, line]), 2, b.c0])
+    soil := emit(mut m, 12, b.v3, [
+        glsl,
+        37,
+        emit(mut m, 142, b.v3, [emit(mut m, 79, b.v3, [mud, mud, 0, 1, 2]), light]),
+        emit(mut m, 80, b.v3, [b.one, b.one, b.one]),
+    ])
+    dirt := emit(mut m, 81, b.float_t, [held, 1])
+    seen := emit(mut m, 12, b.v3, [
+        glsl,
+        46,
+        cloth,
+        emit(mut m, 142, b.v3, [soil, much]),
+        emit(mut m, 80, b.v3, [dirt, dirt, dirt]),
+    ])
+    # OpFOrdLessThan 184, OpPhi 245, OpBranch 249; GLSL.std.450 FMax 40.
+    fixed_in := m.id()
+    fixed_out := m.id()
+    some := emit(mut m, 184, bool_t, [much, y.nearly])
+    m.op(247, [fixed_out, 0])
+    m.op(250, [some, fixed_in, fixed_out])
+    m.op(248, [fixed_in])
+    place := emit(mut m, 80, b.v3, [
+        emit(mut m, 81, b.float_t, [uv, 0]),
+        emit(mut m, 81, b.float_t, [uv, 1]),
+        row,
+    ])
+    laid := emit(mut m, 88, b.v4, [emit(mut m, 61, y.far_sampled, [y.far]), place, 2, emit(
+        mut m,
+        12,
+        b.float_t,
+        [glsl, 40, emit(mut m, 131, b.float_t, [level, b.one]), b.zero],
+    )])
+    both := emit(mut m, 129, b.v3, [seen, emit(mut m, 142, b.v3, [
+        emit(mut m, 79, b.v3, [laid, laid, 0, 1, 2]),
+        emit(mut m, 131, b.float_t, [b.one, much]),
+    ])])
+    m.op(249, [fixed_out])
+    m.op(248, [fixed_out])
+    (emit(mut m, 245, b.v3, [both, fixed_in, seen, block]), fixed_out)
+
+## Four times the part `k` of `v`.
+fn alike4(mut m Module, b Base, v int, k int) int
+    one := emit(mut m, 81, b.float_t, [v, k])
+    emit(mut m, 80, b.v4, [one, one, one, one])
+
 ## The picture `from` at `uv`, for an item that is `carved`, with a relief, as
 ## large as `ways` say, how `uv` changed to the next pixel right and down
 ## before the relief moved it; for any other, or without `ways`, as large as it
@@ -6563,6 +6952,53 @@ fn cloud_left(
 fn cover_member(l Lamps) int
     9 + (if l.puddles then 1 else 0) + (if l.framed then 1 else 0)
 
+## `gfx3d.Walls.towards` for what the fragment mirrors towards `way`, when
+## there are walls; a scene without them passes it by.
+fn walled(mut m Module, b Base, d Depth, l Lamps, glsl int, way int) int
+    mut fours := List[int]()
+    for k in 0..3
+        fours.push(emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+            l.frame,
+            l.nth[l.walls_at],
+            l.nth[k],
+        ])]))
+    before := m.id()
+    m.op(249, [before])
+    m.op(248, [before])
+    there := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [fours[0], 3]), b.zero])
+    work := m.id()
+    done := m.id()
+    m.op(247, [done, 0])
+    m.op(250, [there, work, done])
+    m.op(248, [work])
+    corners := [emit(mut m, 79, b.v3, [v, v, 0, 1, 2]) for v in fours]
+    place := emit(mut m, 61, b.v3, [l.in_world])
+    # FClamp 43, Length 66, SmoothStep 49, FMix 46, FMin 37, FMax 40.
+    inside := emit(mut m, 12, b.v3, [glsl, 43, place, corners[0], corners[1]])
+    off := emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 131, b.v3, [place, inside])])
+    along := emit(mut m, 129, b.v3, [way, thrice(mut m, b, l.wallsc[0])])
+    high := emit(mut m, 136, b.v3, [emit(mut m, 131, b.v3, [corners[1], inside]), along])
+    low := emit(mut m, 136, b.v3, [emit(mut m, 131, b.v3, [corners[0], inside]), along])
+    ends := emit(mut m, 12, b.v3, [glsl, 40, high, low])
+    mut far := emit(mut m, 81, b.float_t, [ends, 0])
+    for k in 1..3
+        far = emit(mut m, 12, b.float_t, [glsl, 37, far, emit(mut m, 81, b.float_t, [ends, k])])
+    met := emit(mut m, 129, b.v3, [inside, emit(mut m, 142, b.v3, [way, far])])
+    seen := emit(mut m, 131, b.v3, [met, corners[2]])
+    long := emit(mut m, 12, b.float_t, [
+        glsl,
+        40,
+        emit(mut m, 12, b.float_t, [glsl, 66, seen]),
+        l.wallsc[0],
+    ])
+    straight := emit(mut m, 136, b.v3, [seen, thrice(mut m, b, long)])
+    keeps := emit(mut m, 12, b.float_t, [glsl, 49, b.one, l.wallsc[1], off])
+    turned := emit(mut m, 12, b.v3, [glsl, 46, straight, way, thrice(mut m, b, keeps)])
+    m.op(249, [done])
+    m.op(248, [done])
+    # OpPhi is 245.
+    emit(mut m, 245, b.v3, [turned, work, way, before])
+
 ## Which member the lamps' cones are (std.gfx3d.86): the last. A veil's
 ## shader has the veils' part, the mirrored frame's and water's before it.
 fn cones_member(l Lamps, veiled bool) int
@@ -6931,10 +7367,29 @@ fn glass_found(
     mut high := b.zero
     mut last := b.zero
     after := m.id()
-    if l.watery
+    even := l.watery or l.ponds
+    if even
         # Water asks at the same places in every pixel, more of them on a line
-        # that is long in the picture, and no further than it must.
-        water_walk(mut m, b, d, l, glsl, a, e, dims, curve, deeps, int2, lift, clear)
+        # that is long in the picture, and no further than it must; so does
+        # what stands on a surface, and the rest of it as without water.
+        if l.ponds
+            start = emit(mut m, 169, b.float_t, [l.stands, l.half, start])
+        water_walk(
+            mut m,
+            b,
+            d,
+            l,
+            glsl,
+            a,
+            e,
+            dims,
+            curve,
+            deeps,
+            int2,
+            lift,
+            clear,
+            if l.ponds then start else l.half,
+        )
         low = emit(mut m, 61, b.float_t, [l.waterv[0]])
         high = emit(mut m, 61, b.float_t, [l.waterv[1]])
         met = emit(mut m, 186, d.bool_t, [high, b.zero])
@@ -6942,7 +7397,7 @@ fn glass_found(
         m.op(247, [after, 0])
         m.op(250, [met, more, after])
         m.op(248, [more])
-    for i in 0..(if l.watery then 0 else gfx3d.MIRROR_STEPS)
+    for i in 0..(if even then 0 else gfx3d.MIRROR_STEPS)
         mut part := start
         for _ in 0..i
             part = emit(mut m, 129, b.float_t, [part, b.one])
@@ -7001,7 +7456,7 @@ fn glass_found(
     hit = emit(mut m, 167, d.bool_t, [hit, emit(mut m, 188, d.bool_t, [gap, most])])
     mut sure := b.one
     mut places := List[int]()
-    if l.watery
+    if even
         # Towards a miss it fades into what it mirrors without the frame.
         sure = emit(mut m, 131, b.float_t, [b.one, emit(mut m, 12, b.float_t, [
             glsl,
@@ -7010,6 +7465,8 @@ fn glass_found(
             most,
             gap,
         ])])
+        if l.ponds
+            sure = emit(mut m, 169, b.float_t, [l.stands, sure, b.one])
         # Where that place was in the frame before.
         met_at := emit(mut m, 129, b.v3, [world, emit(mut m, 142, b.v3, [back, emit(
             mut m,
@@ -7048,7 +7505,14 @@ fn glass_found(
                 emit(mut m, 81, b.float_t, [dims, 2 + k]),
             ])
             wide := emit(mut m, 81, b.float_t, [dims, 2 + k])
-            places.push(emit(mut m, 136, b.float_t, [part, wide]))
+            # A dry pixel reads the middle of one pixel.
+            read := if l.ponds then emit(mut m, 169, b.float_t, [l.stands, part, emit(
+                mut m,
+                129,
+                b.float_t,
+                [emit(mut m, 12, b.float_t, [glsl, 8, part]), l.half],
+            )]) else part
+            places.push(emit(mut m, 136, b.float_t, [read, wide]))
             hit = emit(mut m, 167, d.bool_t, [hit, emit(mut m, 190, d.bool_t, [part, b.zero])])
             hit = emit(mut m, 167, d.bool_t, [hit, emit(mut m, 184, d.bool_t, [part, wide])])
             spots.push(emit(mut m, 110, b.int_t, [emit(mut m, 12, b.float_t, [
@@ -7084,7 +7548,7 @@ fn glass_found(
         emit(mut m, 133, b.float_t, [sharp, sure]),
     ])
     # Water's color is smoothed. OpImageSampleExplicitLod is 88.
-    shown := if l.watery then emit(mut m, 88, b.v4, [emit(mut m, 61, sampled_t, [glass]), emit(mut m, 80, v2, places), 2, b.zero]) else emit(
+    shown := if even then emit(mut m, 88, b.v4, [emit(mut m, 61, sampled_t, [glass]), emit(mut m, 80, v2, places), 2, b.zero]) else emit(
         mut m,
         95,
         b.v4,
@@ -7095,7 +7559,7 @@ fn glass_found(
         rgb = untoned(mut m, b, d, l, glsl, rgb)
     m.op(62, [l.glass_rgb, rgb])
     m.op(62, [l.glass_much, emit(mut m, 169, b.float_t, [hit, much, b.zero])])
-    if l.watery
+    if even
         m.op(249, [after])
         m.op(248, [after])
     m.op(249, [done])
@@ -7103,7 +7567,7 @@ fn glass_found(
 
 ## Walks water's mirrored line from `a` to `e` (std.gfx3d.120, soft.marched) to
 ## the first place that lies behind what the frame shows: leaves the place
-## before it in `l.waterv[0]` and it in `l.waterv[1]`, 0 without one.
+## before it in `l.waterv[0]` (it asks at the share `first` between two) and it in `l.waterv[1]`, 0 without one.
 fn water_walk(
     mut m Module,
     b Base,
@@ -7118,6 +7582,7 @@ fn water_walk(
     int2 int,
     lift int,
     clear int,
+    first int,
 )
     c := l.waterc
     f := b.float_t
@@ -7136,7 +7601,9 @@ fn water_walk(
         emit(mut m, 133, f, [tall, tall]),
     ])])
     asked := emit(mut m, 133, f, [emit(mut m, 133, f, [long, l.half]), c[17]])
-    steps := emit(mut m, 12, f, [glsl, 43, emit(mut m, 12, f, [glsl, 9, asked]), c[16], c[15]])
+    mut steps := emit(mut m, 12, f, [glsl, 43, emit(mut m, 12, f, [glsl, 9, asked]), c[16], c[15]])
+    if l.ponds
+        steps = emit(mut m, 169, f, [l.stands, steps, l.stand_steps])
     for id in l.waterv
         m.op(62, [id, b.zero])
     m.op(62, [l.i, b.c0])
@@ -7155,7 +7622,7 @@ fn water_walk(
     k := emit(mut m, 111, f, [i])
     m.op(250, [emit(mut m, 184, d.bool_t, [k, steps]), body, done])
     m.op(248, [body])
-    part := emit(mut m, 136, f, [emit(mut m, 129, f, [k, l.half]), steps])
+    part := emit(mut m, 136, f, [emit(mut m, 129, f, [k, first]), steps])
     t := emit(mut m, 133, f, [part, part])
     inside, _, gap, far := glass_at(mut m, b, d, l, glsl, a, e, t, dims, curve, deeps, int2)
     behind := emit(mut m, 167, d.bool_t, [glass_behind(mut m, b, d, l, inside, gap, far), emit(
@@ -8080,17 +8547,37 @@ fn lamp_light(
     # Surroundings stand in for the two colors (std.gfx3d.50): the cube towards
     # the mirrored line of sight, at the copy `gfx3d.mirror_level` names.
     # OpImageSampleExplicitLod is 88 and its Lod operand 2; OpFOrdGreaterThanEqual 190.
-    back_way := emit(mut m, 131, b.v3, [
+    mut back_way := emit(mut m, 131, b.v3, [
         emit(mut m, 142, b.v3, [unit, emit(mut m, 133, b.float_t, [l.sky[5], facing_eye])]),
         sight,
     ])
+    if l.walled
+        back_way = walled(mut m, b, d, l, glsl, back_way)
     # The sky itself is seen straight along the line of sight, at its
     # sharpest (std.gfx3d.56). OpFNegate is 127.
     behind := thrice(mut m, b, backdrop)
     seen_way := emit(mut m, 12, b.v3, [glsl, 46, back_way, emit(mut m, 127, b.v3, [sight]), behind])
     around := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, l.nth[8]])])
-    last := emit(mut m, 81, b.float_t, [around, 0])
-    held := emit(mut m, 12, b.float_t, [glsl, 43, gloss_seen, b.zero, emit(
+    # A quarter more than the copy's number says that the pictures are a live
+    # environment's, a half more that they hold gfx3d.LIVE_RANGE
+    # (std.gfx3d.136). Floor is 8 and Fract 10.
+    last_seen := emit(mut m, 81, b.float_t, [around, 0])
+    last := emit(mut m, 12, b.float_t, [glsl, 8, last_seen])
+    over := emit(mut m, 12, b.float_t, [glsl, 10, last_seen])
+    brighter := emit(mut m, 169, b.float_t, [
+        emit(mut m, 186, d.bool_t, [over, l.half]),
+        l.live_more,
+        b.one,
+    ])
+    # Where nothing gets wet the gloss is dry as it is.
+    mut gloss_by := gloss_seen
+    if l.dry_gloss != 0
+        gloss_by = emit(mut m, 169, b.float_t, [
+            emit(mut m, 186, d.bool_t, [over, b.zero]),
+            l.dry_gloss,
+            gloss_seen,
+        ])
+    held := emit(mut m, 12, b.float_t, [glsl, 43, gloss_by, b.zero, emit(
         mut m,
         133,
         b.float_t,
@@ -8102,11 +8589,9 @@ fn lamp_light(
         emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
     ])
     sharp := emit(mut m, 133, b.float_t, [copy, emit(mut m, 131, b.float_t, [b.one, backdrop])])
-    mirror_shown := emit(mut m, 88, b.v4, [
-        emit(mut m, 61, l.cube[1], [l.cube[3]]),
-        seen_way,
-        2,
-        sharp,
+    mirror_shown := emit(mut m, 142, b.v4, [
+        emit(mut m, 88, b.v4, [emit(mut m, 61, l.cube[1], [l.cube[3]]), seen_way, 2, sharp]),
+        brighter,
     ])
     # The sky's own cube, which `reflections` leaves as it is (std.gfx3d.57).
     mut shown := mirror_shown
@@ -8174,11 +8659,14 @@ fn lamp_light(
         m.op(247, [bounce_done, 0])
         m.op(250, [lighting, bounce_work, bounce_done])
         m.op(248, [bounce_work])
-        soft := emit(mut m, 88, b.v4, [
-            emit(mut m, 61, l.cube[1], [l.cube[3]]),
-            unit,
-            2,
-            emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
+        soft := emit(mut m, 142, b.v4, [
+            emit(mut m, 88, b.v4, [
+                emit(mut m, 61, l.cube[1], [l.cube[3]]),
+                unit,
+                2,
+                emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
+            ]),
+            brighter,
         ])
         soft_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [soft, soft, 0, 1, 2]))
         m.op(62, [l.bounced, emit(mut m, 142, b.v3, [soft_rgb, bounce])])
@@ -11055,6 +11543,23 @@ pub fn bloom_blur_fragment_words() List[int]
     m.op(56, [])
     finish(m)
 
+## The fragment shader that writes the texel under each pixel of the picture
+## at set 0, binding 0. The pipeline's blending mixes it with what is there: a
+## live environment on its way to the round drawn last (std.gfx3d.136).
+pub fn around_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    c := crease_start(mut m, entry, false)
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    x := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])])
+    y := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])])
+    m.op(62, [c.out_c, crease_texel(mut m, c, false, x, y)])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
 ## The fragment shader that writes each pixel's glow, the small picture at set
 ## 0, binding 0 stretched smoothly, times the strength (std.gfx3d.46). The
 ## pipeline's blending adds it to the frame.
@@ -13819,6 +14324,464 @@ pub fn grass_fragment_words() List[int]
     s.b(253, [])
     s.b(56, [])
     s.words(lead)
+
+# ---- Clouds with volume (std.gfx3d.141) ----
+
+## A fragment shader's first words, its place on the picture and its color, and
+## the push constants as `count` numbers: the lead, the place, the color and
+## the ids that `heap_push` reads them by.
+fn Sh.heap_start(mut self, vectors int)(List[int], int, int, int)
+    entry := self.id()
+    coord := self.id()
+    out_color := self.id()
+    block := self.id()
+    push := self.id()
+    self.types()
+    lead := [
+        2 * 65536 + 17,
+        1,
+        6 * 65536 + 11,
+        self.glsl,
+        0x4C534C47,
+        0x6474732E,
+        0x3035342E,
+        0,
+        3 * 65536 + 14,
+        0,
+        1,
+        7 * 65536 + 15,
+        4,
+        entry,
+        MAIN_A,
+        0,
+        coord,
+        out_color,
+        3 * 65536 + 16,
+        entry,
+        7,
+    ]
+    # BuiltIn 11 FragCoord 15, Location 30, Block 2, Offset 35.
+    self.mark(71, [coord, 11, 15])
+    self.mark(71, [out_color, 30, 0])
+    self.mark(71, [block, 2])
+    for k in 0..vectors
+        self.mark(72, [block, k, 35, 16 * k])
+    in_v4 := self.id()
+    out_v4 := self.id()
+    self.h(32, [in_v4, 1, self.v4])
+    self.h(59, [in_v4, coord, 1])
+    self.h(32, [out_v4, 3, self.v4])
+    self.h(59, [out_v4, out_color, 3])
+    mut members := [block]
+    for _ in 0..vectors
+        members.push(self.v4)
+    self.h(30, members)
+    # Storage class PushConstant is 9.
+    block_ptr := self.id()
+    self.h(32, [block_ptr, 9, block])
+    self.h(59, [block_ptr, push, 9])
+    self.b(54, [self.void_t, entry, 0, self.fn_t])
+    self.b(248, [self.id()])
+    (lead, coord, out_color, push)
+
+## The push constants of `heap_start`, each number by itself.
+fn Sh.heap_push(mut self, push int, vectors int) List[int]
+    ptr := self.id()
+    self.h(32, [ptr, 9, self.v4])
+    mut out := List[int]()
+    for k in 0..vectors
+        four := self.e(61, self.v4, [self.e(65, ptr, [push, self.i(k)])])
+        for c in 0..4
+            out.push(self.part(four, c))
+    out
+
+## A sampled picture at `set`, binding 0: its type and its variable. `dim` is 1
+## for a flat one and 2 for one with depth.
+fn Sh.heap_picture(mut self, set int, dim int)(int, int, int)
+    image_t := self.id()
+    sampled_t := self.id()
+    ptr := self.id()
+    held := self.id()
+    self.mark(71, [held, 34, set])
+    self.mark(71, [held, 33, 0])
+    self.h(25, [image_t, self.float_t, dim, 0, 0, 0, 1, 0])
+    self.h(27, [sampled_t, image_t])
+    self.h(32, [ptr, 0, sampled_t])
+    self.h(59, [ptr, held, 0])
+    (image_t, sampled_t, held)
+
+## The first part of `soft.heap_at` at `x`, `y`, `z`: how high in the layer it
+## is, how much of the heap stands over it and how much room the lumps leave,
+## which is 0 out of the layer.
+fn Sh.heap_room(mut self, p List[int], pattern (int, int), x int, y int, z int)(int, int, int)
+    zero := self.f(0.0)
+    one := self.f(1.0)
+    v2 := pattern.1
+    high := self.div(self.sub(self.sub(y, p[13]), p[3]), p[7])
+    # OpImageSampleExplicitLod is 88.
+    seen := self.e(88, self.v4, [
+        pattern.0,
+        self.e(80, v2, [self.mul(x, p[15]), self.mul(z, p[15])]),
+        2,
+        zero,
+    ])
+    heap := self.least(self.mul(self.sub(self.part(seen, 0), p[19]), p[23]), self.f(1.6))
+    over := self.most(self.sub(heap, high), zero)
+    held := self.ext(43, self.float_t, [high, zero, one])
+    room := self.sub(self.add(heap, self.f(0.12)), self.ext(26, self.float_t, [held, self.f(1.3)]))
+    # OpFOrdEqual is 180.
+    (high, over, self.pick(self.e(180, self.bool_t, [held, high]), room, zero))
+
+## The rest of `soft.heap_at`: how much cloud there is.
+fn Sh.heap_much(
+    mut self,
+    p List[int],
+    noise int,
+    high int,
+    room int,
+    x int,
+    y int,
+    z int,
+    fine bool,
+) int
+    zero := self.f(0.0)
+    one := self.f(1.0)
+    k := self.mul(p[15], self.f(gfx3d.HEAP_LUMPS))
+    at := self.scaled(self.vec3(x, y, z), k)
+    big := self.part(self.e(88, self.v4, [noise, at, 2, zero]), 0)
+    mut lumps := self.mul(self.f(0.68), big)
+    if fine
+        shift := self.f(0.4)
+        there := self.vadd(self.scaled(at, self.f(3.2)), self.vec3(shift, shift, shift))
+        small := self.part(self.e(88, self.v4, [noise, there, 2, zero]), 0)
+        lumps = self.add(lumps, self.mul(self.f(0.32), small))
+    else
+        lumps = self.add(lumps, self.f(0.16))
+    eaten := self.mul(self.mul(p[27], self.sub(one, lumps)), self.add(self.f(0.35), self.mul(
+        self.f(0.65),
+        self.least(self.mul(high, self.f(3.0)), one),
+    )))
+    full := self.ext(43, self.float_t, [self.mul(self.sub(room, eaten), self.f(3.5)), zero, one])
+    foot := self.least(self.div(high, self.add(self.f(0.05), self.mul(self.f(0.1), lumps))), one)
+    top := self.least(self.mul(self.sub(one, high), self.f(10.0)), one)
+    self.pick(self.less(zero, room), self.mul(full, self.mul(foot, top)), zero)
+
+## The fragment shader of the clouds' small picture, `soft.heap_seen`: their
+## light and how much they hide. The push constants are `Scene.heap_block`; the
+## pattern is at set 0 and `gfx3d.heap_noise` at set 2, both repeating.
+pub fn heap_fragment_words() List[int]
+    mut s := Sh(marks: [], head: [], body: [], next: 1)
+    lead, coord, out_color, push := s.heap_start(8)
+    _, flat_t, pattern_at := s.heap_picture(0, 1)
+    _, deep_t, noise_at := s.heap_picture(2, 2)
+    v2 := s.id()
+    s.h(23, [v2, s.float_t, 2])
+    # What the loop keeps, in variables of the function (storage class 7).
+    float_ptr := s.id()
+    int_ptr := s.id()
+    v3_ptr := s.id()
+    s.h(32, [float_ptr, 7, s.float_t])
+    s.h(32, [int_ptr, 7, s.int_t])
+    s.h(32, [v3_ptr, 7, s.v3])
+    step_at := s.e(59, int_ptr, [7])
+    open_at := s.e(59, float_ptr, [7])
+    away_at := s.e(59, float_ptr, [7])
+    sum_at := s.e(59, v3_ptr, [7])
+    t_at := s.e(59, float_ptr, [7])
+    close_at := s.e(59, float_ptr, [7])
+    gone_at := s.e(59, float_ptr, [7])
+    zero := s.f(0.0)
+    one := s.f(1.0)
+    p := s.heap_push(push, 8)
+    pattern := (s.e(61, flat_t, [pattern_at]), v2)
+    noise := s.e(61, deep_t, [noise_at])
+    spot := s.e(61, s.v4, [coord])
+    sx := s.part(spot, 0)
+    sy := s.part(spot, 1)
+    way := s.unit(s.vadd(
+        s.vadd(s.vec3(p[0], p[1], p[2]), s.scaled(s.vec3(p[4], p[5], p[6]), sx)),
+        s.scaled(s.vec3(p[8], p[9], p[10]), sy),
+    ))
+    # gfx3d.grain of the texel.
+    grain := s.add(s.mul(s.floor(sx), s.f(0.06711056)), s.mul(s.floor(sy), s.f(0.00583715)))
+    wide := s.mul(s.f(52.9829189), s.sub(grain, s.floor(grain)))
+    start := s.sub(wide, s.floor(wide))
+    eye := s.vec3(p[12], p[13], p[14])
+    up := s.part(way, 1)
+    # GLSL.std.450 FAbs is 4.
+    rise := s.pick(s.less(s.ext(4, s.float_t, [up]), s.f(0.0001)), s.f(0.0001), up)
+    begin := s.div(p[3], rise)
+    end := s.div(s.add(p[3], p[7]), rise)
+    first := s.most(s.least(begin, end), zero)
+    last := s.least(s.most(begin, end), s.add(first, s.mul(p[7], s.f(6.0))))
+    short := s.most(s.mul(p[7], s.f(0.045)), s.mul(first, s.f(0.004)))
+    long_one := s.most(s.mul(s.sub(last, first), s.f(0.025)), short)
+    meets := s.e(167, s.bool_t, [s.less(first, last), s.less(first, p[11])])
+    sun := s.vec3(p[16], p[17], p[18])
+    dense := s.div(s.f(gfx3d.HEAP_DENSE), p[7])
+    mu := s.dot(way, sun)
+    k15 := s.f(1.5)
+    glare := s.add(
+        s.div(s.f(0.35 * 0.64), s.ext(26, s.float_t, [s.sub(s.f(1.36), s.mul(s.f(1.2), mu)), k15])),
+        s.div(s.f(0.65 * 0.99), s.ext(26, s.float_t, [s.add(s.f(1.01), s.mul(s.f(0.2), mu)), k15])),
+    )
+    s.b(62, [step_at, s.i(0)])
+    s.b(62, [open_at, s.pick(meets, one, zero)])
+    s.b(62, [away_at, zero])
+    s.b(62, [sum_at, s.vec3(zero, zero, zero)])
+    s.b(62, [t_at, s.add(first, s.mul(start, long_one))])
+    s.b(62, [close_at, zero])
+    s.b(62, [gone_at, long_one])
+    head := s.id()
+    asks := s.id()
+    work := s.id()
+    next := s.id()
+    done := s.id()
+    s.b(249, [head])
+    s.b(248, [head])
+    # OpLoopMerge is 246, OpSLessThan 177, OpLogicalAnd 167.
+    s.b(246, [done, next, 0])
+    s.b(249, [asks])
+    s.b(248, [asks])
+    n := s.e(61, s.int_t, [step_at])
+    open := s.e(61, s.float_t, [open_at])
+    t := s.e(61, s.float_t, [t_at])
+    s.b(250, [
+        s.e(167, s.bool_t, [s.e(177, s.bool_t, [n, s.i(gfx3d.HEAP_STEPS)]), s.e(167, s.bool_t, [
+            s.less(t, last),
+            s.less(s.f(0.01), open),
+        ])]),
+        work,
+        done,
+    ])
+    s.b(248, [work])
+    here := s.vadd(eye, s.scaled(way, t))
+    x := s.part(here, 0)
+    y := s.part(here, 1)
+    z := s.part(here, 2)
+    high, over, room := s.heap_room(p, pattern, x, y, z)
+    gone := s.e(61, s.float_t, [gone_at])
+    back := s.id()
+    on := s.id()
+    either := s.id()
+    began := s.e(167, s.bool_t, [s.less(zero, room), s.less(short, gone)])
+    s.b(247, [either, 0])
+    s.b(250, [began, back, on])
+    # The cloud began since the last place: back to just past it.
+    s.b(248, [back])
+    s.b(62, [t_at, s.add(s.most(s.sub(t, gone), first), s.mul(start, short))])
+    s.b(62, [close_at, s.add(s.div(long_one, short), s.f(2.0))])
+    s.b(62, [gone_at, short])
+    s.b(249, [either])
+    s.b(248, [on])
+    close := s.e(61, s.float_t, [close_at])
+    step := s.pick(s.less(zero, close), short, long_one)
+    kept := s.pick(s.less(zero, room), s.most(close, s.f(3.0)), close)
+    s.b(62, [close_at, s.most(s.sub(kept, one), zero)])
+    s.b(62, [gone_at, step])
+    s.b(62, [t_at, s.add(t, step)])
+    lumpy := s.id()
+    clear := s.id()
+    inside := s.less(zero, room)
+    s.b(247, [clear, 0])
+    s.b(250, [inside, lumpy, clear])
+    s.b(248, [lumpy])
+    much := s.heap_much(p, noise, high, room, x, y, z, true)
+    cloudy := s.id()
+    past := s.id()
+    some := s.less(zero, much)
+    s.b(247, [past, 0])
+    s.b(250, [some, cloudy, past])
+    s.b(248, [cloudy])
+    # The cloud between here and the sun, in ever longer steps.
+    mut deep := zero
+    mut far := 0.0
+    mut long := 0.06
+    for j in 0..gfx3d.HEAP_SUN_STEPS
+        there := s.vadd(here, s.scaled(sun, s.mul(p[7], s.f(far + long * 0.5))))
+        tx := s.part(there, 0)
+        ty := s.part(there, 1)
+        tz := s.part(there, 2)
+        rises, _, space := s.heap_room(p, pattern, tx, ty, tz)
+        found := s.heap_much(p, noise, rises, space, tx, ty, tz, j < 2)
+        deep = s.add(deep, s.mul(found, s.f(long)))
+        far += long
+        long = long * 1.8
+    deep = s.mul(deep, s.f(gfx3d.HEAP_DENSE))
+    direct := s.add(
+        s.mul(s.mul(glare, s.exp(s.sub(zero, deep))), s.f(0.75)),
+        s.mul(s.f(0.55), s.exp(s.mul(deep, s.f(-0.18)))),
+    )
+    above := s.add(s.f(0.22), s.mul(s.f(0.95), s.exp(s.mul(over, s.f(-1.5)))))
+    color := s.vadd(
+        s.vadd(
+            s.scaled(s.vec3(p[20], p[21], p[22]), direct),
+            s.scaled(s.vec3(p[24], p[25], p[26]), above),
+        ),
+        s.scaled(s.vec3(p[28], p[29], p[30]), s.mul(s.f(0.6), s.sub(one, high))),
+    )
+    left := s.exp(s.sub(zero, s.mul(s.mul(much, dense), step)))
+    taken := s.mul(open, s.sub(one, left))
+    s.b(62, [sum_at, s.vadd(s.e(61, s.v3, [sum_at]), s.scaled(color, taken))])
+    s.b(62, [away_at, s.add(s.e(61, s.float_t, [away_at]), s.mul(taken, t))])
+    s.b(62, [open_at, s.mul(open, left)])
+    s.b(249, [past])
+    s.b(248, [past])
+    s.b(249, [clear])
+    s.b(248, [clear])
+    s.b(249, [either])
+    s.b(248, [either])
+    s.b(249, [next])
+    s.b(248, [next])
+    s.b(62, [step_at, s.iadd(n, s.i(1))])
+    s.b(249, [head])
+    s.b(248, [done])
+    hides := s.pick(meets, s.sub(one, s.e(61, s.float_t, [open_at])), zero)
+    away := s.div(s.e(61, s.float_t, [away_at]), s.most(hides, s.f(0.000001)))
+    fade := s.mul(s.div(away, p[11]), s.f(1.6))
+    shown := s.exp(s.sub(zero, s.mul(fade, fade)))
+    light := s.scaled(s.e(61, s.v3, [sum_at]), shown)
+    s.b(62, [out_color, s.e(80, s.v4, [
+        s.part(light, 0),
+        s.part(light, 1),
+        s.part(light, 2),
+        s.mul(hides, shown),
+    ])])
+    s.b(253, [])
+    s.b(56, [])
+    s.words(lead)
+
+## The fragment shader that lays the clouds over the frame, the rest of
+## `soft.heap_clouds`: the color and how much of the frame it takes the place
+## of. The push constants are `Scene.heap_over`; the small picture is at set 0
+## and the frame's depths at set 2.
+pub fn heap_over_fragment_words() List[int]
+    mut s := Sh(marks: [], head: [], body: [], next: 1)
+    lead, coord, out_color, push := s.heap_start(3)
+    small_t, small_held_t, small_at := s.heap_picture(0, 1)
+    deep_at := s.id()
+    s.mark(71, [deep_at, 34, 2])
+    s.mark(71, [deep_at, 33, 0])
+    deep_ptr := s.id()
+    s.h(32, [deep_ptr, 0, small_held_t])
+    s.h(59, [deep_ptr, deep_at, 0])
+    iv2 := s.id()
+    s.h(23, [iv2, s.int_t, 2])
+    zero := s.f(0.0)
+    one := s.f(1.0)
+    half := s.f(0.5)
+    c0 := s.i(0)
+    p := s.heap_push(push, 3)
+    spot := s.e(61, s.v4, [coord])
+    sx := s.part(spot, 0)
+    sy := s.part(spot, 1)
+    # OpImage is 100 and OpImageFetch 95.
+    deeps := s.e(100, small_t, [s.e(61, small_held_t, [deep_at])])
+    z := s.part(s.e(95, s.v4, [deeps, s.e(80, iv2, [s.to_i(sx), s.to_i(sy)]), 2, c0]), 0)
+    # soft.heap_before.
+    rise := s.add(p[0], s.add(s.mul(p[1], sx), s.mul(p[2], sy)))
+    tiny := s.f(0.000001)
+    steep := s.pick(s.less(s.ext(4, s.float_t, [rise]), tiny), tiny, rise)
+    far := s.div(p[5], s.sub(z, p[4]))
+    begin := s.div(s.sub(p[6], p[3]), steep)
+    end := s.div(s.sub(s.add(p[6], p[7]), p[3]), steep)
+    first := s.most(s.least(begin, end), zero)
+    last := s.most(begin, end)
+    before := s.pick(
+        s.less(first, last),
+        s.ext(43, s.float_t, [
+            s.div(s.mul(s.sub(far, first), s.f(4.0)), s.most(s.sub(last, first), tiny)),
+            zero,
+            one,
+        ]),
+        zero,
+    )
+    share := s.pick(s.less(z, s.f(gfx3d.HEAP_SKY)), before, one)
+    # The nine texels around the pixel.
+    small := s.e(100, small_t, [s.e(61, small_held_t, [small_at])])
+    mut places := List[List[int]]()
+    mut counts := List[List[int]]()
+    for axis, value in [sx, sy].enumerate()
+        u := s.div(value, s.f(gfx3d.HEAP_SHRINK.to_float()))
+        whole := s.floor(u)
+        a := s.sub(s.sub(u, whole), half)
+        less := s.sub(half, a)
+        more := s.add(half, a)
+        counts.push([
+            s.mul(half, s.mul(less, less)),
+            s.sub(s.f(0.75), s.mul(a, a)),
+            s.mul(half, s.mul(more, more)),
+        ])
+        end_at := s.sub(p[10 + axis], one)
+        mut three := List[int]()
+        for k in 0..3
+            three.push(s.to_i(s.ext(43, s.float_t, [
+                s.add(whole, s.f(k.to_float() - 1.0)),
+                zero,
+                end_at,
+            ])))
+        places.push(three)
+    mut sum := s.e(80, s.v4, [zero, zero, zero, zero])
+    for m in 0..3
+        for n in 0..3
+            texel := s.e(95, s.v4, [small, s.e(80, iv2, [places[0][n], places[1][m]]), 2, c0])
+            # OpVectorTimesScalar is 142 and OpFAdd 129.
+            sum = s.e(129, s.v4, [sum, s.e(142, s.v4, [texel, s.mul(counts[0][n], counts[1][m])])])
+    hides := s.part(sum, 3)
+    over := s.div(one, s.most(hides, s.f(0.002)))
+    color := s.scaled(s.vec3(s.part(sum, 0), s.part(sum, 1), s.part(sum, 2)), over)
+    toned := s.heap_toned(color, p[8], p[9], sx, sy)
+    laid := s.mul(s.pick(s.less(s.f(0.002), hides), hides, zero), share)
+    s.b(62, [out_color, s.e(80, s.v4, [
+        s.part(toned, 0),
+        s.part(toned, 1),
+        s.part(toned, 2),
+        laid,
+    ])])
+    s.b(253, [])
+    s.b(56, [])
+    s.words(lead)
+
+## `color` as the frame shows it (std.gfx3d.39, .100 and .101): with the
+## exposure and the tone of `Scene.graded` at the place `x`, `y`.
+fn Sh.heap_toned(mut self, color int, exposure int, tone int, x int, y int) int
+    zero := self.f(0.0)
+    one := self.f(1.0)
+    ones := self.vec3(one, one, one)
+    zeros := self.vec3(zero, zero, zero)
+    e := self.scaled(color, exposure)
+    soft := self.e(136, self.v3, [e, self.vadd(e, ones)])
+    k003 := self.f(0.03)
+    k059 := self.f(0.59)
+    k014 := self.f(0.14)
+    film := self.e(136, self.v3, [
+        self.vmul(e, self.vadd(self.scaled(e, self.f(2.51)), self.vec3(k003, k003, k003))),
+        self.vadd(
+            self.vmul(e, self.vadd(self.scaled(e, self.f(2.43)), self.vec3(k059, k059, k059))),
+            self.vec3(k014, k014, k014),
+        ),
+    ])
+    second := self.pick(self.less(self.f(1.5), tone), one, zero)
+    third := self.pick(self.less(self.f(2.5), tone), one, zero)
+    curved := self.vmix(self.vmix(e, soft, second), film, third)
+    back := self.f(1.0 / 2.2)
+    encoded := self.ext(26, self.v3, [
+        self.ext(43, self.v3, [curved, zeros, ones]),
+        self.vec3(back, back, back),
+    ])
+    mixed := self.bent_tone(encoded, e, tone)
+    graded := self.pick(self.less(self.f(0.5), tone), one, zero)
+    seen := self.vmix(self.ext(43, self.v3, [color, zeros, ones]), mixed, graded)
+    # gfx3d.grain, less a half, over 255, when the tone has a quarter more.
+    sum := self.add(
+        self.mul(self.floor(x), self.f(0.06711056)),
+        self.mul(self.floor(y), self.f(0.00583715)),
+    )
+    wide := self.mul(self.f(52.9829189), self.sub(sum, self.floor(sum)))
+    grain := self.div(self.sub(self.sub(wide, self.floor(wide)), self.f(0.5)), self.f(255.0))
+    dithers := self.less(self.f(0.1), self.sub(tone, self.floor(tone)))
+    k := self.pick(dithers, grain, zero)
+    self.vadd(seen, self.vec3(k, k, k))
 
 # ---- Rain (std.gfx3d.116) ----
 
