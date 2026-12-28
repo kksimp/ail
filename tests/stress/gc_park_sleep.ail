@@ -1,0 +1,37 @@
+# stress.gc: tasks sleep while another thread collects (mem.gc.2, conc.cancel.2). A sleep inside `with` holds
+# its thread, parked for the collector. A thread that parks twice there can be left marked running while it
+# waits for the collection, which then never ends; `AIL_GC_VERIFY=snapshot-poison` traps the second park.
+
+use std.time
+
+fn sleeper(m Mutex[int], rounds int) int
+    mut n := 0
+    for i in 0..rounds
+        with m as mut x
+            time.sleep_ms(1)
+            x += 1
+        n += 1
+    n
+
+fn free_sleeper(rounds int) int
+    mut n := 0
+    for i in 0..rounds
+        time.sleep_ms(1)
+        n += 1
+    n
+
+fn main() !
+    m := Mutex(0)
+    g := TaskGroup[int]()
+    g.add(spawn sleeper(m, 300))
+    g.add(spawn free_sleeper(300))
+    mut kept := List[str]()
+    for i in 0..400000
+        s := "item{i}"
+        if i % 1000 == 0
+            kept.push(s)
+    ran := g.wait_all()?
+    if ran[0] != 300 or ran[1] != 300 or m.get() != 300 or kept.len() != 400 or kept[399] != "item399000"
+        print("STRESS RED {ran} {kept.len()}")
+    else
+        print("STRESS GREEN")

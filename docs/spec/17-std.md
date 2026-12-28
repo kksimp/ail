@@ -1544,7 +1544,7 @@ fn main()
 
 **std.io.1** — `read_line() str?` reads one line from standard input,
 without its line ending (`\n` or `\r\n`), or returns `none` at the end of
-input. Bytes that aren't UTF-8 become U+FFFD. *(ADR 0157)*
+input. Bytes that aren't UTF-8 become U+FFFD. Tasks that read standard input at once each get whole lines, and each line goes to one of them. *(ADR 0157)*
 
 ```ail rules=std.io.1
 use std.io
@@ -2430,7 +2430,7 @@ without its `\n` or `\r\n`, or absent at the end of the stream;
 how long a read, write or connect may make no progress before kind
 `timed_out`; `c.peer() str`; and `c.close()`. A `Conn` and a `Server`
 handle are used from one task at a time (`Server.accept` excepted; a `Conn`
-may be read in one task while another writes, `std.net.http2.19`). After
+may be read in one task while another writes, `std.net.http2.19`; a read by a second task waits for the first to return). After
 `close`, every operation fails with kind `closed`. `read_bytes` and
 `write_bytes` are the undecoded forms (`std.net.16`). *(ADR 0421)*
 
@@ -3251,7 +3251,7 @@ fn main() !
 The tests are `tests/native/run/net_grpc.ail` (the protocol layer) and `tests/native/run/net_grpc_server.ail` (calls over raw HTTP/2 frames) and `tests/native/run/net_grpc_client.ail` (the client against the server); `tools/grpc-interop/run.sh` checks the server against Python grpcio (unary, all streaming kinds, errors, a 1 MB message).
 
 
-**std.net.73** — `udp(addr str) Udp ! NetError` opens a UDP socket bound to `addr`, `HOST:PORT` as for `listen` (`std.net.12`): port 0 takes a free port, host `0.0.0.0` every interface. `u.addr() str` is the bound `ip:port`. `u.close()` closes the socket; after it every call fails with kind `Closed`. Like the rest of `std.net` it is IPv4 only, and one task at a time receives on a `Udp`; any task may send on it, also while another receives, and each datagram goes out whole (ADR 1239 amendment). It is closed once, when no task uses it. The effects are `net` and `io` (`std.net.1`): a socket is a client until it sends. Under `--allow` (`eff.allow.4`) binding a port other than 0 needs `net.serve` for that port, since other programs send to it. *(ADR 1239)*
+**std.net.73** — `udp(addr str) Udp ! NetError` opens a UDP socket bound to `addr`, `HOST:PORT` as for `listen` (`std.net.12`): port 0 takes a free port, host `0.0.0.0` every interface. `u.addr() str` is the bound `ip:port`. `u.close()` closes the socket; after it every call fails with kind `Closed`. Like the rest of `std.net` it is IPv4 only, and one task at a time receives on a `Udp` (a second one waits for each datagram to be taken out whole); any task may send on it, also while another receives, and each datagram goes out whole (ADR 1239 amendment). It is closed once, when no task uses it. The effects are `net` and `io` (`std.net.1`): a socket is a client until it sends. Under `--allow` (`eff.allow.4`) binding a port other than 0 needs `net.serve` for that port, since other programs send to it. *(ADR 1239)*
 
 **std.net.74** — `u.send_to(addr str, data bytes) ! NetError` sends `data` as one datagram to `HOST:PORT`, the host resolved as for `connect`. A datagram holds at most 65507 bytes (more fails with kind `Other`) and may be empty. Sending does not mean arriving: a datagram can be lost, repeated or reordered, and a send to a port where nothing listens still succeeds. A name that has no address fails with kind `NotFound`, a malformed address with `BadUrl`. Under `--allow` the destination needs `net` for its host and port. *(ADR 1239)*
 
@@ -4064,7 +4064,7 @@ hi`. `float() float` returns a uniformly distributed float with `0 <= x <
 **std.random.3** — The functions draw from one generator. `seed(s int)`, or
 `ail run --seed S`, sets its state from `s`: the draws that follow are then a
 function of `s` and of the calls made, so a run repeats. Without a seed the
-generator starts from the clock. The sequence for a given seed is not
+generator starts from the clock. Tasks share the generator: no two draws use the same state of it. The sequence for a given seed is not
 specified across releases. `--seed` needs an integer (exit status 2
 otherwise). *(ADR 0206, ADR 0207)*
 

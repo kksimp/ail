@@ -1,0 +1,128 @@
+## The counts suite (gate.counts.1-3, ADR 1790): a change that keeps every answer right but makes programs slower.
+##   ./ail run tools/gate/counts.ail             compare with tests/counts/expected.txt
+##   ./ail run tools/gate/counts.ail --write     write that file again, after a change that was meant
+##   ./ail run tools/gate/counts.ail --write FILE...     also add these programs
+## Each line of the file is `PROGRAM NAME NUMBER`: `par` loops that run in parallel, `vec` loops that work on several
+## elements at a time, `copy` places that copy a list, a map or a struct that holds one (`ail build --counts PROGRAM`).
+## Fewer `par` or `vec`, or more `copy`, is red; a better number is a note. No program is run and no executable is
+## written, so the numbers are the same on every host.
+
+EXPECTED := "tests/counts/expected.txt"
+NAMES := ["par", "vec", "copy"]
+## Builds at a time: each takes up to about 300 MB.
+WIDTH := 2
+SHOWN := 12
+
+struct Counted
+    program str
+    ## In the order of `NAMES`; empty when the program did not build.
+    numbers List[int]
+    ## The rest of the report: a line per function.
+    fns List[str]
+    ## Standard error: the reason a build failed, or the loops that run in order.
+    err str
+
+fn counted(program str) Counted
+    mut c := Counted(program: program, numbers: [], fns: [], err: "")
+    r := proc.run("./ail", ["build", "--counts", program], "", 600000) else
+        c.err = "could not start ./ail"
+        return c
+    c.err = r.err.trim()
+    # The check before the build may print a line of its own.
+    said := r.out.lines()
+    mut at := 0
+    while at < said.len() and not said[at].starts_with("{NAMES[0]} ")
+        at += 1
+    all := said[at..]
+    if r.status != 0 or all.len() < NAMES.len()
+        return c
+    for i, name in NAMES.enumerate()
+        w := all[i].words()
+        if w.len() != 2 or w[0] != name
+            c.err = "`--counts` printed `{all[i]}`, not `{name} N`"
+            c.numbers = []
+            return c
+        c.numbers.push(w[1].to_int() else -1)
+    c.fns = all[NAMES.len()..]
+    c
+
+## The functions that count for `name`, those with the most first.
+fn makers(c Counted, name str) List[str]
+    mut found := List[(int, str)]()
+    for l in c.fns
+        w := l.words()
+        at := w.index_of(name) else continue
+        n := w[at + 1].to_int() else 0
+        if n > 0
+            found.push((0 - n, "  {n} in {w[1]}"))
+    [f.1 for f in found.sorted()]
+
+fn main() !
+    args := env.args()
+    write := args.len() > 0 and args[0] == "--write"
+    mut want := Map[str, int]()
+    mut programs := Set[str]()
+    text := fs.read_text(EXPECTED) else ""
+    for l in text.lines()
+        w := l.words()
+        if w.is_empty() or w[0] == "#"
+            continue
+        if w.len() != 3 or not NAMES.contains(w[1])
+            io.eprint("{EXPECTED}: `{l}` is not `PROGRAM NAME NUMBER`")
+            io.exit(2)
+        programs.add(w[0])
+        want["{w[0]} {w[1]}"] = w[2].to_int() else -1
+    if write
+        for f in args[1..]
+            programs.add(f)
+    list := programs.sorted()
+    mut out := ["# Written by `./ail run tools/gate/counts.ail --write` (gate.counts.2, ADR 1790)."]
+    mut reds := 0
+    mut better := 0
+    mut at := 0
+    while at < list.len()
+        group := list[at..(at + WIDTH).min(list.len())]
+        at += WIDTH
+        mut tasks := TaskGroup[Counted]()
+        for p in group
+            tasks.add(spawn counted(p))
+        for c in tasks.wait_all()?
+            if c.numbers.is_empty()
+                reds += 1
+                print("RED counts {c.program}: did not build\n{c.err}")
+                continue
+            for i, name in NAMES.enumerate()
+                got := c.numbers[i]
+                key := "{c.program} {name}"
+                out.push("{key} {got}")
+                if write
+                    continue
+                was := want.get(key) else
+                    reds += 1
+                    print("RED counts {key}: no line in {EXPECTED}")
+                    continue
+                if got == was
+                    continue
+                if (got > was) != (name == "copy")
+                    better += 1
+                    print("NOTE counts {key}: {was} before, {got} now, which is better")
+                    continue
+                reds += 1
+                print("RED counts {key}: {was} before, {got} now")
+                if name == "copy"
+                    for l in makers(c, name).take(SHOWN)
+                        print(l)
+                elif c.err != ""
+                    print(c.err)
+    if write and reds == 0
+        fs.make_dir("tests/counts")?
+        fs.write_text(EXPECTED, "{out.join("\n")}\n")?
+        print("{EXPECTED}: {list.len()} programs")
+        return
+    if reds > 0 and not write
+        print("a program got slower: see its functions with `./ail build --counts PROGRAM`, here and before the change; when it was meant, run `./ail run tools/gate/counts.ail --write`")
+    if better > 0
+        print("some numbers are better: write the file again with `./ail run tools/gate/counts.ail --write`, so they stay")
+    print("COUNTS {if reds == 0 and not list.is_empty() then "GREEN" else "RED"} {list.len()} programs")
+    if list.is_empty() or reds > 0
+        io.exit(1)

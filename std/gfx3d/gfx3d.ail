@@ -5325,10 +5325,11 @@ pub fn Scene.detail_scale(self, height float) float
 
 ## Whether the item has a finish that the scene holds.
 pub fn Scene.finished(self, item Instance) bool
-    if self.finishes.len() == 0 or (item.finish == none and item.finish_over == none)
-        return false
-    first, over := self.finishes_of(item)
-    first != none or over != none
+    # Asked for every item of a frame: no pair of numbers is made for it.
+    most := self.finishes.len().min(MAX_FINISHES)
+    first := item.finish else -1
+    over := item.finish_over else -1
+    (first >= 0 and first < most) or (over >= 0 and over < most)
 
 ## The numbers of an item's finishes that the scene holds, each `none`
 ## when the item names none or one the scene has not.
@@ -5645,6 +5646,8 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
     mut last := (-1, -1, -1, -1, -1, -1)
     mut last_alpha := 0.0
     mut last_veil := none
+    wears := self.finishes.len() > 0
+    edged := not map and self.fringes()
     for n in order
         item := self.items[n]
         # For the shadow map an item goes by the mesh that casts for it, and
@@ -5665,6 +5668,11 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
             + (if item.unshaded() then 0x20000000000000 else 0)
             # Dyed items go together in whatever rows (std.gfx3d.142).
             + (if item.dye_row != none then 0x40000000000000 else 0)
+            # What wears a finish draws apart: a GPU draws the rest without the
+            # finishes' code (std.gfx3d.117). So does what has a soft edge, which
+            # is asked of a draw's first item.
+            + (if wears and not map and self.finished(item) then 0x80000000000000 else 0)
+            + (if edged and self.fringe_of(n) > 0.0 then 0x100000000000000 else 0)
         if not item.clear()
             and (item.emissive == none or item.dye_row != none)
             and item.layers == none
@@ -6094,25 +6102,25 @@ pub fn Scene.plan_kept_into(
         plan.records.reserve((casters.len() + seen.len()) * INSTANCE_BYTES)
         # Which cells of items lie beside each nearer square (std.gfx3d.96).
         beside := if rects.len() > 0 then self.cells_outside(held, rects) else List[bool]()
-        for batch in self.batches(casters, joints: joints, map: true)
+        # By number, so that no batch's list of items is copied.
+        mut drawn := self.batches(casters, joints: joints, map: true)
+        for at in 0..drawn.len()
             mut near0 := -1
             mut near1 := -1
             mut near2 := -1
-            mut sorted := batch
             if rects.len() > 0
-                items, a, b, c := self.by_square(
-                    batch.items,
+                a, b, c := self.by_square(
+                    mut drawn[at].items,
                     held.reach,
                     held.cell_of,
                     beside,
                     rects,
                 )
-                sorted.items = items
                 near0 = a
                 near1 = b
                 near2 = c
             mut run := self.run_kept(
-                sorted,
+                drawn[at],
                 joints,
                 mut plan.records,
                 mut plan.joints,
@@ -6124,7 +6132,7 @@ pub fn Scene.plan_kept_into(
             run.near2 = near2
             plan.map.push(run)
             if q := under
-                plan.rain_from(run, sorted.items, held, q.matrix)
+                plan.rain_from(run, drawn[at].items, held, q.matrix)
         # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`. Of a
         # lamp in `lamps_held` the renderer still has the squares, from a
@@ -6202,54 +6210,70 @@ fn Scene.cells_outside(self, placed Places, rects List[float]) List[bool]
         out.extend(placed.cells_beside(side, up, mid, half))
     out
 
-## `items` with those over the nearest square of `rects` first, then those
-## over the next, and so on, each group in its order, and how many of them the
-## first one, two and three squares draw (-1 for a square there is not).
-## `spans` is `Places.reach`, `beside` is `cells_outside`.
+## Puts those of `items` over the nearest square of `rects` first, then those
+## over the next, and so on, each group in its order, and returns how many of
+## them the first one, two and three squares draw (-1 for a square there is
+## not). `spans` is `Places.reach`, `beside` is `cells_outside`. Items already
+## in that order, as most are, are left as they are and nothing is allocated.
 fn Scene.by_square(
     self,
-    items List[int],
+    mut items List[int],
     spans List[float],
     cell_of List[int],
     beside List[bool],
     rects List[float],
-)(List[int], int, int, int)
+)(int, int, int)
     steps := rects.len() / 4
     cells := if steps > 0 then beside.len() / steps else 0
-    mut of := List[int]()
-    of.reserve(items.len())
-    mut counts := [0, 0, 0, 0]
+    mut near0 := 0
+    mut near1 := 0
+    mut near2 := 0
     mut ordered := true
     mut last := 0
-    for n in items
-        r := n * 6
-        mut found := steps
-        for k in 0..steps
-            if cells > 0 and beside[k * cells + cell_of[n]]
-                continue
-            if spans[r] <= rects[k * 4 + 1]
-                and spans[r + 3] >= rects[k * 4]
-                and spans[r + 1] <= rects[k * 4 + 3]
-                and spans[r + 4] >= rects[k * 4 + 2]
-                found = k
-                break
-        of.push(found)
-        counts[found] += 1
+    for i in 0..items.len()
+        found := square_of(items[i], spans, cell_of, beside, cells, rects)
+        if found == 0
+            near0 += 1
+        elif found == 1
+            near1 += 1
+        elif found == 2
+            near2 += 1
         if found < last
             ordered = false
         last = found
-    near0 := counts[0]
-    near1 := if steps > 1 then near0 + counts[1] else -1
-    near2 := if steps > 2 then near0 + counts[1] + counts[2] else -1
-    if ordered
-        return (items, near0, near1, near2)
-    mut at := [0, near0, near0 + counts[1], near0 + counts[1] + counts[2]]
-    mut out := [0 for _ in 0..items.len()]
-    for i in 0..items.len()
-        k := of[i]
-        out[at[k]] = items[i]
-        at[k] += 1
-    (out, near0, near1, near2)
+    near1 += near0
+    near2 += near1
+    if not ordered
+        mut out := [0 for _ in 0..items.len()]
+        mut at := [0, near0, near1, near2]
+        for i in 0..items.len()
+            k := square_of(items[i], spans, cell_of, beside, cells, rects)
+            out[at[k]] = items[i]
+            at[k] += 1
+        items = out
+    (near0, if steps > 1 then near1 else -1, if steps > 2 then near2 else -1)
+
+## The first of the squares of `rects` that caster `n` reaches, their number
+## for none.
+fn square_of(
+    n int,
+    spans List[float],
+    cell_of List[int],
+    beside List[bool],
+    cells int,
+    rects List[float],
+) int
+    r := n * 6
+    steps := rects.len() / 4
+    for k in 0..steps
+        if cells > 0 and beside[k * cells + cell_of[n]]
+            continue
+        if spans[r] <= rects[k * 4 + 1]
+            and spans[r + 3] >= rects[k * 4]
+            and spans[r + 1] <= rects[k * 4 + 3]
+            and spans[r + 4] >= rects[k * 4 + 2]
+            return k
+    steps
 
 ## For a renderer's clocks: how many casters and triangles each of the sun's
 ## `squares` squares of the shadow map draws of `plan`. `indices` holds the
@@ -7670,12 +7694,17 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         out.at[k + 20] = z.z * wz
     out.cells_follow()
 
+## The number a renderer gives `Scene.reach`: another whenever a mesh it holds
+## may have gained or lost its vertices.
+pub fn held_key(meshes int, loaded int, hollowed int) int
+    (meshes * 1048576 + loaded) * 1048576 + hollowed % 1048576
+
 ## Fills `out.reach` for the light as it is now, after `Scene.place` into the
 ## same `out`: only for the items placed anew since the last call and those
 ## that started or stopped casting, or for all when the light has turned or a
 ## mesh has gained or lost its vertices. The result is what `light_matrix`,
 ## `shadow_squares` and `casters` take as `spans`.
-pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
+pub fn Scene.reach(self, mut out Places, meshes List[Mesh], held int? = none)
     count := self.items.len()
     side, up, along := self.map_frame(out)
     turned := out.lit.len() != 9
@@ -7697,9 +7726,12 @@ pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
         for n in 0..out.stale.len()
             out.stale[n] = true
     # A mesh that gains or loses its vertices changes what its items cast.
-    mut hollow := 0
-    for mesh in meshes
-        hollow = (hollow * 31 + (if mesh.vertex_count() == 0 then 2 else 1)) % 1000000007
+    # A renderer says when that may have happened (`held`): reading every
+    # mesh it holds each frame costs.
+    mut hollow := held else 0
+    if held == none
+        for mesh in meshes
+            hollow = (hollow * 31 + (if mesh.vertex_count() == 0 then 2 else 1)) % 1000000007
     if hollow != out.hollow
         out.hollow = hollow
         for n in 0..out.stale.len()
@@ -10184,9 +10216,11 @@ pub fn Hider.hide(mut self, scene Scene, mut seen List[int], places Places, mesh
     self.gone.clear()
     if not self.on or seen.len() < 2 or scene.items.len() >= HIDE_ITEMS
         return
+    # Only what is in view is asked: reading every mesh held costs.
     mut some := false
-    for k in 0..meshes.len()
-        if meshes[k].solid.len() == 6
+    for n in seen
+        mesh := scene.items[n].mesh
+        if mesh >= 0 and mesh < meshes.len() and meshes[mesh].solid.len() == 6
             some = true
             break
     if not some

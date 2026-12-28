@@ -1,0 +1,26 @@
+## Which items share a draw when some wear a finish (std.gfx3d.117): never one
+## with a finish and one without, nor one with a soft edge and one without;
+## for the shadow map all of them.
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 9.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    leaf := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0, cutoff: 0.5)
+    mut items := [leaf for _ in 0..6]
+    for k, finish in [-1, 0, 1, 7, 1, -1].enumerate()
+        items[k].finish = if finish < 0 then none else finish
+    items[5].finish_over = 0
+    mut scene := gfx3d.scene(cam, items, 0)
+    all := [0, 1, 2, 3, 4, 5]
+    print("no finishes: {[batch.items for batch in scene.batches(all)]}")
+    # 0 has no soft edge, 1 has one, 7 is not in the table, and the second
+    # finish of an item counts as well.
+    scene.finishes = [gfx3d.Finish(sheen: 0x807060), gfx3d.Finish(fringe: 1.0)]
+    print("two finishes: {[batch.items for batch in scene.batches(all)]}")
+    print("wearing one: {[k for k in all if scene.finished(scene.items[k])]}")
+    print("for the shadow map: {[batch.items for batch in scene.batches(all, map: true)]}")
+    # Glass keeps its order, and a run ends where a finish begins.
+    for k in all
+        scene.items[k].cutoff = 0.0
+        scene.items[k].alpha = 0.5
+    print("glass: {[batch.items for batch in scene.batches(all)]}")

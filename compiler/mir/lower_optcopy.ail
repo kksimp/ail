@@ -26,7 +26,8 @@ fn Lower.own_as(mut self, e ast.Expr, v Val, t Ty, pos ast.Pos) int
 ## a parameter or another binding whose content somebody else holds.
 fn Lower.opt_live(self, e ast.Expr) bool
     match e
-        Method(_, name, _, _) => hands_out(name)
+        # `config.find(xs)` is a function of a module: its result is a value of its own.
+        Method(r, name, _, _) => hands_out(name) and self.module_name(r) == none
         Member(_, f, _) => lay.taken.contains(f)
         Name(n, _) =>
             key := self.lookup(n) else return true
@@ -118,32 +119,3 @@ fn unwraps_branch(e ast.Expr) bool
         OrElse(x, _, _) => is_branchy(x) or unwraps_branch(x)
         Try(x, _, _) => is_branchy(x) or unwraps_branch(x)
         _ => false
-
-## `if v := m.get(k)`: `v` is the stored element read in place. When the block may change the collection, `v`
-## is a copy.
-fn Lower.opt_bound(mut self, c ast.Cond, o Val, body List[ast.Stmt]) Val
-    if not self.opt_object(o.ty)
-        return o
-    match c
-        Bind(n, _, x) =>
-            if self.opt_live(x) and read_after_change(x, n, body)
-                return self.own_result(o)
-            o
-        Test => o
-
-## Whether `body` changes the variable that `x`, a method that hands out an element of a collection or a field, reads,
-## and reads `n` in that statement or a later one.
-fn read_after_change(x ast.Expr, n str, body List[ast.Stmt]) bool
-    root := match x
-        Method(r, name, _, _) =>
-            if not hands_out(name)
-                return false
-            path_root(r) else return false
-        Member => path_root(x) else return false
-        _ => return false
-    mut changed := false
-    for s in body
-        changed = changed or stmt_mutates(s, root)
-        if changed and stmt_reads(s, n)
-            return true
-    false
