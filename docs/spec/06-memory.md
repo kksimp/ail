@@ -343,15 +343,18 @@ fn main()
 what it cost. `gc.hint() bool` is "now is a cheap moment": when at least half of the
 bytes the heap goal allows have been allocated since the last collection it collects now
 and returns `true`; otherwise it does nothing and returns `false`. It never collects
-sooner than that, so calling it in a loop costs a load and a compare. `gc.stats()` returns
+sooner than that, so calling it in a loop costs a load and a compare. In a program built with
+`--gc low-pause` it starts a collection that goes on beside the program and returns `true`
+at once; while one runs, or its memory is still being taken back, it does nothing and returns
+`false`. `gc.stats()` returns
 a `Map[str, int]` with `collections` (since the start), `pause_us` (all pauses),
-`max_pause_us` (the longest), `hinted` (collections a hint started) and `live_bytes`
-(after the last collection). Neither needs a capability. The time of a collection stays
+`max_pause_us` (the longest), `hinted` (collections a hint started, one ahead of
+`collections` while that one runs) and `live_bytes` (after the last collection). Neither needs a capability. The time of a collection stays
 unspecified (`mem.nospec.1`); a hint changes when, not whether, memory is reclaimed.
 The pauses are not the whole cost of a collection: a sweep left to the allocator is paid
 after the pause. A program that draws frames should time its frames and judge by the
 longest, not by `max_pause_us`.
-*(ADR 1397, ADR 1762)*
+*(ADR 1397, ADR 1762, ADR 1874)*
 
 ```ail rules=mem.gc.8
 use std.gc
@@ -669,6 +672,7 @@ program prints or returns.
 | `AIL_THREADS` | Size of the task pool, 1 to 64; anything else is ignored | `native.task.1`, `conc.par.17`, ADR 0599 |
 | `AIL_PARALLEL=0` | Runs `par for` and tensor regions in order | `conc.par.8` |
 | `AIL_GC_STATS` | Before each sweep, live bytes and blocks per object kind on standard error | ADR 0564 |
+| `AIL_GC_LOG=1` | After each stop of the collector, one line on standard error with the time each phase took | ADR 1872 |
 | `AIL_GC_GOAL_MB` | The least megabytes allocated between collections; a positive whole number, else exit 2 | `mem.gc.9`, ADR 1414 |
 | `AIL_GC_GROWTH` | Heap growth in percent of the live bytes; a positive whole number, else exit 2 | `mem.gc.9`, ADR 1414 |
 | `AIL_GC_BOUND` | `1`: with threads the floor less the live bytes, and at least half of it, is the least goal (`mem.gc.5`). Off by default | `mem.gc.5`, ADR 1560 |
