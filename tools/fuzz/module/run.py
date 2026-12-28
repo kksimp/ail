@@ -29,12 +29,8 @@ ALLOWED = {
     "expr.bind.14": "only the program's own main file gets unused-name warnings (expr.bind.14)",
     "expr.bind.15": "only the program's own main file gets unused-name warnings (expr.bind.14)",
 }
-# A rule that says nothing yet in a module about these words (ADR 1868, second step).
-LATER = {
-    "mod.unit.1": re.compile(r"is a prelude (type|trait);|is already a built-in trait"),
-    "expr.bind.5": re.compile(r"is already (a|an|the) (prelude |built-in )?(type|trait)"),
-    "trait.method.7": re.compile(""),
-}
+# An error that is still a warning in an imported module (ADR 1868).
+WARNS = ("expr.bind.5", "trait.method.7")
 # One program and rule each: the difference is right there.
 ALLOWED_IN = {
     ("cases/error_decl_errors", "expr.block.2"): "`main` is an ordinary function in a module, so it is checked as one",
@@ -112,7 +108,8 @@ def compare(ail, work, name, files):
         for k in sorted(alone.keys() ^ got.keys()):
             if k[4] in ALLOWED or (name.split(":")[0], k[4]) in ALLOWED_IN:
                 continue
-            if k in alone and k[4] in LATER and LATER[k[4]].search(alone[k]):
+            other = (*k[:3], "warning" if k in alone else "error", k[4])
+            if k[4] in WARNS and other in (got if k in alone else alone):
                 continue
             found.append((way, "missed" if k in alone else "extra", k, alone.get(k) or got.get(k)))
     if not found:

@@ -18,6 +18,8 @@ struct Apart
     ## with one of those (mod.unit.1).
     prelude Set[str]
     core Set[str]
+    ## Which of `core` are types ("type") and traits ("trait").
+    core_kind Map[str, str]
 
 ## The standard modules the prelude's own code uses (`load_json` reads a file).
 PRELUDE_USES := ["fs"]
@@ -41,7 +43,13 @@ fn resolve(prog ast.Program, diags List[syntax.Diag], packages pkg.Packages, cor
 
 fn new_apart(prog ast.Program, core int) Apart
     mut root := Set[str]()
-    mut out := Apart(marked: Set[str](), clash: Set[str](), prelude: Set[str](), core: Set[str]())
+    mut out := Apart(
+        marked: Set[str](),
+        clash: Set[str](),
+        prelude: Set[str](),
+        core: Set[str](),
+        core_kind: Map[str, str](),
+    )
     mut names := List[(str, ast.Pos)]()
     for f in prog.fns
         if f.within == ast.Within.TopLevel and f.owner == none
@@ -50,8 +58,13 @@ fn new_apart(prog ast.Program, core int) Apart
         names.push((s.name, s.pos))
     for e in prog.enums
         names.push((e.name, e.pos))
+    for n in names
+        if is_prelude(n.1) and n.1.line <= core and n.0.chars()[0].is_upper()
+            out.core_kind[n.0] = "type"
     for t in prog.traits
         names.push((t.name, t.pos))
+        if is_prelude(t.pos) and t.pos.line <= core
+            out.core_kind[t.name] = "trait"
     for c in prog.consts
         names.push((c.name, c.pos))
     for n in names
@@ -67,6 +80,21 @@ fn new_apart(prog ast.Program, core int) Apart
         if out.prelude.contains(n) and not out.core.contains(n)
             out.clash.add(n)
     out
+
+## mod.unit.1, trait.op.1: an item of a module may not have the name of a prelude type or trait. The checker, which
+## knows a module's items as `m.NAME`, says so for the root module's.
+fn core_clash(apart Apart, name str, is_type bool, at ast.Pos) syntax.Diag?
+    built_in := is_type and check.built_in_name(name) and not check.PRELUDE_FNS.contains(name)
+    kind := apart.core_kind.get(name) else if built_in then "type" else ""
+    if kind == ""
+        return none
+    alt := check.prelude_alt(name)
+    diag(
+        "mod.unit.1",
+        at,
+        "`{name}` is a prelude {kind}; rename yours, e.g. `{alt}`",
+        "names are unique within a module; rename one",
+    )
 
 ## The runtime's standard module that `t` names, or "" for an import that names nothing; none for another module.
 fn std_name(t Target) str?

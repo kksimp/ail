@@ -70,19 +70,19 @@ fn Lower.lower_extern(mut self, f ast.FnDecl, name str, params List[int])
 
 ## `mem.NAME(args)` (unsafe.mem.1-3).
 fn Lower.lower_mem_call(mut self, name str, npos ast.Pos, args List[ast.Arg]) Val?
-    u8 := Ty.Sized("u8")
+    byte := Ty.Sized("u8")
     if name == "null" and args.len() == 0
-        return Val(id: konst(0, Ty.Ptr(u8)), ty: Ty.Ptr(u8))
+        return Val(id: konst(0, Ty.Ptr(byte)), ty: Ty.Ptr(byte))
     # ffi.cb.3: the C entry of a declared function, as a pointer.
     if name == "c_fn" and args.len() == 1
         a := cb_arg(args[0].value)?
-        return Val(id: op("copy", [a.id], Ty.Ptr(u8)), ty: Ty.Ptr(u8))
+        return Val(id: op("copy", [a.id], Ty.Ptr(byte)), ty: Ty.Ptr(byte))
     if args.len() == 0
         return unsupported(npos, "`mem.{name}`")
     a := lower_value(args[0].value, if name == "alloc" then Ty.Int else none)?
     if name == "cstr" and args.len() == 1 and a.ty == Ty.Str
-        return Val(id: call("rt.mem_cstr", [a.id], Ty.Ptr(u8)), ty: Ty.Ptr(u8))
-    if name == "from_cstr" and args.len() == 1 and a.ty == Ty.Ptr(u8)
+        return Val(id: call("rt.mem_cstr", [a.id], Ty.Ptr(byte)), ty: Ty.Ptr(byte))
+    if name == "from_cstr" and args.len() == 1 and a.ty == Ty.Ptr(byte)
         ptr_trap_unless(
             op("ne", [a.id, konst(0, Ty.Int)], Ty.Bool),
             "unsafe.mem.1",
@@ -91,7 +91,7 @@ fn Lower.lower_mem_call(mut self, name str, npos ast.Pos, args List[ast.Arg]) Va
             npos,
         )
         return Val(id: call("rt.mem_from_cstr", [a.id], Ty.Str), ty: Ty.Str)
-    if name == "copy" and args.len() == 2 and a.ty == Ty.Ptr(u8)
+    if name == "copy" and args.len() == 2 and a.ty == Ty.Ptr(byte)
         return self.mem_copy(a, args[1].value, npos)
     if name == "free" and args.len() == 1
         if ptr_target(a.ty) == Ty.Unknown
@@ -158,9 +158,9 @@ fn Lower.lower_mem_call(mut self, name str, npos ast.Pos, args List[ast.Arg]) Va
 ## nothing and looks at no pointer; else `dst` is checked as a write of that
 ## many bytes is (unsafe.ptr.4-6).
 fn Lower.mem_copy(mut self, dst Val, from ast.Expr, npos ast.Pos) Val?
-    u8 := Ty.Sized("u8")
-    src := deref_use(lower_value(from, Ty.List(u8))?, expr_pos(from))
-    if src.ty != Ty.List(u8)
+    byte := Ty.Sized("u8")
+    src := deref_use(lower_value(from, Ty.List(byte))?, expr_pos(from))
+    if src.ty != Ty.List(byte)
         return unsupported(npos, "`mem.copy` from a `{src.ty.name()}`")
     n := op("len", [src.id], Ty.Int)
     # 0 copied, 1 past a block's end, 2 a freed block, 3 a null pointer.
