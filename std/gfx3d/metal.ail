@@ -4922,14 +4922,16 @@ GRASS_POINTS := [9, 5, 3]
 GRASS_LOT := 256
 LOT_BYTES := 8
 
-## What the shader is told of the squares `from` to before `to` whose blades
-## have `points` points: a `Lot` for each 256 blades of one or what is left.
-fn grass_lots(tiles List[gfx3d.GrassTile], from int, to int, points int) List[u8]
+## Which of `GRASS_POINTS` a square's blades are drawn with.
+fn points_slot(points int) int
+    if points >= 9 then 0 elif points >= 5 then 1 else 2
+
+## What the shader is told of the squares `from` to before `to`: a `Lot` for
+## each 256 blades of one or what is left.
+fn grass_lots(tiles List[gfx3d.GrassTile], from int, to int) List[u8]
     mut out := List[u8]()
     for n in from..to
         tile := tiles[n]
-        if (if tile.points >= 9 then 9 elif tile.points >= 5 then 5 else 3) != points
-            continue
         square := (tile.tx & 0xFFFF) + (tile.tz & 0xFFFF) * 65536
         step := if tile.step >= 16 then 2 elif tile.step >= 4 then 1 else 0
         mut at := 0
@@ -5033,12 +5035,18 @@ fn Metal.encode_grass(
             at := gfx3d.GRASS_FRAME_FLOATS + field * own
             put_floats(block, floats.slice(at, at + own))
             msg3(enc, "setVertexBytes:length:atIndex:", address(block), own * 4, 9)
-            # The near squares have the most points, so the kinds go from near
-            # to far as the squares do.
-            for slot, ends in GRASS_POINTS.enumerate()
-                lots := grass_lots(tiles, from, to, ends)
-                if lots.len() == 0
-                    continue
+            # The squares keep their order: where two blades are equally far the
+            # first drawn is seen. So a draw ends where the points change, some
+            # twenty times in a field, at the squares nearest to the camera.
+            mut first := from
+            while first < to
+                slot := points_slot(tiles[first].points)
+                ends := GRASS_POINTS[slot]
+                mut last := first
+                while last < to and points_slot(tiles[last].points) == slot
+                    last += 1
+                lots := grass_lots(tiles, first, last)
+                first = last
                 put_floats(how, [ends.to_float(), if swap then 1.0 else 0.0])
                 msg3(enc, "setVertexBytes:length:atIndex:", address(how), 8, 2)
                 mut sent := 0
