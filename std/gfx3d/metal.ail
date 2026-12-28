@@ -659,7 +659,9 @@ SHADERS := """
         // A first probe below 0 says the box is clean everywhere and holds none of
         // them (`probes.open_card`).
         int low = 13 + (int(o4.w) + int(first.x + counts.x * (first.y + counts.y * first.z))) * 38;
-        if (o4.w < 0.0 || pr[low + 1].w > 0.5) \{
+        // Without bit 524288 (gfx3d.EXTRA_WALLS) every cell is clean, and
+        // the slow sum below is not in the shader (std.gfx3d.153).
+        if ((fx_set & 524288) == 0 || o4.w < 0.0 || pr[low + 1].w > 0.5) \{
             constexpr sampler blend(filter::linear, address::clamp_to_edge);
             float3 size = pr[0].yzw;
             float3 at3 = min(max(fr, float3(0.0)), counts - 1.0) + float3(0.5, 0.5, 0.5 + pr[3 + 3 * b].w);
@@ -3791,6 +3793,7 @@ FX_FULL := 131071
     + gfx3d.EXTRA_FINE
     + gfx3d.EXTRA_BEADS
     + gfx3d.EXTRA_SNOW
+    + gfx3d.EXTRA_WALLS
 
 FX_TOLD := FX_FULL - 256
 
@@ -3966,6 +3969,8 @@ pub struct Metal
     probed List[List[u8]]
     probes int
     probes_in int
+    ## By handle, whether the probes need the slow sum (`Probes.walled`).
+    walls List[bool]
     ## Each handle's probes as a picture (`Probes.sampled`), its size, and the
     ## texture that holds the one in `probes_in`, with that texture's size.
     pics List[bytes]
@@ -5172,6 +5177,7 @@ pub fn open() Metal ! MetalError
         probed: [],
         probes: 0,
         probes_in: -1,
+        walls: [],
         pics: [],
         pic_sizes: [],
         pic: 0,
@@ -6468,7 +6474,7 @@ fn Metal.stand_ins(mut self, mut wanted List[(int, int)])
 ## effects. Without a `prepare` the set with every effect is made first.
 fn Metal.choose_lit(mut self, scene gfx3d.Scene, slots List[int]) ! MetalError
     self.shaders_ready()?
-    mask := scene.lit_extras() & FX_TOLD
+    mask := (scene.lit_extras() & FX_TOLD) + self.walls_of(scene)
     at := self.set_of(mask)
     self.lit_now = at
     bare_mask := mask - (mask & FX_WORN)
@@ -6626,6 +6632,26 @@ fn Metal.scene_ready(mut self, mut wanted List[(int, int)], scene gfx3d.Scene) !
             # Only a finish gives a soft edge.
             worn.push(edge)
     mask := scene.lit_extras() & FX_TOLD
+    if scene.probes == none
+        self.sets_ready(mut wanted, scene, mask, slots, worn)
+        return
+    # Both with and without the slow sum of the probes, so that a wall that
+    # goes up or comes down in play makes no pipeline (std.gfx3d.153). What
+    # the scene has now is asked for last.
+    walls := self.walls_of(scene)
+    self.sets_ready(mut wanted, scene, mask + gfx3d.EXTRA_WALLS - walls, slots, worn)
+    self.sets_ready(mut wanted, scene, mask + walls, slots, worn)
+
+## The part of `scene_ready` for the set of effects `mask`, with the kinds of
+## item of the scene in `slots` and those that wear a finish in `worn`.
+fn Metal.sets_ready(
+    mut self,
+    mut wanted List[(int, int)],
+    scene gfx3d.Scene,
+    mask int,
+    slots List[int],
+    worn List[int],
+)
     self.told.mask = self.told.mask | mask
     at := self.set_of(mask)
     bare := self.set_of(mask - (mask & FX_WORN))
@@ -7573,7 +7599,11 @@ pub fn Metal.hold_probes(
     floats List[float],
     size (int, int, int),
     texels List[u8],
+    walls bool,
 )
+    while self.walls.len() <= handle
+        self.walls.push(false)
+    self.walls[handle] = walls
     while self.probed.len() <= handle
         self.probed.push([])
         self.pics.push(bytes.from_list([]))
@@ -7585,6 +7615,11 @@ pub fn Metal.hold_probes(
     self.probed[handle] = bytes_
     if self.probes_in == handle
         self.probes_in = -1
+
+## `gfx3d.EXTRA_WALLS` when `scene`'s probes need the slow sum, else 0.
+fn Metal.walls_of(self, scene gfx3d.Scene) int
+    want := scene.probes else return 0
+    if want >= 0 and want < self.walls.len() and self.walls[want] then gfx3d.EXTRA_WALLS else 0
 
 ## Copies `scene`'s probes into the buffer the mesh shader reads.
 fn Metal.ready_probes(mut self, scene gfx3d.Scene)

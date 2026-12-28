@@ -1,0 +1,46 @@
+# ADR 1885: a second mesh shader for probes with nothing between them
+
+- Status: Accepted
+- Date: 2026-12-28
+- Decided by: AI (delegated, ADR 0076)
+- Spec: std.gfx3d.153
+
+## Context
+
+A cell of light probes is clean when its eight probes see one another: a card
+blends them with three reads of a picture. Other cells weigh the eight probes
+one by one in a loop (ADR 1806). On an Apple M2 at 1920x1080, `levels.ail` at
+high (2026-12-28, three turns each, frame time):
+
+| mesh shader | frame | light probes' share |
+|---|---|---|
+| as before | 23.07 ms | 3.21 ms |
+| every cell marked clean, loop in the shader | 22.18 ms | 2.30 ms |
+| the loop not in the shader | 20.29 ms | 0.44 ms |
+| the same, picture in 8 bits a channel | 20.22 ms | 0.41 ms |
+| the same, no picture reads | 19.99 ms | 0.16 ms |
+
+The loop costs 1.9 ms by being in the shader, when no pixel runs it. The
+reason is a guess (the registers it holds).
+
+## Decision
+
+The effect bit `gfx3d.EXTRA_WALLS` says that probes need the loop. A renderer
+adds it for probes where `walled()` is true, so the pipelines with and without
+the loop are two sets like those of any other effect: a set with the loop can
+stand in for one without. `prepare` of a scene with probes makes both, so that
+a change of the probes in play makes no pipeline. The set with every effect
+holds the loop.
+
+## Cost
+
+Loading a scene with probes makes its mesh pipelines twice. A scene whose
+cells are not all clean runs the same shader as before.
+
+## Rejected alternatives
+
+- A choice for each box: a scene with one box gains nothing.
+- A choice for each item: the large surfaces, most of the pixels, touch cells
+  near walls; only small items would move, and draws would have to be split.
+- A picture in 8 bits a channel: no faster, and light bands.
+- Marking every cell clean: light passes through walls.
