@@ -93,6 +93,11 @@ func record(ms: Int, rate: Double, ch: Int) {
 }
 
 
+/// With AIL_AUDIO_FAKE=1 the output is a pretend device (the silent clock) that the
+/// requests `unplug` and `plug` take away and bring back, for a test (std.audio.14).
+let fakeMode: Bool = !nullMode && ProcessInfo.processInfo.environment["AIL_AUDIO_FAKE"] == "1"
+var fakePlugged = true
+
 /// A running output stream (spec std.audio.12): chunks queue on one player node;
 /// `played` counts frames that have been heard, `scheduled` frames queued.
 /// With `--null` (or AIL_AUDIO_NULL=1) there is no device: the clock runs in real
@@ -114,7 +119,9 @@ final class OutStream {
     var scheduled = 0
     var played = 0
     var generation = 0
-    let silent = nullMode
+    let silent = nullMode || fakeMode
+    /// The pretend device went away and none has come yet.
+    var lost = false
     let rate: Double
     var paused = false
     var nplayed = 0.0
@@ -161,6 +168,7 @@ final class OutStream {
 
     /// False when there is no output device to take it (std.audio.14).
     func write(_ data: Data, f32: Bool = false) -> Bool {
+        if fakeMode && !fakePlugged { return false }
         if !silent && !engine.isRunning && !restart(paused: paused) { return false }
         guard let buf = makeBuffer(fmt: fmt, ch: ch, data: data, f32: f32) else { return true }
         let frames = Int(buf.frameLength)
@@ -172,6 +180,16 @@ final class OutStream {
             lock.unlock()
         }
         return true
+    }
+
+    /// The pretend device's `unplug` and `plug`.
+    func pretend(_ plugged: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        if !plugged {
+            generation += 1; scheduled = 0; played = 0; nplayed = 0; lost = true
+        } else if lost {
+            lost = false; routes += 1
+        }
     }
 
     /// Drops everything queued and zeroes the clock (for a seek).
