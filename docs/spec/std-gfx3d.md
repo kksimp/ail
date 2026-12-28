@@ -178,7 +178,11 @@ kept within 1.55 of it. *(ADR 1692)*
 
 **std.gfx3d.20** — `renderer.update_mesh(handle, mesh)` replaces a mesh, on the
 GPU too, and `renderer.remove_mesh(handle)` frees it: instances that still name
-it draw and pick nothing. A handle is not given out again. *(ADR 1692)*
+it draw and pick nothing. A handle is not given out again. A frame that is
+still being drawn when its mesh or texture goes shows it as it was, and on
+Vulkan the program does not wait for that frame: the memory is let go once the
+card has finished with it. When the GPU has no room for the new mesh,
+`update_mesh` fails and the handle keeps the mesh it had. *(ADR 1692, ADR 1887)*
 
 **std.gfx3d.138** — After `renderer.save_memory()` a renderer with a GPU keeps
 of each mesh, once the GPU has it, only its points, triangles, joints, weights,

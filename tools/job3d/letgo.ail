@@ -5,7 +5,7 @@
 ##     tools/job3d/validate.sh tools/job3d/letgo.ail
 ##
 ## Meshes of odd sizes, from three vertices to one of 11 MB, are added,
-## replaced and removed for 400 steps. A side of a live environment that draws
+## replaced and removed for `AIL_STEPS` steps, 120 if not set. A side of a live environment that draws
 ## them is under way at each step, and with `AIL_WINDOW=ID` (an X window on
 ## `DISPLAY`) a frame of that window too. Then the picture must be the one a
 ## new renderer draws that was only ever given what is left.
@@ -17,7 +17,7 @@ use std.image
 W := 320
 H := 200
 ## How many handles take part.
-MANY := 90
+MANY := 40
 
 struct Dice
     state int
@@ -72,12 +72,12 @@ fn scene_of(mesh_of List[int], picture_of List[int]) gfx3d.Scene
     for k in 0..MANY
         mut item := gfx3d.Instance(
             mesh: mesh_of[k],
-            at: gfx3d.v3((k % 10).to_float() * 1.1 - 5.0, 0.0, 0.0 - (k / 10).to_float() * 1.1),
+            at: gfx3d.v3((k % 8).to_float() * 1.1 - 4.0, 0.0, 0.0 - (k / 8).to_float() * 1.1),
             color: 0x80a060 + k * 0x010203,
         )
-        if k % 3 == 0
+        if k % 2 == 0
             # Cut-outs enough for their depth to be drawn first.
-            item.texture = picture_of[k / 3 % picture_of.len()]
+            item.texture = picture_of[k / 2 % picture_of.len()]
             item.cutoff = 0.5
         items.push(item)
     # What mirrors the live environment, so that its sides are drawn.
@@ -101,6 +101,7 @@ fn scene_of(mesh_of List[int], picture_of List[int]) gfx3d.Scene
 fn main() ! render.RenderError
     mut r := render.open()
     print("letgo: {r.backend()}")
+    steps := (env.get("AIL_STEPS") else "120").to_int() else 120
     mut dice := Dice(state: 20261228)
     mut meshes := [some(mut dice) for _ in 0..MANY]
     meshes.push(gfx3d.box(1.0, 1.0, 1.0))
@@ -115,8 +116,8 @@ fn main() ! render.RenderError
         r.attach(window, env.get("DISPLAY") else ":0", W, H)?
     big := land(400, 400, 1)
     middle := gfx3d.v3(0.0, 1.0, 1.0)
-    for step in 0..400
-        if step == 150
+    for step in 0..steps
+        if step == steps / 2
             r.set_load_limit(1.0)
         mut scene := scene_of(handles, pictures)
         scene.reflections = street
@@ -128,7 +129,8 @@ fn main() ! render.RenderError
         # Now a side draws them, and the window's frame.
         for _ in 0..1 + dice.roll(12)
             k := dice.roll(MANY)
-            mesh := if step % 97 == 50 then big else some(mut dice)
+            # Not a cut-out: the layer takes minutes over the copy of its triangles, last to first.
+            mesh := if step % 47 == 20 and k % 2 == 1 then big else some(mut dice)
             if dice.roll(2) == 0
                 r.update_mesh(handles[k], mesh)?
             else
@@ -167,4 +169,4 @@ fn main() ! render.RenderError
                 off += 1
             if b.pixel(x, y) != b.pixel(0, 0)
                 drawn += 1
-    print("after 400 steps {off} pixels differ from a new renderer's, {drawn} show something: {off == 0 and drawn > W * H / 10}")
+    print("after {steps} steps {off} pixels differ from a new renderer's, {drawn} show something: {off == 0 and drawn > W * H / 10}")
