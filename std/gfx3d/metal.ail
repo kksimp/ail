@@ -1337,13 +1337,19 @@ SHADERS := """
         }
         if ((fx_set & 2560) == 2560 && veil == 0) \{
             float2 spot = in.world.xz * f.extra.z;
-            float wave = 0.0;
-            if (!leaf && lies > 0.95 && open > 0.0 && leafy < 1.0)
-                wave = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
             // gfx3d.puddle_from.
             float rest = 1.0 - saturate(f.extra.y);
             float rest4 = rest * rest * rest * rest;
             float from = 0.165 + 0.52 * rest + 0.315 * rest4 * rest4 * rest4 * rest4;
+            float wave = 0.0;
+            if (!leaf && lies > 0.95 && open > 0.0 && leafy < 1.0) \{
+                // The finer half only where it can change the puddle: at a rim.
+                float wide = 0.65 * puddle_wave(spot);
+                float small = 0.0;
+                if (wide + 0.35 > from && wide < from + 0.151)
+                    small = puddle_wave(spot * 2.03 + float2(17.3, 5.1));
+                wave = wide + 0.35 * small;
+            }
             puddle = leaf ? 0.0 : smoothstep(from, from + 0.15, wave) * smoothstep(0.95, 0.99, lies) * open * (1.0 - leafy);
             n = normalize(mix(n, float3(0.0, 1.0, 0.0), puddle));
             // With puddles, water stands only in them.
@@ -1401,7 +1407,9 @@ SHADERS := """
                     float facing_eye = max(abs(dot(n, to_eye / away)), 0.001);
                     keeps = 1.0 - smoothstep(0.5, 1.0, away * f.veils[8].x / (90.0 * facing_eye));
                 }
-                float2 drops = ring_slope(in.world.xz, f.veils[0].z, f.veils[8].x);
+                // No drop's squares where the rings have faded out.
+                float2 drops = float2(0.0);
+                if (keeps > 0.0) drops = ring_slope(in.world.xz, f.veils[0].z, f.veils[8].x);
                 n = normalize(n - float3(drops.x, 0.0, drops.y) * (f.veils[0].w * ringed * keeps));
             }
         }
