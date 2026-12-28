@@ -4454,7 +4454,7 @@ fn Vulkan.bind_probes(mut self, scene gfx3d.Scene, set int) ! VulkanError
     if need > self.probes_bytes
         if old := self.probes_block
             unsafe
-                _ := vkQueueWaitIdle(self.queue)
+                _ := vkQueueWaitIdle_parked(self.queue)
                 vkDestroyBuffer(self.device, old.buffer, 0)
                 vkFreeMemory(self.device, old.memory, 0)
         self.probes_bytes = need.max(1024)
@@ -4493,7 +4493,7 @@ fn Vulkan.bind_probes(mut self, scene gfx3d.Scene, set int) ! VulkanError
 fn Vulkan.make_pic(mut self, size (int, int, int)) ! VulkanError
     if self.pic != 0
         unsafe
-            _ := vkQueueWaitIdle(self.queue)
+            _ := vkQueueWaitIdle_parked(self.queue)
             vkDestroyImageView(self.device, self.pic_view, 0)
             vkDestroyImage(self.device, self.pic, 0)
             vkFreeMemory(self.device, self.pic_memory, 0)
@@ -5012,7 +5012,7 @@ fn Vulkan.redye(mut self, at int, tex gfx3d.Texture) ! VulkanError
                 others.push(wait)
         self.row_waits = others
         unsafe
-            check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+            check(vkQueueWaitIdle_parked(self.queue), "vkQueueWaitIdle")?
             for one in old
                 vkDestroyDescriptorPool(self.device, one[3], 0)
                 if one[0] != 0
@@ -8938,7 +8938,7 @@ fn Vulkan.drop_round(mut self, handle int) ! VulkanError
     r := self.rounds.get(handle) else return
     self.rounds.remove(handle)
     unsafe
-        check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        check(vkQueueWaitIdle_parked(self.queue), "vkQueueWaitIdle")?
         for frame in r.frames
             vkDestroyFramebuffer(self.device, frame, 0)
         for view in r.faces.concat(r.views)
