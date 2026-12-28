@@ -11107,6 +11107,8 @@ pub struct Ground
     pub state image.Image? = none
     ## Whether the `growth` is past half dry anywhere, where seed heads grow.
     pub heads bool = false
+    ## A height that no point of the ground is above.
+    pub top float = 1.0e30
 
 ## A ground that was released: nothing grows on it and it holds nothing.
 pub fn no_ground() Ground
@@ -11128,6 +11130,7 @@ pub fn ground(
     mut bare := [false for _ in 0..tiles * tiles]
     mut heads := false
     mut most := [1.0 for _ in 0..(if growth == none then 0 else tiles * tiles)]
+    mut top := heights[0]
     cell := size / (across - 1).to_float()
     for tz in 0..tiles
         for tx in 0..tiles
@@ -11143,6 +11146,7 @@ pub fn ground(
                     high = high.max(heights[z * across + x])
             lows[tz * tiles + tx] = low
             highs[tz * tiles + tx] = high
+            top = top.max(high)
             if img := cover
                 px0 := (tx.to_float() * GRASS_TILE / size * img.width.to_float()).floor().to_int()
                 pz0 := (tz.to_float() * GRASS_TILE / size * img.height.to_float()).floor().to_int()
@@ -11197,6 +11201,7 @@ pub fn ground(
         most: most,
         state: grass_state(cover, growth, size),
         heads: heads,
+        top: top,
     )
 
 ## How much of the ground grass of `density`, a share of a field's, hides
@@ -11905,6 +11910,18 @@ pub fn grass_over(
     color, share, _ := lawn_at(fields, block, grounds, p)
     (color, share)
 
+## The height at and over which nothing lies on the ground of `field`
+## (std.gfx3d.115): the highest of `ground` and `GRASS_OVER`, and a little
+## more, for the rounding of a GPU's numbers. A pixel that high is done
+## before it reads the ground. A world that curves down with the distance is
+## measured higher than it is drawn, so the same height serves it; for one
+## that curves up there is none.
+pub fn lawn_top(field Grass, ground Ground) float
+    if field.curve < 0.0
+        return 1.0e30
+    top := field.at.y + ground.top
+    top + GRASS_OVER + 0.01 + 1.0e-5 * (field.at.y.abs() + ground.top.abs())
+
 # `grass_over`, and the ground's color `far` of the field there.
 fn lawn_at(
     fields List[Grass],
@@ -11929,7 +11946,7 @@ fn lawn_at(
     x := p.x - block[o]
     z := p.z - block[o + 2]
     size := block[o + 3]
-    if x < 0.0 or z < 0.0 or x >= size or z >= size
+    if x < 0.0 or z < 0.0 or x >= size or z >= size or p.y >= block[o + 55]
         return ones
     ground := grounds[fields[f].ground]
     level, _, _ := ground.height_at(x, z)
@@ -11943,6 +11960,8 @@ fn lawn_at(
         sunk = block[o + 31] * (ex * ex + ez * ez)
     over := ((p.y + sunk - block[o + 1] - level) / GRASS_OVER).max(0.0).min(1.0)
     on_ground := 1.0 - over * over * (3.0 - 2.0 * over)
+    if on_ground <= 0.0
+        return ones
     hides, dry, gaps, shades := ground.under_at(x, z)
     floor := block[o + 27] * shades
     share := hides * on_ground
@@ -12868,7 +12887,8 @@ fn Scene.grass_wet(self) float
 ## blades of a square. At 40 where the ground's `growth` starts (under 0 for
 ## none), its width and height and those of the `state` behind it; the dry
 ## grass's mean color; `bend`, `blend`, `feet` and `seeds`; the light on
-## what is laid over the ground (`GroundColor`), and one free.
+## what is laid over the ground (`GroundColor`), and a height at and over
+## which nothing is the field's ground (`lawn_top`).
 pub fn Scene.grass_block(
     self,
     grounds List[Ground],
@@ -12988,6 +13008,7 @@ pub fn Scene.grass_block(
         out[o + 52] = laid.x
         out[o + 53] = laid.y
         out[o + 54] = laid.z
+        out[o + 55] = lawn_top(field, ground)
         out[o + 10] = field.height
         out[o + 11] = field.width
         root := field.rooted(linear)

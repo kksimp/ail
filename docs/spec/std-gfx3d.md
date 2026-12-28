@@ -3667,7 +3667,10 @@ no line where they end. Blades under a roof (std.gfx3d.85) darken too.
 A pixel finds its field through a grid of 8 by 8 cells over the
 fields' squares (`Scene.lawn_grid`, written into `scene.grass_block`), not
 by a loop: where two fields' squares share a cell the first in
-`Scene.grass` has it. For a curved world (`Grass.curve`) the height is
+`Scene.grass` has it. A pixel at or over `gfx3d.lawn_top(field, ground)`,
+over all of the ground (`Ground.top`), is done before it reads the ground's
+heights, and one over the ground at its place before it reads what grows
+there. For a curved world (`Grass.curve`) the height is
 taken as the blades are drawn. `Scene.lawned()` says whether any field
 does this; then the scene is drawn by the lit shaders with the effect
 `EXTRA_LAWN`, built ahead like the others (std.gfx3d.63), and a scene

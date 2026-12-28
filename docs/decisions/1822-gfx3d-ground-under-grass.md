@@ -55,6 +55,18 @@ a patch from 5 to 125 units, over the field's end at 100, is red 60 to 64,
 green 86 to 90, blue 33 to 35. The Vulkan shader draws the CPU renderer's
 picture (`tools/job3d/gpu.ail`, 0 of 256 blocks differ).
 
+**Amended 2026-12-28.** The Living Chronicle asked whether every wall and
+roof in a field's square reads the field before its height is looked at. In
+the Vulkan shader it did: 40 of the field's numbers at once. Now the last
+free number of a field's part of the block is `gfx3d.lawn_top(field,
+ground)`, a height over all of the field's ground, and a pixel at or over
+it is done before it reads the ground, in all three renderers; the Vulkan
+shader reads the rest in steps, each where it is first needed. No pixel of
+a picture changes. A check of the distance is not possible: the ground
+keeps the grass's colour past the blades. A height for each cell of the
+grid would sort out more walls among hills higher than houses, for 22 more
+numbers a frame; it waits for a scene that needs it.
+
 ## Rejected alternatives
 
 - **Keep the AIL shader on the item.** Darkens paths, takes `params`, no

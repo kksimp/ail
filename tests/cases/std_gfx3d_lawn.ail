@@ -49,6 +49,24 @@ fn main()
     earth := gfx3d.grass_ground(0.4, far, 10.0, 40.0, 0.0, soil)
     print("bare earth stays as it is: {close(earth.own.x, 1.0)} {close(earth.laid.y, 0.0)}")
 
+    # From `lawn_top` up a thing keeps its color, close under it too: over the
+    # highest ground the grass's share has run out by there.
+    mut slope := [0.1 * n.to_float() for n in 0..81]
+    slope[40] = 9.5
+    hill := gfx3d.ground(slope, 9, 64.0)
+    mut raised := gfx3d.Grass(ground: 0, at: gfx3d.v3(0.0, 2.0, 0.0))
+    top := gfx3d.lawn_top(raised, hill)
+    print("the highest ground: {hill.top:.1}, nothing of it from {top:.2} up")
+    scene.grass = [raised]
+    block := scene.grass_block([hill], [0], camera.view_proj)
+    for y in [top - 0.4, top - 0.005, top, top + 5.0]
+        seen, share := gfx3d.grass_lawn([raised], block, [hill], gfx3d.v3(32.0, y, 32.0))
+        print("  at {y:.2} it is ground: {share > 0.0}, as drawn: {seen.x == 1.0}")
+    raised.curve = 0.001
+    print("the same in a world curved down: {gfx3d.lawn_top(raised, hill) == top}")
+    raised.curve = -0.001
+    print("in a world curved up there is no such height: {gfx3d.lawn_top(raised, hill) > 1.0e29}")
+
     # SPIR-V starts with its magic number.
     plain := spirv.grass_vertex_words()
     placed := spirv.grass_vertex_words(by_place: true)

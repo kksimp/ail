@@ -4450,7 +4450,7 @@ fn lamp_ids(mut m Module) Lamps
 ## with (`lawn_kept`); 0 to 4 are the module's own.
 LAWN_INTS := [
     5, 6, 7, 8, 9, 16, 17, 18, 20, 21, 22, 23, 24, 27, 28, 29, 30, 31, 37, 38, 39, 40, 41, 42, 43,
-    44, 45, 46, 47, 49, 50, 51, 52, 53, 54, 56, 160, 176, 255,
+    44, 45, 46, 47, 49, 50, 51, 52, 53, 54, 55, 56, 160, 176, 255,
 ]
 
 LAWN_FLOATS := [
@@ -4541,29 +4541,26 @@ fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
         field,
         lawn_int(b, l, 56),
     ])])
-    mut fo := List[int]()
-    for k in 0..55
-        if k < 10
-            or (k >= 20 and k < 25)
-            or (k >= 27 and k < 32)
-            or (k >= 37 and k < 50 and k != 48)
-            or k >= 52
-            fo.push(lawn_float(mut m, b, d, l, emit(mut m, 128, b.int_t, [o, lawn_int(b, l, k)])))
-        else
-            fo.push(0)
+    # The field's floats, each read where it is first known to be needed: here
+    # where the field lies and the height that all of its ground is under.
+    mut fo := [0 for _ in 0..56]
+    lawn_floats(mut m, b, d, l, o, [0, 2, 3, 55], mut fo)
     x := emit(mut m, 131, f, [wx, fo[0]])
     z := emit(mut m, 131, f, [wz, fo[2]])
     size := fo[3]
     for v in [x, z]
         ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 190, d.bool_t, [v, b.zero])])
         ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 184, d.bool_t, [v, size])])
-    # Off the field's square the same.
+    ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 184, d.bool_t, [wy, fo[55]])])
+    # Off the field's square, or over all of its ground (gfx3d.lawn_top) as
+    # most of a wall or a roof is, the same.
     in_square := m.id()
     off_square := m.id()
     m.op(247, [off_square, 0])
     m.op(250, [ok, in_square, off_square])
     m.op(248, [in_square])
     # The ground's height: four heights around the place.
+    lawn_floats(mut m, b, d, l, o, [1, 4, 5, 6, 31], mut fo)
     across := emit(mut m, 110, b.int_t, [fo[4]])
     last := emit(mut m, 111, f, [emit(mut m, 130, b.int_t, [across, b.c1])])
     top := emit(mut m, 12, b.int_t, [glsl, 42, emit(mut m, 130, b.int_t, [across, b.c2]), b.c0])
@@ -4608,11 +4605,8 @@ fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
     # How far off, and how much lower a curved world draws it.
     still := emit(mut m, 186, d.bool_t, [lawn_float(mut m, b, d, l, lawn_int(b, l, 23)), half])
     ex := emit(mut m, 131, f, [wx, lawn_float(mut m, b, d, l, lawn_int(b, l, 16))])
-    ey := emit(mut m, 131, f, [wy, lawn_float(mut m, b, d, l, lawn_int(b, l, 17))])
     ez := emit(mut m, 131, f, [wz, lawn_float(mut m, b, d, l, lawn_int(b, l, 18))])
     level2 := emit(mut m, 129, f, [emit(mut m, 133, f, [ex, ex]), emit(mut m, 133, f, [ez, ez])])
-    whole2 := emit(mut m, 129, f, [level2, emit(mut m, 133, f, [ey, ey])])
-    away := emit(mut m, 169, f, [still, fo[24], emit(mut m, 12, f, [glsl, 31, whole2])])
     sunk := emit(mut m, 169, f, [still, b.zero, emit(mut m, 133, f, [fo[31], level2])])
     above := emit(mut m, 131, f, [
         emit(mut m, 131, f, [emit(mut m, 129, f, [wy, sunk]), fo[1]]),
@@ -4630,6 +4624,21 @@ fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
     m.op(247, [over_it, 0])
     m.op(250, [low, on_it, over_it])
     m.op(248, [on_it])
+    lawn_floats(
+        mut m,
+        b,
+        d,
+        l,
+        o,
+        [
+            7, 8, 9, 23, 24, 27, 28, 29, 30, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 49, 52, 53,
+            54,
+        ],
+        mut fo,
+    )
+    ey := emit(mut m, 131, f, [wy, lawn_float(mut m, b, d, l, lawn_int(b, l, 17))])
+    whole2 := emit(mut m, 129, f, [level2, emit(mut m, 133, f, [ey, ey])])
+    away := emit(mut m, 169, f, [still, fo[24], emit(mut m, 12, f, [glsl, 31, whole2])])
     # The cover's alpha between its four nearest pixels.
     # With a growth the ground's state in the cover's place
     # (gfx3d.Ground.under_at), four words as well.
@@ -4806,6 +4815,12 @@ fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
 fn lawn_dimmed(mut m Module, b Base, l Lamps, wet int) int
     half := emit(mut m, 133, b.float_t, [l.half, l.lawn_share])
     emit(mut m, 133, b.float_t, [wet, emit(mut m, 131, b.float_t, [b.one, half])])
+
+## Reads the floats `which` of the field at `o` (an id) into `fo`.
+fn lawn_floats(mut m Module, b Base, d Depth, l Lamps, o int, which List[int], mut fo List[int])
+    for k in which
+        at := if k == 0 then o else emit(mut m, 128, b.int_t, [o, lawn_int(b, l, k)])
+        fo[k] = lawn_float(mut m, b, d, l, at)
 
 ## Float `n` (an id) of the grass's block.
 fn lawn_float(mut m Module, b Base, d Depth, l Lamps, n int) int
