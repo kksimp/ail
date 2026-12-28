@@ -1,0 +1,91 @@
+# Low-pause (ADR 1877): threads that go in and out of C calls that count as parked, while others allocate and collect.
+# A thread that ran on while a stop was going on would change or read data the collector is working on: the checks of
+# AIL_GC_VERIFY=snapshot-poison, or a wrong sum here, show it. The naps are of 0 to 200 microseconds, so they end
+# at every point of a stop.
+use std.gc
+
+extern c "ail:wait libc.so.6|/usr/lib/libSystem.B.dylib" fn usleep_parked(us u32) i32
+extern c "ail:wait msvcrt.dll" fn _sleep_parked(ms u32)
+
+TURNS := 6_000
+
+struct Node
+    v int
+    next Node?
+
+fn nap(windows bool, us int)
+    unsafe
+        if windows
+            _sleep_parked(0.to_u32())
+        else
+            _ := usleep_parked(us.to_u32())
+
+fn chain(n int, base int) Node
+    mut at := Node(v: base, next: none)
+    for i in 1..n
+        at = Node(v: base + i, next: at)
+    at
+
+fn total(c Node) int
+    mut s := c.v
+    mut at := c.next
+    while n := at
+        s += n.v
+        at = n.next
+    s
+
+## Keeps lists that it changes right after every nap, and checks them.
+fn waiter(k int, turns int, windows bool, over Atomic[int]) int
+    mut kept := [chain(20, 0) for _ in 0..50]
+    mut want := [190 for _ in 0..50]
+    mut texts := ["{k}" for _ in 0..50]
+    mut bad := 0
+    mut x := k * 7919 + 1
+    for t in 0..turns
+        x = (x * 1103 + 12345) % 1000003
+        slot := x % 50
+        nap(windows, x % 200)
+        # The first things after the wait: a store over an old pointer, a read through one, an allocation.
+        old := kept[slot]
+        kept[slot] = chain(20, t)
+        if total(old) != want[slot]
+            bad += 1
+        want[slot] = 190 + 20 * t
+        texts[slot] = "{texts[(slot + 1) % 50].len()} {t}"
+    for i in 0..50
+        if total(kept[i]) != want[i] or texts[i].len() == 0
+            bad += 1
+    _ := over.add(1)
+    bad
+
+## Allocates, and asks for a collection now and then, until the waiters are done.
+fn churn(k int, over Atomic[int]) int
+    mut live := [[i, k] for i in 0..150_000]
+    mut t := 0
+    while over.load() < 4
+        t += 1
+        live[t * 7 % 150_000] = [t, k, t]
+        if t % 1_000_000 == 0
+            _ := gc.hint()
+    mut s := 0
+    for l in live
+        s += if l.len() > 1 and l[1] == k then 0 else 1
+    s
+
+fn main()
+    windows := (env.get("OS") else "") == "Windows_NT"
+    over := Atomic(0)
+    w0 := spawn waiter(0, TURNS, windows, over)
+    w1 := spawn waiter(1, TURNS, windows, over)
+    w2 := spawn waiter(2, TURNS, windows, over)
+    m0 := spawn churn(0, over)
+    m1 := spawn churn(1, over)
+    mut bad := waiter(9, TURNS, windows, over)
+    bad += w0.wait() else 1
+    bad += w1.wait() else 1
+    bad += w2.wait() else 1
+    bad += m0.wait() else 1
+    bad += m1.wait() else 1
+    print("bad: {bad}")
+    if bad > 0
+        io.exit(1)

@@ -243,7 +243,7 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueSubmit(
     fence int,
 ) i32
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueWaitIdle(queue int) i32
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkQueueWaitIdle_parked(queue int) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateQueryPool(
     dev int,
@@ -2342,7 +2342,7 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
     self.textures[at] = set
     self.held[at] = held
     unsafe
-        check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        check(vkQueueWaitIdle_parked(self.queue), "vkQueueWaitIdle")?
         vkDestroyDescriptorPool(self.device, old[3], 0)
         vkDestroyImageView(self.device, old[2], 0)
         vkDestroyImage(self.device, old[0], 0)
@@ -4302,7 +4302,7 @@ fn Vulkan.submit(self) ! VulkanError
     i64_at(submit, 48, cell)
     unsafe
         check(vkQueueSubmit(self.queue, 1, submit, 0), "vkQueueSubmit")?
-        check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        check(vkQueueWaitIdle_parked(self.queue), "vkQueueWaitIdle")?
     release(cell)
     release(submit)
 
@@ -4313,7 +4313,7 @@ fn Vulkan.idle(self) ! VulkanError
     fences := rec(8)
     i64_at(fences, 0, win.drawn)
     unsafe
-        check(vkWaitForFences(self.device, 1, fences, 1, 5000000000), "vkWaitForFences")?
+        check(vkWaitForFences_parked(self.device, 1, fences, 1, 5000000000), "vkWaitForFences")?
     release(fences)
 
 ## `idle`, and the times of the frame it waited for.
@@ -6165,7 +6165,7 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetSwapchainImagesKHR(
     images int,
 ) i32
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkAcquireNextImageKHR(
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkAcquireNextImageKHR_parked(
     dev int,
     chain int,
     timeout int,
@@ -6174,11 +6174,11 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkAcquireNextImageKHR(
     index int,
 ) i32
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueuePresentKHR(queue int, info int) i32
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkQueuePresentKHR_parked(queue int, info int) i32
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateFence(dev int, info int, alloc int, out int) i32
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyFence(dev int, fence int, alloc int)
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkWaitForFences(
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkWaitForFences_parked(
     dev int,
     count int,
     fences int,
@@ -6549,7 +6549,7 @@ fn Vulkan.renew(mut self) bool ! VulkanError
     if pw == 0 or ph == 0
         return false
     unsafe
-        check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        check(vkQueueWaitIdle_parked(self.queue), "vkQueueWaitIdle")?
         # A window takes one swapchain at a time, so the old one goes first.
         vkDestroySwapchainKHR(self.device, win.swapchain, 0)
     chain, images, nw, nh := self.swapchain_of(win.surface, win.w, win.h)?
@@ -6568,7 +6568,7 @@ fn Vulkan.renew(mut self) bool ! VulkanError
 pub fn Vulkan.detach(mut self)
     win := self.window else return
     unsafe
-        _ := vkQueueWaitIdle(self.queue)
+        _ := vkQueueWaitIdle_parked(self.queue)
         vkDestroySwapchainKHR(self.device, win.swapchain, 0)
         vkDestroySurfaceKHR(self.instance, win.surface, 0)
         vkDestroyFence(self.device, win.fence, 0)
@@ -6618,7 +6618,7 @@ pub fn Vulkan.present(
     waiting := time.mono_ns()
     for again in [false, true]
         unsafe
-            got = vkAcquireNextImageKHR(
+            got = vkAcquireNextImageKHR_parked(
                 self.device,
                 win.swapchain,
                 1000000000,
@@ -6643,7 +6643,7 @@ pub fn Vulkan.present(
         release(index)
         return VulkanError(why: "std.gfx3d.10: cannot get the window's next image (VkResult {got})")
     unsafe
-        check(vkWaitForFences(self.device, 1, fences, 1, 1000000000), "vkWaitForFences")?
+        check(vkWaitForFences_parked(self.device, 1, fences, 1, 1000000000), "vkWaitForFences")?
         check(vkResetFences(self.device, 1, fences), "vkResetFences")?
     waited := time.mono_ns() - waiting
     self.mark()
@@ -6740,7 +6740,7 @@ pub fn Vulkan.present(
     i64_at(a, 24, signal)
     mut shown := 0
     unsafe
-        shown = vkQueuePresentKHR(self.queue, a).to_int()
+        shown = vkQueuePresentKHR_parked(self.queue, a).to_int()
     self.mark()
     self.mark()
     self.slow_report(meshes_before)

@@ -145,8 +145,10 @@ its next allocation, lock wait, task wait or loop turn before the collector
 scans its stack. In a program that may start threads, each turn of a loop in
 program code is a stop point, except in a run of a loop that a counter it
 tests on every turn ends within 4,096 turns of the run's start (the loop around it, if any, stops), and in a small loop with no such counter (`while n != 1`) only every fourth turn is; recursion that never allocates is not,
-and delays a collection until it allocates or loops. *(ADR 0562, ADR 0563,
-ADR 1384, ADR 1693)*
+and delays a collection until it allocates or loops. A thread asleep in the runtime's own waits counts as
+parked, and so does one that waits for the graphics card in `std.gfx3d` or `std.gpu`; it does not go on
+while a collection has the threads stopped. A thread in any other C call delays a collection until the call returns. *(ADR 0562, ADR 0563,
+ADR 1384, ADR 1693, ADR 1877)*
 
 **mem.gc.3** — [definitional] A scalar that happens to look like a heap address
 can keep a block alive. The cost is memory, never correctness, and a program
