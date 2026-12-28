@@ -868,8 +868,9 @@ fn main() ! render.RenderError
 Words: gfx3d quality level settings low medium high ultra slow computer card fps performance benchmark menu
 
 Build the scene at its best, make one of it for each level, and let `level_for`
-draw them behind the loading screen (std.gfx3d.146, std.gfx3d.147). Save the
-level's name with `r.card()` and the window's size. Late frames while playing
+draw them behind the loading screen (std.gfx3d.146, std.gfx3d.147);
+`level_steps()` also has the better levels drawn smaller (std.gfx3d.150). Save
+the level's name and `drawn` with `r.card()` and the window's size. Late frames while playing
 are for the budget of `std.gfx3d.detail` (std.gfx3d.148). The whole program,
 and what each level and effect costs, is in `docs/design/gfx3d-quality.md`.
 
@@ -886,7 +887,7 @@ fn main() ! render.RenderError
         0x203040,
     )
     best.bloom = gfx3d.Bloom()
-    levels := gfx3d.levels().reversed()
+    levels := gfx3d.level_steps()
     mut scenes := List[gfx3d.Scene]()
     for level in levels
         mut scene := best

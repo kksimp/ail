@@ -1091,19 +1091,24 @@ fn main() !
                 picture = r.render_enlarged(still, w, h, w, h)?
             save("{folder}/level-{level.name}.png", picture)
         if chosen.len() > 1 and not memory
-            # What a game would be given here (std.gfx3d.147), best first.
-            mut best := List[gfx3d.Level]()
+            # What a game would be given here (std.gfx3d.147, .150), best first.
+            picked := [level.name for level in chosen]
+            best := [step for step in gfx3d.level_steps() if picked.contains(step.name)]
             mut views := List[gfx3d.Scene]()
-            for i in 0..chosen.len()
-                level := chosen[chosen.len() - 1 - i]
-                best.push(level)
+            for level in best
                 views.push(at_level(v, Shown(level: level)))
             r.prepare_all(views, w, h)?
             report.say("")
+            for i in 0..best.len()
+                level := best[i]
+                now := run(mut r, v, views[i], Shown(level: level), mut stage, dst, 60)?
+                took := if stage.targets.len() > 0 then now.clock else now.card.max(now.program)
+                report.say("{level.name} drawn {level.drawn} times smaller: {fixed(took)} ms a frame in a window")
+            report.say("")
             for ms in [16.7, 33.3]
                 started := time.mono_ns()
-                got := best[r.level_for(views, w, h, ms)?].name
-                report.say("level_for {ms} ms a frame: {got}, found in {(time.mono_ns() - started) / 1000000} ms")
+                got := best[r.level_for(views, w, h, ms)?]
+                report.say("level_for {ms} ms a frame: {got.name} drawn {got.drawn} times smaller, found in {(time.mono_ns() - started) / 1000000} ms")
             if best[0].drawn == 1.0
                 now := run(mut r, v, views[0], Shown(level: best[0]), mut stage, dst, 30)?
                 took := if stage.targets.len() > 0 then now.clock else now.card.max(now.program)

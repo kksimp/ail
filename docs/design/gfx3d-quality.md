@@ -1,6 +1,6 @@
 # Choose quality for a player's machine
 
-Non-normative. For a game made with `std.gfx3d`. The rules are std.gfx3d.146 (levels), std.gfx3d.147 (choosing one),
+Non-normative. For a game made with `std.gfx3d`. The rules are std.gfx3d.146 (levels), std.gfx3d.147 and .150 (choosing one),
 std.gfx3d.133 (a smaller picture) and std.gfx3d.107 and .148 (late frames) in [std-gfx3d.md](../spec/std-gfx3d.md).
 
 1. **Build the scene at its best.** Turn on everything you want on the strongest computer.
@@ -39,10 +39,11 @@ fn at_its_best(cube int) gfx3d.Scene
 fn chosen(mut r render.Renderer, best gfx3d.Scene, w int, h int) gfx3d.Level ! render.RenderError
     here := "{r.card()} {w}x{h}"
     lines := (fs.read_text(SAVED) else "").lines()
+    levels := gfx3d.level_steps()
     if lines.len() == 2 and lines[1] == here
-        if level := gfx3d.level_named(lines[0])
-            return level
-    levels := gfx3d.levels().reversed()
+        for level in levels
+            if "{level.name} {level.drawn}" == lines[0]
+                return level
     mut scenes := List[gfx3d.Scene]()
     for level in levels
         mut scene := best
@@ -50,7 +51,7 @@ fn chosen(mut r render.Renderer, best gfx3d.Scene, w int, h int) gfx3d.Level ! r
         scenes.push(scene)
     r.prepare_all(scenes, w, h)?
     level := levels[r.level_for(scenes, w, h, 16.7)?]
-    fs.write_text(SAVED, "{level.name}\n{here}\n") else err
+    fs.write_text(SAVED, "{level.name} {level.drawn}\n{here}\n") else err
         print("the level is measured again next time: {err}")
     level
 
@@ -62,7 +63,7 @@ fn main() ! render.RenderError
     r.prepare_shrinks([1.25, 1.5, 2.0])
     best := at_its_best(cube)
     level := chosen(mut r, best, w, h)?
-    print("{level.name} on {r.card()}")
+    print("{level.name} drawn {level.drawn} times smaller on {r.card()}")
 
     # Once for a scene, since some of it multiplies.
     mut scene := best
@@ -88,8 +89,8 @@ fn main() ! render.RenderError
 
 What to get right:
 
-- **Name the sizes before preparing.** `low` is drawn 1.5 times smaller each way. Without `prepare_shrinks` it is drawn
-  at full size, and `level_for` measures that.
+- **Name the sizes before preparing.** `low` is drawn 1.5 times smaller each way, and `level_steps()` also has `high` at
+  1.25 and `medium` at 1.25 and 1.5. Without `prepare_shrinks` they are drawn at full size, and `level_for` measures that.
 - **Give `level_for` a busy view**: the square with the crowd and the grass, not the menu. It keeps 0.3 of the frame time
   free for busier moments and the game's own work.
 - **An item that joins later** takes `item.at_level(level)`.
