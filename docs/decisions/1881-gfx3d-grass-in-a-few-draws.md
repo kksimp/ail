@@ -18,9 +18,11 @@ tiny instances cost ten times as much (ADR 1807).
 
 An instance is up to 256 blades of one square. Eight bytes tell the shader
 which: the square, the first blade, the step to the next and how many there
-are. The squares of a field with the same number of points are one draw of
-instances, or one for each 512 of them, since they go with the commands,
-which take 4,096 bytes. `grass.ail`'s field comes to 7 draws.
+are. Squares of a field that follow each other with the same number of points
+are one draw of instances, or one for each 512 of them, since they go with the
+commands, which take 4,096 bytes. The squares keep their order, so the picture
+is the same to the bit. `grass.ail`'s field comes to about 25 draws. On an M2
+recording its picture takes 0.30 ms with shadows, 0.55 before.
 
 ## Consequences
 
@@ -28,11 +30,14 @@ which take 4,096 bytes. `grass.ail`'s field comes to 7 draws.
   end at the shader's first test.
 - The list of triangles is that of 256 blades, for each number of points,
   made once. It was as long as the largest square's.
-- Within a field all blades of nine points come first, then those of five,
-  then of three, which is near to far as before.
+- A draw ends where the points of a blade change, which is often only at the
+  squares nearest to the camera.
 
 ## Rejected alternatives
 
+- **All blades of nine points first, then those of five, then of three**: 7
+  draws and 0.05 ms less, but of two equally far blades the first drawn is
+  seen, so one pixel in two million changed, by up to 5 of 255.
 - **Instances of 128 or 512 blades**: 1.8% and 8% to spare, for twice or half
   the instances.
 - **One draw of all blades, each looking for its square**: a search of
