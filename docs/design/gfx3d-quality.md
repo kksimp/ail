@@ -152,7 +152,8 @@ frames.
 ## What each effect costs
 
 What the street at `ultra` takes less without it, in milliseconds of a frame: the RTX 3070 at 2560x1440, the M2 at
-1920x1080 as time in a window. Differences under 0.05 are noise, on the M2 under 0.3. The prices do not add up exactly, since effects share work.
+1920x1080 as time in a window. Differences under 0.05 are noise, on the M2 under 0.3. The prices do not add up exactly,
+since effects share work.
 
 | Effect | RTX 3070, card | RTX 3070, program | M2 | Without it |
 |---|---|---|---|---|
