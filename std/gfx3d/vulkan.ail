@@ -967,6 +967,8 @@ pub struct Vulkan
     ## frame's block, and this fence says when the GPU is done with it.
     on_side bool = false
     side_fence int = 0
+    ## The shadow map the sides' own holds, for the round under way.
+    pub side_map gfx3d.SideMap? = none
     pub side_ms float? = none
     pub side_drawn bool = false
     beams Beams? = none
@@ -4223,6 +4225,7 @@ fn Vulkan.plan(
     meshes List[gfx3d.Mesh],
     lm gfx3d.Mat4,
     squares List[gfx3d.ShadowStep],
+    mapped bool = false,
 ) ! VulkanError
     self.fill_order(scene)
     self.seen.clear()
@@ -4231,7 +4234,8 @@ fn Vulkan.plan(
     # Shadows are planned from `self.order`: a hidden item still casts one.
     self.hider[0].hide(scene, mut self.seen, self.places[0], meshes)
     # `self.places[0].reach` goes as it is, with no copy (see `squares_of`).
-    casters := if scene.light.shadows then scene.casters(
+    # With the map already drawn nothing is planned for it.
+    casters := if mapped then List[int]() elif scene.light.shadows then scene.casters(
         self.order,
         self.boxes,
         self.bent,
@@ -7197,8 +7201,26 @@ pub fn Vulkan.draw(
     self.mark()
     self.place(meshes, scene)
     self.mark()
-    lm := self.light_of(meshes, scene, self.places[0], self.places[0].reach)
-    mut squares := self.squares_of(meshes, scene, lm, self.places[0], self.places[0].reach)
+    # A later side of a round reads the map its first side drew.
+    mut kept_map := none
+    if to := side
+        if not to.fresh and scene.light.shadows
+            if kept := self.side_map
+                if kept.handle == to.handle
+                    kept_map = kept
+    lm := if round := kept_map then round.lm else self.light_of(
+        meshes,
+        scene,
+        self.places[0],
+        self.places[0].reach,
+    )
+    mut squares := if round := kept_map then round.squares else self.squares_of(
+        meshes,
+        scene,
+        lm,
+        self.places[0],
+        self.places[0].reach,
+    )
     self.slow_squares = squares.len()
     self.slow_cast = scene.lamp_shadows()
     c2 := time.mono_ns()
@@ -7207,7 +7229,7 @@ pub fn Vulkan.draw(
     self.walls_now = scene.walls_in(textures)
     self.uses_now = scene.item_uses()
     self.mark()
-    self.plan(scene, meshes, lm, squares)?
+    self.plan(scene, meshes, lm, squares, mapped: kept_map != none)?
     # Which squares are drawn this frame, the others read as they were.
     squares = scene.turn_squares(
         mut self.square_keep,
@@ -7230,8 +7252,17 @@ pub fn Vulkan.draw(
     self.mark()
     if needs_frame(scene, self.planned[0], self.uses_now) or scene.shafts()
         self.set_lamps(scene, squares, lm, tall: h.to_float())?
-    if scene.light.shadows
+    if scene.light.shadows and kept_map == none
         self.record_map(squares, scene)?
+    if to := side
+        if kept_map == none
+            # A side that drew its own map from its own items leaves none for
+            # the others.
+            self.side_map = if to.fresh and scene.light.shadows then gfx3d.SideMap(
+                handle: to.handle,
+                lm: lm,
+                squares: squares,
+            ) else none
     self.stamp(1)
     c4 := time.mono_ns()
     self.mark()
