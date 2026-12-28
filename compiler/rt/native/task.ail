@@ -104,7 +104,7 @@ P_STEP := 856
 P_WPIN := 864
 # `task.hold(true)` (conc.par.30): 1 while the main thread holds the pool's workers, else 0; the word
 # the held workers watch (it changes when a held region starts and when the hold ends); the region
-# they take part in now (0 when none); and how many of them sleep on that word.
+# they take part in now (0 when none); and how many of them sleep (`hold_nap`).
 P_HOLD := 872
 P_HGEN := 880
 P_HGRP := 888
@@ -1873,8 +1873,7 @@ fn task_hold(on bool)
         atomic_store(p + P_HOLD, 0)
         atomic_store(p + P_HGRP, 0)
         atomic_add(p + P_HGEN, 1)
-        if atomic_load(p + P_HPARK) > 0
-            futex_wake(p + P_HGEN, MAXW)
+        hold_wake(p)
         return
     if atomic_load(p + P_HOLD) != 0 or load64(p + P_TARGET) < 2 or env_count("AIL_HOLD") == 0
         return
@@ -1948,8 +1947,7 @@ fn hold_start(p int, id int, env int, lo int, hi int) int
         store64(grp + 8 + 8 * c, rec)
     atomic_store(p + P_HGRP, grp)
     atomic_add(p + P_HGEN, 1)
-    if atomic_load(p + P_HPARK) > 0
-        futex_wake(p + P_HGEN, MAXW)
+    hold_wake(p)
     grp
 
 ## Thread `slot` of a held region (0 the main thread, `idx` -1; worker `idx` is slot `idx + 1`) runs
@@ -2030,15 +2028,43 @@ fn hold_look(p int, idx int)
         if pool_look(p, p + P_HGEN, seen, i, lowp)
             dt := time_mono_ns() - t0
             if dt > HOLD_PARK_NS
-                atomic_add(p + P_HPARK, 1)
-                if atomic_load(p + P_HGEN) == seen and atomic_load(p + P_HOLD) != 0
-                    park_idle(idx, p + P_HGEN, seen.bit_and(4294967295))
-                atomic_add(p + P_HPARK, -1)
+                hold_nap(p, idx, seen)
                 # Back to `worker_main`, which runs a parked task whose sleep is over (conc.task.12)
                 # and comes back here; a region started meanwhile is still at `P_HGRP`.
                 return
             elif dt > HOLD_SPIN_NS
                 yield_cpu()
+
+## A held worker that saw no region for `HOLD_PARK_NS` sleeps as any idle worker does: on the pool's own
+## word and counted idle, so a task queued meanwhile wakes it (conc.par.30). It slept on `P_HGEN`, uncounted:
+## the tasks queued during a hold were all left to the one worker that is not held, one after the other.
+fn hold_nap(p int, idx int, seen int)
+    lock(p + P_LOCK)
+    if load64(p + P_HEAD) != 0
+        unlock(p + P_LOCK)
+        return
+    s := load64(p + P_SEQ)
+    store64(p + P_IDLE, load64(p + P_IDLE) + 1)
+    atomic_add(p + P_HPARK, 1)
+    unlock(p + P_LOCK)
+    # After `P_HPARK`: a region that starts now changes `P_HGEN` first and then looks at `P_HPARK`.
+    if atomic_load(p + P_HGEN) == seen and atomic_load(p + P_HOLD) != 0
+        park_idle(idx, p + P_SEQ, s.bit_and(4294967295))
+    lock(p + P_LOCK)
+    store64(p + P_IDLE, load64(p + P_IDLE) - 1)
+    atomic_add(p + P_HPARK, -1)
+    unlock(p + P_LOCK)
+
+## Wake the held workers that sleep, after `P_HGEN` changed. Nothing to do while they spin, as between the
+## regions of a loop.
+fn hold_wake(p int)
+    if atomic_load(p + P_HPARK) == 0
+        return
+    lock(p + P_LOCK)
+    store64(p + P_SEQ, load64(p + P_SEQ) + 1)
+    unlock(p + P_LOCK)
+    futex_wake(p + P_SEQ, MAXW)
+    park_kick(MAXW)
 
 ## Wait for every chunk; whether none trapped. The main thread runs chunks itself
 ## first, as a worker of the region; it then looks at the last ones for a moment and
