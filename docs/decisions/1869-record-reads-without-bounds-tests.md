@@ -48,12 +48,14 @@ Linux x86-64, cloud container, one thread. ARM64 was checked for results only (q
 
 | | before | after |
 |---|---|---|
-| `std.gfx3d`, a crowd of 1,000 with packed poses: processor time of the renderer a frame, median of 6 | 17.4 ms | 15.8 ms (-9%) |
+| `std.gfx3d`, a crowd of 1,000 with packed poses: processor time of the renderer a frame, median of 15 | 17.1 ms | 16.2 ms (-5.5%) |
 | the same, AIL's own instructions a frame | 198 M | 158 M (-20%) |
 | 12 packed floats of each record of 64 bytes, best of 27 | 26.2 ns a record | 13.6 ns (16.4 with the tests gone only) |
 
-In the crowd half of the gain is the joints' boxes and half is `same_bytes`, a hand-written comparison of two buffers,
-8 bytes a step. The two sets of runs were in turn; a second round on a busier machine gave the same 9%.
+In the crowd half of the fewer instructions are the joints' boxes and half are `same_bytes`, a hand-written comparison of
+two buffers, 8 bytes a step. The runs were in alternating order; the same program against itself differed by 1%, and the
+median of the 15 pairs is -7.8%. Time falls much less than the count of instructions: the tests that are gone were
+predicted. A world of 20,000 items with 256 lamps shows no difference (6 runs each).
 
 `tests/native/run/record_reads.ail` has the same output with both off, on x86-64 and on ARM64: records of 8, 12, 16 and
 64 bytes, lists, lengths 0, 63, 64, 127, 128, 640 and 700, and eight functions that each break one condition of the
