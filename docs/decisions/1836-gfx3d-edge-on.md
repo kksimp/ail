@@ -27,8 +27,11 @@ a trial of its own by the stretch of the picture, about 4 to 1, and wanted it fr
 - **The pass that draws the cut-outs' depth first** (Vulkan, std.gfx3d.25) makes the same test, or a card left out
   would hide what is behind it.
 - **Shadows stay.** A card edge-on to the eye is not edge-on to the sun.
-- **No effect bit and no new bytes.** An item's record holds the cut-off, 4 times the fade's code and now 256 times a
-  step of 0 to 15 in one number. Every cut-out does the sum; items without a cut-off have their own code and do not.
+- **An effect bit, and no new bytes.** An item's record holds the cut-off, 4 times the fade's code and now 256 times a
+  step of 0 to 15 in one number. The test asks how a pixel's place changes to the next one, so its code is in the
+  shaders of the cut-outs and of their depth pass only for a scene with such an item (`EXTRA_EDGE`, the 32nd and last
+  bit of Metal's `int`). At first every cut-out did the sum: with the setting off that cost a wood 0.07 ms of 2.55 on
+  an RTX 3070 at 2560x1440. Now such a scene's shaders are the ones without it, instruction for instruction.
 - **Off by default,** as cards that all face one way (a hedge, a banner) would be gone from their edge.
 
 Measured with the software renderer at 0.25, once round a crown in steps of one degree, against the same crown at 0:
