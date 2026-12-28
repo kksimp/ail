@@ -11,8 +11,6 @@
 ## The global slot holding the cell table: one word per extern function, 0
 ## until bound.
 FFI_TAB := 57
-## Why the last bind failed: 0 none, 1 the library, 2 the symbol, 3 Windows.
-FFI_ST := 58
 
 ## `RTLD_NOW`.
 RTLD_NOW := 2
@@ -105,7 +103,7 @@ fn ffi_tab_make() int
         mem_drop(fresh)
     atomic_load(global(FFI_TAB))
 
-## The address bound to extern function `k`, or 0 with `FFI_ST` set. A bound function costs the loads
+## The address bound to extern function `k`, or 0 with the thread's `OS_FFI_ST` set. A bound function costs the loads
 ## it always did; the first call binds it in `ffi_addr_first` (ffi.load.4, ADR 1787).
 fn ffi_addr(k int, lib str, has_lib bool, name str) int
     mut tab := load64(global(FFI_TAB))
@@ -114,6 +112,7 @@ fn ffi_addr(k int, lib str, has_lib bool, name str) int
     a := load64(tab + 8 * k)
     if a != 0
         return a
+    store64(os_scratch(OS_FFI_ST), 0)
     ffi_addr_first(tab, k, lib, has_lib, name)
 
 ## A bind holds the table's lock, so threads that meet in a function's first call make one lookup.
@@ -138,7 +137,7 @@ fn ffi_bind(tab int, k int, lib str, has_lib bool, name str) int
     if has_lib
         handle = ffi_open_alts(lib)
         if handle == 0
-            store64(global(FFI_ST), 1)
+            store64(os_scratch(OS_FFI_ST), 1)
             return 0
     elif target() == 3
         # No library: the C library, which Windows keeps in the Universal CRT.
@@ -154,7 +153,7 @@ fn ffi_bind(tab int, k int, lib str, has_lib bool, name str) int
         p = ffi_dlsym(ffi_try("", false, "msvcrt", ".dll"), c)
     ffi_free_name(c)
     if p == 0
-        store64(global(FFI_ST), 2)
+        store64(os_scratch(OS_FFI_ST), 2)
         return 0
     atomic_store(tab + 8 * k, p)
     p
@@ -172,7 +171,7 @@ fn ffi_f32_res(r float) float
     loadf32(p)
 
 fn ffi_status() int
-    load64(global(FFI_ST))
+    load64(os_scratch(OS_FFI_ST))
 
 ## The message of a failed bind (ffi.load.1-2; Windows binds the same way, ffi.load.3).
 fn ffi_load_msg(st int, lib str, has_lib bool, name str) int

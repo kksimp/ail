@@ -1,0 +1,23 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## A list taken out of a struct nobody reads again (own.val.1, ADR 1793, mir/ownfield.ail). `mut re := sp.re`
+## copies the list, because `sp.re` and `re` must stay independent. When `sp` is a call's result and that field
+## is read by nothing else, the copy would be the last reader of the elements: the new list takes the element
+## block as it is.
+
+## A new list with the length, room and element block of the list at `xs`: a field kept in place in a struct
+## (mem.layout.7), or the list object a field points to. The field gives up the block and is left empty: the compiler has shown that nothing reads it
+## again, but a stale word can still lead the collector to the struct, and two headers with one block would
+## have it marked for the length the field had (kksimp/ail#2831). The store of 0 over the block's address goes
+## through the barrier, so a mark that is running keeps the block (mem.gc.11).
+fn listmove_take(xs List[int]) List[int]
+    p := list_addr(xs)
+    q := alloc_raw(24, KIND_LIST)
+    store64(q, load64(p))
+    store64(q + 8, load64(p + 8))
+    store64(q + 16, load64(p + 16))
+    store64(p, 0)
+    store64(p + 8, 0)
+    store_wb_put(p + 16, 0)
+    list_at(q)

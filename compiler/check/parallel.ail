@@ -78,6 +78,8 @@ struct ParContext
     effects Effects
     ## Per function: it may call a method of a handle or of an atomic.
     sync List[int]
+    ## Per function: the parameters it may write through by a `ref` (parcell.ail).
+    cells CellFacts
 
 ## The analysis of one loop body.
 struct Scan
@@ -964,6 +966,14 @@ fn judge_for(
                 elements.push(place_text(root, sig))
     if problems.len() == 0 and may_write_ref(cx, w)
         problems.push(ref_problem(pos))
+    if is_par
+        mut cw := new_cell_walk()
+        cw.block(cx.prog, cx.fx, body)
+        fi := cx.cells.index.get(pos_key(f.pos)) else 0
+        if h := cell_hit(cx.prog, cx.cells, cw, cell_plain(f, if ranged then var else ""), fi)
+            # An older rule's own words for the same loop stay (a direct write through an outside `ref`).
+            if not problems.any(|p| p.provable)
+                problems.push(cell_problem(h))
     if p := first_problem(problems)
         return Verdict(
             pos: pos,
@@ -1041,7 +1051,13 @@ fn is_builder(scan Scan, tops Map[str, int], root str, ws List[Write], reads_of 
 fn Checker.par_context(self) ref ParContext
     fx := facts()
     effects := infer_effects(prog, fx)
-    mut cx := ParContext(prog: prog, fx: fx, effects: effects, sync: [])
+    mut cx := ParContext(
+        prog: prog,
+        fx: fx,
+        effects: effects,
+        sync: [],
+        cells: cell_facts(prog, fx),
+    )
     mut direct := List[int]()
     mut no_names := cx
     no_names.fx.free = Map[str, int]()
@@ -1346,7 +1362,7 @@ fn par_comps_block(b List[ast.Stmt], mut out List[ParComp], fi int)
 ## The verdict on `[elem par for c.var in c.iter if c.cond]` (conc.par.12):
 ## each element is computed as an iteration of a loop that writes nothing
 ## outside it.
-fn judge_comp(cx ref ParContext, elem ast.Expr, c ast.CompFor) Verdict
+fn judge_comp(cx ref ParContext, elem ast.Expr, c ast.CompFor, fi int) Verdict
     mut scan := new_scan(cx, c.var, false)
     scan.scopes = [[]]
     scan.channel_loop(c.iter)
@@ -1377,6 +1393,19 @@ fn judge_comp(cx ref ParContext, elem ast.Expr, c ast.CompFor) Verdict
             )
             break
     mut problems := scan.problems
+    mut cw := new_cell_walk()
+    cw.expr(cx.prog, cx.fx, elem)
+    if x := c.cond
+        cw.expr(cx.prog, cx.fx, x)
+    if h := cell_hit(
+        cx.prog,
+        cx.cells,
+        cw,
+        cell_plain(cx.prog.fns[fi], if is_range(c.iter) then c.var else ""),
+        fi,
+    )
+        if not problems.any(|p| p.provable)
+            problems.push(cell_problem(h))
     for wr in scan.writes
         problems.push(Problem(
             rule: "conc.par.12",
@@ -1426,7 +1455,7 @@ fn Checker.check_par_comps(self) List[Diag]
     if found.len() == 0
         return []
     cx := self.par_context()
-    verdicts := [judge_comp(cx, pc.elem, pc.clause) for pc in found]
+    verdicts := [judge_comp(cx, pc.elem, pc.clause, pc.fn_index) for pc in found]
     mut out := List[Diag]()
     for v in verdicts.sorted(by: |v| v.pos.line * 100000 + v.pos.col)
         if v.sequential

@@ -28,10 +28,24 @@ G_N := 0
 G_SEQ := 8
 G_NEW := 16
 G_NEWI := 24
+## Windows: the address of `WaitOnAddress`, 0 without it; the helpers' thread ids, a word each
+## from `G_TIDS`; and from `G_WAIT` a call frame and compare word for each helper's wait
+## (`gch_sleep`), `G_STEP` apart.
+G_WFN := 32
+G_TIDS := 1280
+G_WAIT := 2048
 G_BUF := 64
 G_ST := 256
 G_STEP := 256
 GCH_BLOCK := 4096
+
+## Helpers whose stacks do not change for this long while the collector watches them are not
+## running: another program has their cores. In nanoseconds; an object takes well under one
+## microsecond, a sweep range of a large heap some hundred.
+GCH_STALL := 300000
+GCH_STALL_SWEEP := 2000000
+## Two looks of the collector further apart than this: it lost its own core meanwhile.
+GCH_GAP := 50000
 
 ## The cores this process may run on.
 fn gch_cores(b int) int
@@ -85,26 +99,107 @@ fn gch_win_entry() int
     gch_main(idx)
     0
 
-## Helper `idx`: sleep until a mark or a sweep starts, help until it is done. The collector waits for `H_MIN`
-## to reach 0 before it goes on, so a helper that wakes late finds the phase
-## over and sleeps again.
+## Helper `idx`: sleep until a mark or a sweep starts, help until it is done. The collector
+## does not wait for a helper that holds no work (ADR 1774): one that wakes late, even collections
+## later, takes work only under the mark stack's lock while a mark is open (`gc_par_work_on`),
+## or a sweep range that is still to do (`gc_sweep_work`), and both are opened only once
+## everything they read is set, so a late helper is a helper like any other.
 fn gch_main(idx int)
     b := hs(H_GCH)
+    if target() == 3
+        store64(b + G_TIDS + 8 * idx, import_call("GetCurrentThreadId", 0, 0, 0, 0))
     m := heap_state()
     mut seen := 0
     while true
         s := atomic_load(b + G_SEQ)
         if s == seen
-            futex_wait_raw(b + G_SEQ, s)
+            gch_sleep(b, idx, s)
             continue
         seen = s
-        atomic_add(m + 8 * H_MIN, 1)
         g := atomic_load(global(GC_REQ))
         if g == 2 and atomic_load(m + 8 * H_MDONE) == 0
             gc_par_work_on(b + G_ST + G_STEP * idx)
         elif g == 3
             gc_sweep_work()
-        atomic_add(m + 8 * H_MIN, -1)
+
+## Sleep while the mark count is `s`. A helper has no thread slot of its own (`thread_slot` gives it
+## the main thread's), so on Windows it must not wait with the runtime's `win_wait`: that builds
+## the call in the slot's buffers, which the main thread uses at the same time.
+fn gch_sleep(b int, idx int, s int)
+    if target() == 3
+        gch_win_wait(load64(b + G_WFN), b + G_WAIT + G_STEP * idx, b + G_SEQ, s)
+        return
+    futex_wait_raw(b + G_SEQ, s)
+
+## Whether the thread `tid` is a mark helper.
+fn gch_is_helper(tid int) bool
+    b := hs(H_GCH)
+    if b <= 0
+        return false
+    for i in 1..GCH_MAX + 1
+        if load64(b + G_TIDS + 8 * i) == tid
+            return true
+    false
+
+## What the helpers' mark stacks look like: a helper that works changes its own at every object.
+fn gch_sig(b int, m int) int
+    mut sig := atomic_load(m + 8 * H_MBUSY)
+    for i in 1..load64(b + G_N) + 1
+        st := b + G_ST + G_STEP * i
+        n := load64(st + 16)
+        base := load64(st)
+        sig = sig * 31 + n
+        if base != 0 and n > 0 and n <= GCP_LCAP
+            sig += load64(base + 8 * (n - 1))
+    sig
+
+## The collector (mark stack `c`) found the shared stack empty while a helper holds work. It
+## keeps its core and watches the helpers: mostly one shares work or ends within microseconds,
+## where a yield on a busy machine costs a whole time slice. When no helper's stack changed for
+## `GCH_STALL` while this thread looked without a break, the helpers are not running, and
+## the core is given up to them. False for any other thread, which yields.
+fn gch_wait_work(c int) bool
+    b := hs(H_GCH)
+    if b <= 0 or c != b + G_ST
+        return false
+    m := heap_state()
+    g := gc_stack()
+    mut sig := gch_sig(b, m)
+    mut since := hg_now()
+    mut prev := since
+    while load64(g + 16) == 0
+        and atomic_load(m + 8 * H_MBUSY) != 0
+        and atomic_load(m + 8 * H_MDONE) == 0
+        cpu_pause()
+        now := hg_now()
+        seen := gch_sig(b, m)
+        # A gap in this thread's own looking says nothing about the helpers.
+        if seen != sig or now - prev > GCH_GAP
+            sig = seen
+            since = now
+        elif now - since > GCH_STALL
+            gcp_yield()
+            return true
+        prev = now
+    true
+
+## The same while the collector waits for the helpers' last sweep ranges, which take longer
+## than an object: `GCH_STALL_SWEEP` with no range done.
+fn gch_wait_sweep(b int, m int)
+    mut done := atomic_load(m + 8 * H_GSDONE)
+    mut since := hg_now()
+    mut prev := since
+    while done < GS_CHUNKS
+        cpu_pause()
+        now := hg_now()
+        seen := atomic_load(m + 8 * H_GSDONE)
+        if seen != done or now - prev > GCH_GAP
+            done = seen
+            since = now
+        elif now - since > GCH_STALL_SWEEP
+            gcp_yield()
+            since = hg_now()
+        prev = now
 
 ## The helpers' block, starting them when the program has earned them; 0 for none.
 fn gch_block() int
@@ -121,6 +216,12 @@ fn gch_block() int
     if want > GCH_MAX
         want = GCH_MAX
     hset(H_GCH, made)
+    # No sweep is open until one stores 0 here: a helper that wakes late from the first mark
+    # reads `GC_REQ` 3 before that store, and would take a range the store then gives out again.
+    atomic_store(heap_state() + 8 * H_GSNEXT, GS_CHUNKS)
+    # Looked up here, so that no helper does it: the lookup also uses the main thread's buffers.
+    if target() == 3
+        store64(made + G_WFN, win_sync(0))
     mut n := 0
     while n < want and gch_thread(made, n + 1)
         n += 1
@@ -142,15 +243,15 @@ fn gch_mark() bool
     gc_par_cut_roots()
     m := heap_state()
     was := atomic_load(global(GC_REQ))
-    atomic_store(m + 8 * H_MDONE, 0)
+    # The mark is opened last: from here a helper may take work, also one that woke for an
+    # earlier collection.
     atomic_store(m + 8 * H_MBUSY, 0)
     atomic_store(global(GC_REQ), 2)
+    atomic_store(m + 8 * H_MDONE, 0)
     atomic_add(b + G_SEQ, 1)
     futex_wake_raw(b + G_SEQ, 2147483647)
     gc_par_work_on(b + G_ST)
     atomic_store(global(GC_REQ), was)
-    while atomic_load(m + 8 * H_MIN) != 0
-        gcp_yield()
     true
 
 ## Whether this collection has helpers: its sweep is then theirs too, at once
@@ -169,15 +270,14 @@ fn gch_sweep(top_i int) bool
     was := atomic_load(global(GC_REQ))
     for k in 0..GS_CHUNKS
         _ := gc_sweep_block(k)
-    atomic_store(m + 8 * H_GSNEXT, 0)
+    # The ranges are opened last (`H_GSNEXT`), so a helper that woke for an earlier collection
+    # takes one only when all is set, and is then counted like any other.
     atomic_store(m + 8 * H_GSDONE, 0)
     atomic_store(global(GC_REQ), 3)
+    atomic_store(m + 8 * H_GSNEXT, 0)
     atomic_add(b + G_SEQ, 1)
     futex_wake_raw(b + G_SEQ, 2147483647)
     gc_sweep_work()
-    while atomic_load(m + 8 * H_GSDONE) < GS_CHUNKS
-        gcp_yield()
+    gch_wait_sweep(b, m)
     atomic_store(global(GC_REQ), was)
-    while atomic_load(m + 8 * H_MIN) != 0
-        gcp_yield()
     true

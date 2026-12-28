@@ -208,6 +208,9 @@ pub struct Checker
     ## Writes to a value that is itself a `ref` (`xs[i].push(v)`), and places that name a function
     ## value: for the parallel analysis (conc.par.2).
     pub ref_values Set[int]
+    ## Writes through a `ref` that change only the cell a name holds (`c.n = 1` for `c ref T`,
+    ## not `c.inner.n = 1` through a second `ref`): parcell.ail (conc.par.33).
+    pub ref_shallow Set[int]
     pub fn_mentions Set[int]
     ## For the parallel-loop pass (conc.par.2, conc.atomic.6): calls of a
     ## handle's or an atomic's methods, `with` and channel loops; calls of
@@ -360,6 +363,7 @@ pub fn new_checker(p ast.Program) Checker
         regex_methods: Set[int](),
         ref_writes: Set[int](),
         ref_values: Set[int](),
+        ref_shallow: Set[int](),
         fn_mentions: Set[int](),
         handle_calls: Set[int](),
         atomic_calls: Set[int](),
@@ -616,6 +620,7 @@ fn Checker.collect_types(mut self)
     for e in self.prog.enums
         ids := self.declare_generics(e.generics)
         self.enum_params.push(ids)
+    self.check_growing_generics()
 
 ## The type parameters of a declaration, with their bounds (gen.decl.2, gen.bound.1).
 fn Checker.declare_generics(mut self, gs List[ast.GenericParam]) List[int]

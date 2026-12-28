@@ -1,0 +1,243 @@
+## A struct made for a call is handed to a function that keeps its own copy (owntake.ail): the result is what
+## the copy gave, in every shape where the two could be told apart.
+struct Song
+    ch List[List[float]]
+    name str
+    marks List[int]
+
+struct Pair
+    a Song
+    b Song
+
+fn song(n int, v float) Song
+    Song(ch: [[v for _ in 0..n], [v + 1.0 for _ in 0..n]], name: "s{n}", marks: [n])
+
+fn Song.sum(self) float
+    mut t := 0.0
+    for c in self.ch
+        for x in c
+            t += x
+    t
+
+fn Song.louder(mut self, g float)
+    for k in 0..self.ch.len()
+        for i in 0..self.ch[k].len()
+            self.ch[k][i] *= g
+
+# The plain case: the copy is changed and returned.
+fn doubled(s Song) Song
+    mut out := s
+    out.louder(2.0)
+    out
+
+# A read of the parameter after the copy and before the change.
+fn doubled_plus(s Song) Song
+    mut out := s
+    base := s.sum()
+    out.louder(2.0)
+    out.marks.push(base.to_int())
+    out
+
+# A read of the parameter after the change: the copy must stay a copy.
+fn doubled_then_read(s Song) Song
+    mut out := s
+    out.louder(2.0)
+    out.marks.push(s.sum().to_int())
+    out
+
+# The change reads the parameter itself.
+fn Song.add(mut self, o Song)
+    for k in 0..self.ch.len()
+        for i in 0..self.ch[k].len()
+            self.ch[k][i] += o.ch[k][i]
+
+fn twice(s Song) Song
+    mut out := s
+    out.add(s)
+    out.add(s)
+    out
+
+# A copy in a loop: three values, not one.
+fn three(s Song) List[Song]
+    mut out := List[Song]()
+    for i in 0..3
+        mut c := s
+        c.louder((i + 1).to_float())
+        out.push(c)
+    out
+
+# A part of the parameter read before the copy and used after the change.
+fn first_then(s Song) float
+    c0 := s.ch[0]
+    mut out := s
+    out.louder(10.0)
+    c0[0] + out.ch[0][0]
+
+# Either the value itself or a new one.
+fn Song.wide(self) Song
+    if self.ch.len() == 1 then Song(
+        ch: [self.ch[0], self.ch[0]],
+        name: self.name,
+        marks: self.marks,
+    ) else self
+
+# The parameter is kept in two places.
+fn pair_of(s Song) Pair
+    Pair(a: s, b: s)
+
+# A struct inside the struct, changed in the copy; the other half read afterwards.
+fn left_louder(p Pair) float
+    mut o := p
+    o.a.louder(5.0)
+    o.a.sum() + p.a.sum() + p.b.sum()
+
+fn left_only(p Pair) Pair
+    mut o := p
+    o.a.louder(5.0)
+    o
+
+fn slow_sum(s Song) float
+    mut t := 0.0
+    for _ in 0..200
+        t = s.sum()
+    t
+
+# A task reads the parameter while the copy changes.
+fn with_task(s Song) float
+    mut out := s
+    t := spawn slow_sum(s)
+    out.louder(4.0)
+    r := t.wait() else 0.0
+    r + out.sum()
+
+# A function value gets the parameter.
+fn through(s Song, f fn(Song) float) float
+    mut out := s
+    out.louder(2.0)
+    f(s) + out.sum()
+
+# A read that is put off to the end.
+fn late(s Song) float
+    mut out := s
+    mut seen := 0.0
+    defer print(s.sum())
+    out.louder(3.0)
+    seen = out.sum()
+    seen
+
+# The loop reads the parameter while it changes the copy.
+fn walk(s Song) Song
+    mut out := s
+    for c in s.ch
+        out.louder(2.0)
+        out.marks.push(c[0].to_int())
+    out
+
+# An early way out after the copy.
+fn maybe(s Song, n int) Song ! str
+    mut out := s
+    if n < 0
+        return "negative"
+    out.louder(n.to_float())
+    out
+
+# The text of the parameter after the copy's text changed.
+fn renamed(s Song) str
+    mut out := s
+    out.name = "new"
+    "{s.name} {out.name}"
+
+fn both(n int)(Song, int)
+    (song(n, 1.0), n)
+
+struct Rows
+    ll List[List[int]]
+
+fn rows(n int) Rows
+    Rows(ll: [[n], [n + 1]])
+
+# A reversed, sorted or sliced list of lists shares the inner lists with the parameter.
+fn turned(s Rows) str
+    a := s.ll.reversed()
+    mut o := s
+    o.ll[0][0] = 100
+    "{a} {o.ll}"
+
+fn ordered(s Rows) str
+    a := s.ll.sorted(by: |x| -x[0])
+    mut o := s
+    o.ll[0][0] = 100
+    "{a} {o.ll}"
+
+fn cut(s Rows) str
+    a := s.ll[0..1]
+    mut o := s
+    o.ll[0][0] = 100
+    "{a} {o.ll}"
+
+fn main()
+    # a value made for the call
+    print(doubled(song(4, 1.0)).sum())
+    print(doubled_plus(song(4, 1.0)).marks)
+    print(doubled_then_read(song(4, 1.0)).marks)
+    print(twice(song(4, 1.0)).sum())
+    print([x.sum() for x in three(song(4, 1.0))])
+    print(first_then(song(4, 1.0)))
+    print(song(4, 1.0).wide().sum())
+    p := pair_of(song(2, 3.0))
+    print(p.a.sum() + p.b.sum())
+    # a named value read again afterwards keeps its own
+    keep := song(4, 1.0)
+    d := doubled(keep)
+    print("{keep.sum()} {d.sum()}")
+    # one slot of a tuple, in a loop: each turn has its own
+    mut total := 0.0
+    for i in 1..4
+        s, n := both(i)
+        total += doubled(s).sum() + n.to_float()
+    print(total)
+    # a value made once and handed over on every turn is not handed over
+    once := song(3, 1.0)
+    mut t2 := 0.0
+    for _ in 0..3
+        t2 += doubled(once).sum()
+    print("{t2} {once.sum()}")
+    # a chain: every step gets the last one's result
+    print(doubled(doubled(song(2, 1.0).wide())).sum())
+    # the same value twice in one call
+    q := song(2, 1.0)
+    mut w := q
+    w.add(q)
+    print("{w.sum()} {q.sum()}")
+    # structs in structs, tasks, function values, defer, loops, early returns, text
+    print(left_louder(Pair(a: song(2, 1.0), b: song(2, 2.0))))
+    lp := left_only(pair_of(song(2, 1.0)))
+    print("{lp.a.sum()} {lp.b.sum()}")
+    print(with_task(song(3, 1.0)))
+    print(through(song(3, 1.0), |x Song| x.sum()))
+    print(late(song(3, 1.0)))
+    print(walk(song(2, 1.0)).marks)
+    print((maybe(song(2, 1.0), 3) else song(1, 0.0)).sum())
+    print((maybe(song(2, 1.0), -3) else song(1, 0.0)).sum())
+    print(renamed(song(2, 1.0)))
+    # a value used only inside a loop is one value for every turn
+    mut t3 := 0.0
+    only := song(2, 1.0)
+    for _ in 0..3
+        t3 += doubled(only).sum()
+    print(t3)
+    # a tuple taken apart before the loop
+    s9, n9 := both(2)
+    mut t4 := n9.to_float()
+    for _ in 0..3
+        t4 += doubled(s9).sum()
+    print(t4)
+    # many large values: each call's result is its own
+    mut big := List[Song]()
+    for i in 0..4
+        big.push(doubled(song(200000, i.to_float())))
+    print([b.ch[0][7] + b.ch[1][199999] for b in big])
+    # a shallow copy of a list of lists, read after the change
+    print(turned(rows(1)))
+    print(ordered(rows(1)))
+    print(cut(rows(1)))
