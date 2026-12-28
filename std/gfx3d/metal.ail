@@ -3448,8 +3448,11 @@ SHADERS := """
     fragment float4 heap_f(float4 pos [[position]], constant float4* b [[buffer(0)]],
                            texture2d<float> pattern [[texture(0)]],
                            texture3d<float> noise [[texture(1)]]) \{
-        float3 way = normalize(b[0].xyz + b[1].xyz * pos.x + b[2].xyz * pos.y);
-        float start = grain(pos.xy) * 255.0 + 0.5;
+        // Which texel of the picture: gfx3d.HeapTurn.
+        int code = int(b[7].w + 0.5);
+        float2 spot = floor(pos.xy) * float(code & 7) + float2(float((code >> 3) & 7), float(code >> 6)) + 0.5;
+        float3 way = normalize(b[0].xyz + b[1].xyz * spot.x + b[2].xyz * spot.y);
+        float start = grain(spot) * 255.0 + 0.5;
         float rise = abs(way.y) < 0.0001 ? 0.0001 : way.y;
         float one = b[0].w / rise;
         float two = (b[0].w + b[1].w) / rise;
@@ -3508,6 +3511,37 @@ SHADERS := """
         float hides = 1.0 - open;
         float fade = away / max(hides, 0.000001) / b[2].w * 1.6;
         return float4(sum, hides) * exp(-fade * fade);
+    }
+    // The clouds' small picture from the quarter of it that this frame worked out
+    // and from the one before (std.gfx3d.151): a is gfx3d.HeapTurn.fill, six
+    // fours. The clouds are taken to be 0.15 of the way through their layer.
+    fragment float4 heap_fill_f(float4 pos [[position]], constant float4* a [[buffer(0)]],
+                                texture2d<float> part [[texture(0)]],
+                                texture2d<float> before [[texture(1)]]) \{
+        float2 cell = floor(floor(pos.xy) / a[4].y);
+        float2 in_cell = floor(pos.xy) - cell * a[4].y;
+        if (in_cell.x == a[4].z && in_cell.y == a[4].w) return part.read(uint2(cell));
+        float rise = a[3].x + a[3].y * pos.x + a[3].z * pos.y;
+        rise = abs(rise) < 0.0001 ? 0.0001 : rise;
+        float one = a[3].w / rise;
+        float two = (a[3].w + a[4].x) / rise;
+        float first = max(min(one, two), 0.0);
+        float last = min(max(one, two), first + a[4].x * 6.0);
+        if (last <= first) return float4(0.0);
+        float t = first + (last - first) * 0.15;
+        float3 at = float3(1.0, pos.x, pos.y);
+        float deep = dot(a[0].xyz, at) * t + a[0].w;
+        float2 was = float2(dot(a[1].xyz, at) * t + a[1].w, dot(a[2].xyz, at) * t + a[2].w)
+                   / max(deep, 1.0e-6);
+        if (deep > 0.0 && was.x >= 0.0 && was.y >= 0.0 && was.x <= a[5].x && was.y <= a[5].y) \{
+            // What stood still is read as it was, not nearly so.
+            float2 even = floor(was) + 0.5;
+            if (abs(was.x - even.x) < 0.02 && abs(was.y - even.y) < 0.02) return before.read(uint2(min(was, a[5].xy - 1.0)));
+            return before.sample(heap_s, clamp(was, float2(0.5), a[5].xy - 0.5) / a[5].xy, level(0.0));
+        }
+        // New in view: from the texels worked out around it.
+        float2 near = (pos.xy - a[4].zw - 0.5) / a[4].y + 0.5;
+        return part.sample(heap_s, clamp(near, float2(0.5), a[5].zw - 0.5) / a[5].zw, level(0.0));
     }
     // soft.heap_clouds and heap_before: a is Scene.heap_over, and a[3].x says
     // the frame holds blue first. Blending lays the color over the frame.
@@ -3872,6 +3906,10 @@ struct Sized
     air int = 0
     haze int = 0
     heaps int = 0
+    ## The clouds' picture before and a frame's quarter (std.gfx3d.151).
+    heaps_before int = 0
+    heaps_part int = 0
+    heap_past gfx3d.HeapPast? = none
     glows List[int] = []
     kept List[int] = []
     kept_deep int = 0
@@ -4015,6 +4053,12 @@ pub struct Metal
     ## The clouds' small picture, their noise and their pipelines
     ## (std.gfx3d.141).
     heaps int = 0
+    ## The clouds' picture before, a frame's quarter, what is known of the
+    ## frame before and how this one's comes about (std.gfx3d.151).
+    heaps_before int = 0
+    heaps_part int = 0
+    heap_past gfx3d.HeapPast? = none
+    heap_now gfx3d.HeapTurn? = none
     heap_noise int = 0
     heap_psos List[int] = []
     haze_psos List[int] = []
@@ -5461,6 +5505,9 @@ fn Metal.stowed(self) Sized
         air: self.air,
         haze: self.haze,
         heaps: self.heaps,
+        heaps_before: self.heaps_before,
+        heaps_part: self.heaps_part,
+        heap_past: self.heap_past,
         glows: self.glows,
         kept: self.kept,
         kept_deep: self.kept_deep,
@@ -5494,6 +5541,9 @@ fn Metal.take_up(mut self, set Sized)
     self.air = set.air
     self.haze = set.haze
     self.heaps = set.heaps
+    self.heaps_before = set.heaps_before
+    self.heaps_part = set.heaps_part
+    self.heap_past = set.heap_past
     self.glows = set.glows
     self.kept = set.kept
     self.kept_deep = set.kept_deep
@@ -5525,6 +5575,8 @@ fn Sized.pictures(self) List[int]
         self.air,
         self.haze,
         self.heaps,
+        self.heaps_before,
+        self.heaps_part,
         self.kept_deep,
         self.graded,
         self.lensed,
@@ -7351,6 +7403,7 @@ fn Metal.hold_heaps(mut self) ! MetalError
         self.heap_psos = [
             flat_pipeline(self.device, self.passes, "heap_f", 115, 1, 0)?,
             flat_pipeline(self.device, self.passes, "heap_over_f", PIXEL_FORMAT, 4, 3, main: true)?,
+            flat_pipeline(self.device, self.passes, "heap_fill_f", 115, 1, 0)?,
         ]
     if self.heap_noise == 0
         self.heap_noise = heap_picture(self.device)
@@ -7360,7 +7413,17 @@ fn Metal.hold_heaps(mut self) ! MetalError
         qw := (self.w + gfx3d.HEAP_SHRINK - 1) / gfx3d.HEAP_SHRINK
         qh := (self.h + gfx3d.HEAP_SHRINK - 1) / gfx3d.HEAP_SHRINK
         self.heaps = texture(self.device, 115, qw, qh, 1, read: true)
-        if self.heaps == 0
+        self.heaps_before = texture(self.device, 115, qw, qh, 1, read: true)
+        self.heaps_part = texture(
+            self.device,
+            115,
+            gfx3d.heap_share(qw),
+            gfx3d.heap_share(qh),
+            1,
+            read: true,
+        )
+        self.heap_past = none
+        if self.heaps == 0 or self.heaps_before == 0 or self.heaps_part == 0
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
 
 ## The clouds' noise (`gfx3d.heap_noise`) as a texture with depth, 0 when it
@@ -7396,27 +7459,60 @@ fn heap_picture(device int) int
         mem.free(region)
     made
 
+## How this frame's clouds come about (std.gfx3d.151), once a frame: with a
+## quarter of them the picture before is read and the other of the two drawn.
+fn Metal.turn_heaps(mut self, scene gfx3d.Scene)
+    turn := scene.heap_turn(self.w, self.h, self.heap_past) else return
+    if turn.fill.len() > 0
+        was := self.heaps
+        self.heaps = self.heaps_before
+        self.heaps_before = was
+    self.heap_past = turn.past
+    self.heap_now = turn
+
 ## The clouds into their small picture, which `air_over` lays over the frame.
 fn Metal.encode_heaps(self, command int, scene gfx3d.Scene)
     c := scene.clouds else return
-    values := scene.heap_block(self.w, self.h) else return
+    turn := self.heap_now else return
+    whole := turn.fill.len() == 0
+    flat_draw(
+        self.spare,
+        command,
+        self.heap_psos[0],
+        if whole then self.heaps else self.heaps_part,
+        [self.textures[c.picture + 1], self.heap_noise],
+        turn.seen,
+    )
+    if not whole
+        flat_draw(
+            self.spare,
+            command,
+            self.heap_psos[2],
+            self.heaps,
+            [self.heaps_part, self.heaps_before],
+            turn.fill,
+        )
+
+## One draw over the whole of `target` that reads the pictures of `from` and the
+## numbers `values`.
+fn flat_draw(spare int, command int, pso int, target int, from List[int], values List[float])
     unsafe
-        held := pool_take(self.spare, values.len() * 4)
+        held := pool_take(spare, values.len() * 4)
         put_floats(held, values)
         desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
         first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
-        msg1(first, "setTexture:", self.heaps)
+        msg1(first, "setTexture:", target)
         # Kept (MTLStoreActionStore is 1).
         msg1(first, "setLoadAction:", 0)
         msg1(first, "setStoreAction:", 1)
         enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
-        msg1(enc, "setRenderPipelineState:", self.heap_psos[0])
-        msg2(enc, "setFragmentTexture:atIndex:", self.textures[c.picture + 1], 0)
-        msg2(enc, "setFragmentTexture:atIndex:", self.heap_noise, 1)
+        msg1(enc, "setRenderPipelineState:", pso)
+        for i, picture in from.enumerate()
+            msg2(enc, "setFragmentTexture:atIndex:", picture, i)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg0(enc, "endEncoding")
-        pool_give(self.spare, held, values.len() * 4)
+        pool_give(spare, held, values.len() * 4)
 
 ## The light of the air before the solid items drawn so far (std.gfx3d.62),
 ## after `encode_creases` has written the depths: into the small picture, which
@@ -8100,6 +8196,7 @@ fn Metal.run(
         self.hold_haze(marched: scene.halo_marches())?
     if self.heaped(scene)
         self.hold_heaps()?
+        self.turn_heaps(scene)
     if owed
         if not bare or depths_after
             self.hold_creases(half: scene.occlusion_half())?

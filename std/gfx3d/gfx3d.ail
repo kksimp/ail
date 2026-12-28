@@ -4500,6 +4500,9 @@ pub struct Clouds
     pub ragged float = 0.75
     ## How far away the heaps have faded into the sky.
     pub far float = 9000.0
+    ## Whether a graphics card works out a quarter of the heaps in each frame
+    ## and moves the rest along with the view (std.gfx3d.151), or all of them.
+    pub quarters bool = true
 
 ## The least height of the sun, as the sine of its angle, by which the shadow
 ## of a cloud is laid out: a lower one would throw it over the horizon.
@@ -4592,6 +4595,10 @@ pub fn cloud_picture(seed int = 1, side int = 256) image.Image
 ## The clouds are worked out on a picture this many times smaller each way.
 pub HEAP_SHRINK := 3
 
+## A frame works out one texel in a square of this many each way of that
+## picture (std.gfx3d.151): a quarter of it.
+pub HEAP_SIDE := 2
+
 ## At how many places along a sight line the clouds are asked for, and at how
 ## many from each of those towards the sun.
 pub HEAP_STEPS := 72
@@ -4623,7 +4630,7 @@ pub fn Scene.heaped(self) bool
 ## Then the eye, less how far the pattern has gone, and one over how far apart
 ## the pattern repeats; the way to the sun and where the pattern starts; the
 ## sun's light and one over how soft the pattern is; the sky's and `ragged`;
-## and the ground's.
+## and the ground's and 1, which `heap_turn` changes.
 pub fn Scene.heap_block(self, w int, h int) List[float]?
     if not self.heaped()
         return none
@@ -4653,10 +4660,111 @@ pub fn Scene.heap_block(self, w int, h int) List[float]?
         (up, (1.0 - c.share()) * (1.0 + soft) - soft),
         (sun, 1.0 / soft),
         (sky, c.ragged.max(0.0).min(1.0)),
-        (under, 0.0),
+        (under, 1.0),
     ]
         out.extend([v.x, v.y, v.z, last])
     out
+
+## What a renderer keeps of the frame before, for `Scene.heap_turn`
+## (std.gfx3d.151).
+pub struct HeapPast
+    ## How many quarters of the clouds' picture have been worked out.
+    count int = 0
+    ## The frame's size and the clouds' picture.
+    w int
+    h int
+    picture int
+    ## The numbers of `Scene.heap_block` for the frame before.
+    block List[float]
+
+## How the clouds' small picture comes about in one frame (std.gfx3d.151).
+pub struct HeapTurn
+    ## The numbers for working clouds out: `Scene.heap_block`, whose last says
+    ## which of the picture's texels: how many to a side of a square one of
+    ## them is taken from, plus 8 times its column and 64 times its row there.
+    pub seen List[float]
+    ## Empty when the whole picture is worked out. Or the 24 numbers that fill
+    ## it from the quarter and from the picture before. The place `x`, `y` was at
+    ## `(b, c) / a` there, with `a`, `b` and `c` each the dot product of three
+    ## numbers with `(1, x, y)`, times how far away the clouds are there, plus
+    ## the fourth. Then how much a line of sight rises, as the first plus `x`
+    ## times the second plus `y` times the third, and how far over the eye the
+    ## layer begins; `thick`, the square's side and the texel's column and row
+    ## in it; and the size of the picture and of the one that holds the quarter.
+    pub fill List[float]
+    ## For the next frame.
+    pub past HeapPast
+
+## How the clouds' small picture for a frame `w` by `h` comes about, `past`
+## being what the frame before left (std.gfx3d.151): a quarter of it is worked
+## out and the rest taken from the picture before, moved as the camera and the
+## wind went. The whole is worked out when there is none, when the eye or the
+## clouds went too far for that, when half of the view is new, and when the
+## clouds or their light are not what they were. `none` without such clouds.
+pub fn Scene.heap_turn(self, w int, h int, past HeapPast?) HeapTurn?
+    mut seen := self.heap_block(w, h) else return none
+    c := self.clouds else return none
+    mut next := HeapPast(w: w, h: h, picture: c.picture, block: seen)
+    whole := HeapTurn(seen: seen, fill: [], past: next)
+    was := past else return whole
+    if not c.quarters or was.w != w or was.h != h or was.picture != c.picture
+        return whole
+    # The light and the clouds' own numbers may change by half a percent.
+    for k in 16..31
+        if (seen[k] - was.block[k]).abs() > 0.005 * was.block[k].abs().max(0.2)
+            return whole
+    for k in [7, 11, 15]
+        if (seen[k] - was.block[k]).abs() > was.block[k].abs() * 0.0001
+            return whole
+    # How far the eye went past the clouds, which drift too: how far away they
+    # are is a guess, which must not matter.
+    gone := v3(seen[12] - was.block[12], was.block[3] - seen[3], seen[14] - was.block[14])
+    apart := seen[3].max(0.0 - seen[3] - seen[7]).max(0.0)
+    if gone.length() > apart * 0.02
+        return whole
+    # From a line of sight to the place it had in the picture before.
+    mut now := List[Vec3]()
+    mut then_ := List[Vec3]()
+    for k in [0, 4, 8]
+        now.push(v3(seen[k], seen[k + 1], seen[k + 2]))
+        then_.push(v3(was.block[k], was.block[k + 1], was.block[k + 2]))
+    size := then_[0].dot(then_[1].cross(then_[2]))
+    if size == 0.0
+        return whole
+    mut fill := List[float]()
+    for a, b in [(1, 2), (2, 0), (0, 1)]
+        row := then_[a].cross(then_[b]).times(1.0 / size)
+        for v in now
+            fill.push(row.dot(v))
+        fill.push(row.dot(gone))
+    qw := ((w + HEAP_SHRINK - 1) / HEAP_SHRINK).to_float()
+    qh := ((h + HEAP_SHRINK - 1) / HEAP_SHRINK).to_float()
+    mut new := 0
+    for j in 0..3
+        for i in 0..3
+            x := (i.to_float() + 0.5) / 3.0 * qw
+            y := (j.to_float() + 0.5) / 3.0 * qh
+            deep := fill[0] + fill[1] * x + fill[2] * y
+            u := fill[4] + fill[5] * x + fill[6] * y
+            v := fill[8] + fill[9] * x + fill[10] * y
+            if deep <= 0.0 or u < 0.0 or v < 0.0 or u > qw * deep or v > qh * deep
+                new += 1
+    if new > 4
+        return whole
+    # The four texels of a square in turn, each across from the last.
+    column := [0, 1, 1, 0][was.count]
+    row := [0, 1, 0, 1][was.count]
+    seen[31] = (HEAP_SIDE + 8 * column + 64 * row).to_float()
+    fill.extend([seen[1], seen[5], seen[9], seen[3]])
+    fill.extend([seen[7], HEAP_SIDE.to_float(), column.to_float(), row.to_float()])
+    fill.extend([qw, qh, heap_share(qw.to_int()).to_float(), heap_share(qh.to_int()).to_float()])
+    next.count = (was.count + 1) % 4
+    HeapTurn(seen: seen, fill: fill, past: next)
+
+## How wide or high the picture is that holds a quarter of one `size` texels
+## wide or high.
+pub fn heap_share(size int) int
+    (size + HEAP_SIDE - 1) / HEAP_SIDE
 
 ## The line of sight through the place `x`, `y` of a frame `w` by `h`, in
 ## pixels from the top left, as the first plus `x` times the second plus `y`

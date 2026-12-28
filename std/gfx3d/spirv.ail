@@ -14496,8 +14496,15 @@ pub fn heap_fragment_words() List[int]
     pattern := (s.e(61, flat_t, [pattern_at]), v2)
     noise := s.e(61, deep_t, [noise_at])
     spot := s.e(61, s.v4, [coord])
-    sx := s.part(spot, 0)
-    sy := s.part(spot, 1)
+    # Which texel of the picture: gfx3d.HeapTurn. OpBitwiseAnd is 199 and
+    # OpShiftRightArithmetic 195.
+    code := s.to_i(s.add(p[31], s.f(0.5)))
+    side := s.to_f(s.e(199, s.int_t, [code, s.i(7)]))
+    column := s.to_f(s.e(199, s.int_t, [s.e(195, s.int_t, [code, s.i(3)]), s.i(7)]))
+    row := s.to_f(s.e(195, s.int_t, [code, s.i(6)]))
+    half := s.f(0.5)
+    sx := s.add(s.add(s.mul(s.floor(s.part(spot, 0)), side), column), half)
+    sy := s.add(s.add(s.mul(s.floor(s.part(spot, 1)), side), row), half)
     way := s.unit(s.vadd(
         s.vadd(s.vec3(p[0], p[1], p[2]), s.scaled(s.vec3(p[4], p[5], p[6]), sx)),
         s.scaled(s.vec3(p[8], p[9], p[10]), sy),
@@ -14647,6 +14654,96 @@ pub fn heap_fragment_words() List[int]
         s.part(light, 2),
         s.mul(hides, shown),
     ])])
+    s.b(253, [])
+    s.b(56, [])
+    s.words(lead)
+
+## The fragment shader that fills the clouds' small picture from the quarter of
+## it that a frame worked out, at set 0, and from the picture before, at set 2
+## (std.gfx3d.151). The push constants are `gfx3d.HeapTurn.fill`. The clouds
+## are taken to be 0.15 of the way through their layer.
+pub fn heap_fill_fragment_words() List[int]
+    mut s := Sh(marks: [], head: [], body: [], next: 1)
+    lead, coord, out_color, push := s.heap_start(6)
+    small_t, held_t, part_at := s.heap_picture(0, 1)
+    before_at := s.id()
+    s.mark(71, [before_at, 34, 2])
+    s.mark(71, [before_at, 33, 0])
+    before_ptr := s.id()
+    s.h(32, [before_ptr, 0, held_t])
+    s.h(59, [before_ptr, before_at, 0])
+    v2 := s.id()
+    s.h(23, [v2, s.float_t, 2])
+    iv2 := s.id()
+    s.h(23, [iv2, s.int_t, 2])
+    zero := s.f(0.0)
+    one := s.f(1.0)
+    half := s.f(0.5)
+    tiny := s.f(0.0001)
+    p := s.heap_push(push, 6)
+    part := s.e(61, held_t, [part_at])
+    before := s.e(61, held_t, [before_at])
+    spot := s.e(61, s.v4, [coord])
+    at := [s.part(spot, 0), s.part(spot, 1)]
+    # The guess at how far away the clouds are.
+    up := s.add(p[12], s.add(s.mul(p[13], at[0]), s.mul(p[14], at[1])))
+    rise := s.pick(s.less(s.ext(4, s.float_t, [up]), tiny), tiny, up)
+    begin := s.div(p[15], rise)
+    end := s.div(s.add(p[15], p[16]), rise)
+    first := s.most(s.least(begin, end), zero)
+    last := s.least(s.most(begin, end), s.add(first, s.mul(p[16], s.f(6.0))))
+    meets := s.less(first, last)
+    t := s.add(first, s.mul(s.sub(last, first), s.f(0.15)))
+    # Where that was in the picture before.
+    mut lines := List[int]()
+    for k in 0..3
+        o := k * 4
+        sum := s.add(p[o], s.add(s.mul(p[o + 1], at[0]), s.mul(p[o + 2], at[1])))
+        lines.push(s.add(s.mul(sum, t), p[o + 3]))
+    deep := s.most(lines[0], s.f(0.000001))
+    mut seen := s.less(zero, lines[0])
+    mut mine := seen
+    mut still := seen
+    mut exact := List[int]()
+    mut cells := List[int]()
+    mut was := List[int]()
+    mut near := List[int]()
+    for axis, value in at.enumerate()
+        whole := s.floor(value)
+        cell := s.floor(s.div(whole, p[17]))
+        inner := s.sub(whole, s.mul(cell, p[17]))
+        # OpFOrdEqual is 180, OpFOrdLessThanEqual 188 and OpLogicalAnd 167.
+        same := s.e(180, s.bool_t, [inner, p[18 + axis]])
+        mine = if axis == 0 then same else s.e(167, s.bool_t, [mine, same])
+        cells.push(s.to_i(cell))
+        size := p[20 + axis]
+        old := s.div(lines[1 + axis], deep)
+        inside := s.e(167, s.bool_t, [
+            s.e(188, s.bool_t, [zero, old]),
+            s.e(188, s.bool_t, [old, size]),
+        ])
+        seen = s.e(167, s.bool_t, [seen, inside])
+        # What stood still is read as it was, not nearly so.
+        off := s.ext(4, s.float_t, [s.sub(old, s.add(s.floor(old), half))])
+        near_by := s.less(off, s.f(0.02))
+        still = if axis == 0 then near_by else s.e(167, s.bool_t, [still, near_by])
+        exact.push(s.to_i(s.ext(43, s.float_t, [old, half, s.sub(size, half)])))
+        was.push(s.div(s.ext(43, s.float_t, [old, half, s.sub(size, half)]), size))
+        # New in view: from the texels worked out around it.
+        next := s.add(s.div(s.sub(s.sub(value, p[18 + axis]), half), p[17]), half)
+        most := s.sub(p[22 + axis], half)
+        near.push(s.div(s.ext(43, s.float_t, [next, half, most]), p[22 + axis]))
+    # OpImageFetch is 95, OpImage 100 and OpImageSampleExplicitLod 88.
+    share := s.e(95, s.v4, [s.e(100, small_t, [part]), s.e(80, iv2, cells), 2, s.i(0)])
+    old := s.e(88, s.v4, [before, s.e(80, v2, was), 2, zero])
+    same := s.e(95, s.v4, [s.e(100, small_t, [before]), s.e(80, iv2, exact), 2, s.i(0)])
+    new := s.e(88, s.v4, [part, s.e(80, v2, near), 2, zero])
+    mut out := List[int]()
+    for c in 0..4
+        kept := s.pick(still, s.part(same, c), s.part(old, c))
+        moved := s.pick(meets, s.pick(seen, kept, s.part(new, c)), zero)
+        out.push(s.pick(mine, s.part(share, c), moved))
+    s.b(62, [out_color, s.e(80, s.v4, out)])
     s.b(253, [])
     s.b(56, [])
     s.words(lead)

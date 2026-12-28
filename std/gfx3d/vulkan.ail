@@ -552,6 +552,14 @@ struct Beams
     ## The halos' pipeline for a scene with a halo that is marched
     ## (std.gfx3d.88), 0 before the first.
     march int = 0
+    ## The clouds' (std.gfx3d.151): the pipeline that fills their picture from
+    ## a quarter of it, which of the first two pictures is shown, and what is
+    ## known of the frame before. Their pictures are the two that take turns
+    ## and the quarter, with a frame and a set each: `frames` has that of `add`
+    ## second.
+    fill int = 0
+    shown int = 0
+    past gfx3d.HeapPast? = none
     ## For one frame size: the small picture's image, memory and view, the
     ## framebuffers of `small` and `add`, and the pool of the sets of which
     ## the first reads the picture.
@@ -975,6 +983,8 @@ pub struct Vulkan
     ## the buffer it is copied from by the next frame, 0 once it is there.
     heaps Beams? = none
     heap_noise List[int] = []
+    ## How this frame's clouds come about (std.gfx3d.151).
+    heap_now gfx3d.HeapTurn? = none
     ## What the halos' pass made (std.gfx3d.59), as `beams`.
     hazes Beams? = none
     ## `Scene.lamps_in_order` of the frame being drawn (std.gfx3d.58).
@@ -6338,6 +6348,7 @@ fn Vulkan.record(
     shade := if scene.light.shadows or lamps then self.shade else none
     if self.heaped(scene)
         self.fill_heap_noise()
+        self.turn_heaps(scene)
     mut solid := self.pipeline
     mut glass := self.clear_pipeline
     # The same two for an item with no cut-off.
@@ -7952,6 +7963,17 @@ fn Vulkan.heaped(self, scene gfx3d.Scene) bool
         return false
     self.held[c.picture + 1][8] == 1
 
+## How this frame's clouds come about (std.gfx3d.151), once a frame: with a
+## quarter of them the picture shown is read and the other of the two drawn.
+fn Vulkan.turn_heaps(mut self, scene gfx3d.Scene)
+    mut held := self.heaps else return
+    turn := scene.heap_turn(held.w, held.h, held.past) else return
+    if turn.fill.len() > 0
+        held.shown = 1 - held.shown
+    held.past = turn.past
+    self.heaps = held
+    self.heap_now = turn
+
 ## Between render passes: the clouds into their small picture, then over the
 ## frame. `made` holds the picture of depths, already written.
 fn Vulkan.record_heaps(self, made Creases, scene gfx3d.Scene, viewport int, scissor int)
@@ -7960,58 +7982,88 @@ fn Vulkan.record_heaps(self, made Creases, scene gfx3d.Scene, viewport int, scis
     if lit.w != made.w or lit.h != made.h or not self.heaped(scene)
         return
     c := scene.clouds else return
-    block := scene.heap_block(lit.w, lit.h) else return
+    turn := self.heap_now else return
     over := scene.heap_over(lit.w, lit.h, adapted: self.eye_used) else return
+    size := (over[10].to_int(), over[11].to_int())
+    frames := [lit.frames[0], lit.frames[2]]
+    whole := turn.fill.len() == 0
+    # The pattern at set 0, the noise at set 2.
+    self.flat_draw(
+        lit.small,
+        if whole then frames[lit.shown] else lit.frames[3],
+        if whole then size else (gfx3d.heap_share(size.0), gfx3d.heap_share(size.1)),
+        lit.pipeline,
+        shaded.layout,
+        [self.textures[c.picture + 1], self.heap_noise[4]],
+        turn.seen,
+    )
+    if not whole
+        # The quarter at set 0, the picture before at set 2.
+        self.flat_draw(
+            lit.small,
+            frames[lit.shown],
+            size,
+            lit.fill,
+            shaded.layout,
+            [lit.sets[2], lit.sets[1 - lit.shown]],
+            turn.fill,
+        )
+    # The small picture at set 0, the depths at set 2.
+    self.flat_draw(
+        lit.add,
+        lit.frames[1],
+        (lit.w, lit.h),
+        lit.add_pipeline,
+        shaded.layout,
+        [lit.sets[lit.shown], made.sets[1]],
+        over,
+    )
+    unsafe
+        vkCmdSetViewport(self.command, 0, 1, viewport)
+        vkCmdSetScissor(self.command, 0, 1, scissor)
+
+## One render pass over the first `size` pixels of `frame` that draws them with
+## `pipeline`, which reads the picture of the first of `from` at set 0 and of
+## the second at set 2, and has `values` as its push constants.
+fn Vulkan.flat_draw(
+    self,
+    pass int,
+    frame int,
+    size (int, int),
+    pipeline int,
+    layout int,
+    from List[int],
+    values List[float],
+)
     cb := self.command
     push := rec(128)
-    for i, v in block.enumerate()
+    for i, v in values.enumerate()
         f32_at(push, i * 4, v)
-    laid := rec(128)
-    for i, v in over.enumerate()
-        f32_at(laid, i * 4, v)
     flat := info(43, 64)
-    small_view := rec(24)
-    f32_at(small_view, 8, over[10])
-    f32_at(small_view, 12, over[11])
-    f32_at(small_view, 20, 1.0)
-    small_cut := rec(16)
-    u32_at(small_cut, 8, over[10].to_int())
-    u32_at(small_cut, 12, over[11].to_int())
+    i64_at(flat, 16, pass)
+    i64_at(flat, 24, frame)
+    u32_at(flat, 40, size.0)
+    u32_at(flat, 44, size.1)
+    view := rec(24)
+    f32_at(view, 8, size.0.to_float())
+    f32_at(view, 12, size.1.to_float())
+    f32_at(view, 20, 1.0)
+    cut := rec(16)
+    u32_at(cut, 8, size.0)
+    u32_at(cut, 12, size.1)
     sets := rec(8)
     unsafe
-        # The pattern at set 0, the noise at set 2.
-        vkCmdSetViewport(cb, 0, 1, small_view)
-        vkCmdSetScissor(cb, 0, 1, small_cut)
-        i64_at(flat, 16, lit.small)
-        i64_at(flat, 24, lit.frames[0])
-        u32_at(flat, 40, over[10].to_int())
-        u32_at(flat, 44, over[11].to_int())
+        vkCmdSetViewport(cb, 0, 1, view)
+        vkCmdSetScissor(cb, 0, 1, cut)
         vkCmdBeginRenderPass(cb, flat, 0)
-        vkCmdBindPipeline(cb, 0, lit.pipeline)
-        i64_at(sets, 0, self.textures[c.picture + 1])
-        vkCmdBindDescriptorSets(cb, 0, shaded.layout, 0, 1, sets, 0, 0)
-        i64_at(sets, 0, self.heap_noise[4])
-        vkCmdBindDescriptorSets(cb, 0, shaded.layout, 2, 1, sets, 0, 0)
-        vkCmdPushConstants(cb, shaded.layout, 0x11, 0, 128, push)
+        vkCmdBindPipeline(cb, 0, pipeline)
+        for i, set in from.enumerate()
+            i64_at(sets, 0, set)
+            vkCmdBindDescriptorSets(cb, 0, layout, i * 2, 1, sets, 0, 0)
+        vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
         vkCmdDraw(cb, 3, 1, 0, 0)
         vkCmdEndRenderPass(cb)
-        # The small picture at set 0, the depths at set 2.
-        vkCmdSetViewport(cb, 0, 1, viewport)
-        vkCmdSetScissor(cb, 0, 1, scissor)
-        i64_at(flat, 16, lit.add)
-        i64_at(flat, 24, lit.frames[1])
-        u32_at(flat, 40, lit.w)
-        u32_at(flat, 44, lit.h)
-        vkCmdBeginRenderPass(cb, flat, 0)
-        vkCmdBindPipeline(cb, 0, lit.add_pipeline)
-        i64_at(sets, 0, lit.sets[0])
-        vkCmdBindDescriptorSets(cb, 0, shaded.layout, 0, 1, sets, 0, 0)
-        i64_at(sets, 0, made.sets[1])
-        vkCmdBindDescriptorSets(cb, 0, shaded.layout, 2, 1, sets, 0, 0)
-        vkCmdPushConstants(cb, shaded.layout, 0x11, 0, 128, laid)
-        vkCmdDraw(cb, 3, 1, 0, 0)
-        vkCmdEndRenderPass(cb)
-    for r in [push, laid, flat, small_view, small_cut, sets]
+    for r in [push, flat, view, cut, sets]
         release(r)
 
 ## Lets go of what the clouds made for the frame's size.
@@ -8024,9 +8076,11 @@ fn Vulkan.drop_heaps(mut self)
             vkDestroyFramebuffer(self.device, frame, 0)
         # The sets go with their pool.
         vkDestroyDescriptorPool(self.device, made.pool, 0)
-        vkDestroyImageView(self.device, made.pictures[2], 0)
-        vkDestroyImage(self.device, made.pictures[0], 0)
-        vkFreeMemory(self.device, made.pictures[1], 0)
+        for k in 0..made.pictures.len() / 3
+            vkDestroyImageView(self.device, made.pictures[k * 3 + 2], 0)
+            vkDestroyImage(self.device, made.pictures[k * 3], 0)
+            vkFreeMemory(self.device, made.pictures[k * 3 + 1], 0)
+    made.past = none
     made.w = 0
     made.h = 0
     self.heaps = made
@@ -8063,6 +8117,7 @@ fn Vulkan.heaping(mut self, target Target) Beams ! VulkanError
         made.add = held.add
         made.pipeline = held.pipeline
         made.add_pipeline = held.add_pipeline
+        made.fill = held.fill
     else
         shade := self.shading()?
         # RGBA16 float is 97: the light and how much it hides.
@@ -8084,6 +8139,14 @@ fn Vulkan.heaping(mut self, target Target) Beams ! VulkanError
             4,
             4,
         )?
+        made.fill = make_flat_pipeline(
+            self.device,
+            shade.layout,
+            made.small,
+            spirv.heap_fill_fragment_words(),
+            1,
+            0,
+        )?
     if self.heap_noise.len() == 0
         self.make_heap_noise()?
     self.heaps = made
@@ -8092,14 +8155,21 @@ fn Vulkan.heaping(mut self, target Target) Beams ! VulkanError
     h := target.h
     qw := (w + gfx3d.HEAP_SHRINK - 1) / gfx3d.HEAP_SHRINK
     qh := (h + gfx3d.HEAP_SHRINK - 1) / gfx3d.HEAP_SHRINK
-    # Usage: sampled 4, color attachment 0x10.
-    one, one_memory, one_view := self.image(qw, qh, 97, 1, 0x14, 1)?
-    made.pictures = [one, one_memory, one_view]
+    pw := gfx3d.heap_share(qw)
+    ph := gfx3d.heap_share(qh)
+    made.pictures = []
+    for wide, high in [(qw, qh), (qw, qh), (pw, ph)]
+        # Usage: sampled 4, color attachment 0x10.
+        one, memory, view := self.image(wide, high, 97, 1, 0x14, 1)?
+        made.pictures.extend([one, memory, view])
+    views := [made.pictures[2], made.pictures[5], made.pictures[8]]
     made.frames = [
-        self.flat_frame(made.small, one_view, qw, qh)?,
+        self.flat_frame(made.small, views[0], qw, qh)?,
         self.flat_frame(made.add, target.views[0], w, h)?,
+        self.flat_frame(made.small, views[1], qw, qh)?,
+        self.flat_frame(made.small, views[2], pw, ph)?,
     ]
-    pool, sets := self.reading_sets([one_view, one_view, one_view])?
+    pool, sets := self.reading_sets(views)?
     made.pool = pool
     made.sets = sets
     made.w = w

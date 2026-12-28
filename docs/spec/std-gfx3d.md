@@ -4329,7 +4329,8 @@ shows from a depth of `HEAP_SKY` on is sky. Fog does not touch the clouds. The
 sides of a live environment (std.gfx3d.136) hold them, so shiny things mirror
 them, and so do mirrors that use the frame before (std.gfx3d.84); a `sky` or a
 still environment that is mirrored does not. A scene without them pays nothing and
-draws as before. *(ADR 1851)*
+draws as before. A card works a quarter of them out in each frame
+(std.gfx3d.151). *(ADR 1851)*
 
 ```ail rules=std.gfx3d.141
 use std.gfx3d
@@ -4340,6 +4341,37 @@ fn main()
     mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 0.0), gfx3d.v3(0.0, 20.0, -90.0), 55.0, 1.0), [], 0x90b0d0)
     scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), cover: 0.4, height: 500.0, size: 2400.0, thick: 400.0)
     print(scene.heaped())
+```
+
+**std.gfx3d.151** — On a graphics card a frame works out a quarter of the small
+picture of the clouds with volume (std.gfx3d.141): one texel of each square of
+`HEAP_SIDE` (2) each way, the four in turn. The others come from the picture of
+the frame before, from the place where the same piece of cloud was then, as the
+camera and the wind moved it. Texels that were not in view then are smoothed from
+those worked out around them, until their turn comes. Nothing is mixed with older
+values: a view that stands still in still air is, from its first frame on, exactly
+the picture that is worked out whole.
+
+A frame works all of it out when there is no frame before of that size, when more
+than four of nine places spread over the view were not in view, when the eye went
+farther past the clouds than 0.02 of how far it is over or under their layer (so in
+every frame that moves inside it), when the sun's or the sky's light on them changed
+by more than 0.005 of itself (or of 0.2, if that is more), and when the clouds have
+another shape, height, size or picture. So a cut needs no word from the game, two
+views drawn in turns are both whole, and so are the sides of a live environment.
+
+`Clouds.quarters: false` works the whole picture out in each frame, as the software
+renderer always does. *(ADR 1879)*
+
+```ail rules=std.gfx3d.151
+use std.gfx3d
+
+fn main()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 0.0), gfx3d.v3(0.0, 20.0, -90.0), 55.0, 1.0), [], 0x90b0d0)
+    scene.clouds = gfx3d.Clouds(picture: 0, height: 500.0, size: 2400.0, thick: 400.0)
+    if first := scene.heap_turn(1920, 1080, none)
+        if next := scene.heap_turn(1920, 1080, first.past)
+            print("{first.fill.len()} {next.fill.len()}")
 ```
 
 **std.gfx3d.145** — Where rain leaves water standing, a surface mirrors the

@@ -3504,6 +3504,68 @@ fn heaped(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                     changed += 1
         again := gpu.render(scene, 256, 256)?
         say("clouds with volume {what}: {off} of 65536 pixels differ {off < 2000}, and they change {changed} {changed > 8000}, the same again {again == a}")
+    moving(mut gpu, picture, floor)?
+
+## A quarter of the clouds in each frame (std.gfx3d.151) against all of them:
+## while the view turns and moves, once it stands, and after a cut.
+fn moving(mut gpu render.Renderer, picture int, floor int) ! render.RenderError
+    mut far := 0
+    mut new := 0
+    mut stood := true
+    mut shown := 0
+    mut views := List[(gfx3d.Vec3, float)]()
+    for n in 0..12
+        k := n.min(6).to_float()
+        views.push((gfx3d.v3(0.0, 20.0, -0.5 * k), 0.02 * k))
+    # Back to the first place, turned round.
+    views.push((gfx3d.v3(0.0, 20.0, 0.0), 2.5))
+    # Once with a quarter a frame, once with all of them in each.
+    mut shots := List[List[image.Image]]()
+    for quarters in [true, false]
+        mut round := List[image.Image]()
+        for eye, turned in views
+            mut scene := gfx3d.scene(
+                gfx3d.camera(
+                    eye,
+                    eye.plus(gfx3d.v3(turned.sin() * 100.0, 40.0, 0.0 - turned.cos() * 100.0)),
+                    60.0,
+                    1.0,
+                ),
+                [gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.5, 0.0), color: 0x608040)],
+                0x4070b0,
+            )
+            scene.light = gfx3d.Light(
+                dir: gfx3d.v3(-0.3, -0.5, 0.5).unit(),
+                ambient: 0.4,
+                diffuse: 0.7,
+                shadows: false,
+            )
+            scene.clouds = gfx3d.Clouds(
+                picture: picture,
+                size: 1200.0,
+                height: 220.0,
+                thick: 200.0,
+                quarters: quarters,
+            )
+            round.push(gpu.render(scene, 256, 256)?)
+        shots.push(round)
+    for n in 0..views.len()
+        mut off := 0
+        for y in 0..256
+            for x in 0..256
+                a := (shots[0][n].pixel(x, y) >> 8) & 255
+                b := (shots[1][n].pixel(x, y) >> 8) & 255
+                off += (a - b).abs()
+                if n == 6
+                    shown = shown.max((a - b).abs())
+        if n < 7
+            far = far.max(off)
+        elif n >= 10 and n < 12
+            # Four frames after the view stopped.
+            stood = stood and off == 0
+        elif n == 12
+            new = off
+    say("a quarter of the clouds a frame: moving {far * 100 / 65536} hundredths off {far < 3 * 65536}, moved along {shown > 0}, once it stands {stood}, after a cut {new == 0}")
 
 ## Depth on surfaces (std.gfx3d.125): stones on a floor and on a turned
 ## block, seen flat, by the GPU and by the CPU.
