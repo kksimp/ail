@@ -1512,7 +1512,7 @@ fn main()
 
 **std.crypto.12** — `aead_seal(suite str, key bytes, nonce bytes, plaintext bytes, aad bytes) bytes` encrypts with the caller's 12-byte `nonce` and gives the ciphertext and the 16-byte tag, nothing else; `aead_open(suite, key, nonce, sealed, aad) bytes?` reverses it. `suite` names the AEAD as TLS 1.3 does: `"TLS_AES_128_GCM_SHA256"` (a 16-byte key), `"TLS_AES_256_GCM_SHA384"` or `"TLS_CHACHA20_POLY1305_SHA256"` (32-byte keys). `aead_open` gives `none` when `sealed` is shorter than 16 bytes or its tag doesn't match, checking the tag in constant time before it decrypts. Another suite name, a key of the wrong length, a nonce that is not 12 bytes or a plaintext over 68719476704 bytes traps. This is the AEAD of QUIC and TLS records (RFC 9001 section 5.3), where the nonce is the IV xored with the packet number: **a nonce must never repeat under one key**, which `seal` (std.crypto.9) makes impossible and this does not. No effects; unaudited, as std.crypto.9. *(ADR 1504)*
 
-**std.crypto.13** — `hp_mask(suite str, key bytes, sample bytes) bytes` is the five-byte QUIC header protection mask of RFC 9001 section 5.4 for the 16-byte `sample`. It is the first five bytes of AES-128 or AES-256 of the sample as one block, or for `"TLS_CHACHA20_POLY1305_SHA256"` five bytes of ChaCha20 key stream with the sample's first four bytes (little-endian) as the block counter and its other twelve as the nonce. Suites, key lengths and traps are as std.crypto.12's; a sample that is not 16 bytes traps. No effects. *(ADR 1504)*
+**std.crypto.13** — `hp_mask(suite str, key bytes, sample bytes) bytes` is the five-byte QUIC header protection mask of RFC 9001 section 5.4 for the 16-byte `sample`. It is the first five bytes of AES-128 or AES-256 of the sample as one block, or for `"TLS_CHACHA20_POLY1305_SHA256"` five bytes of ChaCha20 key stream with the sample's first four bytes (little-endian) as the block counter and its other twelve as the nonce. Suites, key lengths and traps are as std.crypto.12's; a sample that is not 16 bytes traps. `quic_seal(suite str, key bytes, hp_key bytes, nonce bytes, head bytes, pn_len int, parts List[bytes]) bytes` makes a whole protected packet with both steps: `head`, whose last `pn_len` bytes are the packet number, then `parts`, one after another, sealed as by `aead_seal` with `head` as the associated data, then the mask on the packet number and on the low bits of the first byte (four when its top bit is set, a long header; else five). It gives what `aead_seal`, `hp_mask` and the xor give, with one copy of the parts. A `pn_len` outside 1 to 4, a `head` with nothing before the packet number, or parts of fewer than `4 - pn_len` bytes together (the sample would pass the packet's end) traps. No effects. *(ADR 1504, amendment 2026-12-26)*
 
 **std.crypto.14** — `hkdf_extract(hash str, salt bytes, ikm bytes) bytes` is HKDF-Extract (RFC 5869), as long as the hash. `hkdf_expand_label(hash str, secret bytes, label str, context bytes, length int) bytes` is TLS 1.3's HKDF-Expand-Label (RFC 8446 section 7.1), which puts `"tls13 "` before `label`; `hash` is `"sha256"` or `"sha384"`; an empty `salt` is a hash length of zeros, and another hash name, a `secret` that is not a hash length, a `label` over 249 bytes, a `context` over 255 bytes or a `length` outside 0 to 255 hash lengths traps. QUIC derives its keys with labels `"quic key"`, `"quic iv"`, `"quic hp"` and `"quic ku"`. No effects. *(ADR 1504)*
 
@@ -1535,6 +1535,10 @@ fn main()
     sealed := crypto.aead_seal("TLS_AES_128_GCM_SHA256", key, nonce, b"ping", b"header")
     back := crypto.aead_open("TLS_AES_128_GCM_SHA256", key, nonce, sealed, b"header") else b""
     print(back.to_str() else "")                          # ping
+    # A short header packet: its first byte, no connection ID, packet number 2 in 4 bytes.
+    head := bytes.from_hex("4300000002") else b""
+    packet := crypto.quic_seal("TLS_AES_128_GCM_SHA256", key, hp, nonce, head, 4, [b"pi", b"ng"])
+    print(packet.len())                                    # 25
     # A connection prepares its key once and uses it for every packet.
     ready := crypto.aead_key("TLS_AES_128_GCM_SHA256", key)
     print(crypto.aead_seal("TLS_AES_128_GCM_SHA256", ready, nonce, b"ping", b"header") == sealed)   # true
@@ -2796,18 +2800,19 @@ concern. *(ADR 1237)*
 
 **std.net.47** — The server speaks TLS 1.3 only (RFC 8446), with the
 client's choice among TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256 and
-TLS_AES_256_GCM_SHA384, X25519 key exchange (with a HelloRetryRequest when the
-client offered X25519 without a key share), and CertificateVerify by
+TLS_AES_256_GCM_SHA384, key exchange over X25519 when the client lists it and
+else secp256r1 (P-256), with a HelloRetryRequest when the client listed the group
+without a key share, and CertificateVerify by
 ECDSA P-256 with SHA-256 (deterministic nonces, RFC 6979) or RSASSA-PSS with
 SHA-256, SHA-384 or SHA-512. A client that offers only TLS 1.2 or older (on a listener that hasn't allowed
-TLS 1.2), none of these suites, no X25519 or none of these signature schemes gets an alert
+TLS 1.2), none of these suites, neither group or none of these signature schemes gets an alert
 and is dropped. A listener may hold several certificates, picked by the name
 the client asks for (`std.net.97`), and resumes sessions from its own
 tickets (`std.net.98`), may allow TLS 1.2 (`std.net.99`), answers ACME TLS-ALPN-01
 challenges (`std.net.100`), staples OCSP responses (`std.net.101`), and
 may ask clients for certificates (`std.net.102`). There is no
 early data and no client certificate. The signing code is AIL's own and unaudited; its private-key
-operations do not branch on the key. *(ADR 1237)*
+operations do not branch on the key. *(ADR 1237, ADR 1799)*
 
 **std.net.48** — `use std.net.http` gives `http.serve_tls(addr str, cert str,
 key str, handler fn(net.Request) net.Response) ! net.NetError | Trapped` and

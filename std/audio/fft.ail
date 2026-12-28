@@ -615,16 +615,17 @@ pub fn real_plan(n int) RealPlan
 fn packed(p RealPlan) bool
     p.n % 2 == 0 and p.n >= 4
 
-## Scratch for one real transform: `zr`, `zi`, `yr`, `yi` hold the complex
-## transform, `outr`, `outi` the `n / 2 + 1` bins and `sig` the `n` samples.
-struct Work
+## The work area of real transforms of one length, kept between them (std.audio.45): `re` and `im` are the
+## `n / 2 + 1` bins and `samples` the `n` samples; the rest is scratch (`zr`, `zi`, `yr`, `yi` hold the complex
+## transform). One task at a time uses a work area.
+pub struct Work
     zr List[float]
     zi List[float]
     yr List[float]
     yi List[float]
-    outr List[float]
-    outi List[float]
-    sig List[float]
+    pub re List[float]
+    pub im List[float]
+    pub samples List[float]
 
 fn work_for(p RealPlan, inverse bool) Work
     m := if packed(p) then p.n / 2 else p.n
@@ -635,10 +636,14 @@ fn work_for(p RealPlan, inverse bool) Work
         zi: [0.0 for _ in 0..m],
         yr: [0.0 for _ in 0..m],
         yi: [0.0 for _ in 0..m],
-        outr: [0.0 for _ in 0..nb],
-        outi: [0.0 for _ in 0..nb],
-        sig: [0.0 for _ in 0..ns],
+        re: [0.0 for _ in 0..nb],
+        im: [0.0 for _ in 0..nb],
+        samples: [0.0 for _ in 0..ns],
     )
+
+## A work area for `rfft_in` and `irfft_in` with the plan `p` (std.audio.45).
+pub fn work(p RealPlan) Work
+    work_for(p, true)
 
 ## Loads `x[from + j] * window[j]` for `j` in `0..n` (no window when it is
 ## empty); places before 0 or past the end of `x` are zeros.
@@ -670,20 +675,20 @@ fn edge(x List[float], i int, window List[float], j int, win bool) float
         return 0.0
     if win then x[i] * window[j] else x[i]
 
-## The bins of the loaded frame into `outr`, `outi`.
+## The bins of the loaded frame into `re`, `im`.
 fn transform(p RealPlan, mut w Work)
     if not packed(p)
         run_in(p.full, mut w.zr, mut w.zi, mut w.yr, mut w.yi)
         for k in 0..p.n / 2 + 1
-            w.outr[k] = w.zr[k]
-            w.outi[k] = w.zi[k]
+            w.re[k] = w.zr[k]
+            w.im[k] = w.zi[k]
         return
     h := p.n / 2
     run_in(p.half, mut w.zr, mut w.zi, mut w.yr, mut w.yi)
-    w.outr[0] = w.zr[0] + w.zi[0]
-    w.outi[0] = 0.0
-    w.outr[h] = w.zr[0] - w.zi[0]
-    w.outi[h] = 0.0
+    w.re[0] = w.zr[0] + w.zi[0]
+    w.im[0] = 0.0
+    w.re[h] = w.zr[0] - w.zi[0]
+    w.im[h] = 0.0
     for k in 1..h / 2 + 1
         j := h - k
         # E = (Z[k] + conj Z[j]) / 2, O = (Z[k] - conj Z[j]) / (2i); X[k] = E + O w^k, X[j] = conj(E - O w^k)
@@ -695,12 +700,12 @@ fn transform(p RealPlan, mut w Work)
         wi := p.w_im[k]
         tr := o_r * wr - o_i * wi
         ti := o_r * wi + o_i * wr
-        w.outr[k] = er + tr
-        w.outi[k] = ei + ti
-        w.outr[j] = er - tr
-        w.outi[j] = ti - ei
+        w.re[k] = er + tr
+        w.im[k] = ei + ti
+        w.re[j] = er - tr
+        w.im[j] = ti - ei
 
-## The `n` samples of the bins in `outr`, `outi` into `sig`: the imaginary
+## The `n` samples of the bins in `re`, `im` into `samples`: the imaginary
 ## parts of bin 0, and of bin `n / 2` when `n` is even, are ignored.
 fn untransform(p RealPlan, mut w Work)
     n := p.n
@@ -709,29 +714,29 @@ fn untransform(p RealPlan, mut w Work)
         for k in 0..n
             w.zr[k] = 0.0
             w.zi[k] = 0.0
-        w.zr[0] = w.outr[0]
+        w.zr[0] = w.re[0]
         for k in 1..nb
             if 2 * k == n
-                w.zr[k] = w.outr[k]
+                w.zr[k] = w.re[k]
             else
-                w.zr[k] = w.outr[k]
-                w.zi[k] = w.outi[k]
-                w.zr[n - k] = w.outr[k]
-                w.zi[n - k] = 0.0 - w.outi[k]
+                w.zr[k] = w.re[k]
+                w.zi[k] = w.im[k]
+                w.zr[n - k] = w.re[k]
+                w.zi[n - k] = 0.0 - w.im[k]
         run_in(p.full, mut w.zi, mut w.zr, mut w.yi, mut w.yr)
         s := 1.0 / n.to_float()
         for j in 0..n
-            w.sig[j] = w.zr[j] * s
+            w.samples[j] = w.zr[j] * s
         return
     h := n / 2
     for k in 0..h / 2 + 1
         j := h - k
-        xir := if k == 0 then 0.0 else w.outi[k]
-        xij := if j == h then 0.0 else w.outi[j]
+        xir := if k == 0 then 0.0 else w.im[k]
+        xij := if j == h then 0.0 else w.im[j]
         # E = (X[k] + conj X[j]) / 2, O = (X[k] - conj X[j]) conj(w^k) / 2; Z[k] = E + i O
-        er := 0.5 * (w.outr[k] + w.outr[j])
+        er := 0.5 * (w.re[k] + w.re[j])
         ei := 0.5 * (xir - xij)
-        dr := 0.5 * (w.outr[k] - w.outr[j])
+        dr := 0.5 * (w.re[k] - w.re[j])
         di := 0.5 * (xir + xij)
         wr := p.w_re[k]
         wi := 0.0 - p.w_im[k]
@@ -745,8 +750,8 @@ fn untransform(p RealPlan, mut w Work)
     run_in(p.half, mut w.zi, mut w.zr, mut w.yi, mut w.yr)
     s := 1.0 / h.to_float()
     for j in 0..h
-        w.sig[2 * j] = w.zr[j] * s
-        w.sig[2 * j + 1] = w.zi[j] * s
+        w.samples[2 * j] = w.zr[j] * s
+        w.samples[2 * j + 1] = w.zi[j] * s
 
 ## The `n / 2 + 1` bins of the transform of real `x`, as NumPy's
 ## `rfft(x, n)`: `x` is cut or padded with zeros to `n` (std.audio.17).
@@ -759,7 +764,7 @@ pub fn rfft_at(p RealPlan, x List[float], from int) Spectrum
     mut w := work_for(p, false)
     load(p, x, from, List[float](), mut w)
     transform(p, mut w)
-    Spectrum(re: w.outr, im: w.outi)
+    Spectrum(re: w.re, im: w.im)
 
 ## `n` real samples whose transform is `x`, as NumPy's `irfft(x, n)`: bins past
 ## `n / 2` are dropped, missing ones are zero, and the imaginary parts of bin 0
@@ -773,10 +778,24 @@ pub fn irfft_with(p RealPlan, x Spectrum) List[float]
     nb := p.n / 2 + 1
     have := if x.re.len() < nb then x.re.len() else nb
     for k in 0..have
-        w.outr[k] = x.re[k]
-        w.outi[k] = x.im[k]
+        w.re[k] = x.re[k]
+        w.im[k] = x.im[k]
     untransform(p, mut w)
-    w.sig
+    w.samples
+
+## `rfft_at` into a work area made once: the bins of the `p.n` samples from `x[from]` are left in `w.re` and
+## `w.im`, the same values `rfft_at` gives, and nothing is allocated (std.audio.45).
+pub fn rfft_in(p RealPlan, x List[float], from int, mut w Work)
+    requires w.samples.len() == p.n and w.re.len() == p.n / 2 + 1
+    load(p, x, from, List[float](), mut w)
+    transform(p, mut w)
+
+## `irfft_with` in a work area made once: the `p.n` samples whose bins are `w.re` and `w.im` are left in
+## `w.samples`, the same values `irfft_with` gives, and nothing is allocated. The bins stay as they were
+## (std.audio.45).
+pub fn irfft_in(p RealPlan, mut w Work)
+    requires w.samples.len() == p.n and w.re.len() == p.n / 2 + 1 and w.im.len() == w.re.len()
+    untransform(p, mut w)
 
 ## The frequency of each of the `n / 2 + 1` bins of an `n`-point real
 ## transform with samples `d` apart, as NumPy's `rfftfreq(n, d)`: `k / (n d)`.
@@ -884,11 +903,11 @@ fn cut(x List[float], window List[float], hop int, pad Pad, mag bool) Stft
             base := f * bins
             if mag
                 for k in 0..bins
-                    re[base + k] = (w.outr[k] * w.outr[k] + w.outi[k] * w.outi[k]).sqrt()
+                    re[base + k] = (w.re[k] * w.re[k] + w.im[k] * w.im[k]).sqrt()
             else
                 for k in 0..bins
-                    re[base + k] = w.outr[k]
-                    im[base + k] = w.outi[k]
+                    re[base + k] = w.re[k]
+                    im[base + k] = w.im[k]
     Stft(n: n, hop: hop, frames: frames, bins: bins, pad: pad, re: re, im: im)
 
 ## The signal back from `s`: each frame's `irfft` times `window`, added at
@@ -915,12 +934,12 @@ pub fn istft(s Stft, window List[float], length int, floor float = 0.00000001) L
             last := if (gi + 1) * g < s.frames then (gi + 1) * g else s.frames
             for f in gi * g..last
                 for k in 0..bins
-                    w.outr[k] = s.re[f * bins + k]
-                    w.outi[k] = s.im[f * bins + k]
+                    w.re[k] = s.re[f * bins + k]
+                    w.im[k] = s.im[f * bins + k]
                 untransform(rp, mut w)
                 at := f * hop
                 for j in 0..n
-                    out[at + j] += w.sig[j] * window[j]
+                    out[at + j] += w.samples[j] * window[j]
                     norm[at + j] += window[j] * window[j]
     start := if s.pad == Pad.Off then 0 else n / 2
     mut res := [0.0 for _ in 0..length]

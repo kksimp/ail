@@ -458,7 +458,11 @@ device cannot say: Metal gives no `opaque_ms` or `see_through_ms`, and the CPU
 rasteriser gives `cpu_ms` alone, its whole drawing time. A tile-based GPU may
 report a pass's share only roughly. Times are at the device's clock of the
 moment, which a GPU with little to do lowers
-([lighting costs](../design/gfx3d-lighting-costs.md)). *(ADR 1692)*
+([lighting costs](../design/gfx3d-lighting-costs.md)). `gpu_ms` runs from
+when the GPU starts a frame to when it has finished it; with a frame under
+way while the next is recorded (std.gfx3d.64) the GPU works on two frames at
+once, and `gpu_ms` can be longer than the time from one frame to the next.
+*(ADR 1692)*
 
 **std.gfx3d.30** — `renderer.update_texture(handle, img)` replaces a texture's
 picture, on the GPU too, and keeps its anisotropy. `renderer.remove_texture(handle)`
@@ -540,7 +544,12 @@ answer. *(ADR 1692)*
 **std.gfx3d.36** — `view.set_scale(s)`, above 0 and at most 8, draws `s` pixels
 for each point: `view.pixel_size()` is the size of the frames, and `w` and `h`
 stay points, as do the canvas, its ops and its events. A view with a scale other
-than 1 fills its canvas and leaves the window's size alone. *(ADR 1692)*
+than 1 fills its canvas and leaves the window's size alone. Where the GPU
+presents to a window of the program's own on Linux and the screen is denser than
+the view's scale, what is drawn over the view is still drawn at the screen's
+density, over the enlarged frame. Where frames are copied and the host has to
+enlarge or shrink one, the Windows host smooths it; at the canvas's own size it
+is copied pixel for pixel. *(ADR 1692)*
 
 **std.gfx3d.37** — `view.close(mut renderer)` lets go of the view as
 `std.gfx3d.35` does and draws nothing in its place, for a program that goes back
@@ -2278,6 +2287,47 @@ no cone the sum is `halo_share`. The halos of all other lamps are worked
 out as before; a scene with no marched halo, `Scene.halo_marches()` false,
 is drawn by the shaders it had, as before to the bit. The renderers agree
 as closely as on halos. *(ADR 1786)*
+
+**std.gfx3d.89** — `Scene.finishes` is a table of at most `MAX_FINISHES` (8)
+`Finish`es: ways a material (std.gfx3d.81) is lit close to the eye. An item
+names one with `Instance.finish` and may name a second with
+`Instance.finish_over`; it is then a material, and a number the table does not
+hold counts as `none`. Where each is, the red of the item's roughness map
+(std.gfx3d.24) says (`finish_mask`): `finish` has the share
+`(0.4765 - red) / 0.4765` under the middle, 1 at red 0; `finish_over` the
+share `(red - 0.5235) / 0.4765` over it, 1 at red 1; and within
+`FINISH_PLAIN` (0.0235) of 0.5 the surface is the plain material. Red is read
+only for an item that names a finish, and with no roughness map `finish` is
+everywhere in full. What decides between a finish's close form and its far
+form is the number of pixels a metre covers on the screen at the place drawn:
+`Camera.pixels_per_metre(at, height)` is `height * zoom / (2 * distance)` for
+a picture `height` pixels tall, `zoom` 1 over the tangent of half the camera's
+angle of view (`Camera.zoom`) and the distance that from the eye, no less
+than 0.1, so it does not change as the camera turns; and `Scene.detail_at`
+is that times `Scene.quality`, 1 by default: larger means more detail, and
+a program, or a system that chooses detail for it, lowers it to give every
+finish its far form sooner. A finish is drawn in full from
+`Finish.near` such pixels (500 by default), in its far form, which costs what
+the plain material does, at half of `near` and under, and between them as
+the mix `finish_share`, the smooth step from `near / 2` to `near`. An item's
+record holds its finishes with its metal (`finish_code`):
+`metal + 2 * (finish + 1) + 32 * (finish_over + 1)`, `none` counting as -1,
+which is the metal itself for an item with none. A `Finish` with no more than
+`near` set changes no picture: the skin, cloth and hair it can hold are rules
+of their own. *(ADR 1800)*
+
+```ail rules=std.gfx3d.89
+use std.gfx3d
+
+fn main()
+    eye := gfx3d.camera(gfx3d.v3(0.0, 1.6, 0.0), gfx3d.v3(0.0, 1.6, -1.0), 62.0, 16.0 / 9.0)
+    # A face 1 m and 11 m away in a picture 1080 pixels tall.
+    close := eye.pixels_per_metre(gfx3d.v3(0.0, 1.6, -1.0), 1080.0)
+    far := eye.pixels_per_metre(gfx3d.v3(0.0, 1.6, -11.0), 1080.0)
+    skin := gfx3d.Finish()
+    print(gfx3d.finish_share(close, skin.near))
+    print(gfx3d.finish_share(far, skin.near))
+```
 
 ```ail rules=std.gfx3d.88
 use std.gfx3d

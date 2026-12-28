@@ -2157,7 +2157,14 @@ static gboolean gpu_open(gpointer data) {
     gpu_overlay(g, cv);
     g->last = g_get_monotonic_time();
     char *text = g_strdup_printf("x11 %lu %d %s", (unsigned long)gdk_x11_window_get_xid(g->child), g->buf, gdk_display_get_name(gdk_display_get_default()));
-    gpu_reply(id, 0, text);
+    /* With the screen's density: a view drawn with fewer pixels than the screen has asks for its
+     * overlay at that density (std.gfx3d.36). */
+    Ev ev = ev_new("vsync");
+    ev_str(&ev, "id", id);
+    ev_float(&ev, "dx", 0);
+    ev_str(&ev, "text", text);
+    ev_float(&ev, "scale", gtk_widget_get_scale_factor(cv));
+    ev_send(&ev);
     g_free(text);
     g_free(id);
     return G_SOURCE_REMOVE;
