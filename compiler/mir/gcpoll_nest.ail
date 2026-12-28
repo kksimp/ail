@@ -1,0 +1,141 @@
+## Stop points by work (mem.gc.2, ADR 1876): a loop of at most `SHORT_LOOP` turns has no stop point, however long one
+## of its turns runs. A nest of two such loops, or one that calls a function with loops, then runs for many
+## milliseconds while a collection waits. This pass weighs a turn: the loops in it and the functions it calls. A short loop whose turns
+## times that weight pass `SHORT_LOOP` gets a stop point after all, and a loop with a heavy call gets no copy
+## without stop points (`short_copies`).
+##
+## Only a loop with a loop or a heavy call inside can get one: an innermost loop that calls nothing is as it was, whatever its
+## size. A call through a function value (or of C) may run anything, so it counts as heavy. A call of the runtime counts
+## as nothing. `AIL_OPT_OFF=nestpoll` turns it off.
+
+## Instructions that weigh as much as one turn of a small loop.
+WORK_INSTS := 16
+
+## What the loops and calls of a turn must weigh for the turn to count as heavy: beside that, a stop point costs nothing.
+HEAVY_TURN := 4
+
+## Weights stop growing here.
+MOST_WORK := 1000000
+
+## The weight of a function that is being weighed further up: a recursive call.
+WEIGHING := -2
+
+## The most a call of each function runs between two stop points, in turns of a small loop.
+struct Weights
+    idx Map[str, int]
+    of List[int]
+
+fn no_weights() Weights
+    Weights(idx: Map[str, int](), of: [])
+
+fn poll_weights(m Module) Weights
+    mut w := no_weights()
+    if opt_off("nestpoll")
+        return w
+    for k in 0..m.funcs.len()
+        w.idx[m.funcs[k].name] = k
+        w.of.push(-1)
+    for k in 0..m.funcs.len()
+        if not m.funcs[k].name.starts_with("rt.")
+            w.weigh(m, k)
+    w
+
+fn Weights.weigh(mut self, m Module, k int)
+    if self.of[k] != -1
+        return
+    self.of[k] = WEIGHING
+    for b in m.funcs[k].blocks
+        for i in b.insts
+            if i.op == "call" and not i.name.starts_with("rt.")
+                if c := self.idx.get(i.name)
+                    self.weigh(m, c)
+    mut heavy := Set[int]()
+    f := m.funcs[k]
+    mut loops := List[LoopInfo]()
+    if may_loop(f)
+        loops = find_loops(f)
+    self.of[k] = self.study(f, loops, none, mut heavy)
+
+## Whether `f` can have a loop: some jump goes back or stays.
+fn may_loop(f Func) bool
+    for b in 0..f.blocks.len()
+        for t in f.blocks[b].term.targets
+            if t <= b
+                return true
+    false
+
+## What the call `i` weighs, 0 when it is none.
+fn Weights.call_work(self, i Inst) int
+    if i.op == "icall"
+        return SHORT_LOOP
+    if i.op != "call" or i.name.starts_with("rt.")
+        return 0
+    k := self.idx.get(i.name) else return 1
+    w := self.of[k]
+    if w == WEIGHING then SHORT_LOOP else w.max(1)
+
+## Whether the calls in a turn of `lp` are heavy.
+fn Weights.calls_heavy(self, f Func, lp LoopInfo) bool
+    if self.of.len() == 0
+        return false
+    mut sum := 0
+    for b in lp.blocks
+        for i in f.blocks[b].insts
+            sum += self.call_work(i)
+    sum >= HEAVY_TURN
+
+## The weight of `f`, whose loops are `loops`; `heavy` takes the headers of the short ones that need a stop point.
+## `copies` holds the headers of the copies without stop points, none before they are made: a loop that may get one
+## then counts as one.
+fn Weights.study(self, f Func, loops List[LoopInfo], copies Set[int]?, mut heavy Set[int]) int
+    # From the inside out: a loop has fewer blocks than the loop around it.
+    mut order := [k for k in 0..loops.len()]
+    order.sort(by: |k| loops[k].blocks.len())
+    # The innermost loop of each block, the outermost seen so far, and the loop around each loop.
+    mut owner := [-1 for _ in 0..f.blocks.len()]
+    mut top := [-1 for _ in 0..f.blocks.len()]
+    mut around := [-1 for _ in 0..loops.len()]
+    for k in order
+        for b in loops[k].blocks
+            if owner[b] < 0
+                owner[b] = k
+            if top[b] >= 0 and around[top[b]] < 0
+                around[top[b]] = k
+            top[b] = k
+    # Instructions, and the calls and inner loops, of a turn of each loop; the last entry is the function's own.
+    n := loops.len()
+    mut insts := [0 for _ in 0..n + 1]
+    mut inner := [0 for _ in 0..n + 1]
+    mut leaf := [true for _ in 0..n + 1]
+    for b in 0..f.blocks.len()
+        at := if owner[b] < 0 then n else owner[b]
+        insts[at] = insts[at] + f.blocks[b].insts.len()
+        for i in f.blocks[b].insts
+            inner[at] = inner[at] + self.call_work(i)
+    if n > 0
+        defs := defs_of(f)
+        dom := dominators(f)
+        for k in order
+            work := (inner[k] + insts[k] / WORK_INSTS).max(1).min(MOST_WORK)
+            turns := free_turns(f, defs, dom, loops[k], copies, leaf[k] and inner[k] < HEAVY_TURN)
+            mut all := work
+            if turns > 1
+                all = turns * work
+                if all > SHORT_LOOP and inner[k] >= HEAVY_TURN
+                    heavy.add(loops[k].header)
+                    all = work
+            to := if around[k] < 0 then n else around[k]
+            inner[to] = inner[to] + all
+            leaf[to] = false
+    (inner[n] + insts[n] / WORK_INSTS).max(1).min(MOST_WORK)
+
+## The most turns loop `lp` runs with no stop point, 0 when it has one. `light`: no loop and no heavy call inside.
+fn free_turns(f Func, defs List[Def], dom Doms, lp LoopInfo, copies Set[int]?, light bool) int
+    if made := copies
+        if made.contains(lp.header)
+            return SHORT_LOOP
+    if c := counted_multi(f, defs, lp)
+        if n := fuse_most(f, defs, c.bound)
+            return if n <= SHORT_LOOP then n.max(1) else 0
+        return if copies == none and light then SHORT_LOOP else 0
+    if short_exit(f, defs, dom, lp) then SHORT_LOOP else 0
