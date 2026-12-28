@@ -19,7 +19,8 @@
 ##   another's object in place (`borrowed`); a trap stops the program;
 ## - the store-back is a statement of the same block, and nothing after it reads the binding.
 ##
-## The same holds for the content of an optional field taken through `if found := place` (`note_back_opt`).
+## The same holds for the content of an optional field taken through `if found := place` (`note_back_opt`):
+## `found` is then the place's own object too, with no copy to keep it apart from the change.
 
 use ast
 
@@ -200,7 +201,14 @@ fn Lower.note_back_opt(mut self, found str, place ast.Expr, body List[ast.Stmt])
             if self.back_window(body, 0, binder, steps, inner)
                 p := expr_pos(value)
                 facts.backs.add("{fname}|{p.line}:{p.col}")
+                facts.backs.add(self.back_found(place))
         _ => return
+
+## The key in `facts.backs` of the optional `place` whose content `if found := place` hands on to a binding
+## that takes it: `found` needs no copy of its own then (`bound_apart`), for nothing else reads it.
+fn Lower.back_found(self, place ast.Expr) str
+    p := expr_pos(place)
+    "{fname}|?{p.line}:{p.col}"
 
 ## Whether the statements after `at`, which binds `binder` to the place with the steps `steps`, change it
 ## and store it back with nothing able to tell (see the top of the file). Notes the store-back.

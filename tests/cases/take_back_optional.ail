@@ -1,0 +1,78 @@
+## `if found := place`, `mut other := found`, a change, `place = other`: the content is changed where it
+## lies (own.val.1), so a long list in it is not copied at each call, also when the change goes on to write
+## a value of the same type through a `ref`. The counts suite holds the number of copies; what the calls
+## print must be the same with a copy.
+
+error struct Full
+    at int
+
+struct Row
+    cells List[int]
+
+struct Device
+    loaded List[Row]
+    names Map[int, str]
+    calls int
+
+struct Owner
+    device Device?
+    spare Device?
+    tries int
+
+fn fill(to ref Row, row List[int])
+    for x in row
+        to.cells.push(x)
+
+fn Device.replace(mut self, at int, row List[int]) ! Full
+    self.calls += 1
+    if row.len() > 3
+        return Full(at: at)
+    fresh := ref Row(cells: [])
+    fill(fresh, row)
+    self.loaded[at] = Row(cells: fresh.cells)
+    self.names[at] = "row {row.len()}"
+
+fn Owner.update(mut self, at int, row List[int]) ! Full
+    self.tries += 1
+    mut refused := -1
+    if found := self.device
+        mut other := found
+        other.replace(at, row) else err
+            refused = err.at
+        self.device = other
+    if refused >= 0
+        return Full(at: refused)
+
+fn Owner.mark(mut self, n int)
+    if found := self.spare
+        mut other := found
+        for k in 0..n
+            other.loaded[k].cells.push(k)
+        other.calls = n
+        self.spare = other
+
+fn show(tag str, d Device?)
+    if v := d
+        print("{tag}: {v.calls} calls, {[r.cells for r in v.loaded[..3]]}, {v.names.len()} names")
+    else
+        print("{tag}: none")
+
+fn main()
+    rows := [Row(cells: [k]) for k in 0..1000]
+    mut o := Owner(device: Device(loaded: rows, names: {}, calls: 0), spare: none, tries: 0)
+    before := o.device
+    twin := o
+    for k in 0..900
+        o.update(k, [k, k + 1]) else err
+            print("refused {err.at}")
+    o.update(1, [1, 2, 3, 4]) else err
+        print("refused {err.at}")
+    o.mark(2)
+    show("spare", o.spare)
+    o.spare = o.device
+    o.mark(2)
+    show("owner", o.device)
+    show("spare", o.spare)
+    show("before", before)
+    show("twin", twin.device)
+    print("{o.tries} tries, rows {rows[0].cells}")
