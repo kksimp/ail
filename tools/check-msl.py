@@ -70,7 +70,7 @@ float floor(float); float2 floor(float2); float fract(float); float ceil(float);
 float2 floor(float2); float3 floor(float3); float2 abs(float2); float3 abs(float3);
 float2 min(float2, float2); float2 max(float2, float2); float3 min(float3, float3);
 float2 select(float2, float2, int2); float3 select(float3, float3, int3);
-float3 max(float3, float3); float4 max(float4, float4); float4 min(float4, float4); float3 clamp(float3, float3, float3); float2 clamp(float2, float, float);
+float3 max(float3, float3); float4 max(float4, float4); float4 min(float4, float4); float3 clamp(float3, float3, float3); float2 clamp(float2, float, float); float2 clamp(float2, float2, float2);
 """
 
 

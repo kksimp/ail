@@ -101,4 +101,70 @@ fn main() ! render.RenderError
     # The SPIR-V magic number, and two different shaders.
     seen := spirv.heap_fragment_words()
     laid := spirv.heap_over_fragment_words()
-    print("shaders: {seen[0] == 0x07230203} {laid[0] == 0x07230203} {seen != laid}")
+    filled := spirv.heap_fill_fragment_words()
+    print("shaders: {seen[0] == 0x07230203} {laid[0] == 0x07230203} {filled[0] == 0x07230203} {seen != laid}")
+    turns()
+
+## A view over the land from `eye`, turned to the right by `turned`.
+fn view(eye gfx3d.Vec3, turned float = 0.0) gfx3d.Scene
+    ahead := gfx3d.v3(turned.sin() * 100.0, 30.0, 0.0 - turned.cos() * 100.0)
+    mut scene := gfx3d.scene(gfx3d.camera(eye, eye.plus(ahead), 60.0, 1.5), [], 0x4070c0)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(-0.4, -0.7, 0.3), ambient: 0.4, diffuse: 0.7)
+    scene.clouds = gfx3d.Clouds(picture: 0, height: 200.0, size: 800.0, thick: 150.0)
+    scene
+
+## Whether the frame after `past` takes a quarter of the clouds and moves the
+## rest along (std.gfx3d.151), or all of them anew.
+fn how(scene gfx3d.Scene, past gfx3d.HeapPast, w int = 360) str
+    turn := scene.heap_turn(w, 240, past) else return "none"
+    if turn.fill.len() > 0 then "a quarter" else "whole"
+
+## How a frame's clouds come about (std.gfx3d.151).
+fn turns()
+    here := gfx3d.v3(0.0, 10.0, 0.0)
+    scene := view(here)
+    first := scene.heap_turn(360, 240, none) else return
+    print("the first frame: {first.seen == (scene.heap_block(360, 240) else [])} {first.fill.len()}")
+    # The four texels of a square, each once in four frames.
+    mut codes := List[int]()
+    mut past := first.past
+    mut still := true
+    for _ in 0..5
+        turn := scene.heap_turn(360, 240, past) else return
+        codes.push(turn.seen[31].to_int())
+        past = turn.past
+        # Where a place was: where it is.
+        for k in 0..12
+            want := if k == 0 or k == 5 or k == 10 then 1.0 else 0.0
+            still = still and (turn.fill[k] - want).abs() < 0.000000001
+    print("texels {codes}, in place {still}, the quarter {gfx3d.heap_share(120)} by {gfx3d.heap_share(81)}")
+    print("a step: {how(view(gfx3d.v3(0.0, 10.0, -1.0)), past)}, a jump: {how(view(gfx3d.v3(0.0, 10.0, -90.0)), past)}")
+    print("a turn: {how(view(here, turned: 0.1), past)}, a cut: {how(view(here, turned: 2.0), past)}")
+    print("another size: {how(scene, past, w: 366)}")
+    mut other := scene
+    other.light.diffuse = 0.701
+    mut flash := scene
+    flash.light.diffuse = 0.9
+    print("the day goes on: {how(other, past)}, lightning: {how(flash, past)}")
+    other = scene
+    other.clouds = gfx3d.Clouds(
+        picture: 0,
+        height: 200.0,
+        size: 800.0,
+        thick: 150.0,
+        quarters: false,
+    )
+    print("asked for whole: {how(other, past)}")
+    other = scene
+    other.clouds = none
+    print("no clouds: {how(other, past)}")
+    # Inside the layer a moving eye sees them pass close by.
+    inside := view(gfx3d.v3(0.0, 250.0, 0.0))
+    held := inside.heap_turn(360, 240, none) else return
+    print("inside, still: {how(inside, held.past)}, moving: {how(view(gfx3d.v3(0.0, 250.0, -0.1)), held.past)}")
+    # The middle of a view turned right was right of the middle before.
+    if turn := view(here, turned: 0.1).heap_turn(360, 240, past)
+        m := turn.fill
+        x := m[4] + m[5] * 60.0 + m[6] * 40.0
+        deep := m[0] + m[1] * 60.0 + m[2] * 40.0
+        print("turned: the middle was at {(x / deep).round().to_int()} of 120")
