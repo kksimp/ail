@@ -6,6 +6,7 @@
 ## prints the largest change between frames), `save` (writes grass-VIEW.png), `tuftsN` (0 to 1), `floorN` (0: the ground stays as drawn), `ahead` (Metal:
 ## 240 frames into shared surfaces, each recorded while the card draws the one before, as a game in a window
 ## does; prints the middle frame's time on the clock and the program's own part of it).
+## `alone` (as `ahead`, but each picture waits for the one before: what the card does for one picture by itself).
 ## `postsN` (with `shadows`: N by N bushes over the meadow, in three squares of the map: a village's worth of casters).
 ## `long` (2,000 frames of a still view, not eight: prints the middle, the slowest 1% and every
 ## frame of over 1.5 times the middle on the card, with where in the frame it was slow).
@@ -86,6 +87,7 @@ fn main() !
     mut save := false
     mut long := false
     mut ahead := false
+    mut alone := false
     mut posts := 0
     mut grown := ""
     for word in words
@@ -107,6 +109,8 @@ fn main() !
             long = true
         elif word == "ahead"
             ahead = true
+        elif word == "alone"
+            alone = true
         elif word == "lush"
             field.height = 0.36
             field.width = 0.018
@@ -185,7 +189,7 @@ fn main() !
                 at: gfx3d.v3(px, hill(px, pz) + 0.7, pz),
                 color: 0x8a6f4d,
             ))
-    if ahead
+    if ahead or alone
         mut targets := List[metal.Shared]()
         for _ in 0..3
             if target := r.shared(w, h)
@@ -203,20 +207,23 @@ fn main() !
         r.prepare(scene, w, h)?
         mut spans := List[int]()
         mut own := List[float]()
+        mut sent := (0, 0)
         for f in 0..240
             scene.time = f.to_float() / 60.0
             start := time.mono_ns()
-            r.render_shared(scene, w, h, targets[f % 3], ahead: true)?
+            r.render_shared(scene, w, h, targets[f % 3], ahead: ahead)?
             if f >= 20
                 spans.push(time.mono_ns() - start)
                 if times := r.timings()
                     own.push(times.cpu_ms)
+                    sent = (times.blades, times.blade_points)
         spans.sort()
         own.sort()
         print("grass: view {view} m, {w} x {h}, backend {r.backend()}")
         print("grass: frame on the clock: middle {spans[spans.len() / 2].to_float() / 1000000.0} ms, slowest tenth from {spans[spans.len() * 9 / 10].to_float() / 1000000.0} ms")
         if own.len() > 0
             print("grass: program {own[own.len() / 2]:.3} ms of it")
+        print("grass: {sent.0} blades, {sent.1} points sent")
         return
     # As a game does before its first frame: the pipelines of the scene's
     # effects are made now, not one a frame while frames are timed.
