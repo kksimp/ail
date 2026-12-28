@@ -72,7 +72,11 @@ if [ -n "$on_windows" ]; then
                 prep_err="${TMPDIR:-/tmp}/ail-run-$$.err"
                 prep_rc=0
                 prep=$( unset AIL_GC_STATS AIL_GC_VERIFY AIL_MAX_MEMORY_MB AIL_TIMEOUT_MS AIL_LEAK; "$wroot/.native/ail.exe" prepare "$2" 2>"$prep_err" ) || prep_rc=$?
-                if [ "$prep_rc" != 0 ]; then cat "$prep_err" >&2; exit 1; fi
+                if [ "$prep_rc" != 0 ]; then
+                    # native.build.3: a compiler that ended without a word (killed, or never started) is named, with its status.
+                    if [ -s "$prep_err" ]; then cat "$prep_err" >&2; else echo "ail: the compiler ended without a message while it built $2 (exit status $prep_rc)" >&2; fi
+                    exit 1
+                fi
                 prog="${prep##*$'\n'}"; prog="${prog%$'\r'}"
                 export AIL_RUN_FILE="$2"
                 shift 2
@@ -584,8 +588,10 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
     AIL_ROOT="$root" AIL_COMPILER="$root/compiler" "$native" check-program $check_opts "$run_file" || { st=$?; [ -z "$policy_file" ] || rm -f "$policy_file"; exit $st; }
     if [ -n "$policy_file" ]; then allow_list="$(cat "$policy_file")"; rm -f "$policy_file"; fi
     prep_err="$(mktemp)"
+    prep_rc=0
     # shellcheck disable=SC2086
-    if exe="$(AIL_COMPILER="$root/compiler" "$native" prepare $run_opts "$run_file" 2>"$prep_err")"; then
+    exe="$(AIL_COMPILER="$root/compiler" "$native" prepare $run_opts "$run_file" 2>"$prep_err")" || prep_rc=$?
+    if [ "$prep_rc" = 0 ]; then
         # std.gpu.41: a marked comprehension that is not offloaded says why, on a run as on a build.
         grep 'warning\[std.gpu.41\]' "$prep_err" >&2 || true
         rm -f "$prep_err"
@@ -605,7 +611,9 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
         # argv[0] is set to it rather than the cached executable. `AIL` names this wrapper.
         AIL="$root/ail" exec -a "$run_file" "$exe" "$@"
     fi
-    cat "$prep_err" >&2; rm -f "$prep_err"; exit 1
+    # native.build.3: a compiler that ended without a word (killed, or never started) is named, with its status.
+    if [ -s "$prep_err" ]; then cat "$prep_err" >&2; else echo "ail: the compiler ended without a message while it built $run_file (exit status $prep_rc)" >&2; fi
+    rm -f "$prep_err"; exit 1
 fi
 
 # `ail selftest` with no arguments is the native gate (ADR 0865, item 252): tools/gate/mac-gate.sh runs gate.ail's suites with the

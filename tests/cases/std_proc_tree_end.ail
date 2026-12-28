@@ -4,9 +4,11 @@ use std.proc
 use std.fs
 use std.time
 
+# Both helpers end by themselves within a minute, whatever happens: one that waited for ever would hold the
+# test's output, and with it the whole suite, when the program it starts fails.
 BEAT := "use std.fs\nuse std.time\nfn main() !\n    file := env.args()[0]\n    mut n := 0\n    while n < 600\n        n += 1\n        fs.write_text(file, \"\{n}\")?\n        time.sleep_ms(100)\n"
 
-MIDDLE := "use std.proc\nuse std.fs\nuse std.time\nfn main() !\n    args := env.args()\n    mut c := proc.start(args[0], args[1..args.len() - 2])?\n    while not fs.exists(args[args.len() - 2])\n        time.sleep_ms(100)\n    if args[args.len() - 1] == \"kill\"\n        print(proc.kill(move c) > 0)\n    elif args[args.len() - 1] == \"exit\"\n        print(true)\n        io.exit(0)\n    elif args[args.len() - 1] == \"trap\"\n        print(true)\n        xs := [1]\n        print(xs[args.len()])\n    else\n        print(c.pid > 0)\n"
+MIDDLE := "use std.proc\nuse std.fs\nuse std.time\nfn main() !\n    args := env.args()\n    mut c := proc.start(args[0], args[1..args.len() - 2])?\n    mut left := 600\n    while left > 0 and not fs.exists(args[args.len() - 2])\n        left -= 1\n        time.sleep_ms(100)\n    if args[args.len() - 1] == \"kill\"\n        print(proc.kill(move c) > 0)\n    elif args[args.len() - 1] == \"exit\"\n        print(true)\n        io.exit(0)\n    elif args[args.len() - 1] == \"trap\"\n        print(true)\n        xs := [1]\n        print(xs[args.len()])\n    else\n        print(c.pid > 0)\n"
 
 fn beats(file str) bool ! fs.IoError
     first := fs.read_text(file)?
