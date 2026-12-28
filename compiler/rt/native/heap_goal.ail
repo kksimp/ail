@@ -308,7 +308,8 @@ fn hg_grow(live int, floor int) int
 ## out lowest first (`heap_pages_try`), so the lowest free ones are kept:
 ## enough for `goal` bytes, a quarter more and `HG_SPARE`, and never under three quarters
 ## of what the last collection kept, so one small cycle after a large one
-## returns a part and a run of them returns the rest. Windows keeps every page.
+## returns a part and a run of them returns the rest. Windows gives pages back only in a low-pause
+## build, at the end of a window of time (`hv_window`).
 fn hg_release(goal int)
     base := hs(H_BASE)
     pt := hs(H_PAGES)
@@ -321,16 +322,21 @@ fn hg_release(goal int)
     # The pages the program reserved stay (mem.gc.13).
     keep = keep.max(hs(RS_PAGES))
     hset(HG_KEEP, keep)
-    if target() == 3
+    # A low-pause build gives them back later, a piece at a time (heap_give.ail).
+    later := hs(H_GCMODE) == 1
+    if target() == 3 and not later
         return
     mut free := 0
     mut run := 0
     mut pi := 0
-    # A low-pause build gives them back later, a piece at a time (heap_give.ail).
-    later := hs(H_GCMODE) == 1
     if later and hs(H_SNAPCHECK) == 3
         # `snapshot-poison`: from the lowest free page on, where the allocator takes pages, so the two meet.
         keep = 0
+    elif target() == 3 and hs(26) == 0 and hs(H_SNAPCHECK) == 0
+        # The checks of `AIL_GC_VERIFY` do not wait for a window: the more goes back, the more they see.
+        keep = hv_window(keep, top_i)
+        if keep < 0
+            return
     while pi < top_i
         if later and free >= keep
             break
@@ -368,6 +374,11 @@ fn hg_give(first int, n int)
 
 ## Tell the system that what the addresses `a` to `b` hold is not needed any more.
 fn hg_advise(a int, b int)
+    if target() == 3
+        # MEM_DECOMMIT: the addresses stay reserved, and a touch of them is a fault until `hg_reuse`
+        # commits them again.
+        import_call("VirtualFree", a, b - a, 16384, 0)
+        return
     if target() == 2
         # MADV_FREE_REUSABLE leaves the process's footprint at once; where
         # the system refuses it, MADV_FREE.
@@ -387,13 +398,25 @@ fn hg_reuse(p int, np int)
     pm := hs(H_PMARK)
     first := (p - hs(H_BASE)) / PAGE
     mut n := 0
+    mut low := np
+    mut high := 0
     for k in 0..np
         if load8(pm + first + k) == HG_GIVEN
             store8(pm + first + k, 0)
             n += 1
+            low = low.min(k)
+            high = k + 1
     if n == 0
         return
     hset(HG_OUT, hs(HG_OUT) - n)
+    if target() == 3
+        hset(HV_NBACK, hs(HV_NBACK) + n)
+        # MEM_COMMIT over every system page that the given ones touch. It does nothing to one that is
+        # in use. With no memory left it fails, and the program ends as when the heap cannot grow.
+        a := (p + low * PAGE) / 4096 * 4096
+        if import_call("VirtualAlloc", a, p + high * PAGE - a, 4096, 4) == 0
+            fail(1, 0, 0)
+        return
     if target() == 2
         # MADV_FREE_REUSE keeps the system's count of the process right; it
         # does nothing to memory that was not given back.

@@ -28,7 +28,8 @@ The trigger is a goal the runtime adapts (`compiler/rt/native/heap_goal.ail`):
   16 MiB, and never under three quarters of what the last collection kept). Free runs of 8 pages or more above them are
   returned: `madvise` with `MADV_FREE_REUSABLE` on macOS (and `MADV_FREE_REUSE` when a page is taken again, so the
   system's count stays right), `MADV_DONTNEED` on Linux. A byte per page (`H_PMARK`, value 2) records it.
-- **Windows** keeps its pages for now: the goal applies there, the return does not.
+- **Windows** keeps its pages for now: the goal applies there, the return does not (amended below: a low-pause build
+  gives them back).
 
 ## Options considered
 
@@ -66,7 +67,7 @@ decide, and the guard bounds the cost in time: a program that collects a lot end
   where a collection falls while a large list grows.
 - Not measured: the memory a program holds after a spike. The job could not read another process's resident size
   on the runner; the peak of the spike program fell from 333 MB to 294 MB.
-- Not done: page return on Windows, return while a program is idle.
+- Not done: page return on Windows (amended below), return while a program is idle.
 
 ## Amendment (2026-12-28): a low-pause build gives pages back in pieces
 
@@ -105,3 +106,33 @@ Rejected:
 
 Test: `tests/stress/gc_lowpause_give.ail`. `AIL_GC_VERIFY=snapshot-poison` starts the return at the lowest free page and
 holds each piece until another thread wants it; without the wait in `hg_reuse`, 12 of 12 runs lose data.
+
+## Amendment (2026-12-28): a low-pause build gives pages back on Windows too
+
+A game that needs 2.5 GB of heap while it loads and 440 MB while it is played kept the 2.5 GB. Measured on Windows (4
+processors, 1 GB, `VirtualFree` with `MEM_DECOMMIT` in calls of 512 KB): 54 microseconds for half of the calls, 344 for the
+longest, 118 ms in all; 3.6 ms per GB to commit it again, and 0.6 to 0.7 microseconds for the first touch of each 4 KB.
+Private bytes and working set both fall by what went back.
+
+- **Low-pause builds** decommit the pieces of the amendment above. `hg_reuse`, which every taker of free pages calls
+  first, commits them again. A commit the system refuses ends the program with `run.limit.2`, as when the heap cannot grow.
+- **A window of time.** A page that goes back and is needed again costs about 180 microseconds per MB, and a program
+  that fills and empties its heap every few seconds would pay that each time. So pages go back only at the first
+  collection after a window ends, down to the most that any collection in the window needed (live bytes and what the
+  next cycle keeps). A window is 2 seconds long. When more than a quarter of what went back is in use again within about
+  8 windows, windows get twice as long, up to 64 seconds; after 16 windows of one length
+  they get half that length, down to 2 seconds. Less than 64 MB is not worth the walk.
+- **A free page must not be touched.** On Linux and macOS a stray read of a page given back finds zeros or old words; on
+  Windows it ends the program. The mark, the sweep, the checks of `AIL_GC_VERIFY` and the leak report ask the page table
+  before they read a page, and free lists hold blocks of pages in use only. `gc.reserve` touches free pages with the lock
+  let go, so no piece goes back while a caller is at work (`RS_BUSY`), on every system.
+- **Other builds** on Windows keep every page, as before.
+
+Rejected:
+
+- **`DiscardVirtualMemory`:** 3.4 ms for 512 KB, and private bytes do not fall.
+- **A fixed wait:** a program whose peaks come a little further apart than it pays every time.
+- **Catching the fault and committing there:** the system's own calls that write to a page would fail instead of faulting.
+
+Test: `tests/stress/gc_lowpause_give.ail` also runs `gc.reserve`, whole-file reads and lists that grow in place beside the
+return. Under `AIL_GC_VERIFY` there is no window.
