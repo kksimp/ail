@@ -57,6 +57,17 @@ interleaved, in microseconds (in order: 1,558 and 243 for the first two rows):
 
 An idle program (50 regions, then a 2 s sleep) used 0.09 s of processor time in all.
 
+## Amendment 2026-12-28: a thread lets go of its last region
+
+Decided by: AI (delegated, ADR 0076). mem.gc.1; no rule changes.
+
+A thread runs the chunks of a region with one record of its own, used again for the next region. The record kept the
+region and its environment, so all the loop's body read stayed alive until that thread ran a chunk of another region.
+A worker that later regions did not need never let go: a program that loads a world with one wide loop and then runs
+narrow ones kept the loading data for good. A thread now clears the two words when it takes no more chunks of a region,
+once a region and not once a chunk. Rejected: **letting the collector skip the records of threads that run no chunk**,
+which needs a rule for when a record is in use that every place that runs chunks would have to keep.
+
 ## Rejected alternatives
 
 - **A fifth runner, the caller on top of 4 workers.** Five threads on 4 cores give a worker's chunk to the
