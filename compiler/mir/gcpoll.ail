@@ -39,9 +39,10 @@ SHORT_LOOP := 4096
 ## header, before its jump, so the header stays the compare and branch the
 ## code generators rotate. A loop whose header tests something else but
 ## that leaves within `SHORT_LOOP` turns by a counter tested on every turn
-## (`while cand >= 0 and chain < 32`) gets none either.
-fn gc_poll_loops(mut f Func)
-    copies := short_copies(mut f)
+## (`while cand >= 0 and chain < 32`) gets none either, unless its turns are
+## heavy (`w`, gcpoll_nest.ail).
+fn gc_poll_loops(mut f Func, w Weights)
+    copies := short_copies(mut f, w)
     # The loops that keep a stop point on every turn; the tiny ones are unrolled first.
     mut cand := Set[int]()
     defs0 := defs_of(f)
@@ -54,10 +55,15 @@ fn gc_poll_loops(mut f Func)
     defs := defs_of(f)
     dom := dominators(f)
     mut done := Set[int]()
-    for lp in find_loops(f)
+    loops := find_loops(f)
+    mut heavy := Set[int]()
+    if w.of.len() > 0 and loops.len() > 0
+        _ := w.study(f, loops, copies, mut heavy)
+    for lp in loops
         if copies.contains(lp.header)
             continue
-        if not unrolled.contains(lp.header) and not needs_poll(f, defs, dom, lp)
+        must := unrolled.contains(lp.header) or heavy.contains(lp.header)
+        if not must and not needs_poll(f, defs, dom, lp)
             continue
         for b in lp.latches
             if not done.contains(b)

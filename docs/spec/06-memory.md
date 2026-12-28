@@ -143,10 +143,12 @@ points into is scanned whole; the end a growing list has not used is cleared, ex
 With tasks on threads, every other thread parks at
 its next allocation, lock wait, task wait or loop turn before the collector
 scans its stack. In a program that may start threads, each turn of a loop in
-program code is a stop point, except in a run of a loop that a counter it
-tests on every turn ends within 4,096 turns of the run's start (the loop around it, if any, stops), and in a small loop with no such counter (`while n != 1`) only every fourth turn is; recursion that never allocates is not,
+program code is a stop point, with two exceptions. A run of a loop that a counter it
+tests on every turn ends within 4,096 turns of the run's start has none (the loop around it, if any, stops), unless its
+turns hold loops or calls and together do more than 4,096 turns of a small loop. In a small loop with no such counter
+(`while n != 1`) only every fourth turn is one. Recursion that never allocates has none,
 and delays a collection until it allocates or loops. *(ADR 0562, ADR 0563,
-ADR 1384, ADR 1693)*
+ADR 1384, ADR 1693, ADR 1876)*
 
 **mem.gc.3** — [definitional] A scalar that happens to look like a heap address
 can keep a block alive. The cost is memory, never correctness, and a program
