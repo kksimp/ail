@@ -1,0 +1,61 @@
+## std.crypto.13 (ADR 1504, amendment 2026-12-26): `quic_seal` gives what `aead_seal`, `hp_mask`
+## and the xor give, for every suite, packet number length, header form and split of the
+## payload, with plain and prepared keys; and the ChaCha20-Poly1305 packet of RFC 9001 A.5.
+use std.crypto
+
+fn h(s str) bytes
+    bytes.from_hex(s) else b""
+
+fn data(n int, seed int) bytes
+    bytes.from_list([((i * 7 + seed) % 256).to_u8() for i in 0..n])
+
+## The packet in separate steps.
+fn slow(suite str, key bytes, hp bytes, nonce bytes, head bytes, pn_len int, body bytes) bytes
+    sealed := crypto.aead_seal(suite, key, nonce, body, head)
+    mask := crypto.hp_mask(suite, hp, sealed[4 - pn_len..20 - pn_len])
+    mut out := head.to_list()
+    low := if out[0] >= 128 then 15 else 31
+    out[0] = out[0] ^ (mask[0] & low.to_u8())
+    at := head.len() - pn_len
+    for i in 0..pn_len
+        out[at + i] = out[at + i] ^ mask[1 + i]
+    bytes.from_list(out) + sealed
+
+fn same(suite str, klen int) bool
+    key := data(klen, 3)
+    hp := data(klen, 90)
+    ready := crypto.aead_key(suite, key)
+    ready_hp := crypto.aead_key(suite, hp)
+    nonce := data(12, 40)
+    mut ok := true
+    for pn_len in 1..5
+        for first in [0x43, 0xc3]
+            head := bytes.from_list([first.to_u8()]) + data(pn_len + 9, 200)
+            for n in [3, 4, 15, 16, 17, 64, 255, 1200]
+                body := data(n, n)
+                want := slow(suite, key, hp, nonce, head, pn_len, body)
+                for cut in [0, 1, n / 2, n]
+                    parts := [body[0..cut], b"", body[cut..n]]
+                    if crypto.quic_seal(suite, key, hp, nonce, head, pn_len, parts) != want
+                        ok = false
+                    if crypto.quic_seal(suite, ready, ready_hp, nonce, head, pn_len, parts) != want
+                        ok = false
+                # The parts and the header are the caller's still.
+                if body != data(n, n) or head[0] != first.to_u8()
+                    ok = false
+    ok
+
+fn main()
+    chacha := "TLS_CHACHA20_POLY1305_SHA256"
+    print(same("TLS_AES_128_GCM_SHA256", 16))
+    print(same("TLS_AES_256_GCM_SHA384", 32))
+    print(same(chacha, 32))
+    # RFC 9001 A.5: packet number 654360564 in 3 bytes, one PING frame.
+    secret := h("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")
+    key := crypto.hkdf_expand_label("sha256", secret, "quic key", b"", 32)
+    hp := crypto.hkdf_expand_label("sha256", secret, "quic hp", b"", 32)
+    nonce := h("e0459b3474bdd0e46d417eb0")
+    got := crypto.quic_seal(chacha, key, hp, nonce, h("4200bff4"), 3, [h("01")])
+    print(got.hex())
+    # The smallest packet the sample fits in, and one with nothing to seal.
+    print(crypto.quic_seal(chacha, key, hp, nonce, h("4300000001"), 4, []).len())
