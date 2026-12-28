@@ -51,6 +51,13 @@ barrier; where a region has at most one chunk a thread, a thread that is done wa
 takes another's. A region of 4 chunks of 1.6 us on 4 threads: 6.0 -> 4.6 us (a C spin barrier on the same
 box: 2.4 us with 1.4 us of work).
 
+Amended 2026-12-28 (the rule does not change; it was not kept). A held worker that had slept took no queued
+task: it slept on `P_HGEN` and was not counted idle, so who queued a task woke nobody and saw the pool full.
+All tasks queued during a hold went to the one worker that is not held, each after the one before it had
+ended. A held worker now sleeps on the pool's own word, counted idle, and a region that finds one asleep
+wakes that word. Rejected: a second wake of `P_HGEN` for each queued task, which leaves the count of idle
+workers wrong for the regions and tasks that go by it.
+
 ## Rejected alternatives
 
 - **`par.phases(n, f)`, a region of function phases with a barrier.** A new form whose writes the checker
