@@ -25,6 +25,20 @@ twice a second paid it each time. On an RTX 3070, 300 meshes replaced in one fra
   does not need the whole world twice.
 - Under a load limit the copy no longer shows on the clock. It counts as 100 ns for each KB, a bus of 10 GB a second.
 
+## Measured
+
+`tools/job3d/clouds.ail` on an RTX 3070 at 2560x1440, a side of a live environment being drawn, before and after:
+
+| | before | after |
+|---|---|---|
+| two clouds of 16,900 points replaced, the call | 3.2 ms, longest 4.1 | 1.3 ms, longest 2.2 |
+| the frame with that | 11.8 ms | 10.1 ms |
+| 300 meshes of 10,000 points replaced in one frame, the calls | 271 ms | 140 ms |
+
+What is left grows with the bytes: the clouds take 0.6 ms a megabyte, and the 300 meshes are about 200 MB, so some 115 of
+their 140 ms are the writing. The rest is not measured apart; it holds the three waits of the 64 MB rule. A mesh made ready
+ahead (`gfx3d.prepared`, std.gfx3d.75) is written by one copy.
+
 ## Rejected
 
 - **A queue for copies alone.** Cards without one need this path all the same, and handing buffers from queue to queue
