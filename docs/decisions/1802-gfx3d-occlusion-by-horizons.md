@@ -65,5 +65,18 @@ the 4 by 4 mean does that.
   it: the depths do not say how thick it is.
 - The shade is lighter than the ring's in shallow folds by design, and
   about as strong in a square corner.
-- Cost is that of the ring plus about 40 arithmetic operations a line; not
-  timed on a card yet.
+- Cost is that of the ring plus about 40 arithmetic operations a line. What
+  the shade adds to the test world, in milliseconds of the card's time:
+
+  | | RTX 3070, 1920x1080 | RTX 3070, 2560x1440 | M2, 1920x1080 | M2, 2560x1440 |
+  |---|---|---|---|---|
+  | Ring | 0.40 | 0.71 | 1.88 | 3.81 |
+  | Horizons | 0.42 | 0.71 | 2.30 | 4.46 |
+  | Ring, `half` | 0.19 | 0.31 | 0.75 | 1.73 |
+  | Horizons, `half` | 0.19 | 0.31 | 0.80 | 1.87 |
+
+- **Which to use** (2026-12-28, after a game's six villagers at 1 and 4 m):
+  the ring for wide scenes seen from afar, `horizon` for faces and anything
+  close. The ring still darkened eye sockets, necks and hairlines at 1 m with
+  a `radius` of 0.14; `Occlusion(radius: 0.5, strength: 0.6, horizon: true)`
+  left them clean.
