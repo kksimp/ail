@@ -4,8 +4,9 @@
 ## The native TLS 1.3 server (ADR 1237, std.net.46-47): the server side of
 ## the handshake (RFC 8446) over the record layer of tls_client.ail. The same
 ## suites as the client (TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256,
-## TLS_AES_256_GCM_SHA384, the client's order), X25519 only, with a
-## HelloRetryRequest when the client offered X25519 without a key share;
+## TLS_AES_256_GCM_SHA384, the client's order), key exchange over X25519 or
+## else secp256r1 (std.net.47), with a HelloRetryRequest when the client
+## offered the group without a key share;
 ## resumption by session ticket (tls_resume.ail, std.net.98); no early data,
 ## no client certificates. The certificates and
 ## keys are tls_keys.ail's: a listener holds a set of pairs (TKS_*), and each
@@ -49,7 +50,9 @@ TSS_PREPOS := 528
 # the monotonic time the reads of the step in hand must end by, or 0 (std.net.10).
 TSS_PRECAP := 576
 TSS_DEADLINE := 584
-TSS_BYTES := 592
+# The group a HelloRetryRequest asked a key share for.
+TSS_GROUP := 592
+TSS_BYTES := 600
 # Bytes read ahead (tls_ahead.ail): their block or 0, the next one, how many came, and 1 when the
 # read that brought them emptied the socket.
 TSS_AHEAD := 544
@@ -101,7 +104,8 @@ TSH_SID := 0
 TSH_SIDN := 8
 TSH_SUITE := 16
 TSH_SHARE := 24
-TSH_X25519 := 32
+# The group of the key exchange: 29 X25519, 23 secp256r1.
+TSH_GROUP := 32
 TSH_SCHEME := 40
 TSH_ALPN := 48
 TSH_SNI := 56
@@ -236,9 +240,15 @@ fn ts_step_flight(o int, st int) int
             return ts_fail(
                 st,
                 47,
-                "the client's second ClientHello has no X25519 key share either (illegal_parameter)",
+                "the client's second ClientHello has no key share for the group asked either (illegal_parameter)",
             )
         return ts_retry(o, st, info)
+    if stage == TSS_RETRY and load64(info + TSH_GROUP) != load64(st + TSS_GROUP)
+        return ts_fail(
+            st,
+            47,
+            "the client changed its key exchange groups after HelloRetryRequest (illegal_parameter)",
+        )
     if stage == TSS_RETRY and load64(info + TSH_SUITE) != load64(st + TS_SUITE)
         return ts_fail(
             st,
@@ -252,7 +262,8 @@ fn ts_step_flight(o int, st int) int
     ts_flight(o, st, info)
 
 ## Parse the ClientHello of `n` bytes at `p` into `info` (TSH_*): 0, 1 when
-## a HelloRetryRequest must ask for an X25519 key share, or an error.
+## a HelloRetryRequest must ask for a key share of the group `TSH_GROUP`, or
+## an error.
 fn ts_client_hello(st int, p int, n int, info int) int
     what := "ClientHello"
     if n < 38
@@ -296,8 +307,8 @@ fn ts_client_hello(st int, p int, n int, info int) int
         )
     off += 1 + comps
     mut tls13 := false
-    mut groups := false
     mut share := 0
+    mut share23 := 0
     mut sigs := 0
     mut sign := 0
     mut alpn := 0
@@ -403,7 +414,6 @@ fn ts_client_hello(st int, p int, n int, info int) int
                 while k + 1 < dl
                     g := tc_r16(q + k)
                     if g == 29
-                        groups = true
                         store64(info + TSH_GROUPS, load64(info + TSH_GROUPS).bit_or(1))
                     if g == 23
                         store64(info + TSH_GROUPS, load64(info + TSH_GROUPS).bit_or(2))
@@ -430,6 +440,14 @@ fn ts_client_hello(st int, p int, n int, info int) int
                                 "the client's X25519 key share has the wrong length (illegal_parameter)",
                             )
                         share = q + k + 4
+                    if g == 23
+                        if kl != 65
+                            return ts_fail(
+                                st,
+                                47,
+                                "the client's secp256r1 key share has the wrong length (illegal_parameter)",
+                            )
+                        share23 = q + k + 4
                     k += 4 + kl
             elif ty == 13
                 # signature_algorithms
@@ -471,12 +489,18 @@ fn ts_client_hello(st int, p int, n int, info int) int
             "the client offers none of the TLS 1.3 cipher suites this listener accepts (ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM, or those `tls_suites` names)",
         )
     store64(info + TSH_SUITE, suite)
-    if not groups
+    # X25519 when the client has it, else secp256r1 (std.net.47).
+    groups := load64(info + TSH_GROUPS)
+    if groups == 0
         return ts_fail(
             st,
             40,
-            "the client doesn't offer X25519 key exchange, the only group AIL's TLS server has",
+            "the client offers neither X25519 nor secp256r1 key exchange, the groups AIL's TLS server has",
         )
+    group := if groups.bit_and(1) != 0 then 29 else 23
+    if group == 23
+        share = share23
+    store64(info + TSH_GROUP, group)
     cfg := tsa_cfg(st, info, sigs, sign, alpn, alpnn)
     if cfg == 0
         return TC_ERR
@@ -497,7 +521,6 @@ fn ts_client_hello(st int, p int, n int, info int) int
     if share == 0
         return 1
     store_wb_put(info + TSH_SHARE, share)
-    store64(info + TSH_X25519, 1)
     0
 
 ## Choose the application protocol among the client's (`alpnn` bytes at
@@ -658,15 +681,17 @@ fn ts_server_hello(out int, st int, info int, rnd int, pubkey int, retry bool) i
     b = tc_w16(out, b, 2)
     b = tc_w16(out, b, 772)
     b = tc_w16(out, b, 51)
+    group := load64(info + TSH_GROUP)
     if retry
         b = tc_w16(out, b, 2)
-        b = tc_w16(out, b, 29)
+        b = tc_w16(out, b, group)
     else
-        b = tc_w16(out, b, 36)
-        b = tc_w16(out, b, 29)
-        b = tc_w16(out, b, 32)
-        copy_bytes(out + b, pubkey, 32)
-        b += 32
+        kn := if group == 23 then 65 else 32
+        b = tc_w16(out, b, kn + 4)
+        b = tc_w16(out, b, group)
+        b = tc_w16(out, b, kn)
+        copy_bytes(out + b, pubkey, kn)
+        b += kn
         if load64(st + TSS_PSK) != 0
             # pre_shared_key: the client's first identity was chosen.
             b = tc_w16(out, b, 41)
@@ -678,8 +703,8 @@ fn ts_server_hello(out int, st int, info int, rnd int, pubkey int, retry bool) i
     tc_w16(out, 2, b - 4)
     b
 
-## Choose the suite and answer with a HelloRetryRequest asking for an
-## X25519 key share (RFC 8446 section 4.1.4); the transcript restarts from
+## Choose the suite and answer with a HelloRetryRequest asking for a key
+## share of the chosen group (RFC 8446 section 4.1.4); the transcript restarts from
 ## the message_hash of the first ClientHello.
 fn ts_retry(o int, st int, info int) int
     suite := load64(info + TSH_SUITE)
@@ -698,6 +723,7 @@ fn ts_retry(o int, st int, info int) int
     mut e := ts_tr_add(st, th1, 4 + hl)
     if e != 0
         return e
+    store64(st + TSS_GROUP, load64(info + TSH_GROUP))
     hrr := alloc_raw(128, KIND_BYTES)
     hn := ts_server_hello(hrr, st, info, 0, 0, true)
     tc_drop(st)
@@ -727,17 +753,32 @@ fn ts_flight(o int, st int, info int) int
     rnd := alloc_raw(72, KIND_BYTES)
     if tc_random(rnd, 64) < 0
         return ts_fail(st, 80, "no secure random numbers")
-    pubkey := alloc_raw(40, KIND_BYTES)
-    x25519_base_tab(pubkey, rnd + 32, load64(cfg + TK_X25T))
+    pubkey := alloc_raw(72, KIND_BYTES)
     shared := alloc_raw(40, KIND_BYTES)
-    x25519_raw(shared, rnd + 32, load64(info + TSH_SHARE))
-    mut zero := true
-    for i in 0..32
-        if load8(shared + i) != 0
-            zero = false
-    if zero
-        return ts_fail(st, 47, "the client's X25519 key share is invalid (illegal_parameter)")
-    sh := alloc_raw(160, KIND_BYTES)
+    if load64(info + TSH_GROUP) == 23
+        # The scalar is secret: both multiplications are the constant-time ones (p256_ecdh.ail).
+        sec256 := rnd + 32
+        while not p256_secret_ok(sec256)
+            if tc_random(sec256, 32) < 0
+                return ts_fail(st, 80, "no secure random numbers")
+        p256_public_raw(pubkey, sec256)
+        # Refuses a share that is not an uncompressed point on the curve.
+        if not p256_ecdh_raw(shared, sec256, load64(info + TSH_SHARE))
+            return ts_fail(
+                st,
+                47,
+                "the client's secp256r1 key share is invalid (illegal_parameter)",
+            )
+    else
+        x25519_base_tab(pubkey, rnd + 32, load64(cfg + TK_X25T))
+        x25519_raw(shared, rnd + 32, load64(info + TSH_SHARE))
+        mut zero := true
+        for i in 0..32
+            if load8(shared + i) != 0
+                zero = false
+        if zero
+            return ts_fail(st, 47, "the client's X25519 key share is invalid (illegal_parameter)")
+    sh := alloc_raw(200, KIND_BYTES)
     shn := ts_server_hello(sh, st, info, rnd, pubkey, false)
     # The session id lives in the ClientHello at TS_HS: done with it now.
     tc_drop(st)

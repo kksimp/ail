@@ -288,6 +288,15 @@ transforms the `n` samples from `x[from]` (zeros past the end) and
 `irfft_with(p, s)` inverts. `rfftfreq(n, d)` is `k / (n d)` for each bin and
 `magnitudes(s)` each bin's absolute value.
 
+**std.audio.45** — A work area kept between real transforms. `work(p RealPlan) Work`
+makes one for the plan's length: `re` and `im` hold the `n / 2 + 1` bins and
+`samples` the `n` samples. `rfft_in(p, x, from, mut w)` leaves in `w.re` and `w.im`
+the values `rfft_at(p, x, from)` returns, and `irfft_in(p, mut w)` leaves in
+`w.samples` the values `irfft_with` returns for the bins in `w.re` and `w.im`,
+which it does not change. Neither allocates. The lengths of the work area's lists
+must be those `work(p)` gave them (a contract). A work area is a plain value: one
+task uses it at a time, and each iteration of a `par for` makes its own.
+
 **std.audio.18** — Short-time transforms. `hanning(n)` is NumPy's symmetric Hann
 window and `hann(n)` the periodic one, `0.5 - 0.5 cos(2 pi k / n)`.
 `stft(x, window, hop, pad) Stft` cuts frames as long as `window` every `hop`
@@ -728,6 +737,26 @@ fn main() !
         print("no audio device: {err.kind}")
         return
     device.close(move c)
+```ail rules=std.audio.45
+use std.audio.fft
+fn main()
+    x := [(k % 7).to_float() for k in 0..64]
+    p := fft.real_plan(16)
+    mut w := fft.work(p)                                 # made once, used for every block
+    mut same := true
+    for from in [0, 16, 32, 48]
+        fft.rfft_in(p, x, from, mut w)
+        if w.re != fft.rfft_at(p, x, from).re
+            same = false
+        for k in 0..w.re.len()                           # a filter changes the bins in place
+            w.re[k] = w.re[k] * 0.5
+            w.im[k] = w.im[k] * 0.5
+        fft.irfft_in(p, mut w)
+        if (w.samples[3] - 0.5 * x[from + 3]).abs() > 0.000000001
+            same = false
+    print(same)                                          # true
+```
+
 ```ail rules=std.audio.16,std.audio.17,std.audio.18,std.audio.19,std.audio.20,std.audio.21,std.audio.22
 use std.audio.fft
 use std.audio.limiter
