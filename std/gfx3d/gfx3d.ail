@@ -2260,6 +2260,9 @@ pub EXTRA_FINE := 268435456
 pub EXTRA_BEADS := 536870912
 ## Snow lies (std.gfx3d.130): only with `EXTRA_WET`, whose rain it keeps off.
 pub EXTRA_SNOW := 1073741824
+## Cut-outs left out where they are seen edge-on (std.gfx3d.128): the 32nd
+## and last bit of Metal's `int`, so its shaders ask for `fx_set < 0`.
+pub EXTRA_EDGE := 2147483648
 
 ## A grade with `Tone.AgX` or `Tone.Neutral` (std.gfx3d.100).
 pub EXTRA_CURVES := 8388608
@@ -2282,6 +2285,7 @@ pub ITEMS_MATERIAL := 8
 pub ITEMS_FINISH := 16
 pub ITEMS_RELIEF := 32
 pub ITEMS_FINE := 64
+pub ITEMS_EDGE := 128
 
 ## What the items ask of the lighting, added up, found in one pass over them.
 ## A renderer asks once a frame and hands the answer to `needs_lamps` and
@@ -2292,6 +2296,8 @@ pub fn Scene.item_uses(self) int
         item := self.items[i]
         if item.cutoff > 0.0 or item.fade != 0.0
             out = out | ITEMS_CUT | ITEMS_LIT
+            if item.edge_on > 0.0 and item.edge_step() > 0
+                out = out | ITEMS_EDGE
         if item.patches > 0.0 and (out & ITEMS_PATCHED) == 0 and item.patched() > 0.0
             out = out | ITEMS_PATCHED | ITEMS_LIT
         if (out & ITEMS_MATERIAL) == 0 and item.material()
@@ -2306,7 +2312,7 @@ pub fn Scene.item_uses(self) int
             out = out | ITEMS_RELIEF
         if (out & ITEMS_FINE) == 0 and item.fine != none and self.fined(item)
             out = out | ITEMS_FINE
-        if out == 127
+        if out == 255
             break
     out
 
@@ -2354,6 +2360,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
             out += EXTRA_COVER
     if (found & ITEMS_CUT) != 0
         out += EXTRA_CUTOUTS
+        if (found & ITEMS_EDGE) != 0
+            out += EXTRA_EDGE
     if self.coned()
         out += EXTRA_CONES
     if self.many()
