@@ -190,19 +190,24 @@ fn fw_pump(ch int, ms int)
     if t == 2
         park_futex_for(load64(ss + FW_TAB) + RING_SEQ, seen, slice)
     elif t != 3 or not park_turn(if slice > 10 then 10 else slice)
+        # Allocated before parking: a parked thread must not allocate, and the collector
+        # does not see what it holds below the point where it parked.
+        mut pfd := 0
+        mut ts := 0
+        if t != 3
+            pfd = alloc(8, KIND_BYTES)
+            store64(pfd, load64(ss + FW_FD))
+            # POLLIN
+            store8(pfd + 4, 1)
+            ts = alloc(16, KIND_BYTES)
+            store64(ts, 0)
+            store64(ts + 8, slice * 1000000)
         mut parked := 0
         if multi
             parked = blocked_enter()
         if t == 3
             import_call("WaitForSingleObject", load64(ss + FW_EV), slice, 0, 0)
         else
-            pfd := alloc(8, KIND_BYTES)
-            store64(pfd, load64(ss + FW_FD))
-            # POLLIN
-            store8(pfd + 4, 1)
-            ts := alloc(16, KIND_BYTES)
-            store64(ts, 0)
-            store64(ts + 8, slice * 1000000)
             syscall(os_pick(271, 73, 0), pfd, 1, ts, 0, 8, 0)
         if multi
             blocked_leave(parked)

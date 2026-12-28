@@ -1,0 +1,24 @@
+# std.random.3: tasks share one generator. Each draw takes a state of its own, so the draws of several tasks
+# are the draws one task would make, in another order.
+
+use std.random
+
+fn draw() List[int]
+    mut got := List[int]()
+    for _ in 0..200000
+        got.push(random.int(0, 1000000000000000000))
+    got
+
+fn main() !
+    random.seed(7)
+    mut alone := List[int]()
+    for _ in 0..4
+        alone.extend(draw())
+    random.seed(7)
+    g := TaskGroup[List[int]]()
+    for _ in 0..4
+        g.add(spawn draw())
+    mut together := List[int]()
+    for p in g.wait_all()?
+        together.extend(p)
+    print("draws {together.len()} same as one task's: {together.sorted() == alone.sorted()}")

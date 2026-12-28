@@ -57,6 +57,33 @@ fn main()
     print(m.get(1))                 # K(n: 7)
 ```
 
+**gen.decl.3** — A generic `struct` or `enum` MUST NOT use itself, directly or
+through other generic types, with a type argument that is larger on every
+round: `Nest[T]` with a field of `Nest[List[T]]` would need `Nest[List[int]]`,
+`Nest[List[List[int]]]` and so on without end. Using itself with its own
+parameters (`Tree[T]` holding `List[Tree[T]]`), with them in another order, or
+with a fixed type is allowed. A generic function that calls itself with a
+larger type argument on every round is refused when the program is built. *(ADR 1776)*
+
+```ail error=gen.decl.3
+struct Nest[T]
+    v T
+    next List[Nest[List[T]]]
+
+fn main()
+    print(1)
+```
+
+```ail rules=gen.decl.3
+struct Tree[T]
+    v T
+    kids List[Tree[T]]
+
+fn main()
+    t := Tree(v: 1, kids: [Tree(v: 2, kids: [])])
+    print(t.kids.len())             # 1
+```
+
 ## Constraints
 
 **gen.bound.1** — A generic type parameter MAY be followed by one or more

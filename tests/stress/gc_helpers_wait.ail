@@ -1,0 +1,31 @@
+# stress.gc: one thread and a large heap, so that the collector starts its mark helpers (mem.gc, ADR 1761),
+# which sleep between collections while the main thread wakes them. On Windows each helper must wait with a
+# call buffer of its own: one that used the main thread's could be handed another call's arguments, which
+# ended a run in some thousands with an access violation. The runtime traps a helper that uses the shared one.
+
+struct Node
+    a int
+    b str
+    kids List[int]
+
+fn main()
+    mut keep := List[Node]()
+    mut sum := 0
+    mut bad := 0
+    for r in 0..120
+        mut tmp := List[Node]()
+        for i in 0..100000
+            tmp.push(Node(a: i, b: "n{i}", kids: [i, r]))
+        for i in 0..tmp.len()
+            if i % 50 == 0
+                keep.push(tmp[i])
+        sum += tmp.len()
+        for k in 0..keep.len()
+            if k % 997 == 0 and keep[k].b != "n{keep[k].a}"
+                bad += 1
+        if keep.len() > 60000
+            keep = List[Node]()
+    if bad == 0 and sum == 12000000
+        print("STRESS GREEN")
+    else
+        print("STRESS RED {bad} {sum}")

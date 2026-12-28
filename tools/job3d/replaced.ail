@@ -1,0 +1,39 @@
+## A mesh replaced by a larger one must be seen at once, prepared ahead or not:
+## a box stands just outside the view, and is replaced by one wide enough to
+## reach into it. Its picture is compared with that of a renderer given the wide
+## box from the start. Nothing opens on the screen; every true or false should
+## say true.
+##
+##     ./ail run tools/job3d/replaced.ail
+
+use std.gfx3d
+use std.gfx3d.render
+
+fn street(mut r render.Renderer, box gfx3d.Mesh)(gfx3d.Scene, int)
+    handle := r.add_mesh(box)
+    floor := r.add_mesh(gfx3d.box(40.0, 0.2, 40.0))
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x406040),
+        gfx3d.Instance(mesh: handle, at: gfx3d.v3(9.0, 1.0, 0.0), color: 0xe0c040),
+    ]
+    camera := gfx3d.camera(gfx3d.v3(0.0, 3.0, 8.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 16.0 / 9.0)
+    mut scene := gfx3d.scene(camera, items, 0x203040)
+    scene.light.shadows = true
+    (scene, handle)
+
+fn main() ! render.RenderError
+    for ahead in [false, true]
+        mut r := render.open()
+        if r.backend() == "software"
+            print("replaced: no graphics card")
+            return
+        scene, handle := street(mut r, gfx3d.box(1.0, 1.0, 1.0))
+        _ := r.render(scene, 320, 180)?
+        before := r.render(scene, 320, 180)?
+        wide := gfx3d.box(14.0, 1.0, 1.0)
+        r.update_mesh(handle, if ahead then gfx3d.prepared(wide) else wide)?
+        after := r.render(scene, 320, 180)?
+        mut fresh := render.open()
+        there, _ := street(mut fresh, wide)
+        wanted := fresh.render(there, 320, 180)?
+        print("replaced by a wider box, prepared ahead {ahead}, on {r.backend()}: it shows {after.pixels != before.pixels}, as in a fresh renderer {after.pixels == wanted.pixels}")

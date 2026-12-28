@@ -470,7 +470,8 @@ A list of `n` zeros, `[0 for _ in 0..n]` (or `0.to_u8()`, `0.0`, `false`), is on
 Independent loops use every core automatically (no output, no
 `break`/`return`/`?`; writes only to locals, `out[i]` or an `int` total with
 `+=`; float totals use `xs.sum()`). `par for` forces one the checker can't
-prove; a parallel map is `[f(x) par for x in xs]`.
+prove; a parallel map is `[f(x) par for x in xs]`. A `par for` may not write through a
+`ref` from outside the iteration: lend one element of a `mut` list (`f(mut xs[i])`).
 
 ## Maps and sets
 
