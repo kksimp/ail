@@ -8,8 +8,8 @@
 ## Context
 
 Each mesh had a `VkDeviceMemory` of its own. `update_mesh` and `remove_mesh` freed it, allocated the next one, submitted
-a copy and waited for the whole queue. On an RTX 3070 at 1440p, 300 meshes dropped in one frame took 175 ms before the
-drawing began: `vkFreeMemory` 56, `vkQueueWaitIdle` 50, `vkAllocateMemory` 24 and 45 outside the driver. A wait also covers
+a copy and waited for the whole queue. On an RTX 3070 at 1440p, 300 meshes dropped in one frame cost about 130 ms before
+the drawing began: `vkFreeMemory` 56, `vkQueueWaitIdle` 50, `vkAllocateMemory` 24. A wait also covers
 whatever else the queue holds, so one dropped mesh could cost a frame. A mesh with no points still held an allocation of
 16 bytes, and handles are not reused, so the allocations held only grew: Vulkan promises 4,096 of them.
 
@@ -32,6 +32,10 @@ A lost device reads nothing more, so what waits is let go at the next call. The 
 ends leaves the blocks, like all its other GPU memory, to the driver.
 
 Metal needs none of this: `newBufferWithBytes` does not wait, and a command buffer keeps what it uses alive.
+
+Now the frame that drops the same 300 and the 60 after it all take under 3.1 ms; without a drop the longest of 120 is
+2.3. 300 added in one frame take 16 ms instead of 53. The allocations held stay at 18; they
+went from 1,408 to 2,608 before. A mesh that is replaced still waits for its own copy.
 
 ## What it costs
 
