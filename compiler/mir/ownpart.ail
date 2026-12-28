@@ -1,0 +1,132 @@
+## Lists taken out of a struct argument made for the call (own.val.1, ADR 1797). `irfft_with(p, Spec(re: re,
+## im: im))` builds a struct for one call, and the function it calls copies the lists out of it:
+## `Spectrum(re: s.re, im: s.im)`. The caller never reads that struct again, so in a second body of the
+## function, `NAME$part<k>`, parameter `k` is a struct nobody else holds and its fields are taken as
+## ownfield.ail takes them from a call's result (the same rules 2 to 5, `rt.listmove_take`).
+##
+## A parameter qualifies when it is declared without `mut` (`Func.reads`: a `mut` parameter is the caller's
+## variable, read again after the call) and at least one copy of a list field of it passes ownfield's rules.
+## An argument qualifies when nobody else holds it and nothing reads it after the call:
+##   - the result of a user function, used once, by the call (owntake.ail `tk_fresh_arg`); or
+##   - a struct built for the call: made by `rt.obj_new` earlier in the call's block, and used only to store
+##     its fields (through its address, or the address of a part of it) and by this call. A field's value is
+##     the struct's own when it is stored (own.val.1), so its lists are nobody else's.
+##
+## `AIL_OPT_OFF=ownpart` turns the pass off; `AIL_OWNPART_REPORT=1` prints the calls it changes.
+
+## Whether `v`, argument of the call at `at` in block `b`, is a struct built for that call alone.
+fn op_built(f Func, b int, at int, v int) bool
+    if not of_is_struct(f.vals[v])
+        return false
+    n := f.vals.len()
+    mut part := [false for _ in 0..n]
+    mut made := -1
+    for j in 0..at
+        i := f.blocks[b].insts[j]
+        if i.dst == v
+            if i.op != "call" or i.name != "rt.obj_new"
+                return false
+            made = j
+            part[v] = true
+        elif i.dst >= 0 and i.argc() >= 1 and part[i.arg(0)]
+            if (i.op == "copy" and i.argc() == 1)
+                or (i.op == "add" and i.argc() == 2 and not part[i.arg(1)])
+                part[i.dst] = true
+    if made < 0
+        return false
+    # Every use is a store through it, a step to the address of a part, or the call.
+    for bi in 0..f.blocks.len()
+        for u in f.blocks[bi].term.uses()
+            if part[u]
+                return false
+        for j in 0..f.blocks[bi].insts.len()
+            i := f.blocks[bi].insts[j]
+            for k in 0..i.argc()
+                if not part[i.arg(k)]
+                    continue
+                if bi != b or j > at
+                    return false
+                if j == at
+                    if i.arg(k) != v
+                        return false
+                    continue
+                if i.dst >= 0 and part[i.dst] and k == 0
+                    continue
+                if i.op == "store" and k == 0
+                    continue
+                return false
+    # The call gets it once.
+    mut times := 0
+    c := f.blocks[b].insts[at]
+    for k in 0..c.argc()
+        if c.arg(k) == v
+            times += 1
+    times == 1
+
+## The body of `f` that takes the lists of parameter `k`, when it takes one.
+fn op_body(f Func, k int, report bool) Func?
+    mut g := f
+    g.name = "{f.name}$part{k}"
+    if of_in(mut g, report, [f.params[k]]) == 0
+        return none
+    g
+
+pub fn own_parts(mut m Module)
+    if opt_off("ownpart") or opt_off("ownfield")
+        return
+    mut have := false
+    for f in m.funcs
+        if f.name == OF_TAKE
+            have = true
+    if not have
+        return
+    report := (env.get("AIL_OWNPART_REPORT") else "") != ""
+    mut at := Map[str, int]()
+    for q in 0..m.funcs.len()
+        at[m.funcs[q].name] = q
+    # The bodies, made when a call first asks for one; false for a parameter that gives none.
+    mut bodies := Map[str, bool]()
+    mut made := List[Func]()
+    for q in 0..m.funcs.len()
+        if m.funcs[q].name.contains("$")
+            or m.funcs[q].name.starts_with("rt.")
+            or m.funcs[q].name.starts_with("copy.")
+            continue
+        n := tk_counts(m.funcs[q])
+        for b in 0..m.funcs[q].blocks.len()
+            for j in 0..m.funcs[q].blocks[b].insts.len()
+                i := m.funcs[q].blocks[b].insts[j]
+                if i.op != "call" or not tk_user(i.name)
+                    continue
+                c := at.get(i.name) else continue
+                for k in 0..i.argc()
+                    if k >= m.funcs[c].params.len() or not (m.funcs[c].reads.get(k) else false)
+                        continue
+                    v := i.arg(k)
+                    if not of_is_struct(f_ty(m.funcs[q], v))
+                        continue
+                    if not tk_fresh_arg(
+                        m.funcs[q],
+                        n,
+                        b,
+                        j,
+                        v,
+                    ) and not op_built(m.funcs[q], b, j, v)
+                        continue
+                    name := "{i.name}$part{k}"
+                    if not bodies.contains(name)
+                        if g := op_body(m.funcs[c], k, report)
+                            made.push(g)
+                            bodies[name] = true
+                        else
+                            bodies[name] = false
+                    if bodies[name]
+                        m.funcs[q].blocks[b].insts[j].name = name
+                        if report
+                            io.eprint("ownpart: {m.funcs[q].name} calls {name}")
+                        break
+    for g in made
+        m.funcs.push(g)
+
+fn f_ty(f Func, v int) Ty
+    f.vals[v]

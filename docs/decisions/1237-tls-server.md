@@ -6,6 +6,7 @@
 - **Topic:** 13 — Standard library
 - **Spec rules:** [std.net.46–49](../spec/17-std.md)
 - **Extends:** [ADR 0360](0360-in-house-tls-for-std-net.md) and [ADR 0836](0836-native-tls.md) (the TLS client), [ADR 0419](0419-http-server-as-accept-and-respond.md) (the HTTP server), [ADR 1217](1217-http-router.md) (the router)
+- **Amended by:** [ADR 1799](1799-tls13-server-secp256r1.md) (the server takes secp256r1 too)
 
 ## Context
 

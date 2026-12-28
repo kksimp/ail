@@ -577,7 +577,10 @@ if ($route) {
                 finally { Remove-Item Env:AIL_RUN_FILE -ErrorAction SilentlyContinue }
                 exit $LASTEXITCODE
             }
-            [Console]::Error.Write((Get-Content $errFile -Raw)); Remove-Item -Force $errFile
+            # native.build.3: a compiler that ended without a word (killed, or never started) is named, with its status.
+            $prepText = "$(Get-Content $errFile -Raw)"; Remove-Item -Force $errFile
+            if ($prepText -eq '') { $prepText = "ail: the compiler ended without a message while it built $runFile (exit status $prepRc)`n" }
+            [Console]::Error.Write($prepText)
             exit 1
         }
     }
