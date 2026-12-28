@@ -891,6 +891,24 @@ keeps its check, and its result counts as within `int` after it. Where the
 intervals don't rule the trap out, the check stays and traps with the same
 message (native.build.1). *(ADR 1063)*
 
+A loop that counts the whole records of a buffer rules out more. Where `0 <= k` and a branch showed `k < n / S`
+(`S` a constant, `n` the length of a `bytes` or a list), an access of `w` elements at `k * W + c` (`W`, `c` constants,
+`c` not negative) keeps no test when `W <= S` and `c + w <= S`: it lies inside `n`. `n` may be the length of another
+buffer that a branch showed to be equal. Any other shape (a field that runs past its record, a count taken from
+another length, an index or offset that may be below 0) keeps its test and traps where it did, with the same range
+in the message. `AIL_OPT_OFF=vrecord` keeps the tests. *(ADR 1869)*
+
+```ail rules=native.range.1
+fn heights(b bytes) float
+    mut t := 0.0
+    for k in 0..b.len() / 16
+        t += b.f32_le(k * 16 + 4)
+    t
+
+fn main()
+    print(heights(bytes.zeros(64)))
+```
+
 ```ail rules=native.range.1
 fn hash3(a int, b int, c int) int
     x := a.bit_and(255)

@@ -1,0 +1,113 @@
+## Addresses of a record's packed floats (ADR 1869): `b.f32_le(o + 4)`, `b.f32_le(o + 20)` and the
+## rest of one record each made their own address, `b + (o + c + 16)` in three steps. Here the reads of one block that
+## share `b` and `o` share one sum `b + o`, and each keeps its constant in the load itself.
+##
+## A sum lives only as long as nothing in the block can run the collector or write memory: a call or any
+## instruction this file doesn't know ends it. `AIL_OPT_OFF=recaddr` turns it off.
+
+## The largest constant both ISAs load a 4-byte value at (`ldr s`, a multiple of 4).
+RA_MAX := 16380
+## The most constant steps followed from an address to its record.
+RA_STEPS := 4
+
+struct RaPlace
+    ## The address value of the bytes, what it is the address of, and the record's offset.
+    base int
+    of int
+    y int
+    off int
+
+pub fn record_addresses(mut g Func)
+    if opt_off("recaddr")
+        return
+    mut found := false
+    for blk in g.blocks
+        for i in blk.insts
+            if i.op == "prim" and i.name == "loadf32"
+                found = true
+    if not found
+        return
+    defs := defs_of(g)
+    mut changed := false
+    for b in 0..g.blocks.len()
+        mut out := List[Inst]()
+        mut sums := Map[str, int]()
+        mut moved := false
+        for i in g.blocks[b].insts
+            if not ra_quiet(i)
+                sums = Map[str, int]()
+            if i.op == "prim" and i.name == "loadf32" and i.argc() == 1 and i.imm == 0
+                if p := ra_place(g, defs, i.arg(0))
+                    key := "{p.of}+{p.y}"
+                    mut sum := sums.get(key) else -1
+                    if sum < 0
+                        sum = new_val(mut g, Ty.Int)
+                        out.push(inst(sum, "add", [p.base, p.y]))
+                        sums[key] = sum
+                    mut r := i.with_arg(0, sum)
+                    r.imm = p.off
+                    out.push(r)
+                    moved = true
+                    continue
+            out.push(i)
+        if moved
+            g.blocks[b].insts = out
+            changed = true
+    if changed
+        simplify_in(mut g)
+        ra_drop_unused(mut g)
+
+## Drop the `str_addr`s nothing reads any more: a primitive stays otherwise, used or not.
+fn ra_drop_unused(mut g Func)
+    mut used := [false for _ in 0..g.vals.len()]
+    for blk in g.blocks
+        for i in blk.insts
+            for u in i.operands()
+                used[u] = true
+        for u in blk.term.uses()
+            used[u] = true
+    for b in 0..g.blocks.len()
+        g.blocks[b].insts = [
+            i
+            for i in g.blocks[b].insts if i.op != "prim"
+                or i.name != "str_addr"
+                or i.dst < 0
+                or used[i.dst]
+        ]
+
+## Whether `i` neither writes memory nor calls anything.
+fn ra_quiet(i Inst) bool
+    if i.op == "prim"
+        return read_prim(i.name) or pure_prim(i.name)
+    match i.op
+        "const" | "fconst" | "copy" | "add" | "sub" | "mul" | "shl" | "shr" | "band" | "bor" | "bxor" => true
+        "fadd" | "fsub" | "fmul" | "fdiv" | "fneg" | "fmin" | "fmax" | "itof" | "len" | "ldx" | "load" => true
+        _ => vr_is_rel(i.op) or vr_is_frel(i.op)
+
+## The parts of the address `v`: a string's address, a record's offset and constants of 0 to RA_MAX in all.
+fn ra_place(g Func, defs List[Def], v int) RaPlace?
+    d := inst_of(g, defs, v) else return none
+    if d.op != "add" or d.site >= 0
+        return none
+    a := inst_of(g, defs, d.arg(0)) else return none
+    if a.op != "prim" or a.name != "str_addr"
+        return none
+    mut y := d.arg(1)
+    mut off := 0
+    for _ in 0..RA_STEPS
+        x := inst_of(g, defs, y) else break
+        if x.op != "add" or x.site >= 0
+            break
+        mut n := const_of(g, defs, x.arg(1))
+        mut next := x.arg(0)
+        if n == none
+            n = const_of(g, defs, x.arg(0))
+            next = x.arg(1)
+        more := n else break
+        if more < 0 or off + more > RA_MAX
+            break
+        off += more
+        y = next
+    if off == 0 or off % 4 != 0
+        return none
+    RaPlace(base: d.arg(0), of: a.arg(0), y: y, off: off)
