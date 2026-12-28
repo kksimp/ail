@@ -73,6 +73,8 @@ Design notes:
   every core, SIMD and NPUs automatically without changing results.
 - [design/gfx3d-chains.md](design/gfx3d-chains.md): a coat of `std.chains` from data to picture, what to choose for
   capes, hair and ropes, and what it costs.
+- [design/gfx3d-quality.md](design/gfx3d-quality.md): choose quality for a player's machine: the levels, finding the
+  right one, late frames, and what each effect costs
 - [design/gfx3d-lighting-costs.md](design/gfx3d-lighting-costs.md): what each
   `std.gfx3d` lighting effect costs a frame, and how a GPU's idle clock misleads.
 - [design/toolchain-constraints.md](design/toolchain-constraints.md): hard
