@@ -22,8 +22,8 @@
 ## one turn earlier and `p` only grew, and nothing else decides the way through the turn. The other header
 ## parameters and everything read of memory stay as they were, since a quiet turn writes nothing and calls nothing.
 ##
-## Between the quiet turn and the vector loop go `VK_NEAR` single turns that make the element tests only: a hit that
-## comes soon again (fields of one to three characters) never pays for a pass.
+## Between the quiet turn and the vector loop go `VK_NEAR` single turns that make the element tests only, and the loop
+## counts how often they were enough (`VK_FINE`): text with a hit every few elements goes on in the loop as written.
 ##
 ## Reads. A pass reads the elements `p .. p + W - 1` of each load, also those after the next hit. Whether a load of
 ## the quiet turn is inside its list depends only on the limits and range tests of the turn (vecexit.ail): they hold
@@ -33,9 +33,17 @@
 VK_BLOCKS := 24
 ## The most element tests of a quiet turn: more cost as much as the turns they save.
 VK_TESTS := 4
-## Single turns between a quiet turn and the first vector pass. Measured (ADR 1870): with none, fields of one to three
-## characters cost twice as much as in the plain loop; four or more give away gains on lines of 10 to 40 bytes.
-VK_NEAR := 2
+## Single turns between a quiet turn and the first vector pass, so that a field of one to three characters never pays for
+## a pass. Measured (ADR 1870).
+VK_NEAR := 3
+## A pass that skips fewer elements than this did not pay.
+VK_PAYS := 2
+## The credit of a loop, one more parameter of its header. Below 0, a quiet turn adds 1 and goes straight on in the loop
+## as written. A hit within the single turns, or a pass that did not pay, takes `VK_FINE`; a pass that paid sets
+## `VK_FULL`. So a text with a hit every few elements runs as the plain loop after its first fields, and tries again
+## once every `VK_FINE` elements. A loop starts at 0.
+VK_FINE := 1024
+VK_FULL := 8192
 ## The steps followed from a value that is fixed in the quiet turn to values from outside the loop.
 VK_STEPS := 4
 
@@ -72,15 +80,15 @@ pub fn vec_skips(mut g Func, polls bool, taken Set[int])
     defs := defs_of(g)
     dom := dominators(g)
     mut plans := List[VkPlan]()
-    mut heads := List[int]()
+    mut at := List[LoopInfo]()
     for lp in loops
         if taken.contains(lp.header)
             continue
         if plan := vk_plan(g, defs, dom, lp)
             plans.push(plan)
-            heads.push(lp.header)
+            at.push(lp)
     for k in 0..plans.len()
-        vk_build(mut g, heads[k], plans[k], polls)
+        vk_build(mut g, at[k], plans[k], polls)
 
 fn vk_plan(g Func, defs List[Def], dom Doms, lp LoopInfo) VkPlan?
     h := lp.header
@@ -195,7 +203,11 @@ fn vk_sub(sub Map[int, int], v int) int
 fn vk_quiet(i Inst) bool
     if i.op == "prim"
         return i.name == "load8" or i.name == "str_addr"
-    i.is_pure() or i.op == "ldx" or i.op == "load" or i.op == "bounds" or i.op == "call" and i.name == GC_POLL
+    i.is_pure()
+        or i.op == "ldx"
+        or i.op == "load"
+        or i.op == "bounds"
+        or i.op == "call" and i.name == GC_POLL
 
 ## The side of the branch `t` a quiet turn takes: the one that stays in the loop; when both do, the one where an
 ## element test finds no match.
@@ -244,7 +256,12 @@ fn vk_fixed(g Func, defs List[Def], dom Doms, c VkLoop, v0 int, deep int) VxFixe
     if not dom.has(c.from, d.block)
         return none
     i := inst_of(g, defs, v)?
-    ok := i.op == "len" or i.op == "load" or i.op == "data" or i.op == "add" or i.op == "sub" or i.op == "copy"
+    ok := i.op == "len"
+        or i.op == "load"
+        or i.op == "data"
+        or i.op == "add"
+        or i.op == "sub"
+        or i.op == "copy"
         or i.op == "prim" and i.name == "str_addr"
     if not ok
         return none
@@ -345,16 +362,19 @@ fn vk_plain(g Func, defs List[Def], lim VxLimit) bool
     lim.at.a.v < 0 and i.op == "len"
 
 ## Send the quiet turn's edge through the vector loop.
-fn vk_build(mut g Func, h int, plan VkPlan, polls bool)
+fn vk_build(mut g Func, lp LoopInfo, plan VkPlan, polls bool)
+    h := lp.header
     defs := defs_of(g)
+    vk_credit(mut g, lp)
     hp := g.blocks[h].params
     p := hp[plan.pi]
+    credit := hp[hp.len() - 1]
     width := VX_BYTES / 1.shl(plan.lg)
     near := VK_NEAR
     nb := g.blocks.len()
     # The single tests of element `s + j`: a block for each test, then one that leaves with `s + j`.
     turn := plan.tests.len() + 1
-    va := nb + 1 + near * turn
+    va := nb + 2 + near * turn
     vb := va + 1
     vc := va + 2
     vx := va + 3
@@ -366,41 +386,38 @@ fn vk_build(mut g Func, h int, plan VkPlan, polls bool)
         mut park := inst(-1, "call", [])
         park.name = GC_POLL
         pre.push(park)
-    mut least := -1
-    mut plain := true
-    for lim in plan.limits
-        plain = plain and vk_plain(g, defs, lim)
-        mut t := vx_use(mut g, lim.b, mut pre)
-        if lim.at.a.v >= 0
-            a := vx_use(mut g, lim.at.a, mut pre)
-            t = vx_satsub(mut g, t, a, mut pre)
-        if least < 0
-            least = t
-        else
-            c := vx_op(mut g, "lt", t, least, Ty.Bool, mut pre)
-            nl := vx_val(mut g, Ty.Int)
-            pre.push(inst(nl, "select", [c, t, least]))
-            least = nl
-    wm1 := vx_const(mut g, width - 1, mut pre)
-    bw := vx_op(mut g, "sub", least, wm1, Ty.Int, mut pre)
-    # The last `p` whose `near` single turns and first pass are inside.
-    nr := vx_const(mut g, near, mut pre)
-    bn := vx_op(mut g, "sub", bw, nr, Ty.Int, mut pre)
-    mut go := vx_op(mut g, "lt", s, bn, Ty.Bool, mut pre)
-    if not plain
-        ok := vx_op(mut g, "lt", bn, least, Ty.Bool, mut pre)
-        both := vx_val(mut g, Ty.Bool)
-        pre.push(inst(both, "select", [ok, go, ok]))
-        go = both
+    left := vx_op(mut g, "add", credit, one, Ty.Int, mut pre)
+    zero := vx_const(mut g, 0, mut pre)
+    off := vx_op(mut g, "lt", left, zero, Ty.Bool, mut pre)
+    g.blocks.push(Block(params: [], insts: pre, term: Term(
+        kind: "branch",
+        cond: off,
+        targets: [h, nb + 1],
+        args: [vk_args(hp, plan.pi, s, left), []],
+        value: -1,
+    )))
+    pre = List[Inst]()
+    # The last `p` at which single turns and a pass may start, worked out once in front of the loop when it can be: a
+    # loop with a hit every few elements gets here as often as it gets to a hit.
+    up := vk_front(g, defs, lp, plan.limits)
+    mut room := List[Inst]()
+    bn, bw := vk_bounds(mut g, defs, plan.limits, width, near, mut room)
+    if up
+        for i in room
+            g.blocks[lp.pre].insts.push(i)
+    else
+        for i in room
+            pre.push(i)
+    go := vx_op(mut g, "lt", s, bn, Ty.Bool, mut pre)
     g.blocks.push(Block(params: [], insts: pre, term: Term(
         kind: "branch",
         cond: go,
-        targets: [nb + 1, h],
-        args: [[], vk_args(hp, plan.pi, s)],
+        targets: [nb + 2, h],
+        args: [[], vk_args(hp, plan.pi, s, credit)],
         value: -1,
     )))
     for j in 0..near
-        vk_turn(mut g, h, plan, s, j, nb + 1 + j * turn)
+        vk_turn(mut g, h, plan, s, j, nb + 2 + j * turn)
     mut ai := List[Inst]()
     mut xs := List[int]()
     mut ys := List[int]()
@@ -459,9 +476,66 @@ fn vk_build(mut g Func, h int, plan VkPlan, polls bool)
     x := vx_val(mut g, Ty.Int)
     mut vend := inst(-1, "prim", [])
     vend.name = "vrun_end"
-    g.blocks.push(Block(params: [x], insts: [vend], term: jump_to(h, vk_args(hp, plan.pi, x))))
+    mut oi := [vend]
+    pays := vx_const(mut g, near + VK_PAYS, mut oi)
+    gone := vx_op(mut g, "sub", x, s, Ty.Int, mut oi)
+    few := vx_op(mut g, "lt", gone, pays, Ty.Bool, mut oi)
+    fine := vx_const(mut g, VK_FINE, mut oi)
+    less := vx_op(mut g, "sub", credit, fine, Ty.Int, mut oi)
+    all := vx_const(mut g, VK_FULL, mut oi)
+    given := vx_val(mut g, Ty.Int)
+    oi.push(inst(given, "select", [few, less, all]))
+    g.blocks.push(Block(params: [x], insts: oi, term: jump_to(h, vk_args(hp, plan.pi, x, given))))
     g.blocks[plan.from].term.targets[plan.edge] = nb
     g.blocks[plan.from].term.args[plan.edge] = []
+
+## Whether the limits are known where the loop is entered.
+fn vk_front(g Func, defs List[Def], lp LoopInfo, limits List[VxLimit]) bool
+    if lp.pre < 0
+        return false
+    for lim in limits
+        for x in [lim.b, lim.at.a]
+            if x.v >= 0 and not x.k and lp.member[defs[x.v].block]
+                return false
+    true
+
+## `bn`, below which `s` has room for `near` single turns and a pass in front of every limit, and `bw`, below which it
+## has room for a pass.
+fn vk_bounds(
+    mut g Func,
+    defs List[Def],
+    limits List[VxLimit],
+    width int,
+    near int,
+    mut out List[Inst],
+)(int, int)
+    mut least := -1
+    mut plain := true
+    for lim in limits
+        plain = plain and vk_plain(g, defs, lim)
+        mut t := vx_use(mut g, lim.b, mut out)
+        if lim.at.a.v >= 0
+            a := vx_use(mut g, lim.at.a, mut out)
+            t = vx_satsub(mut g, t, a, mut out)
+        if least < 0
+            least = t
+        else
+            c := vx_op(mut g, "lt", t, least, Ty.Bool, mut out)
+            nl := vx_val(mut g, Ty.Int)
+            out.push(inst(nl, "select", [c, t, least]))
+            least = nl
+    wm1 := vx_const(mut g, width - 1, mut out)
+    bw := vx_op(mut g, "sub", least, wm1, Ty.Int, mut out)
+    nr := vx_const(mut g, near, mut out)
+    bn := vx_op(mut g, "sub", bw, nr, Ty.Int, mut out)
+    if plain
+        return (bn, bw)
+    # A limit near the least integer: no room.
+    ok := vx_op(mut g, "lt", bn, least, Ty.Bool, mut out)
+    low := vx_const(mut g, 0 - 9223372036854775807 - 1, mut out)
+    some := vx_val(mut g, Ty.Int)
+    out.push(inst(some, "select", [ok, bn, low]))
+    (some, bw)
 
 ## One turn's element tests on the element at `s + j`, from block `b0` on. The limits hold: the edge in front tested
 ## them for `near` elements and a pass.
@@ -475,7 +549,11 @@ fn vk_turn(mut g Func, h int, plan VkPlan, s int, j int, b0 int)
         mut args := List[int]()
         for u in plan.cmps[k].operands()
             if const_of(g, defs, u) != none or not vk_reads(g, defs, u)
-                args.push(vx_use(mut g, VxFixed(v: u, k: const_of(g, defs, u) != none, imm: const_of(g, defs, u) else 0), mut out))
+                args.push(vx_use(
+                    mut g,
+                    VxFixed(v: u, k: const_of(g, defs, u) != none, imm: const_of(g, defs, u) else 0),
+                    mut out,
+                ))
                 continue
             if v := read.get(u)
                 args.push(v)
@@ -509,13 +587,32 @@ fn vk_turn(mut g Func, h int, plan VkPlan, s int, j int, b0 int)
     mut leave := List[Inst]()
     kj := vx_const(mut g, j, mut leave)
     p := vx_op(mut g, "add", s, kj, Ty.Int, mut leave)
-    g.blocks.push(Block(params: [], insts: leave, term: jump_to(h, vk_args(g.blocks[h].params, plan.pi, p))))
+    hp := g.blocks[h].params
+    fine := vx_const(mut g, VK_FINE, mut leave)
+    less := vx_op(mut g, "sub", hp[hp.len() - 1], fine, Ty.Int, mut leave)
+    g.blocks.push(Block(params: [], insts: leave, term: jump_to(h, vk_args(hp, plan.pi, p, less))))
 
 fn vk_reads(g Func, defs List[Def], v int) bool
     i := inst_of(g, defs, v) else return false
     i.op == "ldx" or i.op == "prim" and i.name == "load8"
 
-fn vk_args(hp List[int], pi int, x int) List[int]
+fn vk_args(hp List[int], pi int, x int, credit int) List[int]
     mut out := hp
     out[pi] = x
+    out[hp.len() - 1] = credit
     out
+
+## Give the loop its credit, the last parameter of its header.
+fn vk_credit(mut g Func, lp LoopInfo)
+    credit := vx_val(mut g, Ty.Int)
+    g.blocks[lp.header].params.push(credit)
+    for b in 0..g.blocks.len()
+        for e in 0..g.blocks[b].term.targets.len()
+            if g.blocks[b].term.targets[e] != lp.header
+                continue
+            mut v := credit
+            if b >= lp.member.len() or not lp.member[b]
+                mut k := List[Inst]()
+                v = vx_const(mut g, 0, mut k)
+                g.blocks[b].insts.push(k[0])
+            g.blocks[b].term.args[e].push(v)

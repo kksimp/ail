@@ -1534,10 +1534,12 @@ fn main()
 integer list element or a byte of a `bytes` at `p + a` and a value fixed in the turn, or between two such elements)
 finds no match, or stays equal where only that keeps the loop going. The quiet turn makes only such tests (at most four),
 limit tests `p + a < b`, range tests, and tests that hold for every later `p`; it writes nothing, calls nothing, and
-changes only the counter `p`, by 1. After a quiet turn come two single turns of the element tests alone, then the vector
-loop: while `p + W - 1` is below every limit (`W` elements are 32 bytes), one compare per element test gives how many of
-the elements `p` to `p + W - 1` are quiet, and `p` advances by the smallest count. The loop as written goes on from that
-`p`, so what happens at a hit, the exits, the values and the traps are the scalar loop's. A pass reads only elements the
+changes only the counter `p`, by 1. After a quiet turn come three single turns of the element tests alone, then the
+vector loop: while `p + W - 1` is below every limit (`W` elements are 32 bytes), one compare per element test gives how
+many of the elements `p` to `p + W - 1` are quiet, and `p` advances by the smallest count. The loop as written goes on
+from that `p`, so what happens at a hit, the exits, the values and the traps are the scalar loop's. Where hits come so
+close that the single turns or a pass skip almost nothing, the loop stays as written for about 1,024 elements before it
+tries a pass again, unless a pass paid shortly before. A pass reads only elements the
 limits allow, as in native.vec.15, so none past the last element. A list whose length or place another way through the turn could have changed keeps the loop
 scalar. `AIL_OPT_OFF=vskip` keeps the loops scalar. *(ADR 1870)*
 

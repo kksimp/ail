@@ -175,6 +175,40 @@ fn diffs1(a bytes, b bytes) int
         i += 1
     s
 
+fn places(xs List[i32], c i32, step int) List[int]
+    mut out := List[int]()
+    mut i := 0
+    while i < xs.len()
+        if xs[i] == c
+            out.push(i)
+        i += step
+    out
+
+fn places1(xs List[i32], c i32) List[int]
+    mut out := List[int]()
+    mut i := 0
+    while i < xs.len()
+        if xs[i] == c
+            out.push(i)
+        i += 1
+    out
+
+# Stretches with a hit every few elements between stretches with few: the loop stops trying passes and starts again.
+fn stretches(n int, seed int) List[u8]
+    mut xs := List[u8]()
+    mut r := seed
+    while xs.len() < n
+        r = (r * 1103515245 + 12345) % 2147483648
+        dense := r / 65536 % 2 == 0
+        end := xs.len() + 40 + r / 131072 % 3000
+        while xs.len() < end
+            r = (r * 1103515245 + 12345) % 2147483648
+            gap := if dense then r / 65536 % 5 else r / 65536 % 150
+            for k in 0..gap
+                xs.push((97 + k % 23).to_u8())
+            xs.push(10)
+    xs
+
 fn filled(n int, at int, c int, at2 int, d int) List[u8]
     mut xs := [(97 + i % 23).to_u8() for i in 0..n]
     if at < n
@@ -190,7 +224,9 @@ fn main()
     one := [i + 1 for i in 0..1][0]
     mut runs := 0
     mut bad := [0 for _ in 0..7]
-    for n in [0, 1, 3, 31, 32, 33, 34, 35, 36, 63, 64, 65, 66, 67, 68, 69, 70, 96, 97, 98, 99, 100, 131]
+    for n in [
+        0, 1, 3, 31, 32, 33, 34, 35, 36, 63, 64, 65, 66, 67, 68, 69, 70, 96, 97, 98, 99, 100, 131,
+    ]
         for at in 0..n + 1
             for gap in [0, 1, 2, 3, 4, 31, 32, 33, 34]
                 runs += 1
@@ -210,7 +246,12 @@ fn main()
                     bad[2] += 1
                 ws := [x.to_int() * 4294967297 for x in ys]
                 w := 44 * 4294967297
-                if in_int(ws, w, ws[0..n.min(1)].sum(), one) != in_int1(ws, w, ws[0..n.min(1)].sum())
+                if in_int(
+                    ws,
+                    w,
+                    ws[0..n.min(1)].sum(),
+                    one,
+                ) != in_int1(ws, w, ws[0..n.min(1)].sum())
                     bad[3] += 1
                 if in_int(ws, 44, -44, one) != 0 or in_int1(ws, 44, -44) != 0
                     bad[3] += 1
@@ -224,6 +265,16 @@ fn main()
                     bad[5] += 1
                 if diffs(b, e, one) != diffs1(b, e) or diffs(e, short, one) != diffs1(e, short)
                     bad[6] += 1
+    mut long := 0
+    for seed in 1..41
+        xs := stretches(9000, seed * 7919)
+        b := bytes.from_list(xs)
+        if lines(b, one) != lines1(b)
+            long += 1
+        is := [x.to_int().to_i32() for x in xs]
+        if places(is, (10).to_i32(), one) != places1(is, (10).to_i32())
+            long += 1
     for k, name in ["lines", "marks", "i32", "int", "grows", "fields", "diffs"].enumerate()
         report(name, runs, bad[k])
+    report("long", 80, long)
     print(lines1("GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: a longer name than one pass of 32\r\n\r\n".to_bytes()))
