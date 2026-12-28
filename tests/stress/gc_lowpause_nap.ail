@@ -1,0 +1,47 @@
+use std.time
+
+# Low-pause (ADR 1541): a frame hands work to a task and waits for it, while other threads change old objects and then sleep
+# with what they owe the running mark. The workers that wait for those threads must still take the frame's task at once.
+# AIL_GC_VERIFY=snapshot-poison makes that wait 200 ms long, so a task that is held up by it shows.
+struct Node
+    next List[int]
+    tag int
+
+fn job(k int) int
+    mut x := k
+    for i in 0..5000
+        x = (x * 31 + i) % 1000003
+    x
+
+fn holder(rounds int) int
+    mut live := [Node(next: [i, i + 1], tag: i) for i in 0..60_000]
+    mut n := 0
+    for r in 0..rounds
+        for i in 0..60
+            live[(r * 7919 + i * 104729) % live.len()] = Node(next: [r, i], tag: r)
+        n += live[r % live.len()].tag % 2
+        time.sleep_ms(3)
+    n
+
+fn main()
+    task.set_threads(8)
+    h0 := spawn holder(400)
+    h1 := spawn holder(400)
+    mut sum := 0
+    mut all := List[int]()
+    for f in 0..3000
+        mut junk := List[List[int]]()
+        for i in 0..2000
+            junk.push([i, f])
+        t0 := time.mono_ns()
+        t := spawn job(f)
+        sum += (t.wait() else 0) + junk.len()
+        all.push(time.mono_ns() - t0)
+    sum += (h0.wait() else 0) + (h1.wait() else 0)
+    mut slow := 0
+    for d in all
+        slow += if d > 150_000_000 then 1 else 0
+    if slow > 0 or sum < 1000
+        print("STRESS RED {slow} tasks started late")
+        io.exit(1)
+    print("STRESS GREEN")

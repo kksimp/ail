@@ -570,3 +570,16 @@ Rejected:
   new MIR form in both code generators to save one call a turn of the loop
   that owns the list, which also fills it.
 
+
+## Amendment, 2026-12-28: the wait for another thread's work is an idle worker's sleep
+
+A worker with no mark work left waits 1 ms for the threads that still hold some (kksimp/ail#2519). It slept on a word of the
+collector and was not counted idle, so a task queued meanwhile woke nobody and started when the sleep ended. That is 1 ms on
+Linux and macOS, but Windows rounds a wait up to a tick of its clock, as much as 16 ms: a frame that waited for the task took
+as long, with no stop in the log to show for it.
+
+- The worker now sleeps on the pool's own word and is counted idle (`gc_inc_nap`), so whoever queues a task or a region wakes it.
+- With this sleep stretched to 15 ms on Linux, the longest wait for a small task went from 13 ms to 0.6 ms.
+- `AIL_GC_VERIFY=snapshot-poison` sleeps 200 ms there, so `tests/stress/gc_lowpause_nap.ail` fails when a task has to wait for it.
+- Rejected: a finer clock on Windows (`timeBeginPeriod`). It raises the whole machine's power use, Windows ignores it for a hidden
+  window, and the task would still wait for the sleep.

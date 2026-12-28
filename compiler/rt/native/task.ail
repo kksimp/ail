@@ -768,6 +768,23 @@ fn worker_main(idx int)
             store64(p + P_IDLE, load64(p + P_IDLE) - 1)
             unlock(p + P_LOCK)
 
+## An idle worker with nothing to mark sleeps at most `ms` milliseconds, or until a task or region is queued
+## (`gc_inc_wait_others`): on the pool's own word and counted idle, as `worker_main` sleeps, because who queues a task
+## wakes only workers that are counted so.
+fn gc_inc_nap(ms int)
+    p := load64(global(TASKS))
+    lock(p + P_LOCK)
+    if load64(p + P_HEAD) != 0
+        unlock(p + P_LOCK)
+        return
+    s := load64(p + P_SEQ)
+    store64(p + P_IDLE, load64(p + P_IDLE) + 1)
+    unlock(p + P_LOCK)
+    futex_wait_timed(p + P_SEQ, s.bit_and(4294967295), ms)
+    lock(p + P_LOCK)
+    store64(p + P_IDLE, load64(p + P_IDLE) - 1)
+    unlock(p + P_LOCK)
+
 ## Task `rec` ran to its end on worker `idx`: release its locks and publish its result.
 fn task_ran(p int, idx int, rec int)
     store64(p + P_CUR + SLOT_SZ * idx, 0)
