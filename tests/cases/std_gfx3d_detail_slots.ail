@@ -1,0 +1,166 @@
+## std.gfx3d.106: a slot is for what is in view, and what comes into view is at
+## once at the level its size asks for. Every line ends true.
+use std.gfx3d
+use std.gfx3d.detail
+
+FRAME := 1.0 / 60.0
+
+fn scene_of(yaw float) gfx3d.Scene
+    eye := gfx3d.v3(0.0, 1.6, 0.0)
+    gfx3d.scene(gfx3d.camera(eye, gfx3d.v3(yaw.sin(), 1.6, yaw.cos()), 62.0, 16.0 / 9.0), [], 0)
+
+fn people(slots List[int]) detail.Kind
+    detail.Kind(from: [185.0, 41.0, 10.7], slots: slots)
+
+## A ring of 24 around the player, whose view turns; `yaw` gives where to in a
+## frame. How many were at their best at most among those in view, how many of
+## them changed level, how many of those with no fade, and how many there were
+## at their best at the end.
+fn turning(frames int, slots int, yaw fn(int) float)(int, int, int, int)
+    mut d := detail.detail()
+    k := d.kind(people([slots]))
+    mut was := [-1 for _ in 0..24]
+    mut most := 0
+    mut changes := 0
+    mut hard := 0
+    mut best := 0
+    for f in 0..frames
+        look := yaw(f)
+        d.view(scene_of(look), 1440.0, FRAME)
+        best = 0
+        for i in 0..24
+            a := i.to_float() * float.PI / 12.0
+            far := 4.0 + (i % 3).to_float() * 0.5
+            seen := (a - look).cos() > 0.65
+            c := d.pick(k, i, gfx3d.v3(a.sin() * far, 0.9, a.cos() * far), 1.7, seen: seen)
+            if not seen
+                was[i] = -1
+                continue
+            if c.level == 0
+                best += 1
+            if was[i] >= 0 and c.level != was[i]
+                changes += 1
+                if c.mix >= 1.0
+                    hard += 1
+            was[i] = c.level
+        most = most.max(best)
+    (most, changes, hard, best)
+
+fn main()
+    # Twelve just behind the player, out of view, and six farther in front.
+    mut d := detail.detail()
+    k := d.kind(people([12]))
+    mut full := 0
+    for f in 0..60
+        d.view(scene_of(0.0), 1440.0, FRAME)
+        full = 0
+        for i in 0..12
+            _ := d.pick(k, 100 + i, gfx3d.v3(i.to_float() * 0.3 - 1.5, 0.9, -3.0), 1.7, seen: false)
+        for i in 0..6
+            if d.pick(k, i, gfx3d.v3(i.to_float() * 0.6 - 1.5, 0.9, 6.0), 1.7).level == 0
+                full += 1
+        if f == 0
+            print("twelve behind take no place, from the first frame: {full == 6}")
+    print("nor a second later: {full == 6}")
+
+    # Somebody hidden for two seconds steps out.
+    mut e := detail.detail()
+    n := e.kind(people([12]))
+    mut hidden := 0
+    mut out := detail.Choice(level: 9, was: 9, mix: 0.0, shadow: 9, pixels: 0.0)
+    for f in 0..121
+        e.view(scene_of(0.0), 1440.0, FRAME)
+        out = e.pick(n, 1, gfx3d.v3(0.0, 0.9, 5.0), 1.7, seen: f == 120)
+        if f == 119
+            hidden = out.level
+    print("hidden for two seconds: at the coarsest {hidden == 2}; in its first frame in view at its best with no fade: {out.level == 0 and out.was == 0 and out.mix == 1.0}")
+
+    # One place, held by somebody in view: who steps out nearer starts at the
+    # next level and fades to its best, the other fades away from it.
+    mut o := detail.detail()
+    m := o.kind(people([1]))
+    mut first := 9
+    mut both := 0
+    mut fades := 0
+    mut last := (9, 9)
+    for f in 0..240
+        o.view(scene_of(0.0), 1440.0, FRAME)
+        a := o.pick(m, 1, gfx3d.v3(1.0, 0.9, 6.0), 1.7)
+        b := o.pick(m, 2, gfx3d.v3(-1.0, 0.9, 3.0), 1.7, seen: f >= 120)
+        if f == 120
+            first = b.level
+        if a.level == 0 and b.level == 0
+            both += 1
+        if f >= 120 and b.level == 0 and b.mix < 1.0
+            fades += 1
+        last = (a.level, b.level)
+    print("the only place is held: starts at the next level {first == 1}, fades to its best {fades > 5}, never two there {both == 0}, in the end {last == (1, 0)}")
+
+    # Two of the same size: one looks away for a tenth of a second and is back,
+    # and the place stays. Away for half a second, the other has it.
+    for away in [6, 30]
+        mut p := detail.detail()
+        q := p.kind(people([1]))
+        mut other := 9
+        mut back := 9
+        for f in 0..120
+            p.view(scene_of(0.0), 1440.0, FRAME)
+            a := p.pick(q, 1, gfx3d.v3(1.0, 0.9, 5.0), 1.7, seen: f < 60 or f >= 60 + away)
+            b := p.pick(q, 2, gfx3d.v3(-1.0, 0.9, 5.0), 1.7)
+            if f == 59 + away
+                other = b.level
+            if f == 60 + away
+                back = a.level
+        print("out of view for {away} frames: the other at level {other}, back at {back}: {(other, back) == (if away == 6 then (1, 0) else (0, 1))}")
+    # With nobody to want it, it keeps the place while away.
+    mut s := detail.detail()
+    t := s.kind(people([1]))
+    mut kept := 9
+    for f in 0..100
+        s.view(scene_of(0.0), 1440.0, FRAME)
+        kept = s.pick(t, 1, gfx3d.v3(1.0, 0.9, 5.0), 1.7, seen: f < 40).level
+        if f == 80
+            print("nobody wants it: still at its best after 0.7 s: {kept == 0}")
+
+    # Turning: to and fro by 60 degrees twice a second, and once round in a second.
+    to_fro, changes, hard, _ := turning(
+        600,
+        5,
+        |f| (f.to_float() / 60.0 * 4.0 * float.PI).sin() * 1.05,
+    )
+    print("turning to and fro for ten seconds: {to_fro} at their best at most, {changes} changes in view, {hard} with no fade: {to_fro == 5 and hard == 0 and changes <= 60}")
+    round, spun, sharp, _ := turning(300, 5, |f| f.to_float() / 60.0 * 2.0 * float.PI)
+    print("turning round for five seconds: {round} at their best at most, {spun} changes in view, {sharp} with no fade: {round == 5 and sharp == 0}")
+    # Turned round in a quarter second and then still: the places have moved.
+    _, moved, _, best := turning(75, 5, |f| f.min(15).to_float() / 15.0 * float.PI)
+    print("a turn round in a quarter second: all five places in view a second later {best == 5}, {moved} changes in view")
+
+    # A cut to the other side: all in view are right in the second frame.
+    mut far_side := detail.detail()
+    u := far_side.kind(people([6]))
+    mut shown := [0, 0]
+    mut soft := 0
+    for f in 0..62
+        cut := f >= 60
+        eye := gfx3d.v3(0.0, 1.6, if cut then 40.0 else 0.0)
+        look := if cut then 30.0 else 10.0
+        far_side.view(
+            gfx3d.scene(gfx3d.camera(eye, gfx3d.v3(0.0, 1.6, look), 62.0, 16.0 / 9.0), [], 0),
+            1440.0,
+            FRAME,
+        )
+        for i in 0..12
+            z := if i < 6 then 5.0 else 35.0
+            c := far_side.pick(
+                u,
+                i,
+                gfx3d.v3((i % 6).to_float() - 2.5, 0.9, z),
+                1.7,
+                seen: (i >= 6) == cut,
+            )
+            if cut and i >= 6
+                if c.level == 0
+                    shown[f - 60] += 1
+                if c.mix < 1.0
+                    soft += 1
+    print("a cut to six others: {shown[1]} at their best in the second frame, {soft} fades: {shown[1] == 6 and soft == 0}")

@@ -1,0 +1,103 @@
+## Rings where the rain lands (std.gfx3d.121): placed by `rain_cover` on the
+## highest thing there, and none without it.
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.spirv
+use std.image
+
+fn picture(splashes float, cover bool, time float) image.Image ! render.RenderError
+    mut r := render.software()
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    floor := gfx3d.Instance(
+        mesh: cube,
+        at: gfx3d.v3(0.0, -0.5, 0.0),
+        color: 0x203040,
+        scale: gfx3d.v3(30.0, 1.0, 30.0),
+    )
+    camera := gfx3d.camera(gfx3d.v3(0.0, 2.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(camera, [floor], 0x101820)
+    scene.light.shadows = true
+    scene.rain = 1.0
+    scene.splashes = splashes
+    if cover
+        scene.rain_cover = gfx3d.RainCover()
+    scene.time = time
+    r.render(scene, 256, 256)
+
+## Rings on a row of thin upright cards instead of a floor.
+fn on_blades(splashes float) image.Image ! render.RenderError
+    mut r := render.software()
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    mut items := List[gfx3d.Instance]()
+    for k in 0..60
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(k.to_float() * 0.2 - 6.0, -0.5, 0.0),
+            color: 0x203040,
+            scale: gfx3d.v3(0.04, 1.0, 12.0),
+        ))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 2.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(camera, items, 0x101820)
+    scene.light.shadows = true
+    scene.rain = 1.0
+    scene.splashes = splashes
+    scene.rain_cover = gfx3d.RainCover()
+    scene.time = 1.0
+    r.render(scene, 256, 256)
+
+## Whether some splash on a floor just under the eye has drops and some has
+## none, and the sizes differ.
+fn sprayed(scene gfx3d.Scene) bool
+    camera := gfx3d.camera(gfx3d.v3(0.0, 2.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    block := scene.rain_block(camera.view_proj, 64, 64)
+    deep := block[53]
+    floor := [deep for _ in 0..gfx3d.SHADOW_SIZE * gfx3d.SHADOW_SIZE]
+    mut with_drops := 0
+    mut without := 0
+    mut radii := List[float]()
+    for i in 0..scene.splash_count()
+        hit := gfx3d.rain_splash(block, i, floor) else continue
+        if hit.drops.len() == gfx3d.SPLASH_DROPS
+            with_drops += 1
+        elif hit.drops.len() == 0
+            without += 1
+        radii.push(hit.radius)
+    with_drops > 0 and without > 0 and radii.len() > 20
+
+fn changed(a image.Image, b image.Image) int
+    mut count := 0
+    for p in 0..a.width * a.height
+        if a.pixels[p * 4] != b.pixels[p * 4]
+            count += 1
+    count
+
+fn main() ! render.RenderError
+    print("the card's shaders are SPIR-V: {spirv.splash_vertex_words()[0] == 0x07230203} {spirv.splash_fragment_words()[0] == 0x07230203}")
+    with_rings := picture(1.0, true, 1.0)?
+    print("rings at 1: {changed(picture(0.0, true, 1.0)?, with_rings) > 100}")
+    print("few on thin blades: {changed(on_blades(0.0)?, on_blades(1.0)?) * 10 < changed(picture(0.0, true, 1.0)?, with_rings)}")
+    print("none without rain_cover: {changed(picture(0.0, false, 1.0)?, picture(1.0, false, 1.0)?) == 0}")
+    print("a stopped clock rests them: {changed(with_rings, picture(1.0, true, 1.0)?) == 0}")
+    print("time moves them: {changed(with_rings, picture(1.0, true, 1.1)?) > 100}")
+    print("a ring: {gfx3d.splash_ring(0.75)} {gfx3d.splash_ring(0.0)} {gfx3d.splash_ring(1.0)}")
+    full := gfx3d.splash_outline(0.75, 0.0, 0.2, 0.0)
+    open := gfx3d.splash_outline(0.75, 0.0, 1.1, 0.0)
+    broken := gfx3d.splash_outline(-0.75, 0.0, 1.3, 0.0)
+    print("whole, open, broken: {full} {open} {broken} {gfx3d.splash_outline(-0.75, 0.0, 1.1, 0.0)}")
+    camera := gfx3d.camera(gfx3d.v3(0.0, 2.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(camera, [], 0x000000)
+    scene.light.shadows = true
+    scene.rain_cover = gfx3d.RainCover()
+    scene.splashes = 1.0
+    print("none without rain: {scene.splash_count()}")
+    scene.rain = 0.5
+    print("half rain, half the splashes: {scene.splash_count()}")
+    # With nothing under them, no splash lies anywhere.
+    block := scene.rain_block(camera.view_proj, 64, 64)
+    bare := [1.0 for _ in 0..gfx3d.SHADOW_SIZE * gfx3d.SHADOW_SIZE]
+    mut found := 0
+    print("a hit close by throws drops: {sprayed(scene)}")
+    for i in 0..20
+        if gfx3d.rain_splash(block, i, bare) != none
+            found += 1
+    print("none over nothing: {found == 0}")
