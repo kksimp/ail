@@ -46,6 +46,8 @@
 ## `heaps` draws those clouds with volume too (std.gfx3d.141); with `up` the
 ## camera looks up, so that they fill the picture, and with `wholeheaps` all of
 ## them are worked out in each frame, not a quarter (std.gfx3d.151).
+## The camera goes round the land in the frames asked for, tens of units in each;
+## with `slow` it walks, 0.1 a frame, as clouds worked out by quarters need.
 ## `stones` gives the land a normal map, and `relief` in its place that map
 ## with depth (std.gfx3d.125); add `reliefshade` for its own shadow and
 ## `relieffar` to see it 300 away instead of 15. `marks` lays 400 stains on the
@@ -799,11 +801,19 @@ fn main() ! render.RenderError
         scene.reflections = live
     mut arounds := List[float]()
     mut sides := List[float]()
+    mut clouds_past := none
+    if turn := scene.heap_turn(w, h, none)
+        clouds_past = turn.past
+    mut clouds_whole := 0
     unsafe
         dst := mem.alloc(w.max(grow_w) * h.max(grow_h) * 4, 0.to_u8())
         for f in 0..frames + 1
-            t := f.to_float() / frames.to_float() * 6.2832
             around := if extras.contains("close") then 0.12 else 0.3
+            t := if extras.contains("slow") then f.to_float()
+                * 0.1
+                / (side * around) else f.to_float()
+                / frames.to_float()
+                * 6.2832
             eye := gfx3d.v3(
                 side / 2.0 + side * around * t.cos(),
                 (if extras.contains("close") then 9.0 else 14.0),
@@ -850,6 +860,9 @@ fn main() ! render.RenderError
                             scene.items[n].pitch = pitch
             # As a game does: the scene is kept, and only its camera moves.
             scene.camera = gfx3d.camera(eye, target, 60.0, w.to_float() / h.to_float())
+            if turn := scene.heap_turn(w, h, clouds_past)
+                clouds_past = turn.past
+                clouds_whole += if turn.fill.len() == 0 then 1 else 0
             begun := time.mono_ns()
             if live >= 0
                 _ := r.refresh_environment(
@@ -902,6 +915,8 @@ fn main() ! render.RenderError
                 slow.push("{n + 1} ({spent:.1})")
         print("frames over twice the middle, of {walls.len()}: {if slow.len() == 0 then "none" else slow.join(", ")}")
         print("renderer: cpu {mean(cpus):.2} ms, gpu {mean(gpus):.2} ms, {draws / frames} draws, {triangles / frames} triangles a frame")
+        if scene.heaped()
+            print("clouds: all of them worked out in {clouds_whole} of {frames + 1} frames, a quarter in the others")
         timed := gpus.len().max(1).to_float()
         print("renderer's gpu: shadows {split[0] / timed:.2}, opaque {split[1] / timed:.2}, see-through {split[2] / timed:.2}, copy {mean(copies):.2} ms")
         # What the frame takes that the renderer does not count: the wait for
