@@ -832,6 +832,8 @@ fn gc_inc_help(head int) bool
 ## could wait for it for good while every idle worker wakes each millisecond
 ## (kksimp/ail#2519). When no thread marked during the wait (`H_IWORK` the
 ## same, the shared stack still empty), take the work (`gc_inc_share_all`).
+## The wait is an idle worker's sleep (`gc_inc_nap`), so a task queued meanwhile starts at once: Windows
+## rounds 1 ms up to a tick of its clock, as much as 16 ms, and a frame that waits for the task took as long.
 fn gc_inc_wait_others()
     m := heap_state()
     w := atomic_load(m + 8 * H_IWORK)
@@ -844,7 +846,8 @@ fn gc_inc_wait_others()
         if gc_inc_idle()
             gc_inc_end()
             return
-    futex_wait_timed(m + 8 * H_MARKING, 1, 1)
+    # `snapshot-poison` sleeps for long, so a task that has to wait for it shows (tests/stress/gc_lowpause_nap.ail).
+    gc_inc_nap(if hs(H_SNAPCHECK) == 3 then 200 else 1)
     if atomic_load(m + 8 * H_IWORK) == w and atomic_load(gc_stack() + 16) == 0
         if gc_inc_idle()
             gc_inc_end()
