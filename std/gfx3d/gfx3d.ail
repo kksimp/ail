@@ -2254,52 +2254,223 @@ pub struct Sparks
     pub texture int?
     pub add bool
     pub count int
+    ## The number of its first record.
+    pub first int = 0
 
-## The records of every group for a renderer, and the groups that have any. A
+## The particles of one frame for a renderer, in lists it keeps from frame to
+## frame (`Scene.swarm_into`).
+pub struct Swarm
+    ## The records of every group that has any, one group after another.
+    pub records List[u8] = []
+    pub groups List[Sparks] = []
+    ## How far in front of the camera each record is, as `Camera.depth_of`, and
+    ## 0 for one behind it.
+    pub depths List[float] = []
+    ## Of the group at hand: how far each particle is, and what sorts those
+    ## that show, the depth in the upper bits and the number in the lower 24.
+    pub far List[float] = []
+    pub keys List[int] = []
+
+## Fills `held` with the records of every group and the groups that have any. A
 ## record is 12 32-bit floats: center and size; the color and alpha; the fog's
 ## color times the share of it that the particle takes (none for a group that
-## adds), and the share left to the particle. Each group goes farthest first.
-pub fn Scene.sparks(self)(List[u8], List[Sparks])
-    mut records := List[u8]()
-    mut groups := List[Sparks]()
+## adds), and the share left to the particle. Each group goes farthest first,
+## as far as 39 bits tell the depths apart.
+pub fn Scene.swarm_into(self, mut held Swarm)
+    held.records.clear()
+    held.groups.clear()
+    held.depths.clear()
+    if self.particles.len() == 0
+        return
     eye := self.camera.eye()
+    fog := if eye == none then none else self.haze()
+    from := eye else v3(0.0, 0.0, 0.0)
+    m := self.camera.view_proj.m
+    mx := m[3]
+    my := m[7]
+    mz := m[11]
+    mw := m[15]
     for group in self.particles
-        mut order := [
-            i
-            for i in 0..group.points.len() if group.points[i].size > 0.0
-                and group.points[i].alpha > 0.0
-        ]
-        if order.len() == 0
+        held.far.clear()
+        held.keys.clear()
+        mut most := 0.0
+        for p in group.points
+            far := mx * p.at.x + my * p.at.y + mz * p.at.z + mw
+            held.far.push(far)
+            if far > most and far < 1.0e30
+                most = far
+        # Whole numbers sort three times as fast as places by a key.
+        fine := 549755813887.0 / (most + 1.0)
+        for i in 0..group.points.len()
+            if group.points[i].size > 0.0 and group.points[i].alpha > 0.0
+                # A place that is no number counts as at the eye.
+                far := if held.far[i] > 0.0 then held.far[i].min(most) else 0.0
+                held.far[i] = far
+                held.keys.push(((most - far) * fine).to_int() * 16777216 + i)
+        if held.keys.len() == 0
             continue
-        order.sort(by: |i| 0.0 - self.camera.depth_of(group.points[i].at))
-        for i in order
+        held.keys.sort()
+        first := held.depths.len()
+        for q in 0..held.keys.len()
+            i := held.keys[q] % 16777216
             p := group.points[i]
+            held.depths.push(held.far[i])
             mut taken := 0.0
             mut haze := 0
-            if fog := self.haze()
-                if from := eye
-                    far := (p.at.minus(from).length() - fog.start).max(0.0)
-                    thick := fog.density * (0.0 - fog.falloff * p.at.y.max(0.0)).exp()
-                    taken = 1.0 - (0.0 - thick * far).exp()
-                    haze = fog.color
+            if air := fog
+                far := (p.at.minus(from).length() - air.start).max(0.0)
+                thick := air.density * (0.0 - air.falloff * p.at.y.max(0.0)).exp()
+                taken = 1.0 - (0.0 - thick * far).exp()
+                haze = air.color
             shown := if group.add then 0.0 else taken / 255.0
-            for v in [
-                p.at.x,
-                p.at.y,
-                p.at.z,
-                p.size,
-                (p.color / 65536 % 256).to_float() / 255.0,
-                (p.color / 256 % 256).to_float() / 255.0,
-                (p.color % 256).to_float() / 255.0,
-                p.alpha.min(1.0),
-                (haze / 65536 % 256).to_float() * shown,
-                (haze / 256 % 256).to_float() * shown,
-                (haze % 256).to_float() * shown,
-                1.0 - taken,
-            ]
-                records.push_f32_le(v)
-        groups.push(Sparks(texture: group.texture, add: group.add, count: order.len()))
-    (records, groups)
+            held.records.push_f32_le(p.at.x)
+            held.records.push_f32_le(p.at.y)
+            held.records.push_f32_le(p.at.z)
+            held.records.push_f32_le(p.size)
+            held.records.push_f32_le((p.color / 65536 % 256).to_float() / 255.0)
+            held.records.push_f32_le((p.color / 256 % 256).to_float() / 255.0)
+            held.records.push_f32_le((p.color % 256).to_float() / 255.0)
+            held.records.push_f32_le(p.alpha.min(1.0))
+            held.records.push_f32_le((haze / 65536 % 256).to_float() * shown)
+            held.records.push_f32_le((haze / 256 % 256).to_float() * shown)
+            held.records.push_f32_le((haze % 256).to_float() * shown)
+            held.records.push_f32_le(1.0 - taken)
+        held.groups.push(Sparks(
+            texture: group.texture,
+            add: group.add,
+            count: held.keys.len(),
+            first: first,
+        ))
+
+## `swarm_into` in lists of its own: the records and the groups.
+pub fn Scene.sparks(self)(List[u8], List[Sparks])
+    mut held := Swarm()
+    self.swarm_into(mut held)
+    (held.records, held.groups)
+
+## The most places in a frame's see-through part where particles are drawn
+## (std.gfx3d.152), the last of them after everything.
+pub CUTS_MOST := 16
+
+## Something drawn between two see-through items (std.gfx3d.152): the soft edge
+## of item `item` (std.gfx3d.113), or with `item` -1 a stretch of particles.
+pub struct Part
+    pub item int
+    ## The instance record of the item, or the first particle's record.
+    pub first int
+    pub count int = 1
+    ## Whether the item bends by its joints.
+    pub bends bool = false
+    ## Which of `Swarm.groups` the particles are of.
+    pub group int = -1
+
+## What is drawn just before item `before`, in order; with `before` `AT_END`
+## after all items, and with `AT_LAST` after the rain too.
+pub struct Cut
+    pub before int
+    pub parts List[Part]
+
+pub AT_END := -1
+pub AT_LAST := -2
+
+## How many of `group`'s first `most` particles are farther than `depth`.
+pub fn Swarm.farther(self, group int, depth float, most int) int
+    first := self.groups[group].first
+    mut low := 0
+    mut high := most
+    while low < high
+        mid := (low + high) / 2
+        if self.depths[first + mid] > depth
+            low = mid + 1
+        else
+            high = mid
+    low
+
+## Where the particles of `swarm` and the soft edges go among the see-through
+## items of `seen` (std.gfx3d.152), which is in the order of `draw_order` and
+## holds what the camera sees: each before the first see-through item that is
+## nearer than it. `height` is the picture's, in pixels. Nothing for a frame
+## without either; one cut at the end where there are no see-through items.
+##
+## Particles are drawn in at most `CUTS_MOST` places. The places nearest the
+## eye are kept, and what is farther goes with the farthest of them.
+pub fn Scene.cuts(self, seen List[int], swarm Swarm, height float) List[Cut]
+    mut out := List[Cut]()
+    edges := self.fringed_of(seen, height)
+    if edges.len() == 0 and swarm.groups.len() == 0
+        return out
+    mut at := seen.len()
+    while at > 0 and self.items[seen[at - 1]].clear() and not self.is_laid(seen[at - 1])
+        at -= 1
+    # The see-through items and the soft edges in one row, farthest first; at
+    # one distance the edge comes after the item, as glasses share a head's place.
+    mut row := List[int]()
+    mut soft := List[bool]()
+    mut far := List[float]()
+    mut next := 0
+    while at < seen.len() or next < edges.len()
+        there := if at < seen.len() then self.camera.depth_of(self.items[seen[at]].at) else 0.0
+        edge := if next < edges.len() then self.camera.depth_of(self.items[edges[next]].at) else 0.0
+        if next >= edges.len() or (at < seen.len() and there >= edge)
+            row.push(seen[at])
+            soft.push(false)
+            far.push(there)
+            at += 1
+        else
+            row.push(edges[next])
+            soft.push(true)
+            far.push(edge)
+            next += 1
+    # The particles from the nearest place back: before which of the row, and
+    # which. `left` is how many of each group are not placed yet.
+    mut spots := List[int]()
+    mut stretches := List[Part]()
+    mut left := [group.count for group in swarm.groups]
+    mut starts := [0 for _ in left]
+    mut waiting := left.sum()
+    mut places := 0
+    mut slot := row.len()
+    while waiting > 0
+        mut here := false
+        for g in 0..left.len()
+            starts[g] = if slot == 0 then 0 else swarm.farther(g, far[slot - 1], left[g])
+            here = here or starts[g] < left[g]
+        if here
+            places += 1
+            # Last group first: this list is read from its end.
+            for w in 0..left.len()
+                g := left.len() - 1 - w
+                from := if places == CUTS_MOST then 0 else starts[g]
+                if from < left[g]
+                    spots.push(slot)
+                    stretches.push(Part(
+                        item: -1,
+                        first: swarm.groups[g].first + from,
+                        count: left[g] - from,
+                        group: g,
+                    ))
+                    waiting -= left[g] - from
+                    left[g] = from
+        slot -= 1
+    mut parts := List[Part]()
+    for k in 0..row.len() + 1
+        if k == row.len() and parts.len() > 0
+            out.push(Cut(before: AT_END, parts: parts))
+            parts = []
+        while spots.len() > 0 and spots[spots.len() - 1] == k
+            _ := spots.pop()
+            if part := stretches.pop()
+                parts.push(part)
+        if k == row.len()
+            break
+        if soft[k]
+            parts.push(Part(item: row[k], first: -1))
+        elif parts.len() > 0
+            out.push(Cut(before: row[k], parts: parts))
+            parts = []
+    if parts.len() > 0
+        out.push(Cut(before: AT_LAST, parts: parts))
+    out
 
 ## The camera's right and up directions in the world, of length 1.
 pub fn Camera.axes(self)(Vec3, Vec3)
@@ -2336,7 +2507,8 @@ pub struct Scene
     pub fog Fog? = none
     ## Linear light and tone mapping; `none` adds screen values as they are.
     pub grade Grade? = none
-    ## Drawn after the items, in this order (std.gfx3d.40).
+    ## Drawn after the solid items, in this order (std.gfx3d.40), and among the
+    ## see-through ones by distance (std.gfx3d.152).
     pub particles List[Particles] = []
     ## The veils items name by number (std.gfx3d.68), at most `MAX_VEILS`.
     pub veils List[Veil] = []
@@ -3446,7 +3618,7 @@ pub fn Scene.sky_run(self, square int, mut plan Plan) Instance?
     alone.put_instance(0, mut plan.records)
     mut at := plan.main.len()
     for i in 0..plan.main.len()
-        if self.items[plan.main[i].item].alpha < 1.0 or self.is_laid(plan.main[i].item)
+        if self.items[plan.main[i].item].clear()
             at = i
             break
     plan.main.insert(at, Run(item: -1, first: first, count: 1))
@@ -5062,14 +5234,20 @@ pub fn fringe_share(finish Finish, alpha float, cutoff float, pixels float) floa
         return 0.0
     alpha / cutoff * finish.fringe.max(0.0).min(1.0) * finish_share(pixels, finish.near)
 
-## The items whose soft edges are drawn, after everything else, the furthest
-## first (std.gfx3d.113): those with a `fringe_of` whose place is close
-## enough for any of it. `height` is the picture's, in pixels.
+## The items whose soft edges are drawn, the furthest first (std.gfx3d.113):
+## those with a `fringe_of` whose place is close enough for any of it.
+## `height` is the picture's, in pixels.
 pub fn Scene.fringed(self, height float) List[int]
+    if not self.fringes()
+        return []
+    self.fringed_of([n for n in 0..self.items.len()], height)
+
+## The same of the items `among`.
+fn Scene.fringed_of(self, among List[int], height float) List[int]
     mut out := List[int]()
     if not self.fringes()
         return out
-    for n in 0..self.items.len()
+    for n in among
         if self.fringe_of(n) <= 0.0 or self.fringe_gone(n, height)
             continue
         out.push(n)
@@ -5634,7 +5812,16 @@ pub struct Batch
 ## farthest first. `joints` holds `Mesh.joint_count` of the meshes,
 ## for a renderer that bends them: items with a pose draw apart from those
 ## without.
-pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = false) List[Batch]
+##
+## The see-through items `apart`, which stand in `order`'s order, each begin a
+## batch: something is drawn just before them (std.gfx3d.152).
+pub fn Scene.batches(
+    self,
+    order List[int],
+    joints List[int] = [],
+    map bool = false,
+    apart List[int] = [],
+) List[Batch]
     mut out := List[Batch]()
     # The opaque batches' keys, and the see-through batches after them.
     mut keys := List[int]()
@@ -5648,6 +5835,7 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
     mut last_veil := none
     wears := self.finishes.len() > 0
     edged := not map and self.fringes()
+    mut parted := 0
     for n in order
         item := self.items[n]
         # For the shadow map an item goes by the mesh that casts for it, and
@@ -5696,7 +5884,11 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
                 opaque[both] = out.len()
                 out.push(Batch(item: n, items: [n], bends: bends))
                 keys.push(key)
-        elif both == last and item.alpha == last_alpha and item.veil == last_veil
+            continue
+        begins := parted < apart.len() and apart[parted] == n
+        if begins
+            parted += 1
+        if not begins and both == last and item.alpha == last_alpha and item.veil == last_veil
             clear[clear.len() - 1].items.push(n)
         else
             last = both
@@ -5903,6 +6095,9 @@ pub struct Plan
     ## The draws of the rain's square (std.gfx3d.85): of those of `map`, the
     ## stretches of records that reach into it.
     pub rain List[Run] = []
+    ## What is drawn between the see-through runs, and after them
+    ## (std.gfx3d.152): `Scene.cuts`, with the records of the soft edges.
+    pub cuts List[Cut] = []
 
 ## The stretches of `run`, whose records are those of `items`, that lie in the
 ## rain's square seen by `matrix`. What casts for the sun lies mostly beside it.
@@ -6040,6 +6235,7 @@ pub fn Scene.plan_kept(
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
     rects List[float] = [],
+    cuts List[Cut] = [],
 ) Plan
     mut plan := Plan(map: [], main: [], records: [], joints: [])
     self.plan_kept_into(
@@ -6052,6 +6248,7 @@ pub fn Scene.plan_kept(
         ordered: ordered,
         lamps_held: lamps_held,
         rects: rects,
+        cuts: cuts,
     )
     plan
 
@@ -6069,6 +6266,7 @@ pub fn Scene.plan_kept_into(
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
     rects List[float] = [],
+    cuts List[Cut] = [],
 )
     count := self.items.len()
     if held.known.len() != count or held.turned.len() != count * TURNED_BYTES / 8
@@ -6158,15 +6356,25 @@ pub fn Scene.plan_kept_into(
                 plan.lamps.push(runs)
     else
         plan.records.reserve(seen.len() * INSTANCE_BYTES)
-    for batch in self.batches(seen, joints: joints)
-        plan.main.push(self.run_kept(
-            batch,
-            joints,
-            mut plan.records,
-            mut plan.joints,
-            mut starts,
-            mut held,
-        ))
+    plan.cuts = cuts
+    # Where the record of an item with a soft edge is, and whether it bends.
+    mut edges := Map[int, (int, bool)]()
+    softens := cuts.any(|cut| cut.parts.any(|part| part.item >= 0))
+    for batch in self.batches(seen, joints: joints, apart: [
+        cut.before
+        for cut in cuts if cut.before >= 0
+    ])
+        run := self.run_kept(batch, joints, mut plan.records, mut plan.joints, mut starts, mut held)
+        plan.main.push(run)
+        if softens and self.fringe_of(batch.item) > 0.0
+            for k in 0..batch.items.len()
+                edges[batch.items[k]] = (run.first + k, run.bends)
+    if softens
+        for c in 0..plan.cuts.len()
+            for p in 0..plan.cuts[c].parts.len()
+                if found := edges.get(plan.cuts[c].parts[p].item)
+                    plan.cuts[c].parts[p].first = found.0
+                    plan.cuts[c].parts[p].bends = found.1
 
 ## For each square of the shadow map but the farthest, the last of `squares`,
 ## where it lies across the light: the least and the most along the light's two
@@ -10242,7 +10450,7 @@ pub fn Hider.hide(mut self, scene Scene, mut seen List[int], places Places, mesh
         mesh := scene.items[n].mesh
         if mesh < 0 or mesh >= meshes.len() or meshes[mesh].solid.len() != 6
             continue
-        if scene.items[n].alpha < 1.0
+        if scene.items[n].clear()
             or scene.items[n].cutoff > 0.0
             or scene.items[n].fade != 0.0
             or scene.items[n].shader != none

@@ -98,7 +98,8 @@ GPU yet. *(ADR 1692)*
 show through: the color counts `alpha` and what is behind `1 - alpha`; 0 draws
 nothing and cannot be picked. See-through instances are drawn after the opaque
 ones, the farthest `at` first (`scene.draw_order()`), are hidden by nearer
-opaque surfaces and hide nothing. Of a see-through mesh only the front faces
+opaque surfaces and hide nothing; particles and soft edges come between them
+by distance (std.gfx3d.152). Of a see-through mesh only the front faces
 show: those whose corners run anticlockwise on screen, as `box` and `extrude`
 build them. Two see-through instances that pass through each other are not
 sorted within. Opaque instances may be drawn in any order, so that those of one
@@ -299,8 +300,9 @@ channel of the weights (red, green, blue, alpha for the first to the fourth)
 times its own alpha; where nothing weighs, the first layer shows, and without
 `weights` they weigh the same. A channel without a layer is not counted. The
 mean takes the place of `texture`, so `color`, vertex colors, lights and shadows
-apply to it; `texture`, `normals` and `cutoff` are not used, and a see-through or
-bent instance is drawn without layers. The smaller sizes of a weight picture are
+apply to it, and `roughness` (std.gfx3d.52) lies over the mesh by its `uvs` as
+it does without layers; `texture`, `normals` and `cutoff` are not used, and a
+see-through or bent instance is drawn without layers. The smaller sizes of a weight picture are
 the plain mean of its numbers. A texture of layers cannot be updated, only
 removed. *(ADR 1692)*
 
@@ -380,8 +382,9 @@ fn main()
     print(gfx3d.grain(3, 7) < 1.0)
 ```
 
-**std.gfx3d.40** — `Scene.particles` are groups drawn after the items, in the
-list's order. Each `Particle` is a square of side `size` centered `at`, facing
+**std.gfx3d.40** — `Scene.particles` are groups drawn after the solid items, in
+the list's order, and among the see-through ones by distance
+(std.gfx3d.152). Each `Particle` is a square of side `size` centered `at`, facing
 the camera, in its `color` and `alpha` times its group's `texture` (color and
 alpha), unlit, hidden by nearer surfaces and hiding none. A group's particles
 are drawn farthest first, laid over what is behind by their alpha, or with `add`
@@ -1495,7 +1498,7 @@ from any side. A GPU renderer may then leave out of the picture any item in
 view that stands wholly behind such boxes, and the picture is the same as
 with every item drawn. Only the picture's list is cut: a hidden item casts
 its shadow as before. A box counts only for an item that is opaque
-(`alpha` 1, no `cutoff`), has no `shader`, does not sway in the scene's wind
+(`alpha` 1, no `cutoff`, no `veil`), has no `shader`, does not sway in the scene's wind
 and whose mesh has no joints, and never where the view's near side cuts into
 it or the eye is inside it. An item is left out only when the box around it
 (std.gfx3d.11), with every corner in front of the eye, is behind solid boxes
@@ -2916,8 +2919,9 @@ fn main()
 
 **std.gfx3d.113** — The soft edge of a cut-out, for hair. A solid cut-out
 (std.gfx3d.25) whose `finish` (std.gfx3d.89) has a `fringe`, from 0 to 1, is
-drawn as before, and then its soft edge: after every other item, those items
-once more, the furthest first by `Instance.at`. In that second draw a pixel
+drawn as before, and then its soft edge: after the solid items, those items
+once more, the furthest first by `Instance.at`, each in its place among the
+see-through items (std.gfx3d.152). In that second draw a pixel
 where the picture's alpha is under the `cutoff` and above 0 is laid over what
 is behind by `fringe_share`, which is
 `alpha / cutoff * fringe * finish_share(pixels, near)`, wherever nothing drawn
@@ -4451,4 +4455,52 @@ fn main() ! render.RenderError
     r.prepare_all(scenes, 320, 180)?
     level := levels[r.level_for(scenes, 320, 180, 16.7)?]
     print("{level.name} on {r.card()}")
+```
+
+**std.gfx3d.152** — Particles (std.gfx3d.40) and the soft edges of cut-outs
+(std.gfx3d.113) are drawn in their place among the see-through items
+(std.gfx3d.11, std.gfx3d.68), so that a pane, smoke or water hides what is
+behind it. A particle, by its own `at`, and a soft edge, by its item's, come
+before the first see-through item that is nearer to the eye than they are; at
+the same distance they come after the item. Distance is what `draw_order` sorts
+by, so a large see-through item counts as standing at its `at`, and one that
+particles pass through has some of them wholly behind it and the rest wholly
+before it.
+
+- Between two see-through items the farthest soft edges come first. Particles
+  of one group stay in their order and groups in the list's. Of a soft edge and
+  particles with no see-through item between them, the particles farther than
+  the edge come first.
+- A frame draws particles in at most `CUTS_MOST`, 16, places, each with at most
+  one draw a group. When more see-through items and soft edges than that part
+  them, the 16 places nearest the eye are kept and every particle farther than
+  those is drawn in the farthest of them.
+- Particles nearer than every see-through item and soft edge are drawn last,
+  after falling rain and snow (std.gfx3d.116).
+- Items laid on others (`Veil.laid`) are drawn before all of these.
+
+A frame with no see-through item and no soft edge draws its particles once,
+after everything, and one with neither particles nor soft edges is drawn as
+before: the picture is the same to the bit. `scene.cuts(seen, swarm, height)`
+gives the places for a renderer, from the particles `scene.swarm_into` lays out.
+*(ADR 1883)*
+
+```ail rules=std.gfx3d.152
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    wall := r.add_mesh(gfx3d.box(4.0, 4.0, 0.1))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    pane := gfx3d.Instance(mesh: wall, at: origin, color: 0x00ff00, alpha: 0.75)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 9.0), origin, 45.0, 1.0)
+    mut scene := gfx3d.scene(cam, [pane], 0x000000)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    # A red particle behind the pane, then in front of it.
+    for z in [-2.0, 2.0]
+        dot := gfx3d.Particle(at: gfx3d.v3(0.0, 0.0, z), size: 1.0, color: 0xff0000)
+        scene.particles = [gfx3d.Particles(points: [dot])]
+        img := r.render(scene, 64, 64)?
+        print("{z}: red {(img.pixel(32, 32) >> 24) & 255}")
 ```

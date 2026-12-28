@@ -883,9 +883,9 @@ pub struct Vulkan
     ## What the renderer spent on its own copy of the scene before `present`.
     pub slow_live int = 0
     ## The particles' pipelines and records, made for the first frame with any
-    ## (std.gfx3d.40), and the groups of the frame being drawn.
+    ## (std.gfx3d.40), and those of the frame being drawn.
     flakes Flakes?
-    groups List[gfx3d.Sparks]
+    swarm gfx3d.Swarm
     ## The joint matrices of a frame, and the bytes their buffer holds.
     bones Block?
     bone_bytes int
@@ -1002,8 +1002,6 @@ pub struct Vulkan
     ## the frame being drawn uses.
     fringe_kept List[LitSet] = []
     fringe_now int = 0
-    ## The height in pixels of the picture being drawn.
-    fringe_tall float = 0.0
     ## The set and the place in it of each pipeline the last frame drawn
     ## wanted and that was not made yet.
     lit_missing List[(int, int)] = []
@@ -2131,21 +2129,21 @@ fn Vulkan.shower_down(self, cb int, scene gfx3d.Scene) int
 
 ## Copies the frame's particle records to a buffer the GPU reads.
 fn Vulkan.hold_sparks(mut self, scene gfx3d.Scene) ! VulkanError
-    records, groups := scene.sparks()
-    self.groups = groups
-    if groups.len() == 0
+    scene.swarm_into(mut self.swarm)
+    size := self.swarm.records.len()
+    if size == 0
         return
     mut flakes := self.sparks_ready()?
-    if records.len() > flakes.size
+    if size > flakes.size
         if old := flakes.records
             unsafe
                 vkDestroyBuffer(self.device, old.buffer, 0)
                 vkFreeMemory(self.device, old.memory, 0)
-        flakes.size = records.len() * 2
+        flakes.size = size * 2
         # VERTEX_BUFFER is 0x80.
         flakes.records = block(self.device, self.physical, flakes.size, 0x80)?
     if held := flakes.records
-        copy_bytes(held.map, records)
+        copy_bytes(held.map, self.swarm.records)
     self.flakes = flakes
 
 ## What grass is drawn with (std.gfx3d.95): a pipeline with a layout of its
@@ -3003,7 +3001,7 @@ pub fn open() Vulkan ! VulkanError
         cut_first: (env.get("AIL_3D_CUT_DEPTH") else "").to_int() else -1,
         cut_exact: (env.get("AIL_3D_CUT_EXACT") else "").to_int() else -1,
         flakes: none,
-        groups: [],
+        swarm: gfx3d.Swarm(),
         bones: none,
         bone_bytes: 0,
         probes_block: none,
@@ -4294,13 +4292,15 @@ fn Vulkan.squares_of(
     scene.shadow_squares(lm, meshes, boxes: self.boxes, placed: placed)
 
 ## Writes the instance records of a frame and says what to draw: for the shadow
-## map every opaque item, for the picture those the camera can see.
+## map every opaque item, for the picture those the camera can see. `tall` is
+## the picture's height in pixels.
 fn Vulkan.plan(
     mut self,
     scene gfx3d.Scene,
     meshes List[gfx3d.Mesh],
     lm gfx3d.Mat4,
     squares List[gfx3d.ShadowStep],
+    tall float,
 ) ! VulkanError
     self.fill_order(scene)
     self.seen.clear()
@@ -4318,6 +4318,9 @@ fn Vulkan.plan(
     ) else scene.casters(self.order, self.boxes, self.bent, placed: self.places[0])
     if scene.shadow_turns() > 1
         self.cast_now = casters
+    # The particles, and where they and the soft edges go among the
+    # see-through items (std.gfx3d.152).
+    self.hold_sparks(scene)?
     scene.plan_kept_into(
         mut self.planned[0],
         mut self.places[0],
@@ -4327,6 +4330,7 @@ fn Vulkan.plan(
         casters,
         ordered: self.lamps_now,
         rects: if self.culls_squares then scene.square_rects(lm, squares) else List[float](),
+        cuts: scene.cuts(self.seen, self.swarm, tall),
     )
     # The sky is a draw of its own, not an item of the scene (std.gfx3d.56).
     self.sky = none
@@ -4358,7 +4362,6 @@ fn Vulkan.plan(
         self.instances = block(self.device, self.physical, self.instance_bytes, 0x80)?
     if held := self.instances
         copy_bytes(held.map, self.planned[0].records)
-    self.hold_sparks(scene)?
 
 ## Copies `data` to the address `at` in one call: a loop of pointer writes into
 ## the GPU's memory took 12 ns a byte.
@@ -6533,6 +6536,9 @@ fn Vulkan.record(
         one_step := scene.shadow_steps() == 1
         lawned := scene.lawned()
         mut held_alpha := -1.0
+        # What goes between the see-through runs, and how much of it is drawn.
+        cuts := self.planned[0].cuts
+        mut cut_next := 0
         # By number, the runs read in place.
         for step in 0..self.planned[0].main.len()
             q := if deep then turn[step] else step
@@ -6714,6 +6720,26 @@ fn Vulkan.record(
                             if _ := shade
                                 vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
                     self.stamp(2)
+                if cut_next < cuts.len() and cuts[cut_next].before == n
+                    drew, points := self.record_parts(
+                        scene,
+                        cuts[cut_next].parts,
+                        to_clip,
+                        push,
+                        layout,
+                        if shade == none then 0 else sets,
+                        instances,
+                        lamps,
+                    )
+                    draws += drew
+                    indices += points
+                    cut_next += 1
+                    current = 0
+                    bound = [-1, -1, -1, -1, -1]
+                    on_mesh = -1
+                    vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
+                    if _ := shade
+                        vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
                 # Written when it changes: each write is a small list.
                 if item_alpha != held_alpha
                     held_alpha = item_alpha
@@ -6949,80 +6975,21 @@ fn Vulkan.record(
                         )
                 vkCmdSetViewport(cb, 0, 1, viewport)
                 vkCmdSetScissor(cb, 0, 1, scissor)
-        # The soft edges of cut-outs (std.gfx3d.113): those items once more,
-        # after everything else, the furthest first.
-        if lamps and scene.fringes()
-            mut edges := List[int]()
-            mut depths := List[float]()
-            for k in 0..self.planned[0].main.len()
-                named := self.planned[0].main[k].item
-                if named < 0 or scene.fringe_of(named) <= 0.0
-                    continue
-                # One item alone that is too far for any of it.
-                if self.planned[0].main[k].count == 1 and scene.fringe_gone(named, self.fringe_tall)
-                    continue
-                far := scene.camera.depth_of(scene.items[named].at)
-                mut to := edges.len()
-                edges.push(k)
-                depths.push(far)
-                while to > 0 and depths[to - 1] < far
-                    edges[to] = edges[to - 1]
-                    depths[to] = depths[to - 1]
-                    to -= 1
-                edges[to] = k
-                depths[to] = far
-            if edges.len() > 0 and self.fringe_kept.len() > 0
-                vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
-                if _ := shade
-                    vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
-                bound = [-1, -1, -1, -1, -1]
-                for k in edges
-                    run := self.planned[0].main[k]
-                    edge_mesh := scene.items[run.item].mesh
-                    vkCmdBindPipeline(
-                        cb,
-                        0,
-                        self.fringe_kept[self.fringe_now].pipes[(if run.bends then 1 else 0)],
-                    )
-                    i64_at(buffers, 0, self.loaded[edge_mesh].positions)
-                    i64_at(buffers, 8, self.loaded[edge_mesh].normals)
-                    i64_at(buffers, 16, self.loaded[edge_mesh].uvs)
-                    i64_at(buffers, 24, instances)
-                    i64_at(buffers, 32, self.loaded[edge_mesh].colors)
-                    i64_at(buffers, 40, self.loaded[edge_mesh].skin)
-                    self.stream_starts(offsets, edge_mesh)
-                    vkCmdBindVertexBuffers(cb, 0, (if run.bends then 6 else 5), buffers, offsets)
-                    vkCmdBindIndexBuffer(
-                        cb,
-                        self.loaded[edge_mesh].indices,
-                        self.loaded[edge_mesh].starts[4],
-                        1,
-                    )
-                    for slot in 0..5
-                        at := if slot == 0 then 0 else slot + 1
-                        if (at == 4 and not self.glows) or (at == 5 and not self.fines)
-                            continue
-                        mut handle := scene.items[run.item].emissive else ABSENT
-                        if slot == 0
-                            handle = scene.items[run.item].texture else ABSENT
-                        elif slot == 1
-                            handle = scene.items[run.item].normals else ABSENT
-                        elif slot == 2
-                            handle = scene.items[run.item].roughness else ABSENT
-                        elif slot == 4
-                            handle = scene.items[run.item].fine else ABSENT
-                        mut wanted := 0
-                        if handle >= 0 and handle + 1 < self.textures.len()
-                            wanted = handle + 1
-                        if wanted != bound[slot]
-                            if slot == 3 and bound[3] < -1
-                                bound[4] = -1
-                            bound[slot] = wanted
-                            i64_at(picture, 0, self.textures[wanted])
-                            vkCmdBindDescriptorSets(cb, 0, layout, at, 1, picture, 0, 0)
-                    vkCmdDrawIndexed(cb, self.loaded[edge_mesh].count, run.count, 0, 0, run.first)
-                    draws += 1
-                    indices += self.loaded[edge_mesh].count * run.count
+        # The soft edges of cut-outs with no see-through item before them.
+        if cut_next < cuts.len() and cuts[cut_next].before == gfx3d.AT_END
+            drew, points := self.record_parts(
+                scene,
+                cuts[cut_next].parts,
+                to_clip,
+                push,
+                layout,
+                if shade == none then 0 else sets,
+                instances,
+                lamps,
+            )
+            draws += drew
+            indices += points
+            cut_next += 1
         if not blending
             self.stamp(2)
         streaks := self.shower_down(cb, scene)
@@ -7033,31 +7000,19 @@ fn Vulkan.record(
             if rings > 0
                 draws += 1
                 indices += 8 * rings
-        if flakes := self.flakes
-            placed := rec(96)
-            for i in 0..16
-                f32_at(placed, i * 4, to_clip[i])
-            right, up := scene.camera.axes()
-            for i, x in [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0].enumerate()
-                f32_at(placed, 64 + i * 4, x)
-            vkCmdPushConstants(cb, self.layout, 0x11, 0, 96, placed)
-            if held := flakes.records
-                i64_at(buffers, 0, held.buffer)
-                vkCmdBindVertexBuffers(cb, 0, 1, buffers, offsets)
-            mut first := 0
-            for group in self.groups
-                vkCmdBindPipeline(cb, 0, if group.add then flakes.add else flakes.over)
-                mut wanted := 0
-                if t := group.texture
-                    if t >= 0 and t + 1 < self.textures.len()
-                        wanted = t + 1
-                i64_at(picture, 0, self.textures[wanted])
-                vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, picture, 0, 0)
-                vkCmdDraw(cb, 6, group.count, 0, first)
-                first += group.count
-                draws += 1
-                indices += 6 * group.count
-            release(placed)
+        if cut_next < cuts.len()
+            drew, points := self.record_parts(
+                scene,
+                cuts[cut_next].parts,
+                to_clip,
+                push,
+                layout,
+                if shade == none then 0 else sets,
+                instances,
+                lamps,
+            )
+            draws += drew
+            indices += points
         if parts := post
             if made := parts.glow
                 if block := scene.bloom_block(w, h)
@@ -7306,7 +7261,7 @@ pub fn Vulkan.draw(
     self.walls_now = scene.walls_in(textures)
     self.uses_now = scene.item_uses()
     self.mark()
-    self.plan(scene, meshes, lm, squares)?
+    self.plan(scene, meshes, lm, squares, h.to_float())?
     # Which squares are drawn this frame, the others read as they were.
     squares = scene.turn_squares(
         mut self.square_keep,
@@ -7323,7 +7278,6 @@ pub fn Vulkan.draw(
     self.choose_lit(scene)?
     if scene.fringes()
         self.fringe_ready(if self.lit_worn >= 0 then self.lit_sets[self.lit_worn].mask else LIT_FULL)?
-        self.fringe_tall = h.to_float()
     self.mark()
     self.cut_ready(scene)?
     self.mark()
@@ -7904,6 +7858,110 @@ fn Vulkan.record_creases(
         vkCmdBeginRenderPass(cb, pass_info, 0)
     for r in [push, flat, sets, small_view, small_cut]
         release(r)
+
+## Draws soft edges (std.gfx3d.113) and stretches of particles (std.gfx3d.40)
+## in the order given, in the render pass at hand (std.gfx3d.152): how many
+## draws, and their indices. `push` holds the matrices the items are drawn
+## with, and `sets` their set 1, 0 for none. The caller binds its own again.
+fn Vulkan.record_parts(
+    self,
+    scene gfx3d.Scene,
+    parts List[gfx3d.Part],
+    to_clip List[float],
+    push int,
+    layout int,
+    sets int,
+    instances int,
+    lamps bool,
+)(int, int)
+    cb := self.command
+    mut draws := 0
+    mut indices := 0
+    edged := lamps and self.fringe_kept.len() > 0
+    buffers := rec(48)
+    offsets := rec(48)
+    picture := rec(8)
+    placed := rec(96)
+    for i in 0..16
+        f32_at(placed, i * 4, to_clip[i])
+    right, up := scene.camera.axes()
+    for i, x in [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0].enumerate()
+        f32_at(placed, 64 + i * 4, x)
+    # What the part before was: 1 a soft edge, 2 particles.
+    mut kind := 0
+    mut bound := [-1, -1, -1, -1, -1]
+    unsafe
+        for part in parts
+            if part.item < 0
+                flakes := self.flakes else continue
+                held := flakes.records else continue
+                if kind != 2
+                    kind = 2
+                    vkCmdPushConstants(cb, self.layout, 0x11, 0, 96, placed)
+                    i64_at(buffers, 0, held.buffer)
+                    i64_at(offsets, 0, 0)
+                    vkCmdBindVertexBuffers(cb, 0, 1, buffers, offsets)
+                group := self.swarm.groups[part.group]
+                vkCmdBindPipeline(cb, 0, if group.add then flakes.add else flakes.over)
+                mut wanted := 0
+                if t := group.texture
+                    if t >= 0 and t + 1 < self.textures.len()
+                        wanted = t + 1
+                i64_at(picture, 0, self.textures[wanted])
+                vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, picture, 0, 0)
+                vkCmdDraw(cb, 6, part.count, 0, part.first)
+                draws += 1
+                indices += 6 * part.count
+                continue
+            if not edged or part.first < 0
+                continue
+            if kind != 1
+                kind = 1
+                vkCmdPushConstants(cb, layout, 0x11, 0, 128, push)
+                if sets != 0
+                    vkCmdBindDescriptorSets(cb, 0, layout, 1, 1, sets, 0, 0)
+                bound = [-1, -1, -1, -1, -1]
+            mesh := scene.items[part.item].mesh
+            vkCmdBindPipeline(
+                cb,
+                0,
+                self.fringe_kept[self.fringe_now].pipes[(if part.bends then 1 else 0)],
+            )
+            i64_at(buffers, 0, self.loaded[mesh].positions)
+            i64_at(buffers, 8, self.loaded[mesh].normals)
+            i64_at(buffers, 16, self.loaded[mesh].uvs)
+            i64_at(buffers, 24, instances)
+            i64_at(buffers, 32, self.loaded[mesh].colors)
+            i64_at(buffers, 40, self.loaded[mesh].skin)
+            self.stream_starts(offsets, mesh)
+            vkCmdBindVertexBuffers(cb, 0, (if part.bends then 6 else 5), buffers, offsets)
+            vkCmdBindIndexBuffer(cb, self.loaded[mesh].indices, self.loaded[mesh].starts[4], 1)
+            for slot in 0..5
+                at := if slot == 0 then 0 else slot + 1
+                if (at == 4 and not self.glows) or (at == 5 and not self.fines)
+                    continue
+                mut handle := scene.items[part.item].emissive else ABSENT
+                if slot == 0
+                    handle = scene.items[part.item].texture else ABSENT
+                elif slot == 1
+                    handle = scene.items[part.item].normals else ABSENT
+                elif slot == 2
+                    handle = scene.items[part.item].roughness else ABSENT
+                elif slot == 4
+                    handle = scene.items[part.item].fine else ABSENT
+                mut wanted := 0
+                if handle >= 0 and handle + 1 < self.textures.len()
+                    wanted = handle + 1
+                if wanted != bound[slot]
+                    bound[slot] = wanted
+                    i64_at(picture, 0, self.textures[wanted])
+                    vkCmdBindDescriptorSets(cb, 0, layout, at, 1, picture, 0, 0)
+            vkCmdDrawIndexed(cb, self.loaded[mesh].count, part.count, 0, 0, part.first)
+            draws += 1
+            indices += self.loaded[mesh].count * part.count
+    for r in [buffers, offsets, picture, placed]
+        release(r)
+    (draws, indices)
 
 ## The solid items that take no shade of the corners (std.gfx3d.112), drawn
 ## once more after that shade is laid over the frame and before the air's
@@ -10587,7 +10645,7 @@ pub fn Vulkan.present(
     self.walls_now = scene.walls_in(textures)
     self.uses_now = scene.item_uses()
     self.mark()
-    self.plan(scene, meshes, lm, squares)?
+    self.plan(scene, meshes, lm, squares, win.h.to_float())?
     # Which squares are drawn this frame, the others read as they were.
     squares = scene.turn_squares(
         mut self.square_keep,
@@ -10603,7 +10661,6 @@ pub fn Vulkan.present(
     self.choose_lit(scene)?
     if scene.fringes()
         self.fringe_ready(if self.lit_worn >= 0 then self.lit_sets[self.lit_worn].mask else LIT_FULL)?
-        self.fringe_tall = win.h.to_float()
     self.mark()
     self.cut_ready(scene)?
     self.mark()

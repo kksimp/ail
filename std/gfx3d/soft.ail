@@ -2930,20 +2930,30 @@ pub fn draw_deep(
     mut lawn_block := List[float]()
     if scene.lawned()
         lawn_block = scene.grass_block(grounds, [0 for _ in grounds], seen, eye: eye)
-    # The soft edges of cut-outs come last (std.gfx3d.113).
-    mut order := scene.draw_order()
-    firsts := order.len()
-    for n in scene.fringed(h.to_float())
-        order.push(n)
-    for turn in 0..order.len()
-        n := order[turn]
-        fringe := turn >= firsts
-        item := scene.items[n]
-        if item.mesh < 0 or item.mesh >= meshes.len() or not item.eyed()
-            continue
-        if creases != none and shaded_depth.len() == 0 and item.unshaded()
+    # What the camera sees, in the order it is drawn, and between the
+    # see-through items the soft edges of cut-outs and the particles
+    # (std.gfx3d.152).
+    order := [n for n in scene.draw_order() if in_sight(scene, meshes, boxes, n)]
+    mut swarm := gfx3d.Swarm()
+    scene.swarm_into(mut swarm)
+    cuts := scene.cuts(order, swarm, h.to_float())
+    mut steps := List[gfx3d.Part]()
+    mut next := 0
+    for n in order
+        if next < cuts.len() and cuts[next].before == n
+            steps.extend(cuts[next].parts)
+            next += 1
+        steps.push(gfx3d.Part(item: n, first: WHOLE))
+    if next < cuts.len() and cuts[next].before == gfx3d.AT_END
+        steps.extend(cuts[next].parts)
+        next += 1
+    for step in steps
+        n := step.item
+        fringe := n < 0 or step.first != WHOLE
+        item := scene.items[n.max(0)]
+        if creases != none and shaded_depth.len() == 0 and n >= 0 and item.unshaded()
             shaded_depth = depth
-        if (item.clear() and not scene.is_laid(n)) or fringe
+        if fringe or (item.clear() and not scene.is_laid(n))
             if grassy
                 grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm, cover)
                 grassy = false
@@ -2962,15 +2972,8 @@ pub fn draw_deep(
                 hazes = none
             if looks and solid.len() == 0
                 solid = px
-        unposed, far := boxes[item.mesh]
-        low, high := item.reach(
-            meshes[item.mesh].skinned(),
-            unposed,
-            far,
-            wind: scene.wind,
-            stemmed: meshes[item.mesh].stemmed(),
-        )
-        if not scene.camera.sees(item.model(), low, high)
+        if n < 0
+            sparkle(mut px, depth, scene, swarm, step, textures, w, h, seen)
             continue
         mesh, model := blown(scene, item, meshes[item.mesh].posed(item.joints()), seen: seen)
         # A mark is drawn a little nearer than it is (std.gfx3d.131).
@@ -3067,10 +3070,35 @@ pub fn draw_deep(
         glow_air(mut px, depth, block, scene, w, h, light, map)
     shower(mut px, depth, scene, w, h, seen, map)
     splashed(mut px, depth, scene, w, h, seen, map)
-    sparkle(mut px, depth, scene, textures, w, h, seen)
+    if next < cuts.len()
+        for part in cuts[next].parts
+            sparkle(mut px, depth, scene, swarm, part, textures, w, h, seen)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
     (px, depth)
+
+## Of a step of a frame, that the whole item is drawn and not its soft edge.
+WHOLE := -2
+
+## Whether item `n` is for the camera's picture and may be in it.
+fn in_sight(
+    scene gfx3d.Scene,
+    meshes List[gfx3d.Mesh],
+    boxes List[(gfx3d.Vec3, gfx3d.Vec3)],
+    n int,
+) bool
+    item := scene.items[n]
+    if item.mesh < 0 or item.mesh >= meshes.len() or not item.eyed()
+        return false
+    unposed, far := boxes[item.mesh]
+    low, high := item.reach(
+        meshes[item.mesh].skinned(),
+        unposed,
+        far,
+        wind: scene.wind,
+        stemmed: meshes[item.mesh].stemmed(),
+    )
+    scene.camera.sees(item.model(), low, high)
 
 fn shader_of(shaders List[gfx3d.Shader], handle int?) gfx3d.Shader?
     at := handle else return none
@@ -3199,77 +3227,72 @@ fn splashed(
                 for k, c in color.enumerate()
                     px[at * 4 + k] = mix(c, px[at * 4 + k], ring.alpha * share)
 
-## Draws the scene's particles over the items (std.gfx3d.40): each a rectangle
-## on the screen at one depth, hidden by what is nearer and hiding nothing.
+## Draws the particles `part` of `swarm` (std.gfx3d.40): each a rectangle on
+## the screen at one depth, hidden by what is nearer and hiding nothing.
 fn sparkle(
     mut px List[u8],
     depth List[float],
     scene gfx3d.Scene,
+    swarm gfx3d.Swarm,
+    part gfx3d.Part,
     textures List[gfx3d.Texture],
     w int,
     h int,
     seen gfx3d.Mat4,
 )
-    records, groups := scene.sparks()
-    if groups.len() == 0
-        return
     right, up := scene.camera.axes()
     m := seen.m
-    packed := bytes.from_list(records)
-    mut n := 0
-    for group in groups
-        tex := picture_of(textures, group.texture)
-        for _ in 0..group.count
-            values := [packed.f32_le(n * gfx3d.PARTICLE_BYTES + k * 4) for k in 0..12]
-            n += 1
-            half := values[3] * 0.5
-            center := gfx3d.v3(values[0], values[1], values[2])
-            mid := clip_of(m, center)
-            # The square faces the camera, so all of it is at its center's depth.
-            if mid.3 <= 0.0 or mid.2 < 0.0 or mid.2 > mid.3
+    group := swarm.groups[part.group]
+    tex := picture_of(textures, group.texture)
+    for n in part.first..part.first + part.count
+        values := [swarm.records.f32_le(n * gfx3d.PARTICLE_BYTES + k * 4) for k in 0..12]
+        half := values[3] * 0.5
+        center := gfx3d.v3(values[0], values[1], values[2])
+        mid := clip_of(m, center)
+        # The square faces the camera, so all of it is at its center's depth.
+        if mid.3 <= 0.0 or mid.2 < 0.0 or mid.2 > mid.3
+            continue
+        z := mid.2 / mid.3
+        a := clip_of(m, center.minus(right.times(half)).plus(up.times(half)))
+        c := clip_of(m, center.plus(right.times(half)).minus(up.times(half)))
+        left := (a.0 / a.3 + 1.0) * 0.5 * w.to_float()
+        top := (1.0 - a.1 / a.3) * 0.5 * h.to_float()
+        wide := (c.0 / c.3 + 1.0) * 0.5 * w.to_float() - left
+        tall := (1.0 - c.1 / c.3) * 0.5 * h.to_float() - top
+        if not (wide > 0.0 and tall > 0.0)
+            continue
+        mut level := 0.0
+        if picture := tex
+            across := picture.levels[0].width.to_float() / wide
+            down := picture.levels[0].height.to_float() / tall
+            level = level_of((across * across).max(down * down))
+        for y in pixel(top - 0.5, h)..pixel(top + tall + 0.5, h)
+            v := (y.to_float() + 0.5 - top) / tall
+            if v < 0.0 or v >= 1.0
                 continue
-            z := mid.2 / mid.3
-            a := clip_of(m, center.minus(right.times(half)).plus(up.times(half)))
-            c := clip_of(m, center.plus(right.times(half)).minus(up.times(half)))
-            left := (a.0 / a.3 + 1.0) * 0.5 * w.to_float()
-            top := (1.0 - a.1 / a.3) * 0.5 * h.to_float()
-            wide := (c.0 / c.3 + 1.0) * 0.5 * w.to_float() - left
-            tall := (1.0 - c.1 / c.3) * 0.5 * h.to_float() - top
-            if not (wide > 0.0 and tall > 0.0)
-                continue
-            mut level := 0.0
-            if picture := tex
-                across := picture.levels[0].width.to_float() / wide
-                down := picture.levels[0].height.to_float() / tall
-                level = level_of((across * across).max(down * down))
-            for y in pixel(top - 0.5, h)..pixel(top + tall + 0.5, h)
-                v := (y.to_float() + 0.5 - top) / tall
-                if v < 0.0 or v >= 1.0
+            for x in pixel(left - 0.5, w)..pixel(left + wide + 0.5, w)
+                u := (x.to_float() + 0.5 - left) / wide
+                at := y * w + x
+                if u < 0.0 or u >= 1.0 or z >= depth[at]
                     continue
-                for x in pixel(left - 0.5, w)..pixel(left + wide + 0.5, w)
-                    u := (x.to_float() + 0.5 - left) / wide
-                    at := y * w + x
-                    if u < 0.0 or u >= 1.0 or z >= depth[at]
-                        continue
-                    mut texel := gfx3d.v3(1.0, 1.0, 1.0)
-                    mut alpha := values[7]
-                    if picture := tex
-                        texel = sample(picture, u, v, level)
-                        alpha *= sample_alpha(picture, u, v, level)
-                    keep := values[11]
-                    shown := [
-                        byte_of(texel.x * values[4] * keep + values[8]),
-                        byte_of(texel.y * values[5] * keep + values[9]),
-                        byte_of(texel.z * values[6] * keep + values[10]),
-                    ]
-                    for k, color in shown.enumerate()
-                        under := px[at * 4 + k]
-                        if group.add
-                            sum := under.to_int()
-                                + (color.to_int().to_float() * alpha + 0.5).to_int()
-                            px[at * 4 + k] = sum.min(255).to_u8()
-                        else
-                            px[at * 4 + k] = mix(color, under, alpha)
+                mut texel := gfx3d.v3(1.0, 1.0, 1.0)
+                mut alpha := values[7]
+                if picture := tex
+                    texel = sample(picture, u, v, level)
+                    alpha *= sample_alpha(picture, u, v, level)
+                keep := values[11]
+                shown := [
+                    byte_of(texel.x * values[4] * keep + values[8]),
+                    byte_of(texel.y * values[5] * keep + values[9]),
+                    byte_of(texel.z * values[6] * keep + values[10]),
+                ]
+                for k, color in shown.enumerate()
+                    under := px[at * 4 + k]
+                    if group.add
+                        sum := under.to_int() + (color.to_int().to_float() * alpha + 0.5).to_int()
+                        px[at * 4 + k] = sum.min(255).to_u8()
+                    else
+                        px[at * 4 + k] = mix(color, under, alpha)
 
 ## One point of a blade on the screen: pixel position, depth and color.
 struct Tip

@@ -4394,6 +4394,117 @@ fn sparked(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
                 covered += 1
     say("particles: {off} of 65536 pixels differ, {covered} drawn on {off < 3000 and covered > 3000}")
 
+## Particles and soft hair among see-through items (std.gfx3d.152): smoke and
+## sparks round three panes, a pool of water and two heads of stripes, against
+## the processor; and that a pane hides what is behind it on both.
+fn behind_glass(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(30.0, 0.2, 30.0))
+    _ := cpu.add_mesh(gfx3d.box(30.0, 0.2, 30.0))
+    sheet := gfx3d.Mesh(
+        positions: [-1.5, 0.0, 0.0, 1.5, 0.0, 0.0, 1.5, 3.0, 0.0, -1.5, 3.0, 0.0],
+        normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        indices: [0, 1, 2, 0, 2, 3],
+        uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+    )
+    card := gpu.add_mesh(sheet)
+    _ := cpu.add_mesh(sheet)
+    mut stripes := List[u8]()
+    for _ in 0..64
+        for x in 0..64
+            away := ((x % 16) - 8).abs()
+            stripes.extend([240.to_u8(), 200.to_u8(), 120.to_u8(), (away * 255 / 8).to_u8()])
+    striped := image.image(64, 64, bytes.from_list(stripes)) else err
+        return render.RenderError(why: err.why)
+    strands := gpu.add_texture(striped)
+    _ := cpu.add_texture(striped)
+    mut items := [gfx3d.Instance(
+        mesh: floor,
+        at: gfx3d.v3(0.0, -0.1, 0.0),
+        color: 0x608040,
+        rough: 0.9,
+    )]
+    for z in [-3.0, 0.0, 3.0]
+        items.push(gfx3d.Instance(
+            mesh: card,
+            at: gfx3d.v3(z * 0.3, 0.0, z),
+            color: 0x40c0a0,
+            veil: 0,
+            alpha: 0.7,
+        ))
+    items.push(gfx3d.Instance(
+        mesh: floor,
+        at: gfx3d.v3(6.0, 0.0, 0.0),
+        color: 0x204060,
+        scale: gfx3d.v3(0.2, 0.2, 0.3),
+        veil: 1,
+        alpha: 0.8,
+    ))
+    for z in [-1.5, 1.5]
+        items.push(gfx3d.Instance(
+            mesh: card,
+            at: gfx3d.v3(z * 0.8, 0.0, z),
+            color: 0xffffff,
+            texture: strands,
+            cutoff: 0.6,
+            rough: 0.7,
+            finish: 0,
+        ))
+    mut smoke := List[gfx3d.Particle]()
+    mut sparks := List[gfx3d.Particle]()
+    for n in 0..60
+        turn := n.to_float() * 0.7
+        at := gfx3d.v3(turn.cos() * 3.0, 0.4 + n.to_float() * 0.04, turn.sin() * 5.0)
+        smoke.push(gfx3d.Particle(at: at, size: 0.9, color: 0xd0d0d0, alpha: 0.6))
+        sparks.push(gfx3d.Particle(
+            at: at.plus(gfx3d.v3(0.4, 0.5, 0.3)),
+            size: 0.3,
+            color: 0xff8020,
+        ))
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(gfx3d.v3(2.0, 3.0, 10.0), gfx3d.v3(0.5, 1.2, 0.0), 45.0, 1.0),
+        items: items,
+        light: gfx3d.default_light(),
+        background: 0x203040,
+    )
+    scene.light.shadows = true
+    scene.veils = [gfx3d.Veil(), gfx3d.Veil(deep: 1.0, waves: 0.1)]
+    scene.finishes = [gfx3d.Finish(fringe: 1.0, near: 0.0)]
+    scene.particles = [gfx3d.Particles(points: smoke), gfx3d.Particles(points: sparks, add: true)]
+    for shaded in [false, true]
+        if shaded
+            # With passes between the solid items and the rest, and rain.
+            scene.occlusion = gfx3d.Occlusion(radius: 0.5, strength: 0.8)
+            scene.rain = 0.2
+            scene.time = 3.0
+        gpu.prepare(scene, 256, 256)?
+        mut a := gpu.render(scene, 256, 256)?
+        for _ in 0..12
+            a = gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        for y in 0..256
+            for x in 0..256
+                if not alike(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+        most := if shaded then 6000 else 2500
+        say("between glass{if shaded then ", with shade and rain" else ""}: {off} of 65536 pixels differ from the processor's {off < most}")
+    # One dot behind a nearly solid pane, then in front of it.
+    scene.occlusion = none
+    scene.rain = 0.0
+    scene.items = [items[2]]
+    scene.items[0].alpha = 0.95
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    scene.camera = gfx3d.camera(gfx3d.v3(0.0, 1.5, 8.0), gfx3d.v3(0.0, 1.5, 0.0), 45.0, 1.0)
+    mut reds := List[int]()
+    for z in [-1.0, 1.0]
+        scene.particles = [gfx3d.Particles(points: [gfx3d.Particle(
+            at: gfx3d.v3(0.0, 1.5, z),
+            size: 1.0,
+            color: 0xff0000,
+        )])]
+        reds.push(((gpu.render(scene, 64, 64)?).pixel(32, 32) >> 24) & 255)
+    say("a pane hides the particle behind it, not the one before it: {reds} {reds[0] < 90 and reds[1] > 240}")
+
 ## What emissive maps cost: a shadowed town of 400 blocks at 1280 by 800, the
 ## GPU's time with none and with one on every block and the ground.
 fn glow_cost(mut gpu render.Renderer) ! render.RenderError
@@ -5985,6 +6096,7 @@ fn main() ! render.RenderError
     marked(mut gpu, mut cpu)?
     dyed(mut gpu, mut cpu)?
     sparked(mut gpu, mut cpu)?
+    behind_glass(mut gpu, mut cpu)?
     painted(mut gpu, mut cpu)?
     probed(mut gpu, mut cpu)?
     windy(mut gpu, mut cpu)?
