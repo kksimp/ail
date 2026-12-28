@@ -379,21 +379,31 @@ static class WindowTest
     static void WebFontsLater()
     {
         string dir = Environment.GetEnvironmentVariable("AIL_TEST_FONTS") ?? Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
-        string first = Path.Combine(dir, "times.ttf"), second = Path.Combine(dir, "arialbd.ttf");
-        if (!File.Exists(first) || !File.Exists(second)) { Console.WriteLine("skip late web fonts: no times.ttf or arialbd.ttf"); return; }
+        // The first was sent under no id before, the second is what `web:b` draws in.
+        string first = Path.Combine(dir, "tahoma.ttf"), second = Path.Combine(dir, "arialbd.ttf");
+        if (!File.Exists(first) || !File.Exists(second)) { Console.WriteLine("skip late web fonts: no tahoma.ttf or arialbd.ttf"); return; }
         byte[] own = Picture(Fonts.Get("sans", 24, false, false, false));
         Check("a web font not sent yet is drawn in sans", Apart(Picture(Fonts.Get("web:late", 24, false, false, false)), own) == 0, "another font");
         Fonts.Store("late", "bm90IGEgZm9udA==");
+        byte[] half = File.ReadAllBytes(first);
+        Array.Resize(ref half, half.Length / 2);
+        Fonts.Store("late", Convert.ToBase64String(half));
         Check("data that is no font changes nothing", Apart(Picture(Fonts.Get("web:late", 24, false, false, false)), own) == 0, "another font");
         Fonts.Store("late", Convert.ToBase64String(File.ReadAllBytes(first)));
         string saw = Fonts.Get("web:late", 24, false, false, false).Name;
-        Check("a web font is used from when it comes", saw == "Times New Roman", saw);
+        Check("a web font is used from when it comes", saw == "Tahoma", saw);
         Font before = Fonts.Get("web:late", 24, false, false, false);
         Fonts.Store("late", Convert.ToBase64String(File.ReadAllBytes(first)));
         Check("the same file sent again changes nothing", ReferenceEquals(before, Fonts.Get("web:late", 24, false, false, false)), "a new font");
         Fonts.Store("late", Convert.ToBase64String(File.ReadAllBytes(second)));
         Font f = Fonts.Get("web:late", 24, false, false, true);
         Check("another file under the same id takes its place", f.Name == "Arial" && f.Bold && f.Underline && Fonts.Get("web:late", 24, false, false, false).Name == "Arial", f.Name + " " + f.Style);
+        Fonts.Store("late", Convert.ToBase64String(File.ReadAllBytes(first)));
+        saw = Fonts.Get("web:late", 24, false, false, false).Name;
+        Check("and the first file again takes its own", saw == "Tahoma", saw);
+        Fonts.Store("late2", Convert.ToBase64String(File.ReadAllBytes(first)));
+        saw = Fonts.Get("web:late2", 24, false, false, false).Name + " " + Fonts.Get("web:late", 24, false, false, false).Name;
+        Check("one file under two ids is drawn under both", saw == "Tahoma Tahoma", saw);
     }
 
     [STAThread]
@@ -406,7 +416,7 @@ static class WindowTest
         Application.SetCompatibleTextRenderingDefault(false);
         try
         {
-            if (args.Length == 2 && args[0] == "fonts") WebFonts(int.Parse(args[1]));
+            if (args.Length == 2 && args[0] == "fonts") { WebFonts(int.Parse(args[1])); WebFontsLater(); }
             else using (var form = new HostForm())
             {
                 form.Show();

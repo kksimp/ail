@@ -460,26 +460,20 @@ static class Fonts
         try
         {
             byte[] bytes = Convert.FromBase64String(b64);
-            WebFont had;
-            lock (web) { web.TryGetValue(id, out had); }
-            if (had != null && Same(had.Bytes, bytes)) return; // sent again: no second copy
-            var one = new WebFont { Bytes = bytes, Alone = new PrivateFontCollection() };
-            GCHandle pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
-            try
-            {
-                one.Alone.AddMemoryFont(pin.AddrOfPinnedObject(), bytes.Length);
-                FontFamily[] its = one.Alone.Families;
-                if (its.Length > 0) one.Family = its[0];
-            }
-            finally
-            {
-                // Not a font Windows can read, so nothing is ever drawn in it.
-                if (one.Family == null) { one.Alone.Dispose(); pin.Free(); }
-            }
-            if (one.Family == null) return;
+            WebFont had, one = null;
             lock (web)
             {
-                if (had != null) replaced.Add(had);
+                web.TryGetValue(id, out had);
+                // A file is given to Windows once, whatever ids it is sent under and however often.
+                foreach (WebFont f in web.Values) if (Same(f.Bytes, bytes)) one = f;
+                foreach (WebFont f in replaced) if (Same(f.Bytes, bytes)) one = f;
+            }
+            if (one != null && one == had) return;
+            if (one == null) one = Load(bytes);
+            if (one == null) return;
+            lock (web)
+            {
+                if (had != null && !replaced.Contains(had)) replaced.Add(had);
                 web[id] = one;
             }
             // Fonts made for this id before now are `sans` or the replaced file.
@@ -491,6 +485,46 @@ static class Fonts
             }
         }
         catch (Exception) { }
+    }
+
+    /// `bytes` as a font of its own, or null when they are none that Windows can read.
+    static WebFont Load(byte[] bytes)
+    {
+        if (!IsFont(bytes)) return null;
+        var one = new WebFont { Bytes = bytes, Alone = new PrivateFontCollection() };
+        GCHandle pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+        try
+        {
+            one.Alone.AddMemoryFont(pin.AddrOfPinnedObject(), bytes.Length);
+            FontFamily[] its = one.Alone.Families;
+            if (its.Length > 0) one.Family = its[0];
+        }
+        finally
+        {
+            // Nothing is ever drawn in it.
+            if (one.Family == null) { one.Alone.Dispose(); pin.Free(); }
+        }
+        return one.Family == null ? null : one;
+    }
+
+    /// Whether `b` starts like a TrueType or OpenType file and holds every table it lists. Windows is not asked
+    /// to read anything else.
+    static bool IsFont(byte[] b)
+    {
+        if (b.Length < 12) return false;
+        long kind = Number(b, 0);
+        if (kind == 0x74746366) return true; // `ttcf`, a file of several fonts
+        if (kind != 0x00010000 && kind != 0x4F54544F && kind != 0x74727565) return false; // or `OTTO` or `true`
+        int tables = b[4] << 8 | b[5];
+        if (tables == 0 || b.Length < 12 + tables * 16) return false;
+        for (int t = 0; t < tables; t++)
+            if (Number(b, 12 + t * 16 + 8) + Number(b, 12 + t * 16 + 12) > b.Length) return false;
+        return true;
+    }
+
+    static long Number(byte[] b, int at)
+    {
+        return (long)b[at] << 24 | (long)b[at + 1] << 16 | (long)b[at + 2] << 8 | b[at + 3];
     }
 
     static bool Same(byte[] a, byte[] b)
