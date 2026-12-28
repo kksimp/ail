@@ -1418,6 +1418,11 @@ fn fill_triangle(
     y1 := pixel(highest(a.y, b.y, c.y), h)
     # The pixels the item's `fade` leaves out (std.gfx3d.108).
     fading := item.fade_code()
+    # What is seen edge-on (std.gfx3d.128): the plane the triangle lies in.
+    edge_on := if veil == none then item.edge_step() else 0
+    mut plane := gfx3d.v3(0.0, 0.0, 0.0)
+    if edge_on > 0
+        plane = b.p.minus(a.p).cross(c.p.minus(a.p)).unit()
     # The corners the pictures are read by, moved in each pixel by a relief.
     mut ta := a
     mut tb := b
@@ -1509,14 +1514,29 @@ fn fill_triangle(
             # The picture's alpha where only a cut-out's soft edge is drawn
             # (std.gfx3d.113).
             mut edge_alpha := 0.0
+            # How much of a surface seen edge-on stays, and the cut-off it has.
+            mut stays := 1.0
+            mut edge_cut := item.cutoff
             if picture := tex
                 if item.cutoff > 0.0 and veil == none
                     u, v, level := placed(picture, a, b, c, area, cx, cy)
                     edge_alpha = sample_alpha(picture, u, v, level)
-                    if fringe
-                        if edge_alpha >= item.cutoff or edge_alpha <= 0.0
+                    if edge_on > 0
+                        spot := a.p
+                            .times(pa)
+                            .plus(b.p.times(pb))
+                            .plus(c.p.times(pc))
+                            .times(1.0 / (pa + pb + pc))
+                        share := gfx3d.edge_share(edge_on, plane.dot(camera.towards(spot)).abs())
+                        # Only its soft edge goes on under a half.
+                        if share <= 0.0 or (share < 0.5 and not fringe)
                             continue
-                    elif edge_alpha < item.cutoff
+                        stays = share
+                        edge_cut = 1.0 + (item.cutoff - 1.0) * share
+                    if fringe
+                        if edge_alpha >= edge_cut or edge_alpha <= 0.0
+                            continue
+                    elif edge_alpha < edge_cut
                         continue
                 tint = if row := item.dye_row then dyed(
                     picture,
@@ -2013,9 +2033,9 @@ fn fill_triangle(
                             share = gfx3d.fringe_share(
                                 finishes[first],
                                 edge_alpha,
-                                item.cutoff,
+                                edge_cut,
                                 detail / far,
-                            )
+                            ) * stays
                 px[at * 4] = mix(r, px[at * 4], share)
                 px[at * 4 + 1] = mix(g, px[at * 4 + 1], share)
                 px[at * 4 + 2] = mix(bl, px[at * 4 + 2], share)
