@@ -128,6 +128,12 @@ Private bytes and working set both fall by what went back.
   let go, so no piece goes back while a caller is at work (`RS_BUSY`), on every system.
 - **Other builds** on Windows keep every page, as before.
 
+Windows, 24 processors, a program that fills 300 MB and drops it, private bytes: once, 459 MB before and 110 to 124 MB
+after 4 seconds; every second, nothing goes back; every 5 seconds, it goes back two or three times and then stays. A
+fill takes 22 ms, and about 50 ms more when all of its pages had gone back. The window halves again after 16 quiet ones,
+so such a program pays for one dear fill about every two minutes. Accepted: without that a program whose behaviour
+changes would keep its memory for good.
+
 Rejected:
 
 - **`DiscardVirtualMemory`:** 3.4 ms for 512 KB, and private bytes do not fall.
