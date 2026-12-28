@@ -388,6 +388,11 @@ static class WindowTest
         byte[] half = File.ReadAllBytes(first);
         Array.Resize(ref half, half.Length / 2);
         Fonts.Store("late", Convert.ToBase64String(half));
+        // And one that lists its tables, all of them empty: Windows is asked and refuses it.
+        byte[] blank = File.ReadAllBytes(first);
+        int body = 12 + 16 * (blank[4] << 8 | blank[5]);
+        Array.Clear(blank, body, blank.Length - body);
+        for (int n = 0; n < 3; n++) { blank[blank.Length - 1] = (byte)n; Fonts.Store("late", Convert.ToBase64String(blank)); }
         Check("data that is no font changes nothing", Apart(Picture(Fonts.Get("web:late", 24, false, false, false)), own) == 0, "another font");
         Fonts.Store("late", Convert.ToBase64String(File.ReadAllBytes(first)));
         string saw = Fonts.Get("web:late", 24, false, false, false).Name;

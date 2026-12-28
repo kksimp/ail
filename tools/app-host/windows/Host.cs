@@ -452,6 +452,9 @@ static class Fonts
     static readonly Dictionary<string, WebFont> web = new Dictionary<string, WebFont>();
     /// Fonts that another file replaced under the same id: text may still be drawn in them.
     static readonly List<WebFont> replaced = new List<WebFont>();
+    /// Files that Windows could not read. Their collections are kept too, not disposed: once one is, Windows can
+    /// answer for the next collection it makes with what the old one held, or with nothing.
+    static readonly List<WebFont> refused = new List<WebFont>();
 
     /// Keeps a web font under `id`. Data that is empty or can't be read keeps what `id` has.
     public static void Store(string id, string b64)
@@ -467,10 +470,11 @@ static class Fonts
                 // A file is given to Windows once, whatever ids it is sent under and however often.
                 foreach (WebFont f in web.Values) if (Same(f.Bytes, bytes)) one = f;
                 foreach (WebFont f in replaced) if (Same(f.Bytes, bytes)) one = f;
+                foreach (WebFont f in refused) if (Same(f.Bytes, bytes)) one = f;
             }
             if (one != null && one == had) return;
             if (one == null) one = Load(bytes);
-            if (one == null) return;
+            if (one == null || one.Family == null) return;
             lock (web)
             {
                 if (had != null && !replaced.Contains(had)) replaced.Add(had);
@@ -487,24 +491,21 @@ static class Fonts
         catch (Exception) { }
     }
 
-    /// `bytes` as a font of its own, or null when they are none that Windows can read.
+    /// `bytes` as a font of its own, null when they are no font, with no family when Windows can't read them.
     static WebFont Load(byte[] bytes)
     {
         if (!IsFont(bytes)) return null;
         var one = new WebFont { Bytes = bytes, Alone = new PrivateFontCollection() };
-        GCHandle pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+        GCHandle pin = GCHandle.Alloc(bytes, GCHandleType.Pinned); // for good
         try
         {
             one.Alone.AddMemoryFont(pin.AddrOfPinnedObject(), bytes.Length);
             FontFamily[] its = one.Alone.Families;
             if (its.Length > 0) one.Family = its[0];
         }
-        finally
-        {
-            // Nothing is ever drawn in it.
-            if (one.Family == null) { one.Alone.Dispose(); pin.Free(); }
-        }
-        return one.Family == null ? null : one;
+        catch (Exception) { }
+        if (one.Family == null) lock (web) { refused.Add(one); }
+        return one;
     }
 
     /// Whether `b` starts like a TrueType or OpenType file and holds every table it lists. Windows is not asked
