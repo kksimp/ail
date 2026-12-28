@@ -1,0 +1,211 @@
+## What the shadow map costs in a wood: TREES trees of 600 see-through leaf
+## cards each, standing over a ground, a shadow map in three steps that reaches
+## 40 m, a camera that walks a small circle.
+##
+##     ./ail run tools/job3d/woods.ail [TREES [FRAMES [WIDTH HEIGHT [WORDS]]]]
+##
+## With the word `lumps` each crown casts by a few closed blocks in its place
+## (std.gfx3d.103).
+## With `turns` the farther squares are drawn every second frame
+## (std.gfx3d.104). With `day` the sun crosses the sky once in 20 minutes at 60
+## frames a second, from 45 degrees up; with `dusk` the same from 5 degrees.
+## With `ahead`, on a Mac, frames overlap as a game's do in a window: each is
+## drawn into one of three shared surfaces and the next is recorded while the
+## card draws it. The time on the clock is then what counts.
+## Printed: the shadow map's and the card's mean milliseconds, the CPU's, and
+## the last frame's pixels as one number. `AIL_3D_KEEP=FILE` writes that frame's
+## bytes (`tools/job3d/apart.py`). `AIL_3D_CLOCKS=1` also prints what each
+## square draws; `AIL_3D_SQUARE_CULL=0` draws every caster into each square.
+use std.env
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.render
+use std.image
+use std.mem
+use std.time
+
+struct Dice
+    state int
+
+fn Dice.next(mut self) float
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    (self.state / 256 % 65536).to_float() / 65536.0
+
+## A leaf: an oval of green with nothing around it.
+fn leaf(size int) image.Image
+    mut out := List[u8]()
+    half := size.to_float() / 2.0
+    for y in 0..size
+        for x in 0..size
+            dx := (x.to_float() - half) / half
+            dy := (y.to_float() - half) / half * 1.6
+            inside := dx * dx + dy * dy < 1.0
+            out.push(70.to_u8())
+            out.push(150.to_u8())
+            out.push(60.to_u8())
+            out.push((if inside then 255 else 0).to_u8())
+    image.Image(width: size, height: size, pixels: bytes.from_list(out))
+
+## A crown of `cards` leaf squares in a ball of radius 2 around height 4.
+fn crown(cards int, mut dice Dice) gfx3d.Mesh
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut uvs := List[float]()
+    mut indices := List[int]()
+    for c in 0..cards
+        mut p := gfx3d.v3(0.0, 0.0, 0.0)
+        for _ in 0..20
+            p = gfx3d.v3(dice.next() * 4.0 - 2.0, dice.next() * 4.0 - 2.0, dice.next() * 4.0 - 2.0)
+            if p.length() <= 2.0
+                break
+        a := gfx3d.v3(dice.next() - 0.5, dice.next() - 0.5, dice.next() - 0.5).unit()
+        b := a.cross(gfx3d.v3(0.3, 1.0, 0.1)).unit()
+        n := a.cross(b).unit()
+        for k in 0..4
+            su := if k == 1 or k == 2 then 0.2 else -0.2
+            sv := if k >= 2 then 0.2 else -0.2
+            v := gfx3d.v3(
+                p.x + a.x * su + b.x * sv,
+                p.y + 4.0 + a.y * su + b.y * sv,
+                p.z + a.z * su + b.z * sv,
+            )
+            positions.extend([v.x, v.y, v.z])
+            normals.extend([n.x, n.y, n.z])
+            uvs.extend([if su > 0.0 then 1.0 else 0.0, if sv > 0.0 then 1.0 else 0.0])
+        first := c * 4
+        indices.extend([first, first + 1, first + 2, first, first + 2, first + 3])
+    gfx3d.Mesh(positions: positions, normals: normals, indices: indices, uvs: uvs)
+
+## Five closed blocks inside a crown.
+fn lumps() gfx3d.Mesh
+    ball := gfx3d.box(1.3, 1.3, 1.3)
+    mut out := gfx3d.Mesh(positions: [], normals: [], indices: [])
+    for at in [
+        (0.0, 4.6, 0.0),
+        (0.8, 3.7, 0.2),
+        (-0.7, 3.8, 0.5),
+        (0.1, 3.6, -0.8),
+        (-0.2, 3.3, 0.4),
+    ]
+        first := out.positions.len() / 3
+        for i in 0..ball.vertex_count()
+            out.positions.extend([
+                ball.positions[i * 3] + at.0,
+                ball.positions[i * 3 + 1] + at.1,
+                ball.positions[i * 3 + 2] + at.2,
+            ])
+        out.normals.extend(ball.normals)
+        out.indices.extend([first + k for k in ball.indices])
+    out
+
+fn mean(values List[float]) float
+    if values.len() == 0
+        return 0.0
+    values.sum() / values.len().to_float()
+
+## The value `share` of the way up `values` in rising order.
+fn ranked(values List[float], share float) float
+    if values.len() == 0
+        return 0.0
+    sorted := values.sorted()
+    sorted[(share * (sorted.len() - 1).to_float() + 0.5).to_int()]
+
+fn main() ! render.RenderError
+    args := env.args()
+    trees := if args.len() > 0 then (args[0].to_int() else 500) else 500
+    frames := if args.len() > 1 then (args[1].to_int() else 60) else 60
+    w := if args.len() > 3 then (args[2].to_int() else 960) else 960
+    h := if args.len() > 3 then (args[3].to_int() else 540) else 540
+    mut dice := Dice(state: 7)
+    mut r := render.open()
+    picture := r.add_texture(leaf(64))
+    ground := r.add_mesh(gfx3d.box(120.0, 0.2, 120.0))
+    trunk := r.add_mesh(gfx3d.box(0.4, 4.0, 0.4))
+    crowns := [r.add_mesh(crown(600, mut dice)) for _ in 0..3]
+    words := if args.len() > 4 then args.slice(4) else []
+    lump := r.add_mesh(lumps())
+    cast := if words.contains("lumps") then lump else none
+    mut items := [gfx3d.Instance(
+        mesh: ground,
+        at: gfx3d.v3(0.0, -0.1, 0.0),
+        color: 0x808060,
+        casts: false,
+    )]
+    side := (trees.to_float() * 18.0).sqrt()
+    for n in 0..trees
+        x := (dice.next() - 0.5) * side
+        z := (dice.next() - 0.5) * side
+        items.push(gfx3d.Instance(mesh: trunk, at: gfx3d.v3(x, 2.0, z), color: 0x705030))
+        items.push(gfx3d.Instance(
+            mesh: crowns[n % 3],
+            at: gfx3d.v3(x, 0.0, z),
+            color: 0xffffff,
+            turn: dice.next() * 6.28,
+            texture: picture,
+            cutoff: 0.5,
+            shadow_mesh: cast,
+        ))
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 40.0
+    light.shadow_steps = 3
+    light.shadow_turns = if words.contains("turns") then 2 else 1
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(gfx3d.v3(0.0, 2.0, 0.0), gfx3d.v3(0.0, 2.0, -1.0), 60.0, 1.0),
+        items: items,
+        light: light,
+        background: 0x9db8d0,
+    )
+    low := words.contains("dusk")
+    moving := low or words.contains("day")
+    up := if low then 0.0873 else 0.7854
+    mut targets := List[metal.Shared]()
+    if words.contains("ahead")
+        for _ in 0..3
+            if made := r.shared(w, h)
+                targets.push(made)
+    mut walls := List[float]()
+    mut shadows := List[float]()
+    mut gpus := List[float]()
+    mut cpus := List[float]()
+    unsafe
+        dst := mem.alloc(w * h * 4, 0.to_u8())
+        for f in 0..frames + 5
+            t := f.to_float() * 0.03
+            eye := gfx3d.v3(4.0 * t.sin(), 2.0, 4.0 * t.cos())
+            look := gfx3d.v3(eye.x - t.cos() * 4.0, 2.5, eye.z + t.sin() * 4.0)
+            scene.camera = gfx3d.camera(eye, look, 65.0, w.to_float() / h.to_float())
+            if moving
+                round := 0.7 + f.to_float() * 6.283185 / (1200.0 * 60.0)
+                scene.light.dir = gfx3d.v3(
+                    up.cos() * round.cos(),
+                    0.0 - up.sin(),
+                    up.cos() * round.sin(),
+                )
+            start := time.mono_ns()
+            if targets.len() == 3
+                r.render_shared(scene, w, h, targets[f % 3], ahead: true)?
+            else
+                r.render_to(scene, w, h, dst)?
+            if f >= 5
+                walls.push((time.mono_ns() - start).to_float() / 1000000.0)
+            if f >= 5
+                if times := r.timings()
+                    cpus.push(times.cpu_ms)
+                    gpus.push(times.gpu_ms else 0.0)
+                    shadows.push(times.shadows_ms else 0.0)
+        mut sum := 0
+        for at in 0..w * h * 4
+            sum = (sum * 31 + dst.offset(at).read().to_int()) % 1000000007
+        print("{r.backend()}: {trees} trees, {w}x{h}, {frames} frames")
+        print("shadow map {mean(shadows):.2} ms, card {mean(gpus):.2} ms, cpu {mean(cpus):.2} ms")
+        print("frame on the clock: middle {ranked(walls, 0.5):.2} ms, worst 1 in 20 {ranked(walls, 0.95):.2}{if targets.len() == 3 then ", frames overlapping" else ""}")
+        print("shadow map by frame: middle {ranked(shadows, 0.5):.2}, worst 1 in 20 {ranked(shadows, 0.95):.2}, worst {ranked(shadows, 1.0):.2} ms; card worst 1 in 20 {ranked(gpus, 0.95):.2}, worst {ranked(gpus, 1.0):.2} ms")
+        print("last frame's pixels: {sum}")
+        if keep := env.get("AIL_3D_KEEP")
+            mut raw := List[u8]()
+            raw.reserve(w * h * 4)
+            for at in 0..w * h * 4
+                raw.push(dst.offset(at).read())
+            fs.write_bytes(keep, bytes.from_list(raw)) else err
+                print("cannot write {keep}: {err}")

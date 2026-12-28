@@ -1,0 +1,160 @@
+# A struct argument made for one call hands its lists to the function that copies them out (own.val.1,
+# ADR 1797). The results are the same with `AIL_OPT_OFF=ownpart`; only the copies go.
+
+struct Spec
+    re List[float]
+    im List[float]
+
+struct Spectrum
+    re List[float]
+    im List[float]
+
+struct Two[T]
+    a List[T]
+    b List[T]
+
+struct Wide
+    a int
+    xs List[int]
+    b float
+    ys List[int]
+    name str
+    rows List[List[int]]
+    c int
+    zs List[int]
+
+fn total(xs List[float]) float
+    mut t := 0.0
+    for x in xs
+        t += x
+    t
+
+fn sum(xs List[int]) int
+    mut t := 0
+    for x in xs
+        t += x
+    t
+
+fn inv(s Spectrum) float
+    total(s.re) + 2.0 * total(s.im)
+
+# takes both lists
+fn back(s Spec) float
+    inv(Spectrum(re: s.re, im: s.im))
+
+# changes its copies, so the caller would see it if the struct were still read
+fn scaled(s Spec, g float) float
+    mut re := s.re
+    mut im := s.im
+    for k in 0..re.len()
+        re[k] = re[k] * g
+    im.push(100.0)
+    total(re) + total(im)
+
+# reads the field after the copy: stays a copy
+fn reread(s Spec) float
+    mut re := s.re
+    re[0] = 50.0
+    total(re) + total(s.re)
+
+# copies in a loop: every pass needs a list of its own
+fn again(s Spec, n int) float
+    mut t := 0.0
+    for r in 0..n
+        mut re := s.re
+        re[0] = re[0] + r.to_float()
+        t += total(re)
+    t
+
+# hands the struct on after the copy
+fn onward(s Spec) float
+    mut re := s.re
+    re[0] = 9.0
+    total(re) + back(s)
+
+# a `mut` parameter is the caller's variable
+fn keeps(mut s Spec) float
+    mut re := s.re
+    re[0] = 70.0
+    s.im.push(1.0)
+    total(re)
+
+fn far(t Two[int]) int
+    mut a := t.a
+    mut b := t.b
+    a.push(5)
+    b[0] = 40
+    sum(a) * 100 + sum(b)
+
+fn wide(w Wide) int
+    z := sum(w.zs)
+    mut xs := w.xs
+    mut ys := w.ys
+    mut rows := w.rows
+    xs.push(w.a)
+    ys[0] = w.c
+    rows[0].push(7)
+    sum(xs) + sum(ys) * 10 + sum(rows[0]) * 100 + z * 1000 + w.name.len()
+
+fn make(k int) Spec
+    Spec(re: [k.to_float(), 1.0], im: [2.0])
+
+fn main()
+    re := [1.0, 2.0, 3.0]
+    im := [0.5, 0.25]
+    # built for the call from lists that are read again afterwards
+    print(back(Spec(re: re, im: im)))
+    print(scaled(Spec(re: re, im: im), 2.0))
+    print("{re} {im}")
+    # the same list twice
+    print(scaled(Spec(re: re, im: re), 3.0))
+    print(re)
+    # a struct that is read after the call
+    sp := Spec(re: re, im: im)
+    print(scaled(sp, 2.0))
+    print("{sp.re} {sp.im}")
+    # a call's result, used once
+    print(scaled(make(4), 0.5))
+    print(back(make(5)))
+    # the forms that keep their copies
+    print(reread(Spec(re: re, im: im)))
+    print(again(Spec(re: re, im: im), 3))
+    print(onward(Spec(re: re, im: im)))
+    mut kept := Spec(re: re, im: im)
+    print(keeps(mut kept))
+    print("{kept.re} {kept.im}")
+    # built in a loop, one struct each pass; and built once, used in a loop
+    mut t := 0.0
+    for r in 0..4
+        mut a := [r.to_float(), 1.0]
+        a.push(2.0)
+        t += scaled(Spec(re: a, im: [1.0]), 2.0)
+    one := Spec(re: [1.0], im: [2.0])
+    for r in 0..3
+        t += scaled(one, 2.0)
+    print(t)
+    print(far(Two[int](a: [1, 2], b: [3])))
+    xs := [1, 2, 3]
+    print(wide(Wide(
+        a: 1,
+        xs: xs,
+        b: 0.5,
+        ys: [4, 5],
+        name: "wide",
+        rows: [[1], [2]],
+        c: 6,
+        zs: xs,
+    )))
+    print(xs)
+    # many structs, with collections in between
+    before := gc.stats()["collections"]
+    mut wrong := 0
+    for r in 0..3000
+        a := [r.to_float() for _ in 0..40]
+        b := [1.0 for _ in 0..40]
+        got := scaled(Spec(re: a, im: b), 2.0)
+        if got != r.to_float() * 80.0 + 140.0
+            wrong += 1
+        if a[39] != r.to_float() or b.len() != 40
+            wrong += 1
+    print("wrong: {wrong}, collected: {gc.stats()["collections"] > before}")
