@@ -74,8 +74,10 @@ SHADERS := """
                float3 ambient [[flat]]; float3 sun [[flat]]; };
     // Which copy of grass_v this is: 1 for fields whose ground has a growth
     // picture (std.gfx3d.132), 2 more for snow or a cover over the grass
-    // (gfx3d.Scene.grass_weathered). A copy has no code for what it is not for.
+    // (gfx3d.Scene.grass_weathered), and 4 more for grass_late_v. A copy has
+    // no code for what it is not for.
     constant int grass_kind [[function_constant(1)]];
+    constant bool grass_reads = grass_kind < 4;
     // gfx3d.AGX_SHARES, gfx3d.curved and gfx3d.untoned_color (std.gfx3d.100).
     // The second curve is Khronos PBR Neutral, Copyright 2024 The Khronos
     // Group Inc., Apache License 2.0, changed: with no branches.
@@ -2030,6 +2032,10 @@ SHADERS := """
     // seed), the points of a blade and whether red and blue change places.
     // All light is worked out here: the fragment stage only hands it on.
     struct Sward \{ float4 pos [[position]]; float3 color; };
+    // A point of a blade whose root's shadow is looked up as it is drawn: its
+    // color in the sun and out of it, and the root's texel and depth in the map.
+    struct Shaded \{ float4 pos [[position]]; float3 color; float3 dark;
+                    uint texel [[flat]]; float depth [[flat]]; };
     struct Patch \{ float4 tile; float4 more; };
     static uint grass_hash(uint n) \{
         uint h = n & 0xFFFFFu;
@@ -2041,10 +2047,13 @@ SHADERS := """
     }
     // A blade that is not drawn: its points all go to one place outside the
     // picture.
-    static Sward grass_none() \{
-        Sward none;
+    static Shaded grass_none() \{
+        Shaded none;
         none.pos = float4(2.0, 2.0, 2.0, 1.0);
         none.color = float3(0.0, 0.0, 0.0);
+        none.dark = float3(0.0, 0.0, 0.0);
+        none.texel = 0u;
+        none.depth = 0.0;
         return none;
     }
     // Whether blade `fi` is sure to be thinned away where at most `dense` of
@@ -2076,12 +2085,9 @@ SHADERS := """
             || cw + cy < -far * length(aw + ay) || cw - cy < -far * length(aw - ay)
             || cw < -far * length(aw);
     }
-    vertex Sward grass_v(uint drawn [[vertex_id]],
-                         constant float* g [[buffer(0)]],
-                         device const uint* land [[buffer(1)]],
-                         constant Patch& patch [[buffer(2)]],
-                         constant float* field [[buffer(9)]],
-                         depth2d<float> map [[texture(0)]]) \{
+    static Shaded grass_point(uint drawn, constant float* g, device const uint* land,
+                              constant Patch& patch, constant float* field, depth2d<float> map) \{
+        bool late = !grass_reads;
         uint seed = uint(patch.tile.z);
         int points = int(patch.more.x);
         // The blade and its point. All of a square's blades are one indexed
@@ -2108,7 +2114,7 @@ SHADERS := """
         uint a = grass_hash(seed + iid * 9973u);
         // With nothing to keep the snow off, a cover buries the same blades
         // wherever they stand (own_left and `sent` below).
-        if (grass_kind > 1 && g[95] <= 0.0 && fi < field[25]) \{
+        if ((grass_kind & 2) != 0 && g[95] <= 0.0 && fi < field[25]) \{
             float some = 1.0 - 0.9 * g[54] * g[54];
             float sent = min(3.0 * some, 1.0);
             if (some / sent * 1.1 - float((a >> 8) & 255u) / 255.0 <= 0.0) return grass_none();
@@ -2329,6 +2335,8 @@ SHADERS := """
         // The sun's shadow at the root (std.gfx3d.14, .43): one texel of the
         // map, of the first square the root lies in, as the air reads it.
         float sunlit = 1.0;
+        uint root_texel = 0u;
+        float root_deep = -1.0;
         if (g[49] > 0.5) \{
             float3 s = float3(g[96] * root.x + g[100] * root.y + g[104] * root.z + g[108],
                               g[97] * root.x + g[101] * root.y + g[105] * root.z + g[109],
@@ -2344,17 +2352,16 @@ SHADERS := """
             }
             int mx = clamp(int(min(max(s.x * g[q] + g[q + 2], 0.0), 2048.0)), int(g[q + 4]), int(g[q + 6]));
             int my = clamp(int(min(max(s.y * g[q + 1] + g[q + 3], 0.0), 2048.0)), int(g[q + 5]), int(g[q + 7]));
-            float root_depth = min(s.z * g[q + 8] + g[q + 9], 1.0) - 0.0015 * g[q + 10];
-            sunlit = root_depth <= map.read(uint2(mx, my)) ? 1.0 : 0.0;
+            root_deep = min(s.z * g[q + 8] + g[q + 9], 1.0) - 0.0015 * g[q + 10];
+            root_texel = uint(mx) + uint(my) * 4096u;
+            if (!late) sunlit = root_deep <= map.read(uint2(uint(mx), uint(my))) ? 1.0 : 0.0;
         }
-        float lambert = (own * (1.0 - far_share) + level_light * far_share) * g[27] * sunlit;
         float down = 0.5 - 0.5 * ground_n.y;
         float3 sky_light = float3(g[32], g[33], g[34]) * field[33] - float3(g[36], g[37], g[38]) * down;
         // A wet blade darkens as the ground under it (std.gfx3d.123).
         float dry = 1.0 - g[53] * ground_n.y;
         // Less under a cover, and none where snow lies.
         if (weathered) dry = 1.0 - g[53] * open_sky * (1.0 - snowed) * ground_n.y;
-        float3 lit = (sky_light + float3(g[28], g[29], g[30]) * lambert) * dry;
         bool graded = g[35] > 0.5;
         if (graded) tint = pow(tint, float3(2.2, 2.2, 2.2));
         float shade = 0.8 + 0.4 * shade_r + 0.6 * dry_here * (shade_r - 0.5);
@@ -2433,9 +2440,6 @@ SHADERS := """
         float3 ends = sink * (1.0 + (beyond - 1.0) * hides) + laid * hides;
         float3 low = mix(green_low * shade, ends, 1.0 - left) * tint;
         float3 high = mix(green_high * shade, ends, 1.0 - left) * tint;
-        // The ground's own color and light, which a blade's foot starts at.
-        float3 floor_light = sky_light + float3(g[28], g[29], g[30]) * (level_light * g[27] * sunlit);
-        float3 lit_floor = sink * tint * floor_light * dry;
         float3 flakes = float3(0.80, 0.83, 0.88);
         float tips = 0.0;
         float drift = 0.0;
@@ -2448,7 +2452,6 @@ SHADERS := """
         }
         float3 foot_own = 1.0 + (beyond + (near_floor - beyond) * close_by_floor - 1.0) * hides;
         float3 foot_strewn = (laid + (near_laid - laid) * close_by_floor) * hides;
-        float3 foot = lawn_over(lit_floor, foot_own, foot_strewn * laid_light);
         // The same mean color at any distance (gfx3d.grass_seen): what the
         // eye sees of the grass at its slant, against a look from close by.
         float slant = still ? 1.0 : max(dot(ground_n, normalize(to_eye)), 0.0);
@@ -2464,12 +2467,6 @@ SHADERS := """
         float far_fall = deep - deep * far_ground;
         float near_ground = exp(-1.0 / seen_near);
         float near_fall = seen_near - seen_near * near_ground;
-        float3 tip_lit = high * lit;
-        float3 root_lit = low * lit;
-        float3 at_camera = foot + (lawn_over(lit_floor, 1.0 + (near_floor - 1.0) * hides, near_laid * hides * laid_light) - foot) * hidden;
-        float3 even = ((root_lit - tip_lit) * (near_fall - far_fall) + (at_camera - root_lit) * near_ground
-            - (foot - root_lit) * far_ground) * left;
-        if (weathered) even *= 1.0 - tips - drift;
         // This point of the blade; a blade that is not drawn is all at its root.
         float t = float(int(vid) / 2) / float((points - 1) / 2);
         float wide = field[11] * (0.7 + 0.6 * lean_r) * widen * thin;
@@ -2495,51 +2492,102 @@ SHADERS := """
         // The foot of a blade of three points is half the ground's color.
         float3 own_color = mix(low, high, t);
         if (t > 0.74 && t < 0.999) own_color = mix(own_color, straw * tint * float3(1.0, 0.88, 0.8), head);
-        float3 own_lit = own_color * lit;
         float at_foot = points > 3 ? max(1.0 - 4.0 * t, 0.0) : 0.5 - 0.5 * t;
-        float3 shown_foot = grown ? lawn_over(lit_floor, under_foot, foot_laid * laid_light) : foot;
-        if (weathered) \{
-            // Snow from GRASS_SNOW_FROM of the way up on, and on the ground at
-            // the foot (gfx3d.GroundColor.snowed).
-            float up_t = saturate((t - 0.3) / 0.7);
-            own_lit = mix(own_lit, flakes * floor_light,
-                          tips * (points > 3 ? 1.0 : 0.6) * (up_t * up_t * (3.0 - 2.0 * up_t)) + drift);
-            // The next point of a blade of few is higher up, and white ground
-            // shows that.
-            if (points < 9) at_foot *= 1.0 - 0.5 * white;
-            float3 snowy = mix(sink * tint, flakes, white) * floor_light
-                * (1.0 - g[53] * open_sky * (1.0 - white) * ground_n.y);
-            float3 kept = grown ? under_foot : foot_own;
-            float3 strewn = grown ? foot_laid : foot_strewn;
-            shown_foot = lawn_over(snowy, kept + (1.0 - kept) * white, strewn * (1.0 - white) * laid_light);
-        }
-        float3 color = mix(own_lit, shown_foot, at_foot) + even;
-        float3 seen = saturate(color);
-        if (graded) \{
-            // The grade (std.gfx3d.39): exposure, the tone's curve, the screen's gamma.
-            float3 e = color * g[31];
-            float3 fit = e;
-            if (g[35] > 2.5) fit = (e * (e * 2.51 + 0.03)) / (e * (e * 2.43 + 0.59) + 0.14);
-            else if (g[35] > 1.5) fit = e / (e + 1.0);
-            // The tones that mix the channels (std.gfx3d.100) end encoded.
-            seen = g[35] > 3.5 ? curved(e, g[35]) : pow(saturate(fit), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
-        }
         // Fog (std.gfx3d.38) by the root's distance.
         float taken = 0.0;
         if (!still) \{
             float thick = g[39] * exp(-g[44] * max(root.y, 0.0));
             taken = 1.0 - exp(-thick * max(away - g[43], 0.0));
         }
-        seen = mix(seen, float3(g[40], g[41], g[42]), taken);
-        if (patch.more.y > 0.5) seen = seen.bgr;
-        Sward made;
+        if (weathered) \{
+            // The next point of a blade of few is higher up, and white ground
+            // shows that.
+            if (points < 9) at_foot *= 1.0 - 0.5 * white;
+        }
+        // The color in the sun and out of it where that is told later, else as
+        // it is.
+        Shaded made;
+        made.color = float3(0.0, 0.0, 0.0);
+        made.dark = float3(0.0, 0.0, 0.0);
+        for (int way = late ? 0 : 1; way < 2; way++) \{
+            float sun_here = late ? float(way) : sunlit;
+            float lambert = (own * (1.0 - far_share) + level_light * far_share) * g[27] * sun_here;
+            float3 lit = (sky_light + float3(g[28], g[29], g[30]) * lambert) * dry;
+            // The ground's own color and light, which a blade's foot starts at.
+            float3 floor_light = sky_light + float3(g[28], g[29], g[30]) * (level_light * g[27] * sun_here);
+            float3 lit_floor = sink * tint * floor_light * dry;
+            float3 foot = lawn_over(lit_floor, foot_own, foot_strewn * laid_light);
+            float3 tip_lit = high * lit;
+            float3 root_lit = low * lit;
+            float3 at_camera = foot + (lawn_over(lit_floor, 1.0 + (near_floor - 1.0) * hides, near_laid * hides * laid_light) - foot) * hidden;
+            float3 even = ((root_lit - tip_lit) * (near_fall - far_fall) + (at_camera - root_lit) * near_ground
+                - (foot - root_lit) * far_ground) * left;
+            if (weathered) even *= 1.0 - tips - drift;
+            float3 own_lit = own_color * lit;
+            float3 shown_foot = grown ? lawn_over(lit_floor, under_foot, foot_laid * laid_light) : foot;
+            if (weathered) \{
+                // Snow from GRASS_SNOW_FROM of the way up on, and on the ground at
+                // the foot (gfx3d.GroundColor.snowed).
+                float up_t = saturate((t - 0.3) / 0.7);
+                own_lit = mix(own_lit, flakes * floor_light,
+                              tips * (points > 3 ? 1.0 : 0.6) * (up_t * up_t * (3.0 - 2.0 * up_t)) + drift);
+                float3 snowy = mix(sink * tint, flakes, white) * floor_light
+                    * (1.0 - g[53] * open_sky * (1.0 - white) * ground_n.y);
+                float3 kept = grown ? under_foot : foot_own;
+                float3 strewn = grown ? foot_laid : foot_strewn;
+                shown_foot = lawn_over(snowy, kept + (1.0 - kept) * white, strewn * (1.0 - white) * laid_light);
+            }
+            float3 color = mix(own_lit, shown_foot, at_foot) + even;
+            float3 seen = saturate(color);
+            if (graded) \{
+                // The grade (std.gfx3d.39): exposure, the tone's curve, the screen's gamma.
+                float3 e = color * g[31];
+                float3 fit = e;
+                if (g[35] > 2.5) fit = (e * (e * 2.51 + 0.03)) / (e * (e * 2.43 + 0.59) + 0.14);
+                else if (g[35] > 1.5) fit = e / (e + 1.0);
+                // The tones that mix the channels (std.gfx3d.100) end encoded.
+                seen = g[35] > 3.5 ? curved(e, g[35]) : pow(saturate(fit), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+            }
+            seen = mix(seen, float3(g[40], g[41], g[42]), taken);
+            if (patch.more.y > 0.5) seen = seen.bgr;
+            if (way == 0) made.dark = seen;
+            else made.color = seen;
+        }
         made.pos = float4(g[0], g[1], g[2], g[3]) * place.x + float4(g[4], g[5], g[6], g[7]) * place.y
             + float4(g[8], g[9], g[10], g[11]) * place.z + float4(g[12], g[13], g[14], g[15]);
-        made.color = seen;
+        made.texel = root_texel;
+        made.depth = root_deep;
         return made;
+    }
+    vertex Sward grass_v(uint drawn [[vertex_id]],
+                         constant float* g [[buffer(0)]],
+                         device const uint* land [[buffer(1)]],
+                         constant Patch& patch [[buffer(2)]],
+                         constant float* field [[buffer(9)]],
+                         depth2d<float> map [[texture(0)]]) \{
+        Shaded point = grass_point(drawn, g, land, patch, field, map);
+        Sward made;
+        made.pos = point.pos;
+        made.color = point.color;
+        return made;
+    }
+    // The same blades with nothing read of the shadow map: a pass whose points
+    // read the map starts only once the map of this picture is drawn, and
+    // that once the picture before is done (ADR 1880).
+    vertex Shaded grass_late_v(uint drawn [[vertex_id]],
+                               constant float* g [[buffer(0)]],
+                               device const uint* land [[buffer(1)]],
+                               constant Patch& patch [[buffer(2)]],
+                               constant float* field [[buffer(9)]],
+                               depth2d<float> map [[texture(0), function_constant(grass_reads)]]) \{
+        return grass_point(drawn, g, land, patch, field, map);
     }
     fragment float4 grass_f(Sward in [[stage_in]]) \{
         return float4(in.color, 1.0);
+    }
+    fragment float4 grass_late_f(Shaded in [[stage_in]], depth2d<float> map [[texture(0)]]) \{
+        float there = map.read(uint2(in.texel & 4095u, in.texel >> 12));
+        return float4(in.depth <= there ? in.color : in.dark, 1.0);
     }
     // Particles (std.gfx3d.40): a square facing the camera around each record.
     struct Spark \{ float4 place; float4 color; float4 fog; };
@@ -4180,6 +4228,9 @@ pub struct Metal
     grass_placed int = 0
     ## Both again for weather that differs by place (Scene.grass_weathered).
     grass_weathered List[int] = []
+    ## The first two again for a scene with the sun's shadows: their points
+    ## read no shadow map, the pixels do.
+    grass_late List[int] = []
     grounds List[gfx3d.Ground] = []
     land int = 0
     land_places gfx3d.GroundPlaces
@@ -4822,13 +4873,22 @@ fn blended_pipeline(
             return MetalError(why: "std.gfx3d.8: {why}")
         pso
 
+## Added to a kind of grass whose shadow is looked up by the pixels.
+GRASS_LATE := 4
+
 ## The pipeline of grass: solid, of four samples, with the depth.
 fn grass_pipeline(device int, library int, kind int = 0) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
-    vf := constant_function(library, "grass_v", kind, 1)
-    ff := msg1(library, "newFunctionWithName:", ns_string("grass_f"))
+    late := kind >= GRASS_LATE
+    shader := if late then "grass_late_v" else "grass_v"
+    vf := constant_function(library, shader, kind, 1)
+    ff := msg1(
+        library,
+        "newFunctionWithName:",
+        ns_string(if late then "grass_late_f" else "grass_f"),
+    )
     if desc == 0 or vf == 0 or ff == 0
-        return MetalError(why: "std.gfx3d.8: cannot load the shader `grass_v`")
+        return MetalError(why: "std.gfx3d.8: cannot load the shader `{shader}`")
     msg1(desc, "setVertexFunction:", vf)
     msg1(desc, "setFragmentFunction:", ff)
     msg1(desc, "setRasterSampleCount:", 4)
@@ -4869,7 +4929,8 @@ pub fn Metal.set_ground(mut self, handle int, ground gfx3d.Ground)
 
 ## Makes the two pipelines of grass, once: with both there from the start no
 ## frame in play waits for one. The two for weather that differs by place come
-## with the first scene that has it, here or in `prepare`.
+## with the first scene that has it, here or in `prepare`, and so do the two
+## for the sun's shadows.
 fn Metal.grass_ready(mut self, scene gfx3d.Scene) ! MetalError
     if self.grass_pso == 0
         self.grass_pso = grass_pipeline(self.device, self.passes)?
@@ -4879,6 +4940,11 @@ fn Metal.grass_ready(mut self, scene gfx3d.Scene) ! MetalError
         self.grass_weathered = [
             grass_pipeline(self.device, self.passes, kind: 2)?,
             grass_pipeline(self.device, self.passes, kind: 3)?,
+        ]
+    if scene.light.shadows and self.grass_late.len() == 0
+        self.grass_late = [
+            grass_pipeline(self.device, self.passes, kind: GRASS_LATE)?,
+            grass_pipeline(self.device, self.passes, kind: GRASS_LATE + 1)?,
         ]
 
 ## Hands the GPU the words of the grounds that changed since the last frame,
@@ -4987,13 +5053,21 @@ fn Metal.encode_grass(
         mut piped := 0
         mut told := -1
         msg3(enc, "setVertexBuffer:offset:atIndex:", self.land, 0, 1)
-        msg2(enc, "setVertexTexture:atIndex:", if shadows then self.map else self.lawn_blank, 0)
+        # A map bound to the points makes the whole pass wait for the map, and
+        # through it for the picture before. So the pixels read it, which
+        # `start_main` has bound. Under snow or a cover the map also says how
+        # tall a blade is, so there the points still read it.
+        late := shadows and not weathered
+        if not late
+            msg2(enc, "setVertexTexture:atIndex:", if shadows then self.map else self.lawn_blank, 0)
         for tile in tiles
             by_place := self.grounds[scene.grass[tile.field].ground].growth != none
             kind := if by_place then 1 else 0
             mut wanted := if by_place then self.grass_placed else self.grass_pso
             if weathered
                 wanted = self.grass_weathered[kind]
+            elif late
+                wanted = self.grass_late[kind]
             if wanted != piped
                 msg1(enc, "setRenderPipelineState:", wanted)
                 piped = wanted
