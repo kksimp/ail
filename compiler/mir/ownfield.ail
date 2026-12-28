@@ -99,8 +99,9 @@ fn of_list(t Ty) bool
         List(_) => true
         _ => false
 
-## Replace the qualifying copies of `f`; returns how many went.
-fn of_in(mut f Func, report bool) int
+## Replace the qualifying copies of `f`; returns how many went. `roots` are parameters that count as structs
+## nobody else holds, for a body whose callers hand such a struct over (ownpart.ail); they are never made anew.
+fn of_in(mut f Func, report bool, roots List[int]) int
     n := f.vals.len()
     mut consts := Map[int, int]()
     mut copied := false
@@ -117,7 +118,9 @@ fn of_in(mut f Func, report bool) int
     mut off := [0 for _ in 0..n]
     mut at := [-1 for _ in 0..n] # the block that makes each struct
     mut far := [false for _ in 0..n] # a list read from a field that points to it
-    mut found := false
+    mut found := roots.len() > 0
+    for r in roots
+        owner[r] = r
     for b in 0..f.blocks.len()
         for i in f.blocks[b].insts
             if i.op != "call"
@@ -253,5 +256,5 @@ pub fn own_fields(mut m Module)
         if m.funcs[k].name.starts_with("rt.") or m.funcs[k].name.starts_with("copy.")
             continue
         mut f := m.funcs[k]
-        if of_in(mut f, report) > 0
+        if of_in(mut f, report, []) > 0
             m.funcs[k] = f
