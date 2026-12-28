@@ -367,3 +367,24 @@ worker (one of its own tasks resumed there), and one taken while no other thread
 parked task to another worker, which changes conc.task.12, or interrupting computing code at its safepoints.
 
 Decided by: AI (delegated, ADR 0076).
+
+## Amendment 2026-12-26: tasks queued together wake as many workers
+
+Decided by: AI (delegated, ADR 0076).
+
+A worker that took a task did not look at the tasks behind it, so two holes left them waiting for that task to end or
+wait although a thread was free:
+
+1. A worker with network waits hands a queued task to an idle one (amendment 2026-12-23) and sleeps. A second task
+   queued before the idle worker had taken the first was handed to that same worker.
+2. Tasks queued in a burst each woke the one idle worker, and none started a thread, since one was idle.
+
+In a loop that starts two tasks which wait for each other, beside a task waiting on a socket, 38% of the pairs ran one
+after the other. A server's long-lived tasks then share a thread for good, since a task stays on the worker where it
+first parks. Now a worker that takes a task while more are queued than workers are looking wakes one more: the kick of
+an idle worker, or a new thread while the pool is below its target. That worker does the same, so a burst spreads one
+wake at a time. The check is a few loads under the lock the worker already holds. It leaves out the runners of a
+parallel region, which wakes as many workers as it needs and no more (conc.par.22).
+
+Rejected: **waking `qlen` workers from every spawn**, a wake too many for each task of a burst that one worker clears
+at once; **counting the hand-offs on their way**, a second count to keep right that covers only the first hole.
