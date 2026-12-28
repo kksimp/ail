@@ -766,3 +766,71 @@ fn main()
     packed := b"\x21\x43"
     print(packed.dot_u4i8(x))
 ```
+
+## moving coat, cape, long hair or rope
+Words: cloth coat cape skirt hair rope chain garment swing sway wind physics character 3d gfx3d washing line
+
+`std.chains` (experimental) moves points that hang in chains: they lag behind,
+swing past and catch the wind. Every frame `cloth.set` takes where each chain
+hangs and where its points are at rest, three numbers a place in the world
+(std.chains.2); `cloth.step(dt, air)` moves them; `cloth.point(id, chain, n)`
+reads one. `linked` and `ring` make a skirt, `tied` a washing line, `bodies`
+are capsules the cloth lies against (std.chains.6). `gfx3d.pose_chains` turns
+the joints of a mesh to the points (std.gfx3d.97); the whole way to a picture
+is in `docs/design/gfx3d-chains.md`.
+
+```ail
+use std.chains
+
+fn main()
+    mut cloth := chains.chains()
+    cape := cloth.add(chains.Garment(chains: 1, points: 2, length: 0.4))
+    for f in 0..60
+        x := f.to_float() / 60.0 * 1.4
+        cloth.set(cape, [x, 1.4, 0.0], [x, 1.0, 0.0, x, 0.6, 0.0])
+        cloth.step(1.0 / 60.0, chains.Air(wx: -3.0))
+    hem, _, _ := cloth.point(cape, 0, 1)
+    print("the hem trails: {hem < 1.35}")
+```
+
+## a coat or skirt on a walking character
+Words: coat skirt dress cloth garment body joints legs walk character skinned pose knee clip through leg 3d gfx3d wear
+
+`std.gfx3d.wear` (experimental) hangs a garment of `std.chains` on the joints
+of a body (std.gfx3d.134). `mesh` is the coat as the body alone bends it, with
+joints and weights; the chains' joints start at `first`. A `wear.Limb` for each
+leg and `between: 3` keep the cloth out of a leg that steps forward
+(std.chains.13). `hang` comes before the step and `bend` after it. A program
+with a picture is in `docs/design/gfx3d-chains.md`.
+
+```ail
+use std.chains
+use std.gfx3d
+use std.gfx3d.wear
+
+fn main()
+    mut mesh := gfx3d.box(0.4, 0.5, 0.3)
+    for _ in 0..mesh.vertex_count()
+        mesh.joints.extend([0, 0, 0, 0])
+        mesh.weights.extend([1.0, 0.0, 0.0, 0.0])
+    leg := wear.Limb(
+        joint: 1,
+        from: gfx3d.v3(0.0, 0.2, 0.0),
+        to: gfx3d.v3(0.0, -0.6, 0.0),
+        wide: 0.1,
+        narrow: 0.08,
+    )
+    garment := chains.Garment(chains: 2, points: 1, length: 0.5, linked: true, between: 3)
+    roots := [-0.2, 0.25, 0.15, 0.2, 0.25, 0.15]
+    rest := [-0.2, -0.25, 0.15, 0.2, -0.25, 0.15]
+    mut cloth := chains.chains()
+    mut coat := wear.worn(mut cloth, garment, mesh, roots, rest, 2, limbs: [leg])
+    # Every frame: the body's joints, here the hips and a leg 10 cm forward.
+    forward := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.1), color: 0).model()
+    mut pose := [gfx3d.identity(), forward]
+    coat.hang(mut cloth, pose)
+    cloth.step(1.0 / 60.0, chains.Air())
+    coat.bend(cloth, mut pose)
+    _, _, z := cloth.point(coat.id, 0, 0)
+    print("{pose.len()} joints; the leg takes the cloth along: {z > 0.17}")
+```

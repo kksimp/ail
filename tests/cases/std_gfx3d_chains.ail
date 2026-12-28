@@ -1,0 +1,182 @@
+## std.gfx3d.97, std.gfx3d.98: the joints of a mesh turned to the points of
+## `std.chains`, in a pose and in packed bytes, and the scene's wind as the
+## chains' air.
+use std.chains
+use std.gfx3d
+
+## `m` applied to the point `x`, `y`, `z`.
+fn through(m List[float], x float, y float, z float)(float, float, float)
+    (m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13], m[2] * x + m[6] * y + m[10] * z + m[14])
+
+## A garment's roots and places at rest: chains side by side along x at
+## `x`, hanging straight down from 1 m, `long` apart.
+fn hang(count int, points int, long float, x float, mut roots List[float], mut rest List[float])
+    roots.clear()
+    rest.clear()
+    for c in 0..count
+        roots.push(x + c.to_float() * 0.1)
+        roots.push(1.0)
+        roots.push(0.25)
+        for p in 0..points
+            rest.push(x + c.to_float() * 0.1)
+            rest.push(1.0 - (p + 1).to_float() * long)
+            rest.push(0.25)
+
+## How far the joints `first` onwards of `pose` are from taking each link's
+## top and bottom at rest to where they are now, for garment `id`: the worst
+## of all, in metres. `back` takes the world to the mesh.
+fn worst(cloth chains.Chains, id int, pose List[gfx3d.Mat4], first int, back gfx3d.Mat4) float
+    count, points := cloth.shape(id)
+    mut out := 0.0
+    for c in 0..count
+        for j in 0..points
+            r := (cloth.first_root(id) + c) * 3
+            p := (cloth.first(id) + c * points + j) * 3
+            # The top: the root for the first joint, the point above otherwise.
+            t := if j > 0 then p - 3 else r
+            tx := if j > 0 then cloth.rest[t] else cloth.roots[t]
+            ty := if j > 0 then cloth.rest[t + 1] else cloth.roots[t + 1]
+            tz := if j > 0 then cloth.rest[t + 2] else cloth.roots[t + 2]
+            ux := if j > 0 then cloth.now[t] else cloth.roots[t]
+            uy := if j > 0 then cloth.now[t + 1] else cloth.roots[t + 1]
+            uz := if j > 0 then cloth.now[t + 2] else cloth.roots[t + 2]
+            m := pose[first + c * points + j].m
+            for end in 0..2
+                ax, ay, az := if end == 0 then through(back.m, tx, ty, tz) else through(
+                    back.m,
+                    cloth.rest[p],
+                    cloth.rest[p + 1],
+                    cloth.rest[p + 2],
+                )
+                wx, wy, wz := if end == 0 then through(back.m, ux, uy, uz) else through(
+                    back.m,
+                    cloth.now[p],
+                    cloth.now[p + 1],
+                    cloth.now[p + 2],
+                )
+                gx, gy, gz := through(m, ax, ay, az)
+                out = out.max((gx - wx).abs()).max((gy - wy).abs()).max((gz - wz).abs())
+    out
+
+fn main()
+    mut cloth := chains.chains()
+    coat := cloth.add(chains.Garment(chains: 6, points: 3, length: 0.18))
+    hair := cloth.add(chains.Garment(chains: 2, points: 5, length: 0.06, keep: 0.94))
+    mut roots := List[float]()
+    mut rest := List[float]()
+    wind := chains.Air(wx: 5.0, wz: 3.0)
+    for f in 0..45
+        hang(6, 3, 0.18, f.to_float() * 0.02, mut roots, mut rest)
+        cloth.set(coat, roots, rest)
+        hang(2, 5, 0.06, 2.0 + f.to_float() * 0.02, mut roots, mut rest)
+        cloth.set(hair, roots, rest)
+        cloth.step(1.0 / 60.0, wind)
+
+    # Two garments in one pose of 34 joints: the coat's 18 from joint 4, the
+    # hair's 10 from joint 22. Joint j of chain c is first + c * points + j.
+    mut pose := [gfx3d.identity() for _ in 0..34]
+    gfx3d.pose_chains(cloth, coat, mut pose, 4)
+    gfx3d.pose_chains(cloth, hair, mut pose, 22)
+    still := gfx3d.identity()
+    mut others := 0
+    mut turned := 0
+    for n in 0..34
+        if pose[n].m == still.m
+            others += 1
+        else
+            turned += 1
+    print("joints turned {turned}, left as they were {others}")
+    print("coat: every link's ends go where the chain has them, to a hundredth of a millimetre: {worst(cloth, coat, pose, 4, still) < 1.0e-5}")
+    print("hair: the same from joint 22: {worst(cloth, hair, pose, 22, still) < 1.0e-5}")
+    print("read from the wrong joint they do not: {worst(cloth, hair, pose, 23, still) > 0.001}")
+
+    # No twist: what lies across both the link at rest and the link now is
+    # not turned.
+    x0, _, z0 := cloth.point(coat, 0, 0)
+    r := cloth.first_root(coat) * 3
+    dx := x0 - cloth.roots[r]
+    dz := z0 - cloth.roots[r + 2]
+    # At rest the link points straight down: across both is (0,-1,0) x d.
+    kx := 0.0 - dz
+    kz := dx
+    m := pose[4].m
+    tx := m[0] * kx + m[8] * kz
+    ty := m[1] * kx + m[9] * kz
+    tz := m[2] * kx + m[10] * kz
+    print("the link swung: {(dx * dx + dz * dz).sqrt() > 0.01}; no twist: {(tx - kx).abs() < 1.0e-9 and ty.abs() < 1.0e-9 and (tz - kz).abs() < 1.0e-9}")
+
+    # With `mix` 0 nothing changes; halfway the hem is halfway.
+    mut faded := [gfx3d.identity() for _ in 0..34]
+    gfx3d.pose_chains(cloth, coat, mut faded, 4, mix: 0.0)
+    mut same := true
+    for n in 0..34
+        if faded[n].m != still.m
+            same = false
+    gfx3d.pose_chains(cloth, coat, mut faded, 4, mix: 0.5)
+    p := (cloth.first(coat) + 2) * 3
+    hx, hy, hz := through(faded[6].m, cloth.rest[p], cloth.rest[p + 1], cloth.rest[p + 2])
+    half := (hx - (cloth.rest[p] + cloth.now[p]) * 0.5)
+        .abs()
+        .max((hy - (cloth.rest[p + 1] + cloth.now[p + 1]) * 0.5).abs())
+        .max((hz - (cloth.rest[p + 2] + cloth.now[p + 2]) * 0.5).abs())
+    print("mix 0 changes nothing: {same}; mix a half puts the hem halfway: {half < 1.0e-6}")
+
+    # An item that is placed and turned: the joints are in the mesh's space.
+    item := gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(3.0, 0.5, -2.0),
+        color: 0x808080,
+        turn: 0.8,
+        pitch: 0.2,
+    )
+    back := item.model().inverse() else gfx3d.identity()
+    mut placed := [gfx3d.identity() for _ in 0..34]
+    gfx3d.pose_chains(cloth, coat, mut placed, 4, place: item.model())
+    print("on an item placed and turned: {worst(cloth, coat, placed, 4, back) < 1.0e-5}")
+
+    # A joint that is not the identity at rest keeps what it had, turned.
+    mut posed := [gfx3d.identity() for _ in 0..34]
+    for n in 4..22
+        posed[n].m[12] = 0.5
+    gfx3d.pose_chains(cloth, coat, mut posed, 4)
+    ex, ey, ez := through(posed[4].m, cloth.roots[r] - 0.5, cloth.roots[r + 1], cloth.roots[r + 2])
+    print("a joint moved at rest stays so: {(ex - cloth.roots[r]).abs() < 1.0e-9 and (ey - cloth.roots[r + 1]).abs() < 1.0e-9 and (ez - cloth.roots[r + 2]).abs() < 1.0e-9}")
+
+    # Packed, 64 bytes a joint: the same numbers as 32-bit ones.
+    mut bones := List[u8]()
+    for _ in 0..34
+        for v in still.m
+            bones.push_f32_le(v)
+    gfx3d.pack_chains(cloth, coat, mut bones, 4)
+    gfx3d.pack_chains(cloth, hair, mut bones, 22)
+    mut apart := 0.0
+    for n in 0..34
+        for k in 0..16
+            apart = apart.max((bones.f32_le(n * 64 + k * 4) - pose[n].m[k]).abs())
+    print("packed bytes {bones.len()}, the same numbers: {apart < 1.0e-6}")
+
+    # The scene's wind as air: its level direction at the speed given, the
+    # scene's time, and still air with no wind.
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.0, 5.0), gfx3d.v3(0.0, 1.0, 0.0), 60.0, 1.5),
+        [],
+        0,
+    )
+    calm := scene.air(4.0)
+    scene.wind = gfx3d.v3(0.3, 0.1, -0.4)
+    scene.time = 2.5
+    air := scene.air(4.0)
+    print("air {air.wx} {air.wy} {air.wz} at {air.time}, gust {air.gust} {air.speed} {air.ripple}; calm {calm.wx} {calm.wz}")
+
+    # The air's gust is the scene's (std.gfx3d.42): with gusts of the
+    # scene's own, what `std.chains` works out from the air's numbers is
+    # `scene.gust` at the same place.
+    scene.gusts = gfx3d.Gusts(speed: 1.0, ripple: 0.4, share: 0.5)
+    set := scene.air(4.0)
+    mut gap := 0.0
+    for k in 0..8
+        spot := gfx3d.v3(k.to_float() * 1.7 - 5.0, 1.0, k.to_float() * 0.9)
+        d := (spot.x * set.wx + spot.z * set.wz) / (set.wx * set.wx + set.wz * set.wz).sqrt()
+        felt := 1.0 - set.gust + set.gust * (set.speed * set.time - set.ripple * d).sin()
+        gap = gap.max((felt - scene.gust(spot)).abs())
+    print("gusts of the scene's own: {set.gust} {set.speed} {set.ripple}, the same as scene.gust to {gap < 1.0e-9}")

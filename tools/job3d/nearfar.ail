@@ -1,0 +1,337 @@
+## One person from 1 m to 200 m in one picture (issue 3455): the same figure
+## eight times at growing distances, each drawn at the level
+## `std.gfx3d.detail` chooses from its size on the screen. Up close the hair
+## and the coat move on chains of `std.chains` worked out in full; farther
+## off in the light form; then they hang in their shape at rest with no
+## chains at all; then the whole figure is one mesh.
+##
+## Writes near-far.png in the folder it is run from: the view as the player
+## has it, 1600 by 900, and under it each figure enlarged. Prints the sizes.
+##
+##     ./ail run tools/job3d/nearfar.ail [gpu]
+use std.chains
+use std.env
+use std.fs
+use std.gfx3d
+use std.gfx3d.detail
+use std.gfx3d.render
+use std.image
+use std.image.png
+
+## A sheet of cloth that hangs from an arc: `count` chains of `points` links
+## from the angle `from` to `to` round the y axis, `wide` from it at the top
+## (at height `top`) and `flare` more for each link of `long` below. Its
+## places at rest in `rest` and `roots`, and the mesh with the joints of
+## `gfx3d.pose_chains` from joint `first`.
+fn sheet(
+    count int,
+    points int,
+    from float,
+    to float,
+    wide float,
+    flare float,
+    top float,
+    long float,
+    first int,
+    mut roots List[float],
+    mut rest List[float],
+) gfx3d.Mesh
+    closed := to - from > 6.2
+    spans := if closed then count else count - 1
+    roots.clear()
+    rest.clear()
+    for c in 0..count
+        a := from + (to - from) * c.to_float() / spans.to_float()
+        roots.push(a.cos() * wide)
+        roots.push(top)
+        roots.push(a.sin() * wide)
+        for p in 0..points
+            reach := wide + flare * (p + 1).to_float()
+            rest.push(a.cos() * reach)
+            rest.push(top - (p + 1).to_float() * long)
+            rest.push(a.sin() * reach)
+    across := spans * 4
+    mut positions := List[float]()
+    mut normals := List[float]()
+    mut joints := List[int]()
+    mut weights := List[float]()
+    mut indices := List[int]()
+    for row in 0..points + 1
+        for col in 0..across + 1
+            at := col.to_float() / 4.0
+            c := at.floor().to_int().min(spans - 1)
+            side := at - c.to_float()
+            next := (c + 1) % count
+            a := from + (to - from) * at / spans.to_float()
+            reach := wide + flare * row.to_float()
+            positions.push(a.cos() * reach)
+            positions.push(top - row.to_float() * long)
+            positions.push(a.sin() * reach)
+            normals.push(a.cos())
+            normals.push(0.0)
+            normals.push(a.sin())
+            # The link above this row and the link below it, half and half:
+            # the top row has only the first, the hem only the last.
+            above := (row - 1).max(0)
+            below := row.min(points - 1)
+            joints.push(first + c * points + above)
+            joints.push(first + c * points + below)
+            joints.push(first + next * points + above)
+            joints.push(first + next * points + below)
+            weights.push((1.0 - side) * 0.5)
+            weights.push((1.0 - side) * 0.5)
+            weights.push(side * 0.5)
+            weights.push(side * 0.5)
+    for row in 0..points
+        for col in 0..across
+            i := row * (across + 1) + col
+            j := i + across + 1
+            # Both sides, so that it shows from inside too.
+            for tri in [i, j, i + 1, i + 1, j, j + 1, i, i + 1, j, i + 1, j + 1, j]
+                indices.push(tri)
+    gfx3d.Mesh(
+        positions: positions,
+        normals: normals,
+        indices: indices,
+        joints: joints,
+        weights: weights,
+    )
+
+## The numbers of `from`, three a place, moved by `place` into `to`.
+fn placed(place gfx3d.Mat4, from List[float], mut to List[float])
+    to.clear()
+    m := place.m
+    for k in 0..from.len() / 3
+        x := from[k * 3]
+        y := from[k * 3 + 1]
+        z := from[k * 3 + 2]
+        to.push(m[0] * x + m[4] * y + m[8] * z + m[12])
+        to.push(m[1] * x + m[5] * y + m[9] * z + m[13])
+        to.push(m[2] * x + m[6] * y + m[10] * z + m[14])
+
+## Copies `tile` into the picture `into`, `wide` pixels wide, at `x`, `y`.
+fn paste(mut into List[u8], wide int, tile image.Image, x int, y int)
+    for row in 0..tile.height
+        for col in 0..tile.width
+            from := (row * tile.width + col) * 4
+            to := ((y + row) * wide + x + col) * 4
+            for c in 0..4
+                into[to + c] = tile.pixels[from + c]
+
+## Writes `picture` as the file `name`; what went wrong, or nothing.
+fn save(name str, picture image.Image) !str
+    fs.write_bytes(name, png.encode(picture)?)?
+    ""
+
+fn main() ! render.RenderError
+    args := env.args()
+    mut r := if args.contains("gpu") then render.open() else render.software()
+    distances := [1.0, 3.0, 8.0, 15.0, 30.0, 60.0, 120.0, 200.0]
+    # A face 0.24 m tall: in full from 150 pixels, light from 40, at rest
+    # from 6, one mesh from 0.5, and under that nothing.
+    mut d := detail.detail()
+    people := d.kind(detail.Kind(from: [150.0, 40.0, 6.0, 0.5]))
+    mut hair_roots := List[float]()
+    mut hair_rest := List[float]()
+    mut coat_roots := List[float]()
+    mut coat_rest := List[float]()
+    hair_shape := sheet(13, 5, 0.3, 2.84, 0.15, 0.012, 1.72, 0.06, 1, mut hair_roots, mut hair_rest)
+    coat_shape := sheet(
+        6,
+        3,
+        0.0,
+        6.2831853,
+        0.2,
+        0.03,
+        1.0,
+        0.18,
+        1,
+        mut coat_roots,
+        mut coat_rest,
+    )
+    hair_mesh := r.add_mesh(hair_shape)
+    coat_mesh := r.add_mesh(coat_shape)
+    body := r.add_mesh(gfx3d.box(0.3, 0.55, 0.2))
+    leg := r.add_mesh(gfx3d.box(0.11, 0.9, 0.13))
+    head := r.add_mesh(gfx3d.box(0.19, 0.24, 0.21))
+    whole := r.add_mesh(gfx3d.box(0.42, 1.78, 0.3))
+    ground := r.add_mesh(gfx3d.box(900.0, 0.02, 900.0))
+    full_triangles := (hair_shape.indices.len() + coat_shape.indices.len()) / 3 + 12 * 4
+    mut cloth := chains.chains()
+    mut hairs := List[int]()
+    mut coats := List[int]()
+    mut at := List[gfx3d.Vec3]()
+    mut turns := List[float]()
+    for i, far in distances.enumerate()
+        # From the left of the view to its right, each turned to show its back and side.
+        bearing := [-0.55, -0.2, 0.0, 0.12, 0.24, 0.36, 0.48, 0.6][i]
+        at.push(gfx3d.v3(far * bearing.sin(), 0.0, 0.0 - far * bearing.cos()))
+        turns.push(0.6 - bearing)
+        hairs.push(cloth.add(chains.Garment(
+            chains: 13,
+            points: 5,
+            length: (0.06 * 0.06 + 0.012 * 0.012).sqrt(),
+            keep: 0.94,
+            hold: 0.01,
+            linked: true,
+        )))
+        coats.push(cloth.add(chains.Garment(
+            chains: 6,
+            points: 3,
+            length: (0.18 * 0.18 + 0.03 * 0.03).sqrt(),
+            linked: true,
+            ring: true,
+        )))
+    eye := gfx3d.v3(0.0, 1.6, 0.0)
+    mut scene := gfx3d.scene(
+        gfx3d.camera(eye, gfx3d.v3(0.0, 1.3, -10.0), 62.0, 16.0 / 9.0),
+        [],
+        0x9db4c8,
+    )
+    scene.wind = gfx3d.v3(0.3, 0.0, 0.2)
+    mut roots := List[float]()
+    mut rest := List[float]()
+    mut choices := List[detail.Choice]()
+    mut shares := List[float]()
+    mut stepped := List[int]()
+    # Two seconds, so that the cloth is in the wind and the levels have settled.
+    for f in 0..120
+        scene.time = f.to_float() / 60.0
+        scene.items.clear()
+        choices.clear()
+        shares.clear()
+        stepped.clear()
+        d.view(scene, 900.0, 1.0 / 60.0)
+        scene.items.push(gfx3d.Instance(
+            mesh: ground,
+            at: gfx3d.v3(0.0, -0.01, 0.0),
+            color: 0x6f7a5c,
+        ))
+        for i in 0..distances.len()
+            c := d.pick(people, i, at[i].plus(gfx3d.v3(0.0, 1.62, 0.0)), 0.24)
+            choices.push(c)
+            # The level says how the chains are worked out.
+            effort := if c.level
+                == 0 then chains.FULL else (if c.level == 1 then chains.LIGHT else chains.ASLEEP)
+            share := cloth.fade(hairs[i], effort, 1.0 / 60.0)
+            _ := cloth.fade(coats[i], effort, 1.0 / 60.0)
+            shares.push(share)
+            stepped.push(if share > 0.0 then 13 * 5 + 6 * 3 else 0)
+            if c.level >= 4
+                continue
+            if c.level == 3
+                scene.items.push(gfx3d.Instance(
+                    mesh: whole,
+                    at: at[i].plus(gfx3d.v3(0.0, 0.89, 0.0)),
+                    color: 0x34506b,
+                    turn: turns[i],
+                ))
+                continue
+            mut hair := gfx3d.Instance(mesh: hair_mesh, at: at[i], color: 0x4a2c17, turn: turns[i])
+            mut coat := gfx3d.Instance(mesh: coat_mesh, at: at[i], color: 0x34506b, turn: turns[i])
+            hair.pose = [gfx3d.identity() for _ in 0..1 + 13 * 5]
+            coat.pose = [gfx3d.identity() for _ in 0..1 + 6 * 3]
+            place := hair.model()
+            if share > 0.0
+                placed(place, hair_roots, mut roots)
+                placed(place, hair_rest, mut rest)
+                p := at[i]
+                cloth.set(hairs[i], roots, rest, bodies: [
+                    p.x,
+                    1.58,
+                    p.z,
+                    p.x,
+                    1.66,
+                    p.z,
+                    0.15,
+                    0.15,
+                ])
+                placed(place, coat_roots, mut roots)
+                placed(place, coat_rest, mut rest)
+                cloth.set(coats[i], roots, rest)
+            scene.items.push(hair)
+            scene.items.push(coat)
+            scene.items.push(gfx3d.Instance(
+                mesh: body,
+                at: at[i].plus(gfx3d.v3(0.0, 1.26, 0.0)),
+                color: 0x34506b,
+                turn: turns[i],
+            ))
+            scene.items.push(gfx3d.Instance(
+                mesh: head,
+                at: at[i].plus(gfx3d.v3(0.0, 1.62, 0.0)),
+                color: 0xd9a989,
+                turn: turns[i],
+            ))
+            scene.items.push(gfx3d.Instance(
+                mesh: leg,
+                at: at[i].plus(gfx3d.v3(0.0, 0.45, 0.0)),
+                color: 0x2a2a30,
+                turn: turns[i],
+                scale: gfx3d.v3(2.0, 1.0, 1.0),
+            ))
+        cloth.step(1.0 / 60.0, scene.air(3.0))
+        # The joints, once the chains have moved: the hair and the coat are
+        # the two items before the body, head and legs of each figure.
+        mut n := 1
+        for i in 0..distances.len()
+            if choices[i].level >= 4
+                continue
+            if choices[i].level == 3
+                n += 1
+                continue
+            if shares[i] > 0.0
+                place := scene.items[n].model()
+                gfx3d.pose_chains(
+                    cloth,
+                    hairs[i],
+                    mut scene.items[n].pose,
+                    1,
+                    place: place,
+                    mix: shares[i],
+                )
+                gfx3d.pose_chains(
+                    cloth,
+                    coats[i],
+                    mut scene.items[n + 1].pose,
+                    1,
+                    place: place,
+                    mix: shares[i],
+                )
+            n += 5
+    names := [
+        "hair and coat on chains, in full",
+        "hair and coat on chains, light",
+        "hair and coat at rest, no chains",
+        "one mesh",
+        "nothing",
+    ]
+    for i, far in distances.enumerate()
+        c := choices[i]
+        triangles := if c.level <= 2 then full_triangles else (if c.level == 3 then 12 else 0)
+        print("{far:.0} m: face {c.pixels:.1} pixels tall, level {c.level} ({names[c.level]}), {stepped[i]} points moved, {triangles} triangles")
+    # The view as the player has it, and each figure enlarged under it.
+    wide := 1600
+    high := 900
+    tile := wide / distances.len()
+    under := 300
+    mut sheet_px := [0.to_u8() for _ in 0..wide * (high + under) * 4]
+    paste(mut sheet_px, wide, r.render(scene, wide, high)?, 0, 0)
+    for i in 0..distances.len()
+        # From 3 m away on the line to the player's eye.
+        look := at[i].plus(gfx3d.v3(0.0, 1.0, 0.0))
+        line := gfx3d.v3(0.0 - at[i].x, 0.0, 0.0 - at[i].z).unit()
+        scene.camera = gfx3d.camera(
+            look.plus(line.times(3.0)),
+            look,
+            42.0,
+            tile.to_float() / under.to_float(),
+        )
+        paste(mut sheet_px, wide, r.render(scene, tile, under)?, i * tile, high)
+    told := save("near-far.png", image.Image(
+        width: wide,
+        height: high + under,
+        pixels: bytes.from_list(sheet_px),
+    )) else err
+        "{err}"
+    print(if told == "" then "near-far.png: the view at 62 degrees, 900 pixels high, and each figure enlarged" else told)
