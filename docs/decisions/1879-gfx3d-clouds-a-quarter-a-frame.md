@@ -55,3 +55,17 @@ sees slightly softer edges while it turns, and none when it stands.
 
 Two more small pictures: 2.3 MB at 1920x1080. A frame in which everything is new
 costs what every frame did before. The software renderer is as it was.
+
+## Measured
+
+2026-12-28, 1920x1080, the lit world of `tools/job3d/world.ail` with a walking camera, middle of three runs, ms that the
+clouds add to a frame (RTX 3070: the card's time; M2: a frame in a window):
+
+| | every frame whole | a quarter a frame |
+|---|---|---|
+| RTX 3070, land in view | 0.52 | 0.20 |
+| RTX 3070, sky alone | 0.21 | 0.14 |
+| M2, land in view | 2.7 | 1.0 |
+| M2, sky alone | 0.8 | 0.6 |
+
+One frame of 61 was worked out whole, the first.
