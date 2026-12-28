@@ -2116,6 +2116,7 @@ fn shadow_map(
     scene gfx3d.Scene,
     squares List[gfx3d.ShadowStep],
     textures List[gfx3d.Texture],
+    roof Roof?,
 ) List[float]
     n := gfx3d.SHADOW_SIZE
     mut map := [1.0 for _ in 0..n * n]
@@ -2130,8 +2131,11 @@ fn shadow_map(
         for face in 0..6
             lamp_square(mut map, meshes, scene, textures, lamp, casting, slot, face)
     # What keeps the rain off, seen from above (std.gfx3d.85).
-    if q := scene.rain_square()
-        shadow_square(mut map, meshes, scene, q, textures)
+    if above := roof
+        q := above.square
+        for y in 0..q.side
+            for x in 0..q.side
+                map[(q.y + y) * n + q.x + x] = above.texels[y * q.side + x]
     map
 
 ## A corner of a triangle on its way into a lamp's square: clip x, y, z and w,
@@ -2274,15 +2278,29 @@ fn lamp_triangle(
             if z < map[y * n + x]
                 map[y * n + x] = z
 
-## Draws what casts into one square of the map (std.gfx3d.43).
+## What a frame reads of what keeps the rain off (std.gfx3d.85): the square
+## and its texels, row by row.
+pub struct Roof
+    pub square gfx3d.ShadowStep
+    pub texels List[float]
+
+## The rain's square of `scene` as this picture has it, `none` without one.
+pub fn roofed(meshes List[gfx3d.Mesh], scene gfx3d.Scene, textures List[gfx3d.Texture] = []) Roof?
+    square := scene.rain_square() else return none
+    mut texels := [1.0 for _ in 0..square.side * square.side]
+    shadow_square(mut texels, meshes, scene, square.laid_at(0, 0), textures, n: square.side)
+    Roof(square: square, texels: texels)
+
+## Draws what casts into one square of the map (std.gfx3d.43), whose rows are
+## `n` texels long.
 fn shadow_square(
     mut map List[float],
     meshes List[gfx3d.Mesh],
     scene gfx3d.Scene,
     square gfx3d.ShadowStep,
     textures List[gfx3d.Texture],
+    n int = gfx3d.SHADOW_SIZE,
 )
-    n := gfx3d.SHADOW_SIZE
     lm := square.matrix
     half := 0.5 * square.side.to_float()
     left := square.x.to_float()
@@ -2642,6 +2660,7 @@ pub fn draw(
     eye float = 1.0,
     probed List[probes.Probes] = [],
     grounds List[gfx3d.Ground] = [],
+    roof Roof? = none,
 ) List[u8]
     requires w > 0 and h > 0
     px, _ := draw_deep(
@@ -2654,6 +2673,7 @@ pub fn draw(
         eye: eye,
         probed: probed,
         grounds: grounds,
+        roof: roof,
     )
     px
 
@@ -2850,6 +2870,7 @@ pub fn draw_deep(
     glass_depth List[float] = [],
     probed List[probes.Probes] = [],
     grounds List[gfx3d.Ground] = [],
+    roof Roof? = none,
 )(List[u8], List[float])
     requires w > 0 and h > 0
     # The camera's matrix, shaken in frame `count` of smoothing (std.gfx3d.70).
@@ -2873,7 +2894,12 @@ pub fn draw_deep(
     lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
     squares := scene.shadow_squares(lm, meshes, boxes: boxes)
     slots := gfx3d.shadow_slots(squares)
-    map := if shadows then shadow_map(meshes, scene, squares, textures) else List[float]()
+    # The cover the picture reads: its own when the caller has none.
+    mut above := roof
+    if above == none and shadows
+        above = roofed(meshes, scene, textures: textures)
+    over := if found := above then found.square else none
+    map := if shadows then shadow_map(meshes, scene, squares, textures, above) else List[float]()
     knobs := scene.knobs()
     curve := scene.camera.depth_curve()
     # Water that mirrors follows the line through this frame (std.gfx3d.120).
@@ -2887,7 +2913,7 @@ pub fn draw_deep(
             if found := picture_of(textures, c.picture)
                 if not found.cube and found.more.len() == 0
                     cloudy = found
-    cover := if scene.covered() then gfx3d.rain_slot(scene.rain_square()) else List[float]()
+    cover := if scene.covered() then gfx3d.rain_slot(over) else List[float]()
     mut cones := List[float]()
     if scene.coned()
         cones = gfx3d.cone_block(light.points, most: scene.lamp_limit())
@@ -3065,8 +3091,8 @@ pub fn draw_deep(
         shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
     if block := hazes
         glow_air(mut px, depth, block, scene, w, h, light, map)
-    shower(mut px, depth, scene, w, h, seen, map)
-    splashed(mut px, depth, scene, w, h, seen, map)
+    shower(mut px, depth, scene, w, h, seen, map, over)
+    splashed(mut px, depth, scene, w, h, seen, map, over)
     sparkle(mut px, depth, scene, textures, w, h, seen)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
@@ -3088,11 +3114,12 @@ fn shower(
     h int,
     seen gfx3d.Mat4,
     map List[float],
+    over gfx3d.ShadowStep?,
 )
     count := scene.fallen()
     if count == 0
         return
-    block := scene.rain_block(seen, w, h)
+    block := scene.rain_block(seen, w, h, roof: over)
     for i in 0..count
         drop := gfx3d.rain_drop(block, i, map: map) else continue
         ux := drop.bx - drop.ax
@@ -3134,11 +3161,12 @@ fn splashed(
     h int,
     seen gfx3d.Mat4,
     map List[float],
+    over gfx3d.ShadowStep?,
 )
     count := scene.splash_count()
     if count == 0 or map.len() == 0
         return
-    block := scene.rain_block(seen, w, h)
+    block := scene.rain_block(seen, w, h, roof: over)
     m := seen.m
     for i in 0..count
         ring := gfx3d.rain_splash(block, i, map) else continue

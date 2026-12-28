@@ -1,0 +1,83 @@
+## Rain cover a picture late (std.gfx3d.85, ADR 1882): a picture reads the
+## cover as the picture before had it, and its own when there was none, when
+## the camera jumped and with `RainCover.late` off.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn seen(roof float, z float, wet bool, late bool = true) gfx3d.Scene
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, z), gfx3d.v3(0.0, 0.0, z - 9.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [
+            gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0x807060),
+            gfx3d.Instance(mesh: 1, at: gfx3d.v3(roof, 2.6, 0.0), color: 0x404040),
+        ],
+        0x203040,
+    )
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.05, -1.0, -0.05),
+        ambient: 0.5,
+        diffuse: 0.6,
+        mirror: 1.0,
+        shadows: true,
+    )
+    scene.light.ground_color = 0x202020
+    scene.rain_cover = gfx3d.RainCover(late: late)
+    if wet
+        scene.wetness = 1.0
+        scene.rain = 0.2
+    scene
+
+fn renderer() render.Renderer
+    mut r := render.software()
+    _ := r.add_mesh(gfx3d.box(60.0, 0.2, 60.0))
+    _ := r.add_mesh(gfx3d.box(4.0, 0.2, 4.0))
+    r
+
+fn main() ! render.RenderError
+    # Which drawing is read, and where its middle is.
+    mut keep := gfx3d.CoverKeep()
+    print("nothing kept, dry {seen(0.0, 9.0, false).turn_cover(mut keep) == none}, drawn {keep.drawn != none}")
+    for z, late, what in [
+        (9.0, true, "the first with rain"),
+        (9.0, true, "the next"),
+        (8.5, true, "half a unit on"),
+        (4.6, true, "3.9 units on"),
+        (0.5, true, "4.1 units on"),
+        (0.5, false, "with `late` off"),
+        (0.5, true, "and on again"),
+    ]
+        square := seen(0.0, z, true, late: late).turn_cover(mut keep) else return
+        middle := 0.0 - square.matrix.m[13] / square.matrix.m[9]
+        print("{what}: draws {keep.turn}, reads {keep.read}, its middle at {middle:.4}")
+    mut other := seen(0.0, 0.5, true)
+    other.rain_cover = gfx3d.RainCover(size: 32.0)
+    _ := other.turn_cover(mut keep)
+    print("another size: its own {keep.read == keep.turn}")
+    moved := gfx3d.rain_slot(other.rain_square())
+    square := other.rain_square() else return
+    laid := square.laid_at(0, 0)
+    print("laid elsewhere: the same place {gfx3d.rain_slot(laid)[2] == moved[2] - 1024.0}, from texel {gfx3d.rain_slot(laid)[4]}")
+    # The pictures: what the renderer remembers, against each picture's own.
+    mut r := renderer()
+    mut own := renderer()
+    for roof, z, wet, what in [
+        (0.0, 9.0, false, "dry"),
+        (0.0, 9.0, true, "the first with rain"),
+        (0.0, 9.0, true, "nothing moved"),
+        (3.0, 9.0, true, "the roof moved"),
+        (3.0, 9.0, true, "it stands again"),
+        (0.0, 3.0, true, "it moved and the camera jumped"),
+        (0.0, 3.0, false, "dry again"),
+        (3.0, 3.0, true, "it moved and rain begins"),
+    ]
+        a := r.render(seen(roof, z, wet), 64, 64)?
+        b := own.render(seen(roof, z, wet, late: false), 64, 64)?
+        print("{what}: as with its own cover {a.pixels == b.pixels}")
+    # What is read when the roof moved is where the roof was.
+    _ := r.render(seen(0.0, 9.0, true), 64, 64)?
+    late := r.render(seen(40.0, 9.0, true), 64, 64)?
+    there := own.render(seen(40.0, 9.0, true, late: false), 64, 64)?
+    after := r.render(seen(40.0, 9.0, true), 64, 64)?
+    print("one picture late {late.pixels != there.pixels}, and only one {after.pixels == there.pixels}")

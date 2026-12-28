@@ -33,7 +33,8 @@ other point of a picture in clear weather reads a texture that it draws;
 
 Under snow or a cover (`Scene.grass_weathered`) the map also says how tall a
 blade is, so there the points read it as before, and so do falling rain and
-its rings. Vulkan and the processor's renderer stay as they are: a card that
+its rings (changed by
+[ADR 1882](1882-gfx3d-rain-cover-a-picture-late.md)). Vulkan and the processor's renderer stay as they are: a card that
 draws whole pictures at a time gains nothing from it.
 
 ## Consequences

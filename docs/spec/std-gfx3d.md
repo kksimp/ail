@@ -2679,12 +2679,22 @@ shadows. `rain_open(map, rain_slot(square), x, y, z)` is how open to the
 rain a place is: the share of the 2 by 2 texels around it, counted as
 shadows count theirs (std.gfx3d.14), in which nothing lies more than
 `RAIN_BIAS` (0.2) above it; 1 outside the square, `RAIN_EDGE` (6) texels
-from its edge. A surface's wetness and its share of a puddle (std.gfx3d.82)
+from its edge. On a GPU a picture reads the drawing of that square that the
+picture before made, with the place the square had then, so that nothing
+waits for a drawing of its own picture; what moves under or over a cover
+moves its dry place, and the snow on it, one picture later. It reads its
+own where no picture before made one, as the first with rain, where the
+square is of another size or shape, where its middle went more than
+`COVER_STRIDE` (0.125) of `size / 2` since, as after a camera's jump, and
+with `RainCover.late` false. With nothing moving the two pictures are the
+same, up to 1 level of 255 at a pixel here and there on Vulkan. The
+processor's renderer follows the same rule. The two drawings take 8 MB from
+the first picture with a cover on. A surface's wetness and its share of a puddle (std.gfx3d.82)
 are multiplied by it, so that covered ground is dry, has no puddle and no
 rings (std.gfx3d.83). Veils (std.gfx3d.68) are not covered. A scene without
 `rain_cover` is drawn by shaders without this code (`EXTRA_COVER`) with the
 map it had, as before to the bit; the renderers agree as closely as on
-shadows. *(ADR 1782)*
+shadows. *(ADR 1782, ADR 1882)*
 
 ```ail rules=std.gfx3d.85
 use std.gfx3d
