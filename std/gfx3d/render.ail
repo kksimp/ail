@@ -1783,15 +1783,18 @@ pub fn Renderer.update_open_probes(
 
 ## Hands the probes of `handle` to the graphics card, where there is one.
 fn Renderer.card_probes(mut self, handle int)
+    if self.gpu == none and self.vk == none
+        return
+    # Before the device is taken out, which a read of the renderer would copy.
+    w, h, d, texels := self.held_probes[handle].sampled()
+    floats := self.held_probes[handle].packed()
     if found := self.gpu
         mut device := found
-        w, h, d, texels := self.held_probes[handle].sampled()
-        device.hold_probes(handle, self.held_probes[handle].packed(), (w, h, d), texels)
+        device.hold_probes(handle, floats, (w, h, d), texels)
         self.gpu = device
     if found := self.vk
         mut other := found
-        w, h, d, texels := self.held_probes[handle].sampled()
-        other.hold_probes(handle, self.held_probes[handle].packed(), (w, h, d), texels)
+        other.hold_probes(handle, floats, (w, h, d), texels)
         self.vk = other
 
 ## Keeps what a frame on the GPU cost, with the sides drawn before it. To be
@@ -1901,11 +1904,12 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
         item := scene.items[n]
         if item.mesh < 0 or item.mesh >= self.meshes.len() or not item.eyed()
             continue
-        mesh := self.meshes[item.mesh]
-        low, high := mesh.bounds()
-        if mesh.triangle_count() > 0 and scene.camera.sees(item.model(), low, high)
+        # Read in place: a name for the mesh was a copy of it for every item.
+        low, high := self.meshes[item.mesh].bounds()
+        many := self.meshes[item.mesh].triangle_count()
+        if many > 0 and scene.camera.sees(item.model(), low, high)
             draws += 1
-            triangles += mesh.triangle_count()
+            triangles += many
     _, groups := scene.sparks()
     for group in groups
         draws += 1
@@ -2033,10 +2037,13 @@ fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
     since := self.late_from()
     mut why := ""
     mut failed := false
+    # Asked before the device is taken out: a call of the whole renderer while
+    # it is out copies the device.
+    by := self.shrunk_by(scene_shown)
     if found := self.vk
         mut other := found
         other.slow_live = self.live_ns
-        other.shrunk = self.shrunk_by(scene_shown)
+        other.shrunk = by
         other.present(self.meshes, self.textures, scene_shown) else err
             failed = true
             why = err.why
@@ -2117,9 +2124,10 @@ fn Renderer.share(
     since := self.late_from()
     mut why := ""
     mut failed := false
+    # As in `show`: asked before the device is taken out.
+    dw, dh := self.shrunk(scene_shown, w, h)
     if gpu := self.gpu
         mut device := gpu
-        dw, dh := self.shrunk(scene_shown, w, h)
         device.family = (w, h)
         device.draw_shared(
             self.meshes,

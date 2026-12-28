@@ -37,6 +37,14 @@ Measured in that game, milliseconds a frame (the card's time, middle frame),
 | Street | 16.5 | 20.8 | 16.6 |
 | Feast | 11.4 | 13.2 | 11.0 |
 
+The same on an RTX 3070 at 2560x1440:
+
+| Scene | Two sets | One set | No finishes |
+|---|---|---|---|
+| Walk | 3.96 | 4.36 | 3.95 |
+| Feast, 112 people | 4.57 | 4.67 | 4.26 |
+| Handover | 0.96 | 0.99 | 0.99 |
+
 ## Rejected alternatives
 
 - **Choose by distance** (`Scene.ask_spared`, PR 3518): a draw does without
@@ -52,6 +60,7 @@ Measured in that game, milliseconds a frame (the card's time, middle frame),
 
 - A scene with finishes has up to twice the lit pipelines, and a draw more
   for each mesh that is worn both with a finish and without.
-- On Vulkan a cut-out with a finish is no longer drawn after its own depth
-  (std.gfx3d.25); the other cut-outs are.
+- On Vulkan the cut-outs with a finish have a second color pipeline too, for
+  the frames that draw the depth of cut-outs first (std.gfx3d.25). The trial
+  left them out, which made hair cards in a crowd dearer.
 - A finish still costs its shader far away.
