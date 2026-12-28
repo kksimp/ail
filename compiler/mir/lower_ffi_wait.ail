@@ -1,0 +1,29 @@
+## `extern c "ail:wait LIB" fn NAME_parked(..)` (ADR 1877), for std alone: a call of the C function NAME of LIB that may
+## sleep for long, such as a wait for the graphics card. `rt.ffi_wait` counts the thread as parked for the collector
+## meanwhile. The arguments are at most six integers or raw pointers.
+use ast
+
+WAIT_LIB := "ail:wait "
+WAIT_NAME := "_parked"
+WAIT_ARGS := 6
+
+fn Lower.lower_extern_wait(mut self, f ast.FnDecl, lib str, name str, params List[int])
+    sig := sigs.get(name) else return
+    mut words := f.name.ends_with(WAIT_NAME) and params.len() <= WAIT_ARGS and ffi_k < FFI_CELLS
+    for t in sig.params
+        if t == Ty.Float or t == Ty.F32 or t.is_fn()
+            words = false
+    if not words or sig.ret == Ty.Float or sig.ret == Ty.F32
+        problem(
+            f.pos,
+            "`extern c fn {f.name}`: a parked call is `NAME{WAIT_NAME}` with up to {WAIT_ARGS} integers or pointers",
+        )
+        return
+    symbol := f.name.slice(0, f.name.len() - WAIT_NAME.len())
+    mut args := [self.ffi_bound(lib.slice(WAIT_LIB.len(), lib.len()), symbol, f.pos)]
+    args.extend(params)
+    while args.len() <= WAIT_ARGS
+        args.push(konst(0, Ty.Int))
+    r := call("rt.ffi_wait", args, Ty.Int)
+    finish(return_of(if sig.ret.is_unit() then -1 else self.ffi_result(r, sig.ret)))
+    end_fn(name, f.pos)

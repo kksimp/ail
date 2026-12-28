@@ -1,0 +1,51 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## C calls that sleep for long (ADR 1877, mem.gc.2): while the thread is in one it counts as parked for the collector, as
+## a thread asleep in `futex_wait` does, so a stop does not wait for the graphics card. Only the calls declared
+## `extern c "ail:wait LIB" fn NAME_parked` go this way (lower_ffi_wait.ail).
+##
+## What such a call must keep to: it does not call back into AIL (`ffi_cb_ok` traps if it does), and whatever memory it reads
+## or writes is C's own, or belongs to a block that an argument points into. The collector may run, mark, sweep
+## and free all the while.
+
+## The most arguments of such a call, integers or pointers.
+FFI_WAIT_ARGS := 6
+
+fn ffi_wait(f int, a int, b int, c int, d int, e int, g int) int
+    # The frame is a block the collector reads: an argument that points into a block keeps it.
+    fr := alloc(8 * (FW_STK + FFI_WAIT_ARGS), KIND_LDATA)
+    for i in 0..FW_STK + FFI_WAIT_ARGS
+        store64(fr + 8 * i, 0)
+    store64(fr, f)
+    store64(fr + 8 * FW_INT, a)
+    store64(fr + 8 * (FW_INT + 1), b)
+    store64(fr + 8 * (FW_INT + 2), c)
+    store64(fr + 8 * (FW_INT + 3), d)
+    if target() == 3
+        store64(fr + 8 * FW_STK, e)
+        store64(fr + 8 * (FW_STK + 1), g)
+        store64(fr + 8 * FW_NST, 2)
+    else
+        store64(fr + 8 * (FW_INT + 4), e)
+        store64(fr + 8 * (FW_INT + 5), g)
+    # With one thread there is no stop to hold up, and none can begin while it is in here.
+    if load64(global(MULTI)) == 0
+        ffi_wait_call(fr)
+        return load64(fr + 8 * FW_RI)
+    s := blocked_enter()
+    ffi_wait_call(fr)
+    blocked_leave(s)
+    load64(fr + 8 * FW_RI)
+
+fn ffi_wait_call(fr int)
+    if target() == 3
+        ffi_ccall_win(fr)
+    else
+        ffi_ccall(fr)
+
+## Whether this thread counts as parked: AIL code must not run then.
+fn ffi_in_wait() bool
+    if load64(global(MULTI)) == 0
+        return false
+    atomic_load(load64(global(TASKS)) + P_PARK + 8 * thread_slot()) != 0

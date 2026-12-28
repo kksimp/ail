@@ -22,6 +22,9 @@ extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(
     f int,
 ) int
 
+## `objc_msgSend` for a message that sleeps until the card is done: the thread counts as parked for the collector
+## meanwhile (ADR 1877), so nothing in the call may use AIL's memory.
+extern c "ail:wait /usr/lib/libobjc.A.dylib" fn objc_msgSend_parked(r int, s int) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_getClass(name *u8) int
 extern c "/usr/lib/libobjc.A.dylib" fn sel_registerName(name *u8) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_autoreleasePoolPush() int
@@ -4392,6 +4395,12 @@ fn sel(name str) int
 
 fn class_of(name str) int
     objc_named(name, true)
+
+## Waits until the card has done the command buffer `command`.
+fn wait_done(command int)
+    s := sel("waitUntilCompleted")
+    unsafe
+        _ := objc_msgSend_parked(command, s)
 
 fn msg0(o int, name str) int
     s := sel(name)
@@ -9232,7 +9241,7 @@ fn Metal.settle(mut self) ! MetalError
     first := self.flight_first
     self.flight = 0
     self.flight_first = 0
-    msg0(command, "waitUntilCompleted")
+    wait_done(command)
     status := msg0(command, "status")
     if status == 4
         if found := self.flight_cost
@@ -9287,5 +9296,5 @@ pub fn keep_flight(command int)
 ## Waits until the GPU has finished `command`, and lets go of it.
 pub fn landed(command int)
     if command != 0
-        msg0(command, "waitUntilCompleted")
+        wait_done(command)
         msg0(command, "release")

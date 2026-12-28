@@ -21,6 +21,9 @@ extern c "ail:rt" fn gpu_vec_free(tok int) int
 extern c "ail:rt" fn gpu_vec_addr(b bytes) int
 extern c "ail:rt" fn gpu_vec_mapped(b bytes) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(r int, s int, a int, b int, c int, d int) int
+## `objc_msgSend` for a message that sleeps until the device is done: the thread counts as parked for the collector
+## meanwhile (ADR 1877), so nothing in the call may use AIL's memory.
+extern c "ail:wait /usr/lib/libobjc.A.dylib" fn objc_msgSend_parked(r int, s int) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_getClass(name *u8) int
 extern c "/usr/lib/libobjc.A.dylib" fn sel_registerName(name *u8) int
 extern c "/System/Library/Frameworks/Metal.framework/Metal" fn MTLCreateSystemDefaultDevice() int
@@ -257,6 +260,12 @@ fn msg0(o int, name str) int
     s := sel(name)
     unsafe
         objc_msgSend(o, s, 0, 0, 0, 0)
+
+## Waits until the device has done the command buffer `cmd`.
+fn wait_done(cmd int)
+    s := sel("waitUntilCompleted")
+    unsafe
+        _ := objc_msgSend_parked(cmd, s)
 
 fn msg1(o int, name str, a int) int
     s := sel(name)
@@ -643,7 +652,7 @@ fn Device.encode(self, cmd int, p Pipeline, bufs List[Buffer], consts List[int],
 fn Device.finish(self, cmd int) ! GpuError
     unsafe
         msg0(cmd, "commit")
-        msg0(cmd, "waitUntilCompleted")
+        wait_done(cmd)
         status := msg0(cmd, "status")
         if status != 4
             return GpuError(why: "std.gpu.5: the kernel did not complete (status {status}): {error_text(msg0(cmd, "error"))}")
@@ -729,7 +738,7 @@ pub fn Device.run_chunks_with(self, chunks List[List[Job]], opts int) ! GpuError
                 # 4, Error 5.
                 while objc_msgSend(cmds[i], s_status, 0, 0, 0, 0) < 4
                     continue
-            msg0(cmds[i], "waitUntilCompleted")
+            wait_done(cmds[i])
         t_end := if timing then host_seconds() else 0.0
         if timing
             mut busy := 0.0
@@ -818,7 +827,7 @@ pub fn Device.wait_prepared(self, p Prepared, opts int) ! GpuError
             if opts / ENC_SPIN % 2 == 1 and i == p.cmds.len() - 1
                 while objc_msgSend(p.cmds[i], s_status, 0, 0, 0, 0) < 4
                     continue
-            msg0(p.cmds[i], "waitUntilCompleted")
+            wait_done(p.cmds[i])
         msg0(p.cbuf, "release")
         for cmd in p.cmds
             status := msg0(cmd, "status")
@@ -3744,7 +3753,7 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueSubmit(
     fence int,
 ) i32
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueWaitIdle(queue int) i32
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkQueueWaitIdle_parked(queue int) i32
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateQueryPool(
     dev int,
@@ -4433,7 +4442,7 @@ fn vk_transfer(vk int, src int, dst int, soff int, doff int, n int, to_dev bool)
         si.offset(6).write(addr_int(cb))
         queue := vk_st(vk, 3)
         vk_check(vkQueueSubmit(queue, 1, addr_int(si), 0), "vkQueueSubmit")?
-        vk_check(vkQueueWaitIdle(queue), "vkQueueWaitIdle")?
+        vk_check(vkQueueWaitIdle_parked(queue), "vkQueueWaitIdle")?
         vkFreeCommandBuffers(dev, vk_st(vk, 5), 1, addr_int(cb))
 
 ## A pipeline of the SPIR-V `code` (entry `main`) over `nbufs` storage buffers at bindings 0.. and `nconsts` 32-bit
@@ -4891,7 +4900,7 @@ fn Device.vk_submit(
         vk_check(vkQueueSubmit(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
         mem.free(si)
         t2 := time.mono_ns()
-        vk_check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        vk_check(vkQueueWaitIdle_parked(self.queue), "vkQueueWaitIdle")?
         if qpool != 0
             t3 := time.mono_ns()
             ms := vk_query_ms(self.dev, qpool, nq, vk_st(self.vk, VK_ST_TSP))
@@ -5066,7 +5075,7 @@ fn Device.vk_replay(
             si.offset(5).write(1)
             si.offset(6).write(addr_int(cbs))
             vk_check(vkQueueSubmit(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
-            vk_check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+            vk_check(vkQueueWaitIdle_parked(self.queue), "vkQueueWaitIdle")?
             mem.free(cbs)
             mem.free(si)
     if timing > 0
@@ -5483,7 +5492,7 @@ extern c "libcuda.so.1|nvcuda.dll" fn cuEventRecord(ev int, stream int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuEventElapsedTime(ms int, start int, end int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuEventDestroy_v2(ev int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuStreamCreate(out int, flags int) i32
-extern c "libcuda.so.1|nvcuda.dll" fn cuStreamSynchronize(stream int) i32
+extern c "ail:wait libcuda.so.1|nvcuda.dll" fn cuStreamSynchronize_parked(stream int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuStreamWaitEvent(stream int, ev int, flags int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuStreamBeginCapture_v2(stream int, mode int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuStreamEndCapture(stream int, out int) i32
@@ -5991,7 +6000,7 @@ fn Device.cu_replay(self, live List[Job], arena int, wait bool, t0 int) bool ! G
             cu_check(cuGraphLaunch(self.libs.cu_exec, stream), "cuGraphLaunch")?
             b := cu_event_on(stream)
             t2 := time.mono_ns()
-            cu_check(cuStreamSynchronize(stream), "the kernels")?
+            cu_check(cuStreamSynchronize_parked(stream), "the kernels")?
             t3 := time.mono_ns()
             io.eprint("cuda replay: {live.len()} jobs, prepared in {(t1 - t0).to_float() / 1000000.0:.3} ms, launched in {(t2 - t1).to_float() / 1000000.0:.3} ms, device {cu_event_ms(a, b):.3} ms, wall {(t3 - t0).to_float() / 1000000.0:.3} ms")
             cuEventDestroy_v2(a)
@@ -5999,7 +6008,7 @@ fn Device.cu_replay(self, live List[Job], arena int, wait bool, t0 int) bool ! G
         else
             cu_check(cuGraphLaunch(self.libs.cu_exec, stream), "cuGraphLaunch")?
         if wait
-            cu_check(cuStreamSynchronize(stream), "the kernels")?
+            cu_check(cuStreamSynchronize_parked(stream), "the kernels")?
             if ordered
                 # the graph waited for the copies made before it
                 cu_stage_done(self.libs.cu_pin)
