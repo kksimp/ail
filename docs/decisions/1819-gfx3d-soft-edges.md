@@ -63,7 +63,7 @@ their hair should be visible but doesn't need every strand perfect".
 
 - Close hair is shaded twice where its alpha is between 0 and the cutoff
   or on the solid part's edge; a pixel all inside the solid part, or with
-  alpha 0, is thrown away in the second draw (on Metal before it is lit).
+  alpha 0, is thrown away in the second draw, before it is lit.
 - A sheet seen nearly edge-on, whose alpha averages to under the cutoff, is
   a haze where the plain cut-out shows dashes.
 - The second draw's pipelines are made in the first frame that needs them.

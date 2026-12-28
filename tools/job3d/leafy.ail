@@ -1,0 +1,232 @@
+## What cut-outs cost (std.gfx3d.25): a clearing in a wood, whose leaves, grass
+## or fences are cards with holes, over the same trunks and ground.
+##
+##     ./ail build tools/job3d/leafy.ail -o leafy
+##     ./leafy WHAT [lit] [FRAMES] [WIDTH HEIGHT]
+##
+## WHAT: `bare` (nothing is cut out), `leaves`, `grass`, `fences` or `all`. With
+## `lit` the frame has what a game's has: shadows in three steps, sky light,
+## eight lamps, fog, tone and mirrored surroundings; without it the sun alone.
+## Prints the last picture's sum, so that two builds can be told apart, and the
+## middle of the card's times.
+use std.env
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn middle(times List[float]) float
+    mut sorted := times
+    sorted.sort()
+    if sorted.len() == 0 then 0.0 else sorted[sorted.len() / 2]
+
+## A number from 0 to 1 that `n` alone gives.
+fn chance(n int) float
+    mut x := (n * 1103515245 + 12345) % 2147483648
+    x = (x * 1103515245 + 12345) % 2147483648
+    (x / 65536 % 1000).to_float() / 1000.0
+
+fn part_of(x float) float
+    x - x.floor()
+
+## A picture of leaves, blades or a fence's bars: about a third is there.
+fn holed(what str) image.Image
+    side := 128
+    mut px := List[u8]()
+    for y in 0..side
+        for x in 0..side
+            u := x.to_float() / side.to_float()
+            v := y.to_float() / side.to_float()
+            there := match what
+                "leaves" =>
+                    # Round leaves on a grid, each a little off its place.
+                    cell := (u * 6.0).to_int() * 7 + (v * 6.0).to_int() * 31
+                    a := part_of(u * 6.0) - 0.35 - 0.3 * chance(cell)
+                    b := part_of(v * 6.0) - 0.35 - 0.3 * chance(cell + 500)
+                    1.0 - (a * a + b * b) * 9.0
+                "grass" =>
+                    # Blades that narrow to the top.
+                    a := (part_of(u * 12.0) - 0.5).abs()
+                    0.9 - a * 2.6 / (0.15 + v).min(1.0) + 0.3 * v
+                _ =>
+                    a := (part_of(u * 8.0) - 0.5).abs()
+                    if v > 0.2 and v < 0.28 or a < 0.17 then 1.0 else 0.0
+            alpha := (there * 255.0).max(0.0).min(255.0)
+            px.extend([
+                (90.0 + 60.0 * u).to_int().to_u8(),
+                (120.0 + 80.0 * v).to_int().to_u8(),
+                60.to_u8(),
+                alpha.to_int().to_u8(),
+            ])
+    image.Image(width: side, height: side, pixels: bytes.from_list(px))
+
+## `many` upright or thrown cards of `wide` by `high` in a box of `room`.
+fn cards(many int, wide float, high float, room gfx3d.Vec3, upright bool) gfx3d.Mesh
+    mut p := List[float]()
+    mut n := List[float]()
+    mut uv := List[float]()
+    mut on := List[int]()
+    for k in 0..many
+        turn := chance(k * 13 + 1) * 6.28
+        lean := if upright then 0.0 else (chance(k * 13 + 2) - 0.5) * 2.4
+        at := gfx3d.v3(
+            (chance(k * 13 + 3) - 0.5) * room.x,
+            chance(k * 13 + 4) * room.y,
+            (chance(k * 13 + 5) - 0.5) * room.z,
+        )
+        across := gfx3d.v3(turn.cos(), 0.0, turn.sin())
+        up := gfx3d.v3(-turn.sin() * lean.sin(), lean.cos(), turn.cos() * lean.sin())
+        out := across.cross(up)
+        from := p.len() / 3
+        for c in 0..4
+            s := if c == 1 or c == 2 then 0.5 else -0.5
+            t := if c > 1 then 1.0 else 0.0
+            q := at.plus(across.times(s * wide)).plus(up.times(t * high))
+            p.extend([q.x, q.y, q.z])
+            n.extend([out.x, out.y, out.z])
+            uv.extend([s + 0.5, 1.0 - t])
+        on.extend([from, from + 1, from + 2, from, from + 2, from + 3])
+    gfx3d.Mesh(positions: p, normals: n, uvs: uv, indices: on)
+
+fn plain_side(k int) image.Image
+    mut px := List[u8]()
+    for y in 0..64
+        for x in 0..64
+            px.extend([(120 + k * 8).to_u8(), (150 + y).to_u8(), 230, 255])
+    image.Image(width: 64, height: 64, pixels: bytes.from_list(px))
+
+fn main() ! render.RenderError
+    args := env.args()
+    what := if args.len() > 0 then args[0] else "all"
+    lit := args.contains("lit")
+    mut sizes := List[int]()
+    for word in args
+        if given := word.to_int()
+            sizes.push(given)
+    frames := if sizes.len() > 0 then sizes[0] else 200
+    w := if sizes.len() > 2 then sizes[1] else 2560
+    h := if sizes.len() > 2 then sizes[2] else 1440
+    mut r := render.open_gpu()?
+    ground := r.add_mesh(gfx3d.box(120.0, 0.2, 120.0))
+    trunk := r.add_mesh(gfx3d.box(0.4, 5.0, 0.4))
+    crown := r.add_mesh(cards(90, 1.3, 1.3, gfx3d.v3(3.2, 2.6, 3.2), false))
+    tuft := r.add_mesh(cards(120, 0.7, 0.6, gfx3d.v3(4.0, 0.0, 4.0), true))
+    rail := r.add_mesh(cards(1, 4.0, 1.4, gfx3d.v3(0.0, 0.0, 0.0), true))
+    leaf := r.add_texture(holed("leaves"))
+    blade := r.add_texture(holed("grass"))
+    bars := r.add_texture(holed("fences"))
+    mut items := [gfx3d.Instance(
+        mesh: ground,
+        at: gfx3d.v3(0.0, -0.1, 0.0),
+        color: 0x607040,
+        rough: 0.9,
+    )]
+    for k in 0..220
+        x := (chance(k * 5 + 7) - 0.5) * 70.0
+        z := (chance(k * 5 + 8) - 0.5) * 70.0
+        if x.abs() < 4.0 and z > 0.0
+            continue
+        items.push(gfx3d.Instance(
+            mesh: trunk,
+            at: gfx3d.v3(x, 2.5, z),
+            color: 0x6b5138,
+            rough: 0.8,
+        ))
+        if what == "leaves" or what == "all"
+            items.push(gfx3d.Instance(
+                mesh: crown,
+                at: gfx3d.v3(x, 3.4, z),
+                color: 0xffffff,
+                texture: leaf,
+                cutoff: 0.5,
+                through: 0.4,
+                rough: 0.7,
+                turn: chance(k) * 6.28,
+            ))
+    if what == "grass" or what == "all"
+        for k in 0..225
+            items.push(gfx3d.Instance(
+                mesh: tuft,
+                at: gfx3d.v3(
+                    (k % 15).to_float() * 3.6 - 25.0,
+                    0.0,
+                    (k / 15).to_float() * 3.6 - 20.0,
+                ),
+                color: 0xffffff,
+                texture: blade,
+                cutoff: 0.5,
+                through: 0.4,
+                rough: 0.8,
+                turn: chance(k) * 6.28,
+                casts: false,
+            ))
+    if what == "fences" or what == "all"
+        for k in 0..60
+            items.push(gfx3d.Instance(
+                mesh: rail,
+                at: gfx3d.v3((k % 6).to_float() * 4.0 - 10.0, 0.0, 26.0 - (k / 6).to_float() * 4.0),
+                color: 0xffffff,
+                texture: bars,
+                cutoff: 0.5,
+                rough: 0.8,
+                turn: 0.0 - chance(1) * 6.28,
+            ))
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(
+            gfx3d.v3(0.0, 1.7, 30.0),
+            gfx3d.v3(0.0, 2.2, 0.0),
+            60.0,
+            w.to_float() / h.to_float(),
+        ),
+        items: items,
+        light: gfx3d.Light(
+            dir: gfx3d.v3(-0.5, -1.0, -0.4).unit(),
+            ambient: 0.35,
+            diffuse: 0.8,
+            shadows: true,
+        ),
+        background: 0x9db8d0,
+    )
+    if lit
+        scene.light.shadow_steps = 3
+        scene.light.ground_color = 0x4a4030
+        scene.light.ambient_color = 0xbcd0ff
+        scene.light.sun_color = 0xfff0d8
+        scene.light.mirror = 1.0
+        scene.environment = r.add_environment([plain_side(k) for k in 0..6])
+        scene.fog = gfx3d.Fog(color: 0x9db8d0, density: 0.004)
+        scene.grade = gfx3d.Grade(exposure: 1.25)
+        for k in 0..8
+            scene.light.points.push(gfx3d.PointLight(
+                at: gfx3d.v3((k % 4).to_float() * 6.0 - 9.0, 2.5, 22.0 - (k / 4).to_float() * 8.0),
+                color: 0xffb060,
+                strength: 2.0,
+                reach: 9.0,
+            ))
+    r.prepare(scene, w, h)?
+    mut card := List[float]()
+    mut opaque := List[float]()
+    mut program := List[float]()
+    mut draws := 0
+    mut sum := 0
+    # A shader set asked for in play is ready some frames later, so the first
+    # are not counted.
+    for f in 0..frames + 40
+        x := (f.to_float() * 0.02).sin() * 2.0
+        scene.camera = gfx3d.camera(
+            gfx3d.v3(x, 1.7, 30.0),
+            gfx3d.v3(0.0, 2.2, 0.0),
+            60.0,
+            w.to_float() / h.to_float(),
+        )
+        shot := r.render(scene, w, h)?
+        if f < 40
+            continue
+        if times := r.timings()
+            card.push((times.gpu_ms else 0.0) - (times.copy_ms else 0.0))
+            opaque.push(times.opaque_ms else 0.0)
+            program.push(times.cpu_ms)
+            draws = times.draws
+        if f == frames + 39
+            for at in 0..shot.pixels.len()
+                sum = (sum * 31 + shot.pixels[at].to_int()) % 1000000007
+    print("{r.backend()} {what}{if lit then " lit" else ""} {w}x{h}: picture {sum}, {draws} draws, card {middle(card):.3} ms, of it the color pass {middle(opaque):.3} ms, program {middle(program):.3} ms")

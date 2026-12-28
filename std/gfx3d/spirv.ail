@@ -2531,6 +2531,140 @@ fn mesh_fragment(
             b.float_t,
             [far_side, through],
         )])
+    # How much of the pixel is there; the pictures read before pixels are
+    # thrown away; and how the place in them changes to the next pixel.
+    mut solid_share := 0
+    mut broad := 0
+    mut given := 0
+    mut steps_of := ways
+    if lit and lamps.finishes and lamps.strands
+        strand_way(
+            mut m,
+            b,
+            d,
+            mut lamps,
+            glsl,
+            unit,
+            emit(mut m, 61, v2, [in_uv]),
+            v2,
+            emit(mut m, 61, b.v3, [in_tint]),
+        )
+    if lit and not layered and not veiled and (extras & gfx3d.EXTRA_CUTOUTS) != 0
+        if early == 0
+            early = read_edge(
+                mut m,
+                b,
+                d,
+                lamps,
+                glsl,
+                sampled_t,
+                picture,
+                uv,
+                ways,
+                carved,
+                front_uv,
+            )
+        if (extras & gfx3d.EXTRA_PATCHES) != 0
+            broad = read_broad(mut m, b, lamps, sampled_t, picture, v2, uv, ways, carved)
+        if glows
+            given = read_at(mut m, b, sampled_t, given_off, uv, ways, carved)
+        if dyed and ways.len() == 0
+            # OpDPdx 207, OpDPdy 208.
+            steps_of = [emit(mut m, 207, v2, [uv]), emit(mut m, 208, v2, [uv])]
+        # Only a shader for cut-outs throws pixels away: one that may do so makes a
+        # GPU shade a pixel before it knows whether something nearer hides it, so
+        # the items with no cut-off are drawn by one that never does.
+        # After every sample that asks its neighbours, for a pixel thrown away
+        # takes no part in derivatives, and before the light, which none of
+        # its pixels needs then. OpSelectionMerge 247, OpKill 252;
+        # OpFOrdLessThan 184.
+        alpha := emit(mut m, 81, b.float_t, [early, 3])
+        cutoff := cut_at
+        mut hole := emit(mut m, 184, d.bool_t, [alpha, cutoff])
+        if covered
+            # A cut-out's edge (std.gfx3d.47): the alpha written says how much
+            # of the pixel is inside, 0.5 where the texture's alpha crosses the
+            # cutoff and all or none one pixel to either side, and the pipeline
+            # turns it into samples. OpFwidth 209, OpFOrdGreaterThan 186,
+            # OpFOrdLessThanEqual 188.
+            wide := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 209, b.float_t, [alpha]),
+                lamps.tiny,
+            ])
+            inside := emit(mut m, 12, b.float_t, [
+                glsl,
+                43,
+                emit(mut m, 129, b.float_t, [
+                    emit(mut m, 136, b.float_t, [
+                        emit(mut m, 131, b.float_t, [alpha, cutoff]),
+                        wide,
+                    ]),
+                    lamps.half,
+                ]),
+                b.zero,
+                b.one,
+            ])
+            cut := emit(mut m, 186, d.bool_t, [cutoff, b.zero])
+            hole = emit(mut m, 167, d.bool_t, [cut, emit(mut m, 188, d.bool_t, [inside, b.zero])])
+            solid_share = emit(mut m, 169, b.float_t, [cut, inside, b.one])
+        if fringed and lamps.finishes
+            # The soft edge of a cut-out (std.gfx3d.113): the pixels its
+            # cutoff leaves out, each as see-through as its alpha is under
+            # the cutoff, and the pixels of its edge, of whose samples the
+            # first draw left some (std.gfx3d.47). OpLogicalOr 166,
+            # OpFOrdLessThanEqual 188, OpFOrdGreaterThanEqual 190, OpFwidth
+            # 209; GLSL.std.450 FMin 37, FMax 40.
+            edge_share := emit(mut m, 133, b.float_t, [
+                emit(mut m, 12, b.float_t, [
+                    glsl,
+                    37,
+                    emit(mut m, 136, b.float_t, [alpha, emit(mut m, 12, b.float_t, [
+                        glsl,
+                        40,
+                        cutoff,
+                        lamps.tiny,
+                    ])]),
+                    b.one,
+                ]),
+                lamps.fringe,
+            ])
+            edge_wide := emit(mut m, 12, b.float_t, [
+                glsl,
+                40,
+                emit(mut m, 209, b.float_t, [alpha]),
+                lamps.tiny,
+            ])
+            within := emit(mut m, 129, b.float_t, [
+                emit(mut m, 136, b.float_t, [
+                    emit(mut m, 131, b.float_t, [alpha, cutoff]),
+                    edge_wide,
+                ]),
+                lamps.half,
+            ])
+            hole = emit(mut m, 166, d.bool_t, [
+                emit(mut m, 190, d.bool_t, [within, b.one]),
+                emit(mut m, 188, d.bool_t, [edge_share, b.zero]),
+            ])
+            solid_share = edge_share
+        # OpLogicalOr 166.
+        hole = emit(mut m, 166, d.bool_t, [hole, fade_gone(
+            mut m,
+            b,
+            d.bool_t,
+            glsl,
+            fades,
+            fade_code,
+            emit(mut m, 61, b.v4, [coord]),
+        )])
+        gone := m.id()
+        kept := m.id()
+        m.op(247, [kept, 0])
+        m.op(250, [hole, gone, kept])
+        m.op(248, [gone])
+        m.op(252, [])
+        m.op(248, [kept])
     mut added := lambert
     mut share := b.one
     if shadows
@@ -2635,18 +2769,6 @@ fn mesh_fragment(
         # color gets.
         lamps.kept = sheen_keep(mut m, b, lamps, glsl, unit)
         added = emit(mut m, 133, b.float_t, [added, lamps.kept])
-        if lamps.strands
-            strand_way(
-                mut m,
-                b,
-                d,
-                mut lamps,
-                glsl,
-                unit,
-                emit(mut m, 61, v2, [in_uv]),
-                v2,
-                emit(mut m, 61, b.v3, [in_tint]),
-            )
     sun := emit(mut m, 61, b.v3, [in_sun])
     mut ambient := emit(mut m, 61, b.v3, [in_ambient])
     if lit
@@ -2716,7 +2838,7 @@ fn mesh_fragment(
             v2,
             int2,
             uv,
-            ways,
+            steps_of,
             row,
         )
         if front_uv != 0
@@ -2744,7 +2866,7 @@ fn mesh_fragment(
                 v2,
                 int2,
                 front_uv,
-                ways,
+                steps_of,
                 row,
             )
             both := emit(mut m, 12, b.v3, [glsl, 46, seen, stone, thrice(mut m, b, covering)])
@@ -2758,16 +2880,15 @@ fn mesh_fragment(
         # smallest copy (OpImageSampleExplicitLod 88 with a level past the
         # last), by the item's `patches`. GLSL.std.450 FMax 40, FClamp 43.
         held := emit(mut m, 61, sampled_t, [picture])
-        mut far_ways := List[int]()
-        for way in ways
-            far_ways.push(emit(mut m, 142, v2, [way, lamps.patchc[2]]))
-        wide := read_at(
+        wide := if broad != 0 then broad else read_broad(
             mut m,
             b,
+            lamps,
             sampled_t,
             picture,
-            emit(mut m, 142, v2, [uv, lamps.patchc[2]]),
-            far_ways,
+            v2,
+            uv,
+            ways,
             carved,
         )
         mean := emit(mut m, 88, b.v4, [held, uv, 2, lamps.patchc[3]])
@@ -2932,7 +3053,15 @@ fn mesh_fragment(
         ])
     if glows
         # The emissive map's colors, added when the item names one.
-        own_light := read_at(mut m, b, sampled_t, given_off, uv, ways, carved)
+        own_light := if given != 0 then given else read_at(
+            mut m,
+            b,
+            sampled_t,
+            given_off,
+            uv,
+            ways,
+            carved,
+        )
         mut rgb_given := emit(mut m, 79, b.v3, [own_light, own_light, 0, 1, 2])
         # Without the lamps every item drawn by this shader has the map.
         if lit
@@ -3079,103 +3208,9 @@ fn mesh_fragment(
             emit(mut m, 169, b.float_t, [plus, b.zero, shown]),
         ])
     elif lit and not layered and (extras & gfx3d.EXTRA_CUTOUTS) != 0
-        # Only a shader for cut-outs throws pixels away: one that may do so makes a
-        # GPU shade a pixel before it knows whether something nearer hides it, so
-        # the items with no cut-off are drawn by one that never does.
-        # After every sample, so that a discarded pixel takes no part in
-        # derivatives. OpSelectionMerge 247, OpKill 252; OpFOrdLessThan 184.
-        alpha := emit(mut m, 81, b.float_t, [texel, 3])
-        cutoff := cut_at
-        mut hole := emit(mut m, 184, d.bool_t, [alpha, cutoff])
-        if covered
-            # A cut-out's edge (std.gfx3d.47): the alpha written says how much
-            # of the pixel is inside, 0.5 where the texture's alpha crosses the
-            # cutoff and all or none one pixel to either side, and the pipeline
-            # turns it into samples. OpFwidth 209, OpFOrdGreaterThan 186,
-            # OpFOrdLessThanEqual 188.
-            wide := emit(mut m, 12, b.float_t, [
-                glsl,
-                40,
-                emit(mut m, 209, b.float_t, [alpha]),
-                lamps.tiny,
-            ])
-            inside := emit(mut m, 12, b.float_t, [
-                glsl,
-                43,
-                emit(mut m, 129, b.float_t, [
-                    emit(mut m, 136, b.float_t, [
-                        emit(mut m, 131, b.float_t, [alpha, cutoff]),
-                        wide,
-                    ]),
-                    lamps.half,
-                ]),
-                b.zero,
-                b.one,
-            ])
-            cut := emit(mut m, 186, d.bool_t, [cutoff, b.zero])
-            hole = emit(mut m, 167, d.bool_t, [cut, emit(mut m, 188, d.bool_t, [inside, b.zero])])
-            out = emit(mut m, 80, b.v4, [r, g, bl, emit(
-                mut m,
-                169,
-                b.float_t,
-                [cut, inside, b.one],
-            )])
-        if fringed and lamps.finishes
-            # The soft edge of a cut-out (std.gfx3d.113): the pixels its
-            # cutoff leaves out, each as see-through as its alpha is under
-            # the cutoff, and the pixels of its edge, of whose samples the
-            # first draw left some (std.gfx3d.47). OpLogicalOr 166,
-            # OpFOrdLessThanEqual 188, OpFOrdGreaterThanEqual 190, OpFwidth
-            # 209; GLSL.std.450 FMin 37, FMax 40.
-            edge_share := emit(mut m, 133, b.float_t, [
-                emit(mut m, 12, b.float_t, [
-                    glsl,
-                    37,
-                    emit(mut m, 136, b.float_t, [alpha, emit(mut m, 12, b.float_t, [
-                        glsl,
-                        40,
-                        cutoff,
-                        lamps.tiny,
-                    ])]),
-                    b.one,
-                ]),
-                lamps.fringe,
-            ])
-            edge_wide := emit(mut m, 12, b.float_t, [
-                glsl,
-                40,
-                emit(mut m, 209, b.float_t, [alpha]),
-                lamps.tiny,
-            ])
-            within := emit(mut m, 129, b.float_t, [
-                emit(mut m, 136, b.float_t, [
-                    emit(mut m, 131, b.float_t, [alpha, cutoff]),
-                    edge_wide,
-                ]),
-                lamps.half,
-            ])
-            hole = emit(mut m, 166, d.bool_t, [
-                emit(mut m, 190, d.bool_t, [within, b.one]),
-                emit(mut m, 188, d.bool_t, [edge_share, b.zero]),
-            ])
-            out = emit(mut m, 80, b.v4, [r, g, bl, edge_share])
-        # OpLogicalOr 166.
-        hole = emit(mut m, 166, d.bool_t, [hole, fade_gone(
-            mut m,
-            b,
-            d.bool_t,
-            glsl,
-            fades,
-            fade_code,
-            emit(mut m, 61, b.v4, [coord]),
-        )])
-        gone := m.id()
-        kept := m.id()
-        m.op(247, [kept, 0])
-        m.op(250, [hole, gone, kept])
-        m.op(248, [gone])
-        m.op(252, [])
-        m.op(248, [kept])
+        # Its pixels that are holes were thrown away before the light.
+        if solid_share != 0
+            out = emit(mut m, 80, b.v4, [r, g, bl, solid_share])
     m.op(62, [out_c, out])
     if lamps.watery
         # In place of it, where the water looks up what lies under it.
@@ -6213,6 +6248,23 @@ fn read_at(mut m Module, b Base, sampled_t int, from int, uv int, ways List[int]
     m.op(249, [meet])
     m.op(248, [meet])
     emit(mut m, 245, b.v4, [given, yes, own, no])
+
+## The picture `PATCH_SPAN` times larger, for `patches` (gfx3d.patch_tint).
+fn read_broad(
+    mut m Module,
+    b Base,
+    l Lamps,
+    sampled_t int,
+    picture int,
+    v2 int,
+    uv int,
+    ways List[int],
+    carved int,
+) int
+    mut far_ways := List[int]()
+    for way in ways
+        far_ways.push(emit(mut m, 142, v2, [way, l.patchc[2]]))
+    read_at(mut m, b, sampled_t, picture, emit(mut m, 142, v2, [uv, l.patchc[2]]), far_ways, carved)
 
 ## `read_at`, mixed with the same picture at `front` by how much of the pixel a
 ## stone there covers (std.gfx3d.125). Without a relief `front` is 0.
