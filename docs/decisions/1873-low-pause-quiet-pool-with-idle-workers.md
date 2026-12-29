@@ -1,6 +1,6 @@
-# 1873. Low-pause: a pool with a quarter of its workers idle is quiet, also from the middle of a mark
+# 1873. Low-pause: a mark that began with a busy pool becomes quiet once the pool is
 
-- **Status:** Accepted
+- **Status:** Accepted, without its first point (taken back 2026-12-29 before it was in a seed, see "Taken back")
 - **Date:** 2026-12-26
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 23 — Compiler architecture
@@ -19,7 +19,8 @@ computing tasks, four workers: longest frame 44 to 81 ms, although half of the w
 
 ## Decision
 
-1. `gc_pool_quiet` says yes when at most one worker is busy, or when at least a quarter of the running workers are not.
+1. *Taken back:* `gc_pool_quiet` says yes when at most one worker is busy, or when at least a quarter of the running
+   workers are not. It says yes when at most one is busy, as in ADR 1764.
 2. A mark that began with a busy pool becomes a quiet one at the first slice an allocating thread is about to pay for
    while the pool is quiet (`gc_inc_pay`): `H_IQUIET` is set and the ratio drops to a quarter, never below 16. It does
    not go back: the schedule still charges the allocating threads when no worker gets a core.
@@ -32,7 +33,21 @@ The table of ADR 1765, who writes what the sweeping worker reads, holds for any 
 of its rows is a rule under the allocation lock, in a stop or with a swap, and none counts threads. What is new is only that
 more than two of them allocate beside the worker. `tests/stress/gc_lowpause_hint.ail` runs three.
 
+## Taken back
+
+With point 1 a mark beside ten busy tasks is quiet on a machine with 24 processors, so its sweep is owed, and a thread
+that takes a big block sweeps its share of 2 to 4 ms while it holds the allocation lock. A loop of 60 frames a second that
+allocates 20,000 small objects a frame, beside ten tasks that take 5.6 MB lists of `int`, native Windows, three rounds,
+the middle frame's allocations in milliseconds: 6.7 / 6.1 / 6.4 without this ADR, 50 / 56 / 49 with point 1 alone added,
+5.5 / 6.5 / 6.1 with the rest of this ADR (and six other open changes) but not point 1.
+
+What is lost with it: beside two or more busy tasks the sweep is in the stop again and the threads that allocate pay
+for the marking. Four tasks that take lists of lists, the same machine, slowest 1% of the frames: 27.6 / 27.8 ms, where
+point 1 gave 14.3 / 16.7. It can come back once the shares are swept outside the lock and that case is level.
+
 ## Measured
+
+With point 1, so not what this ADR gives without it:
 
 Cloud x86-64, 4 shared cores, 0.8 GB live, 900 frames paced at 60 a second; milliseconds; "before" has ADR 1765 on.
 
