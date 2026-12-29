@@ -28,11 +28,12 @@ the shader of cut-outs asks the cut-off.
 
 The look was chosen from pictures of both ways: the hem of leaves and people
 goes, solid things keep theirs. The human designer has not seen it yet. The rule
-is one commit of its own, so that it can be
-taken back alone.
+is one commit of its own, so that it can be taken back alone.
 
 ## Consequences
 
+- In that walk a picture takes 6.05 ms in place of 6.54, and 5.48 with grounds
+  left alone: the ground under grass costs 0.57 ms in place of 1.07.
 - The feet of people and the lowest leaves of bushes are no longer darker.
   With the default grass, which hides them, 0.07% of a picture's pixels change
   by more than 8 of 255; in short grass it shows from close by.
