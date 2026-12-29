@@ -51,7 +51,7 @@ cloak's collar, a skirt through the lap of a sitting apron, trousers through a l
 
 The figure of `tools/job3d/coarser.ail` (53,328 triangles: folds, a belt, arms on joints, 540 cards of hair, a cape
 of two sides) gives 9,386, 4,968 and 1,620 triangles for 400, 120 and 40 pixels, in about 143 ms for all three on one
-core of a cloud machine. At those sizes the outline and the colors match in a rest pose, with bent arms and from
+core of a cloud machine and 112 ms on an M2. At those sizes the outline and the colors match in a rest pose, with bent arms and from
 behind; the hair is a pixel wider at 40. The same tool compares any `.glb` with models made by hand, at the same number
 of triangles, and `tools/job3d/coarser.py` gives the distance of the outlines in pixels.
 
