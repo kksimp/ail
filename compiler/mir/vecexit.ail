@@ -97,9 +97,11 @@ struct VxPlan
 ## The vector loops of every loop of `g` that has the shape. `polls`: the program's loops have stop points
 ## (mem.gc.2), so the vector loop gets one a pass. Runs after the bounds are fused and the stop points placed
 ## (late.ail): the scalar loop keeps what those passes decided for it.
-pub fn vec_exits(mut g Func, polls bool)
+## Gives the headers of the loops it took.
+pub fn vec_exits(mut g Func, polls bool) Set[int]
+    mut taken := Set[int]()
     if opt_off("vexit") or g.name.starts_with("rt.")
-        return
+        return taken
     # One loop at a time: a change adds blocks and values, so the loops and definitions are found again. The
     # loop as written matches again once it is behind its vector loop, so each header is looked at once.
     mut done := Set[int]()
@@ -108,7 +110,7 @@ pub fn vec_exits(mut g Func, polls bool)
         again = false
         loops := find_loops(g)
         if loops.len() == 0
-            return
+            return taken
         defs := defs_of(g)
         for lp in loops
             if done.contains(lp.header) or not is_innermost(loops, lp)
@@ -119,8 +121,10 @@ pub fn vec_exits(mut g Func, polls bool)
                 if not plan.direct and vx_close(mut g, defs, lp)
                     plan.direct = true
                 vx_build(mut g, lp, plan, polls)
+                taken.add(lp.header)
                 again = true
                 break
+    taken
 
 fn vx_none() VxFixed
     VxFixed(v: -1, k: false, imm: 0)

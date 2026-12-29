@@ -357,9 +357,12 @@ type may implement `Drop`, and its `drop` MUST NOT be called directly.
 **own.uniq.7** — When a unique value is released, its `drop` runs first, then
 its unique fields are released, last field first. Assigning a new value to a
 place releases the unique value it held. A call's unique result that a
-statement doesn't use is released at the end of that statement. The binding
-of `if x := e` owns its value until the branch ends. A function's `move`
-parameters are released when it returns. *(ADR 0191)*
+statement doesn't use is released at the end of that statement. So is a
+unique value that an expression makes and only reads (`file.open(p)?.size()`,
+or `make()` given to a parameter that isn't `move`), last one first; one made
+in the condition of an `if` or `while` is released before the body runs. The
+binding of `if x := e` owns its value until the branch ends. A function's `move`
+parameters are released when it returns. *(ADRs 0191, 1862)*
 
 ```ail fragment
 unique struct Lock

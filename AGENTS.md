@@ -203,7 +203,7 @@ tools/
   fmt/                    parity.sh: the AIL formatter (compiler/fmt/) against its frozen goldens; reformat.py: rewrites number tables after a layout change and proves the tokens are the same (ADR 1673)
   golden/                 golden.py: explain, fmt, fix, api and edit against outputs frozen from the Rust binary (tests/golden/), so they check with no Rust binary (D0)
   explain/                parity.sh: `ail explain` in AIL (compiler/explain/) against its frozen goldens
-  fuzz/                   fuzz and differential harness (ADRs 0269-0271)
+  fuzz/                   fuzz and differential harness (ADRs 0269-0271); model/run.py: random programs against a model in Python (ADR 1768)
   native-net/             the native HTTP client against the interpreter, over a scripted local server (ADR 0830)
   native-brotli/          run.sh: `compress.unbrotli` against the reference Brotli encoder and decoder, 4,600 streams (ADR 1241)
   native-vexit/           run.sh: the compare sequences of the search-loop vector passes against a scalar count, x86-64 and ARM64, elements ending at a page end; bench.sh: their wall time on this host, on against off (ADR 1716)

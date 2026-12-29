@@ -1,0 +1,56 @@
+## `fmax` and `fmin` (ADR 1854, trait.std.2, type.num.11): the greater or the smaller of two floats, where a NaN is
+## the greatest value and of two equal values the receiver `a` is the result, bit for bit.
+##
+## `vmaxsd x, b, a` gives its last operand when the two are equal or one is a NaN. That is the right result for every
+## pair but one: a NaN `b` with a number `a`, where `max` is `b`; for `vminsd`, a NaN `a` with a number `b`, where
+## `min` is `b`. So one test for that NaN goes first, and its case is out of line (`pick_nan`, from `gen_colds`).
+## With a constant on the tested side there is no test.
+use mir
+
+## `vmaxsd` and `vminsd`: `dst = b` where `b` is greater (smaller) than `last`, else `last`.
+fn Asm.vpick_sd(mut self, op str, dst int, b int, last int)
+    self.vex_rr(3, 1, 0, if op == "fmax" then 95 else 93, dst, b, last)
+
+fn Gen.float_pick(mut self, i mir.Inst)
+    a := i.arg(0)
+    b := i.arg(1)
+    xa := self.xmm(a, X0)
+    xb := self.xmm(b, X1)
+    d := self.out_xmm(i.dst, X0)
+    # `x.min(c)` with a constant that is no NaN and no zero: `c` is the result for a NaN `x` too, and an `x` equal to
+    # `c` has the same bits.
+    if i.op == "fmin" and self.float_const_operand(b) and self.remat[b].fimm != 0.0
+        self.a.vpick_sd(i.op, d, xa, xb)
+        self.put_xmm(i.dst, d)
+        return
+    risky := if i.op == "fmax" then b else a
+    if self.float_const_operand(risky)
+        self.a.vpick_sd(i.op, d, xb, xa)
+        self.put_xmm(i.dst, d)
+        return
+    slow := self.a.label()
+    done := self.a.label()
+    r := if i.op == "fmax" then xb else xa
+    self.a.vucomisd(r, r)
+    self.a.jcc(CC_P, slow)
+    self.a.vpick_sd(i.op, d, xb, xa)
+    self.a.bind(done)
+    self.colds.push(ColdPush(slow: slow, done: done, inst: i))
+    self.put_xmm(i.dst, d)
+
+## The tested operand is a NaN: the result is `b`, or `a` when the other operand is a NaN too.
+fn Gen.pick_nan(mut self, i mir.Inst)
+    # The operands are where `float_pick` had them: nothing was written since.
+    xa := self.xmm(i.arg(0), X0)
+    xb := self.xmm(i.arg(1), X1)
+    d := self.out_xmm(i.dst, X0)
+    other := if i.op == "fmax" then xa else xb
+    both := self.a.label()
+    out := self.a.label()
+    self.a.vucomisd(other, other)
+    self.a.jcc(CC_P, both)
+    self.a.vmov_rr(d, xb)
+    self.a.jmp(out)
+    self.a.bind(both)
+    self.a.vmov_rr(d, xa)
+    self.a.bind(out)

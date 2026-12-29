@@ -627,6 +627,10 @@ every other task is blocked, where `recv` would report a deadlock, its time
 is up and it returns `none`. A cancelled
 task's `recv_for` returns `none` as `recv` does (`conc.cancel.4`). *(ADR 0996)*
 
+Neither `ch.try_recv()` nor `ch.recv_for(0)` waits, so a loop of them never gives its thread to another task: as many
+such loops as the pool has cores keep the other tasks from running. A task that has nothing to do until a value comes
+waits for it with `ch.recv()`, or with `ch.recv_for(ms)` and `ms` above 0 when it has other work between values.
+
 ```ail rules=conc.share.8
 fn main()
     ch := Channel[int](2)

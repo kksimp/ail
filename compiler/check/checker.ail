@@ -117,7 +117,6 @@ pub struct Checker
     pub ever_named Set[str]
     ## What the program's `use` lines name, worked out once (`std_module`): the standard modules by the name they are
     ## imported under, and the names the other `use` lines take, those of a loaded package's modules left out.
-    std_uses Map[str, str]
     other_uses Set[str]
     ## `ail api --locals/--type` facts (api.loc.1, api.type.1): recorded only
     ## by the last pass of `analyze(p, true)`. `anchors` and `bound` are by
@@ -313,7 +312,6 @@ pub fn new_checker(p ast.Program) Checker
         requires_pos: none,
         locals: [],
         ever_named: Set[str](),
-        std_uses: std_uses(p),
         other_uses: other_uses(p),
         record: false,
         anchored: 0,
@@ -1583,12 +1581,11 @@ fn Checker.file_of(self, at ast.Pos) str
             out = f.path
     out
 
-## The standard module `n` names (std.use.4): the one imported under that
-## name, or the standard module called `n` unless the program declares or
-## imports something else under that name.
+## The standard module `n` names (std.use.4), unless the program declares or imports something else under that
+## name. The loader has already put `aliased_std` for a renamed import (`use std.path as p`).
 fn Checker.std_module(self, n str) str?
-    if m := self.std_uses.get(n)
-        return m
+    if m := std_aliased(n)
+        return if STD_MODULES.contains(m) then m else none
     if self.types.contains(n)
         or self.traits.contains(n)
         or self.consts.contains(n)
@@ -1598,19 +1595,9 @@ fn Checker.std_module(self, n str) str?
         return none
     if STD_MODULES.contains(n) then n else none
 
-## The standard modules the program imports, by the name each is used under; the first `use` of a name counts.
-fn std_uses(prog ast.Program) Map[str, str]
-    mut out := Map[str, str]()
-    for u in prog.uses
-        if u.path.len() == 2 and u.path[0].name == "std"
-            alias := u.alias?.name else u.path[1].name
-            if STD_MODULES.contains(u.path[1].name) and not out.contains(alias)
-                out[alias] = u.path[1].name
-    out
-
-## The names the program's other `use` lines take. A package module's `use` is per file, and the loader has already
-## qualified that file's references to it (mod.use.1). It must not take the name from other files or the standard
-## types (kksimp/ail#2758).
+## The names of the `use` lines that name no module, so their uses aren't reported again. The other `use` lines are per
+## file, and the loader has already rewritten that file's references (mod.use.1); they must not take the name from
+## other files or the standard types (kksimp/ail#2758).
 fn other_uses(prog ast.Program) Set[str]
     mut out := Set[str]()
     # A module is imported by many files: each path is looked up once.
@@ -1628,7 +1615,7 @@ fn other_uses(prog ast.Program) Set[str]
 ## Whether the path `dotted`, whose first part is `head`, is a module of the program or of a loaded dependency.
 fn package_module(prog ast.Program, head str, dotted str) bool
     if head == "std"
-        return false
+        return true
     for f in prog.files
         if f.module == dotted
             or (not f.module.starts_with("std.") and f.module.ends_with(".{dotted}"))

@@ -1,0 +1,26 @@
+# A loop over the whole records of a buffer: no `bounds` check, no range test and one address a record in `floats`
+# and `listed`; `straddle` reads past its record, so its test stays (native.range.1, ADR 1869).
+fn floats(b bytes) float
+    mut t := 0.0
+    for k in 0..b.len() / 64
+        o := k * 64
+        t += b.f32_le(o) * b.f32_le(o + 20) + b.f32_le(o + 60)
+    t
+
+fn listed(xs List[float]) float
+    mut t := 0.0
+    for k in 0..xs.len() / 4
+        t += xs[k * 4] * xs[k * 4 + 3]
+    t
+
+fn straddle(b bytes) float
+    mut t := 0.0
+    for k in 0..b.len() / 64
+        t += b.f32_le(k * 64 + 61)
+    t
+
+fn main()
+    b := bytes.zeros(128)
+    print(floats(b))
+    print(listed([1.0, 2.0, 3.0, 4.0]))
+    print(straddle(bytes.zeros(0)))

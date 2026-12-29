@@ -552,10 +552,11 @@ nothing but by being mirrored. *(ADR 1720)*
 **std.gfx3d.29** — `renderer.timings()` is what the last frame drawn or
 presented cost, or `none` before the first: `gpu_ms`, the passes `shadows_ms`,
 `opaque_ms` and `see_through_ms`, `copy_ms` (getting the picture to the window
-or into the program), `cpu_ms` (the program preparing it), and the `draws` and
-`triangles` the picture took, without the shadow map's and without what the
-camera cannot see. A time is `none` where the
-device cannot say: Metal gives no `opaque_ms` or `see_through_ms`, and the CPU
+or into the program), `cpu_ms` (the program preparing it), `around_ms` (the
+sides that `refresh_environment`, std.gfx3d.136, drew since the frame before,
+which `gpu_ms` leaves out), and the `draws` and `triangles` the picture took,
+without the shadow map's and without what the camera cannot see. A time is
+`none` where the device cannot say: Metal gives no `opaque_ms` or `see_through_ms`, and the CPU
 rasteriser gives `cpu_ms` alone, its whole drawing time. A tile-based GPU may
 report a pass's share only roughly. Times are at the device's clock of the
 moment, which a GPU with little to do lowers
@@ -1027,7 +1028,7 @@ Nothing is taken when `shadow`, `cover` or `size` is not above 0, when the sun i
 below the horizon (`Scene.clouded` is then false), or while the picture is
 not there or is a texture of layers or surroundings. Lamps, the ambient light,
 particles, shafts of light (std.gfx3d.62) and the drawn sky take no notice of
-the clouds. Only shaders of such a scene hold the code (`EXTRA_CLOUDS`), and
+the clouds; `thick` draws them in the sky as well (std.gfx3d.141). Only shaders of such a scene hold the code (`EXTRA_CLOUDS`), and
 the veils'. A wind that changes while `speed` is not 0 moves the clouds at
 once by the time gone; a game with one adds up `moved` itself.
 *(ADR 1832)*
@@ -1470,6 +1471,20 @@ with the plain forms of the same small frame to within a few steps of 255. A
 frame that is enlarged shows what was not drawn only as well as its edges tell
 it: thin things narrower than a drawn pixel still flicker when they move. *(ADR
 1810)*
+
+**std.gfx3d.133** — A frame drawn smaller for a turn. `scene.shrink`, 1 by
+default, asks that this frame alone be drawn that many times smaller each way
+and enlarged, on top of `set_upscale` (std.gfx3d.99): by `render_shared`,
+`present` and `render_enlarged`, not by `render` or `render_to`, which have no
+larger picture to enlarge to. `renderer.prepare_shrinks(list)`, and
+`view.prepare_shrinks` for a view, name at most three factors, each from 1 to
+2; the frame uses 1 or the named factor nearest to `scene.shrink`, so with none
+named it does nothing. The renderer keeps one set of frame-sized pictures for
+each size, and `prepare` after naming them draws a frame at each, so that a
+change in play makes nothing; after a window changes size the sets are made
+again, at the first frame of each or at the next `prepare`. A change of size
+starts smoothing over frames again. A mirrored frame (std.gfx3d.84) reads the
+frame before at whatever size it was drawn. *(ADR 1841)*
 
 **std.gfx3d.78** — `Mesh.solid`, empty by default, is a box that lies wholly
 inside the solid part of the mesh, as its low x, y and z and then its high
@@ -2636,6 +2651,7 @@ mirrored, where they may pick neighbouring pixels. A game that turns this
 on, or rain, puddles or rings (std.gfx3d.49, .82, .83), in the middle of
 play calls `renderer.prepare` (std.gfx3d.63) while it loads with a scene
 that has them set, or the first frames with them wait for their shaders.
+Where water stands on the surface it asks as std.gfx3d.145 has it.
 *(ADR 1781)*
 
 ```ail rules=std.gfx3d.84
@@ -3074,6 +3090,72 @@ fn main()
     print(gfx3d.contact_end(0.25))
 ```
 
+**std.gfx3d.136** — `renderer.add_live_environment(size: 128)` keeps
+surroundings (std.gfx3d.50) that show the scene as it is now, six pictures
+`size` pixels a side, black at first, and returns their handle for
+`Scene.reflections` (std.gfx3d.57).
+`renderer.refresh_environment(handle, scene, at, near: 0.1, reach: 30.0,
+leave_out: [], cut: false, walls: none)`, called once a frame before the frame, draws them
+anew and says whether it drew. A call draws one side as `cube_camera(at,
+side, near)` sees it, so six calls are a round; the `at`, `near` and `reach`
+of a round are those of its first call. The calls of the next round show the
+finished one: the call for side `k`, 0 to 5, takes what is shown `1 / (6 -
+k)` of the way to it, so that the sixth lands on it. The first call that
+draws, one with `cut`, and one whose scene has a grade where the round's had
+none or the other way round, draws all six sides and shows them at once.
+A side holds the items of `scene` that come within `reach` of `at`, by a ball
+around each, without those numbered in `leave_out`: the shiny thing itself.
+It leaves out an item whose ball is less than a pixel of the side wide, unless it
+has a `glow` or an `emissive` map: a lamp stays.
+It has the scene's light, background, fog, veils, wetness, wind, sky, light
+probes, lying snow and clouds' shadows. It
+has no particles, rain, falling snow, grass, ambient occlusion, bloom, puddles,
+rain cover, shafts of light, contact shadows or soft shadow edges; items have no
+finish (std.gfx3d.89) in it, water neither bends nor tints what lies under it,
+and what is shiny in it mirrors `environment`, never the live pictures. An
+item shows in it as its `SHOWS_MIRROR` bit says (std.gfx3d.109), whatever its
+eye bit says. A frame's shadow map keeps the squares it holds
+(std.gfx3d.104): the sides have a map of their own. `prepare` with a scene whose
+`reflections` is live makes the pipelines of its sides too. Under a grade (std.gfx3d.39) it holds light from
+before the exposure and the tone, up to `LIVE_RANGE` (8) times white, so that
+both act once, in the frame that mirrors it, and a lamp keeps its color.
+What mirrors live surroundings takes the copy (std.gfx3d.50) that its own
+`gloss` or roughness asks for, as if it were dry, and an item that only rain
+makes shiny, with no `shine` and no material, takes the blurriest: a wet road
+shows the glow of the street, and its sharp mirror is `Scene.mirror_frame`.
+After the first call nothing is drawn, and what is shown stays, when the scene's eye is farther
+than `reach` from `at`, or no item in the camera's view takes surroundings: a
+material, a custom shader, or an item with `shine` or a `roughness` map
+under a `Light.mirror`, and any item under a `Light.bounce`. Live
+surroundings are for mirroring: a `Scene.sky` that shows them shows them dark
+under a grade. A handle that is not from `add_live_environment`, or was
+removed, is refused, and so is a live one by `update_environment`. On a GPU the pictures are drawn and mixed where they stay,
+and until the GPU has them (std.gfx3d.74) a call draws nothing.
+What a call costs: when it draws, one frame of `size` by `size` pixels of the
+items within `reach` that show on that side or throw a shadow into it, and a look
+through all items; when it does not, only a
+look for a shiny item in view, or nothing when the eye is past `reach`.
+The call hands its side to the GPU and does not wait for it, and the next
+frame does not wait either. `Timings.around_ms` says what the GPU took for the
+side before. *(ADR 1845)*
+
+**std.gfx3d.140** — `walls` of `refresh_environment` (std.gfx3d.136) names two
+opposite corners of a box with its sides along the axes, between the house
+fronts of a street and from the road up to the roofs. What mirrors the live
+surroundings then takes what is on the box where its mirrored line meets it:
+from the surface's place, moved to the nearest place in the box, along the
+mirrored direction to the box, and from the place the shown pictures were
+drawn from towards that point. While a round is shown a share at a time, that
+place moves by the same shares. A surface up to `WALLS_NEAR` (1) outside the
+box does so in full, one `WALLS_FAR` (3) or more outside mirrors as without
+walls, and between them the two directions blend by a smooth step. House
+fronts and the road that stand on the box are where a flat mirror shows them;
+what stands inside it, a car or a person, is shown as if painted on the box.
+The box belongs to the call: one without `walls` that draws takes it away.
+`Walls.towards(place, way)` is that direction, `scene.walls_in(textures)` the
+box of what the scene mirrors, and `walls_block(walls)` its 12 numbers for a
+GPU. *(ADR 1850)*
+
 **std.gfx3d.73** — `renderer.set_load_limit(ms)` sets the most milliseconds
 of a frame that go to handing new meshes to the GPU. With the limit 0, as at
 the start, a frame first hands over every mesh added since the last one. With a
@@ -3137,6 +3219,20 @@ fading out over the next), the probes' light stands in for the ambient light of
 lit items, items with a shader included. A scene without probes is drawn as
 before. A place in a cell that is not clean costs a graphics card more, so a
 game lays its grids inside its rooms where it can. *(ADR 1806)*
+
+**std.gfx3d.149** — `probes.in_the_open(grid, sides, share)` is the probes of
+one box with nothing between them, for a program that works their light out
+itself: `sides` holds 18 numbers for each probe, red, green and blue from +x,
+-x, +y, -y, +z and -z, and `share`, over 0 and up to 1, how much of the ambient
+light they replace. None waits to be traced and every cell is clean, where the
+box fits a graphics card's picture (`grid.fits_card()`: at most 341 probes
+along x and 2048 along y and z). `renderer.update_open_probes(handle, grid,
+sides, share)` draws as `update_probes(handle, in_the_open(grid, sides,
+share))` does, at the cost of one look at each number and without making the
+probes, so a frame can call it; the box may differ in size and place from the
+one the handle had. It fails with std.gfx3d.149 where `sides` or `share` have
+another length or the box does not fit, and with std.gfx3d.94 for a handle
+there is none of. *(ADR 1875)*
 
 **std.gfx3d.95** — `Scene.grass` is a list of `Grass` fields, empty by
 default; a scene without one is drawn as before, to the bit and at the cost
@@ -3526,10 +3622,13 @@ taken as they are. `add_prepared` and `update_prepared` hand them to a GPU
 that reads them (`renderer.reads_blocks()`), where they take a quarter of the
 memory; for the CPU's renderer and a GPU that does not, or with `AIL_3D_BC=0`,
 they are unpacked. A normal map whose blue is 0, as a BC5 map is read, has its
-blue worked out from the normal's length. Surroundings (std.gfx3d.50) stay
+blue worked out from the normal's length. `packed(texture, BC7, quick: true)`
+makes blocks of mode 6 alone, one line through each block's colors and alpha,
+for pictures made while a program loads: a little farther from the picture, and
+alpha 255 and 0 still kept. BC5 is packed the same either way. Surroundings (std.gfx3d.50) stay
 plain. Packing is lossy and slow next to a frame: do it when the game is built
 (std.gfx3d.111). A card may draw its first half second with pictures in blocks
-slowly, so draw those frames behind a loading screen. *(ADR 1817)*
+slowly, so draw those frames behind a loading screen. *(ADR 1817, ADR 1857)*
 
 ```ail rules=std.gfx3d.110
 use std.gfx3d
@@ -3656,6 +3755,31 @@ fn main()
         if gfx3d.rain_drop(block, i) != none
             seen += 1
     print(seen > 100)
+```
+
+**std.gfx3d.117** — What wears no finish does without the finishes' code.
+`Scene.batches` never puts an item that has a finish the scene holds
+(`Scene.finished`) into one batch with an item that has none, though they have
+the same mesh and pictures, nor one with a soft edge (std.gfx3d.113) with one
+that has none; the batches of the shadow map stay whole. On a GPU a draw of
+items without a finish takes the frame's shaders without the code of
+finishes, strands, fine relief and drops, so it costs what it does in a scene
+with no finish; the picture is the same. `renderer.prepare` (std.gfx3d.63)
+makes both sets. *(ADR 1824)*
+
+```ail rules=std.gfx3d.117
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 9.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    plain := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)
+    mut skin := plain
+    skin.finish = 0
+    mut scene := gfx3d.scene(cam, [plain, skin, plain, skin], 0)
+    print(scene.batches([0, 1, 2, 3]).len())
+    scene.finishes = [gfx3d.Finish(scatter: 0x7a3320)]
+    print([batch.items for batch in scene.batches([0, 1, 2, 3])])
+    print(scene.batches([0, 1, 2, 3], map: true).len())
 ```
 
 **std.gfx3d.118** — `Mesh.flutter`, empty by default, is for each vertex of a
@@ -4128,3 +4252,274 @@ fn main()
     print(gfx3d.flake_share(0.5, 0.5))
 ```
 
+**std.gfx3d.142** — `renderer.add_dyes(picture, slots, rows)` keeps one cut of
+cloth and the colors of each outfit, and `Instance.dye_row` says which outfit an
+item with that `texture` wears; items of one mesh in different rows draw with
+one call. `picture` has the light in red (128 leaves a dye as it is), the dirt
+in green and the cut-out in alpha; `slots`, as large, a slot 0 to
+`DYE_SLOTS` - 1, or `DYE_FIXED`, in red; a row up to `DYE_SLOTS` (16) colors, the last being the
+dirt's. A pixel is `row[slot] * light`, at most white, mixed by the dirt with
+the dirt's color in the same light (`gfx3d.dyed_tint`), and then what the picture's color is for
+any item: `Instance.color` multiplies it, and light, wetness, maps, relief and a
+finish take it from there.
+
+The cloth looks as one with a dyed picture of its own would at its two nearest
+sizes. Where it is drawn at its full size the colors of the four nearest slots
+are blended, then lit; from half its width down each row has a picture, dyed
+at full size and made smaller; between the two both are mixed. `over`, a picture
+as large laid by its alpha over the dyed ones before they are made smaller,
+shows only in those: fixed colors for a crowd far away. A pixel whose slot is
+`DYE_FIXED` (255) shows the row's picture at every size, no finer than half
+the width, so `over` is seen there close by too: for a body that reads one spot of
+the cloth over a whole hand. Without `over` such a pixel is white in its light.
+
+There are at most `DYE_ROWS` (256) rows. `gfx3d.dyed` makes the texture beside
+the frames for `add_prepared`, and `gfx3d.packed` packs it. An outfit made in play
+is `texture.dye_row(colors)`, which changes nothing and takes some milliseconds,
+so it runs in a task; `renderer.add_dye_row(coat, row)` then gives its number, and
+items may wear it from the next frame on. Only that row goes to the card, without
+a wait. The same row handed over twice is two rows. It needs a place kept there by `room` of `dyed` or `add_dyes` (each a third
+of the picture's memory), and fails with none left, or for a row made for a texture of
+other cloth or packed otherwise, as when `coat` was replaced or removed meanwhile.
+`texture.add_dye_row(colors)` and `take_dye_row(row)` add a row to the texture itself,
+room or not, which `update_prepared` hands over whole: its rows are then the only ones, so
+a game that replaces a coat takes the rows made in play into the texture first. An
+item whose `texture` has no dyes or not that row, or that has `layers`, a
+`shader` or a `veil`, is drawn as without `dye_row`, and so are all on a card
+that binds only four descriptor sets. A dyed item shows no `emissive` map and no
+`patches`, has no soft edge, and its picture is read with no anisotropy.
+*(ADR 1852)*
+
+```ail rules=std.gfx3d.142
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn plain(red int) image.Image
+    image.Image(width: 2, height: 2, pixels: bytes.from_list([
+        (if k % 4 == 0 then red else k % 4 / 3 * 255).to_u8()
+        for k in 0..16
+    ]))
+
+fn main() !
+    mut r := render.software()
+    body := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    # Slot 0 everywhere, in red for one outfit and in blue for the other.
+    coat := r.add_dyes(plain(128), plain(0), [[0xff0000], [0x0000ff]])?
+    guard := gfx3d.Instance(
+        mesh: body,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0xffffff,
+        texture: coat,
+        dye_row: 1,
+    )
+    camera := gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    seen := r.render(gfx3d.scene(camera, [guard], 0), 16, 16)?.pixel(8, 8)
+    print("red {seen >> 24}, blue {((seen >> 8) & 255) > 0}") # red 0, blue true
+```
+
+**std.gfx3d.141** — `Clouds.thick` above 0 (0 by default) draws the clouds of
+std.gfx3d.124 in the sky too, from `height` up by `thick`: heaps with a flat
+foot over the places the picture calls cloud, higher where its red is higher,
+with edges eaten away by a noise of round lumps (`heap_noise`, 64 texels each
+way), as much as `ragged` (0.75, 0 to 1) says. They need a camera with an eye
+(`Scene.heaped`), and are drawn with the sun below the horizon too.
+
+A heap hides more of a slanted view than its foot is wide. So with `thick`,
+here and for the shadows, `cover` counts as `c + (c^12 - c) * k / (k + 0.2)`
+with `k = thick / size`: about 30 degrees up the clouds then hide about as much
+of the sky as flat ones with that cover.
+
+They are worked out for a picture `HEAP_SHRINK` (3) times smaller each way,
+that knows nothing of the solid items. Along each sight line the layer is asked
+at up to `HEAP_STEPS` (72) places, far apart in clear air and close in a cloud,
+and from each place in a cloud `HEAP_SUN_STEPS` (4) more towards the sun. The
+sun's light passes straight and scattered, brightest towards the sun; the
+ambient light comes from above, and takes the sun's color as the sun nears the
+horizon; `Light.ground_color` comes from below. By `far` (9000) away they have
+faded: at a distance `d` they show by `exp(-(1.6 * d / far)^2)`.
+
+The small picture is smoothed over 3 by 3 of its texels and laid over the frame
+after the solid items and the shade of the corners and before the light of the
+air, bloom and everything see-through, with the frame's exposure, tone and
+dither. A surface that stands in the layer is hidden by as much as the sight
+line has gone through it: wholly from a quarter of its way on. What the frame
+shows from a depth of `HEAP_SKY` on is sky. Fog does not touch the clouds. The
+sides of a live environment (std.gfx3d.136) hold them, so shiny things mirror
+them, and so do mirrors that use the frame before (std.gfx3d.84); a `sky` or a
+still environment that is mirrored does not. A scene without them pays nothing and
+draws as before. *(ADR 1851)*
+
+```ail rules=std.gfx3d.141
+use std.gfx3d
+use std.gfx3d.render
+
+fn main()
+    mut r := render.software()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 0.0), gfx3d.v3(0.0, 20.0, -90.0), 55.0, 1.0), [], 0x90b0d0)
+    scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), cover: 0.4, height: 500.0, size: 2400.0, thick: 400.0)
+    print(scene.heaped())
+```
+
+**std.gfx3d.145** — Where rain leaves water standing, a surface mirrors the
+frame before (std.gfx3d.84) as evenly as water does (std.gfx3d.120). That is
+where `gfx3d.water_stands(wetness, up)` holds, for a unit normal of height
+`up`: the larger of `film^4 * pool * (1 - soak)` and `puddle` is more than
+`WATER_STANDS` (0.01), `film` being how wet the surface is after its height,
+and what of it a cut-out (`leaf`), grass (`lawn`) or cloth (`soak`) leaves;
+`puddle` the pixel's share of a puddle (std.gfx3d.82); and `pool` that share in
+a scene with puddles, 1 in one without. There every pixel asks at the same
+places, `((i + 0.5) / n)²` of the line, with `n` from `WATER_FEWEST` (4) to
+`WATER_STEPS` (24) as for water, and at none after the first that counts. It
+reads the color smoothed between the four nearest pixels, and its share fades
+to 0 where the line goes by behind something, from half of `thick + 0.03 * far`
+to all of it. The depths and the camera are the frame before's, and its share
+is `mirror_sharp`, as for any surface. It needs `MirrorFrame.solids`.
+*(ADR 1863)*
+
+```ail rules=std.gfx3d.145
+use std.gfx3d
+
+fn main()
+    print(gfx3d.water_stands(1.0, 1.0))
+    print(gfx3d.water_stands(1.0, 0.1))
+    print(gfx3d.water_stands(0.4, 1.0, pool: 0.0))
+```
+
+**std.gfx3d.146** — A `Level` says how much of what a scene asks for is drawn.
+`gfx3d.low()`, `medium()`, `high()` and `ultra()` give one, `gfx3d.levels()`
+all four with the lightest first, and `gfx3d.level_named(name)` the one with
+that `name`, or `none`. It is a plain value; any field may be changed.
+`scene.at_level(level)` applies it, and turns nothing on:
+
+- `Scene.quality` is multiplied by `quality`, and `Scene.shrink` becomes
+  `drawn` where that is larger; a renderer draws only sizes named to
+  `prepare_shrinks` (std.gfx3d.133).
+- Of the light, `shadows` stays on only where both have it, `shadow_reach` is
+  multiplied, `shadow_turns` is at least the level's and `lamp_shadows` at most
+  the level's. `contact` false makes `Light.contact` 0.
+- `occlusion`, `bloom`, `smoothing`, `probes` and `mirror` false make the
+  scene's field `none`. `occlusion_half` sets `Occlusion.half`, and
+  `mirror_solids` false clears `MirrorFrame.solids`.
+- `cloud_volume` false makes `Clouds.thick` 0.
+- Every `Grass` has at most `grass_density` and `grass_reach`; with a
+  `grass_reach` of 0 there is no grass.
+- Every `Finish.near` is at least `finish_near`; `fine` false makes
+  `Finish.fine` 0, and `hair` false `fringe` and `strand`.
+- Every item's `relief_far` is multiplied by `relief`, and at 0 its `relief` is
+  0. An item that joins later takes `item.at_level(level)`.
+
+`live_reach` is for the program, as the `reach` it gives `refresh_environment`
+(std.gfx3d.136), 0 for surroundings drawn once. Weather, puddles, marks, fog,
+the number of lamps and `reflections` are as they were. Some of it multiplies,
+so a scene takes a level once. *(ADR 1864)*
+
+```ail rules=std.gfx3d.146
+use std.gfx3d
+
+fn main()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0), [], 0x203040)
+    scene.bloom = gfx3d.Bloom()
+    scene.occlusion = gfx3d.Occlusion()
+    mut level := gfx3d.medium()
+    level.bloom = false
+    scene.at_level(level)
+    print(scene.bloom == none)
+    print(scene.occlusion == none)
+```
+
+**std.gfx3d.147** — `renderer.level_for(scenes, w, h, ms)` returns the number of
+the first of `scenes` this computer draws `w` by `h` in time. `scenes` is one
+view of the game at each of its levels, the best first, and `ms` the time from
+one frame to the next, 16.7 for 60 a second.
+
+- Each scene but the last is drawn off screen, its `time` moving on by a
+  sixtieth of a second a frame. The first 200 ms and the first frames of each
+  are not counted. It is in time when at least nine in ten of 30 frames take
+  under `render.LEVEL_ROOM`, 0.7, of `ms`.
+- A frame takes the longer of the card's time and the program's, as in a window
+  where one frame is drawn while the next is made.
+- When none is in time the last is the answer. It is also the answer when there
+  is only one, and on the software renderer, with nothing drawn.
+- What the game does itself in a frame is not in it, `refresh_environment`
+  included.
+
+It is for the loading screen, after `prepare_all` with the same scenes: before
+that, frames wait for shaders. `renderer.card()` is the graphics card's name as
+its driver gives it, or `software`. A game saves it with the level and measures
+again on another card or at another size. *(ADR 1865)*
+
+```ail rules=std.gfx3d.147
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.open()
+    view := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0), [], 0x203040)
+    levels := [gfx3d.ultra(), gfx3d.high(), gfx3d.medium(), gfx3d.low()]
+    mut scenes := List[gfx3d.Scene]()
+    for level in levels
+        mut scene := view
+        scene.at_level(level)
+        scenes.push(scene)
+    r.prepare_all(scenes, 320, 180)?
+    level := levels[r.level_for(scenes, 320, 180, 16.7)?]
+    print("{level.name} on {r.card()}")
+```
+
+**std.gfx3d.148** — The budget of std.gfx3d.107 also turns the size drawn when
+`d.set_sizes(factors)` names more than one factor of `prepare_shrinks`
+(std.gfx3d.133), 1 for the full size among them. It starts at the least factor,
+the largest picture. The program writes `d.shrink()` to `Scene.shrink` each
+frame; without `set_sizes` it is 1.
+
+At a judgement with frames too long, one thing is turned:
+
+- a quality over 1 goes down first, to 1 at once when frames are over 1.25 of
+  the wanted time;
+- then the next smaller size;
+- at the smallest, or while sizes are left alone, the quality, as in
+  std.gfx3d.107.
+
+A smaller size after which frames are still too long and less than a tenth
+shorter is given back, and sizes are left alone for 30 seconds, doubled each
+time up to 300, unless frames get a quarter longer. This is judged after each
+size with `work_ms` over the wanted time, else at the smallest.
+
+Up goes in reverse: the quality to 1, then the next larger size after room for
+10 seconds, then the quality over 1. With `work_ms` a larger size waits until
+the work, times what the size saved when it was turned to, is under 0.95 of the
+wanted time. A larger size that is followed by frames too long is taken back and
+not tried again for 30 seconds, doubled each time up to 300.
+
+`d.at_least()` is true when the last judgement found frames too long and
+nothing was left to turn down, or nothing that helps. `d.hold` holds the size
+too. *(ADR 1867)*
+
+```ail rules=std.gfx3d.148
+use std.gfx3d.detail
+
+fn main()
+    mut d := detail.detail()
+    d.pace(16.7)
+    d.set_sizes([1.0, 1.25, 1.5])
+    for _ in 0..300
+        work := 5.0 + 15.0 / (d.shrink() * d.shrink())
+        d.spent(work, work_ms: work)
+    print("{d.shrink()} {d.quality()} {d.at_least()}")   # 1.25 1.0 false
+```
+
+**std.gfx3d.150** — `gfx3d.level_steps()` gives the levels to try on a computer
+the game does not know, the best first: `ultra`, `high`, `high` with a `drawn`
+of 1.25, `medium`, `medium` with 1.25 and with 1.5, and `low`. But for `drawn`
+each is the level of its `name`. They are for `level_for` (std.gfx3d.147) in
+place of the four of `levels()`; 1.25 and 1.5 are named to `prepare_shrinks`
+first. A game saves `name` and `drawn`. *(ADR 1878)*
+
+```ail rules=std.gfx3d.150
+use std.gfx3d
+
+fn main()
+    for step in gfx3d.level_steps()
+        print("{step.name} {step.drawn}")
+```

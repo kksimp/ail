@@ -61,12 +61,7 @@ fn bytes_eq(a str, b str) bool
     n := load64(p)
     if n != load64(q)
         return false
-    mut i := 0
-    while i < n
-        if load8(p + 16 + i) != load8(q + 16 + i)
-            return false
-        i += 1
-    true
+    if n < MEMEQ_WIDE then memeq_short(p + 16, q + 16, n) else memeq_long(p + 16, q + 16, n, true)
 
 ## `a < b` and the rest (type.bytes.2): -1, 0 or 1, comparing byte by byte,
 ## the shorter first when one is a prefix of the other.
@@ -75,14 +70,9 @@ fn bytes_cmp(a str, b str) int
     q := str_addr(b)
     n := load64(p)
     m := load64(q)
-    k := if n < m then n else m
-    mut i := 0
-    while i < k
-        x := load8(p + 16 + i)
-        y := load8(q + 16 + i)
-        if x != y
-            return if x < y then -1 else 1
-        i += 1
+    c := memeq_cmp(p + 16, q + 16, if n < m then n else m)
+    if c != 0
+        return c
     if n == m
         return 0
     if n < m then -1 else 1
