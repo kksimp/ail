@@ -2031,11 +2031,15 @@ SHADERS := """
     // `g` is the frame's part of Scene.grass_block and `field` the part of the
     // square's field: constants at places the compiler knows, so that it works
     // out what depends on them alone once a draw. `land` is
-    // gfx3d.ground_words; `patch` is the square (its place in squares, its
-    // seed), the points of a blade and whether red and blue change places.
+    // gfx3d.ground_words, `lots` which blades of which square an instance has.
     // All light is worked out here: the fragment stage only hands it on.
     struct Sward \{ float4 pos [[position]]; float3 color; };
-    struct Patch \{ float4 tile; float4 more; };
+    // Up to 256 blades of one square, an instance of a draw: the square, x in
+    // the low half; then how many blades less 1 (8 bits), the step to the next
+    // (2 bits: 1, 4 or 16) and the first of them.
+    struct Lot \{ uint square; uint part; };
+    // The points of a blade, and 1 when red and blue are exchanged.
+    struct Told \{ float points; float swap; };
     static uint grass_hash(uint n) \{
         uint h = n & 0xFFFFFu;
         h = (h * 1597u + 51749u) & 0xFFFFFu;
@@ -2081,20 +2085,27 @@ SHADERS := """
             || cw + cy < -far * length(aw + ay) || cw - cy < -far * length(aw - ay)
             || cw < -far * length(aw);
     }
-    vertex Sward grass_v(uint drawn [[vertex_id]],
+    vertex Sward grass_v(uint drawn [[vertex_id]], uint which [[instance_id]],
                          constant float* g [[buffer(0)]],
                          device const uint* land [[buffer(1)]],
-                         constant Patch& patch [[buffer(2)]],
+                         constant Told& told [[buffer(2)]],
+                         constant Lot* lots [[buffer(3)]],
                          constant float* field [[buffer(9)]],
                          depth2d<float> map [[texture(0)]]) \{
-        uint seed = uint(patch.tile.z);
-        int points = int(patch.more.x);
-        // The blade and its point. All of a square's blades are one indexed
-        // list of triangles: an instance a blade costs this chip ten times
-        // as much (ADR 1807).
-        // more.z and more.w: the first blade and the step to the next, 1 for
-        // a whole square, 4 or 16 for a part of a near one.
-        uint iid = drawn / uint(points) * uint(patch.more.w) + uint(patch.more.z);
+        uint2 lot = uint2(lots[which].square, lots[which].part);
+        int points = int(told.points);
+        uint square_tx = lot.x & 0xFFFFu;
+        uint square_tz = lot.x >> 16;
+        // The blade and its point. An instance is up to 256 blades of a
+        // square, an indexed list of triangles: an instance a blade costs this
+        // chip ten times as much (ADR 1807), and a draw a square costs the
+        // program (ADR 1881). The blades go by ones for a whole square, by 4
+        // or 16 for a part of a near one.
+        uint here = drawn / uint(points);
+        if (here > (lot.y & 255u)) return grass_none();
+        uint iid = (lot.y >> 10) + (here << (((lot.y >> 8) & 3u) * 2u));
+        // gfx3d.grass_seed.
+        uint seed = grass_hash((square_tx & 1023u) + (square_tz & 1023u) * 1024u);
         uint vid = drawn % uint(points);
         // gfx3d.grass_place: every fourth blade is in the same quarter, every
         // sixteenth in the same quarter of that.
@@ -2103,8 +2114,8 @@ SHADERS := """
             + (iid & 1u) * 32768u + ((iid >> 2) & 1u) * 16384u;
         uint v = (((nth * 20097u + (seed >> 4)) & 0xFFFFu) >> 2)
             + ((iid >> 1) & 1u) * 32768u + ((iid >> 3) & 1u) * 16384u;
-        float square_x = (patch.tile.x + float(u) / 65536.0) * 8.0;
-        float square_z = (patch.tile.y + float(v) / 65536.0) * 8.0;
+        float square_x = (float(square_tx) + float(u) / 65536.0) * 8.0;
+        float square_z = (float(square_tz) + float(v) / 65536.0) * 8.0;
         float fi = float(iid);
         // A fifth of the blades sent are thinned away by their own distance;
         // most are told here, before anything is read. Its own shift moves a
@@ -2536,7 +2547,7 @@ SHADERS := """
             taken = 1.0 - exp(-thick * max(away - g[43], 0.0));
         }
         seen = mix(seen, float3(g[40], g[41], g[42]), taken);
-        if (patch.more.y > 0.5) seen = seen.bgr;
+        if (told.swap > 0.5) seen = seen.bgr;
         Sward made;
         made.pos = float4(g[0], g[1], g[2], g[3]) * place.x + float4(g[4], g[5], g[6], g[7]) * place.y
             + float4(g[8], g[9], g[10], g[11]) * place.z + float4(g[12], g[13], g[14], g[15]);
@@ -4239,7 +4250,6 @@ pub struct Metal
     ## The index buffers of a square's blades of 9, 5 and 3
     ## points, and how many blades each holds.
     lawn_index List[int] = []
-    lawn_indexed List[int] = []
     lawn_points int = 0
     spare_flake_bytes int = 0
     spare_many int = 0
@@ -4961,11 +4971,38 @@ fn Metal.hold_land(mut self) ! MetalError
 ## their own, as the floats of over 16 fields of grass do.
 SET_BYTES_MOST := 4096
 
+## The points a blade is drawn with, the blades of an instance and the bytes
+## that tell the shader of one (its `Lot`).
+GRASS_POINTS := [9, 5, 3]
+GRASS_LOT := 256
+LOT_BYTES := 8
+
+## Which of `GRASS_POINTS` a square's blades are drawn with.
+fn points_slot(points int) int
+    if points >= 9 then 0 elif points >= 5 then 1 else 2
+
+## What the shader is told of the squares `from` to before `to`: a `Lot` for
+## each 256 blades of one or what is left.
+fn grass_lots(tiles List[gfx3d.GrassTile], from int, to int) List[u8]
+    mut out := List[u8]()
+    for n in from..to
+        tile := tiles[n]
+        square := (tile.tx & 0xFFFF) + (tile.tz & 0xFFFF) * 65536
+        step := if tile.step >= 16 then 2 elif tile.step >= 4 then 1 else 0
+        mut at := 0
+        while at < tile.count
+            blades := (tile.count - at).min(GRASS_LOT)
+            out.push_u32_le(square)
+            out.push_u32_le(blades - 1 + step * 256 + (tile.first + at * tile.step) * 1024)
+            at += GRASS_LOT
+    out
+
 ## Draws the frame's squares of grass into the main pass (std.gfx3d.95): a
-## draw a square, a strip a blade, solid, so a chip that draws in tiles shades
-## each pixel once and never the ground under a blade. `seen` is the camera's
-## matrix as the pass has it. The frame's floats and each square's go with
-## the commands, so a frame under way keeps its own. Returns the draws.
+## few draws a field, an instance for each 256 blades of a square and a strip
+## a blade, solid, so a chip that draws in tiles shades each pixel once and
+## never the ground under a blade. `seen` is the camera's matrix as the pass
+## has it. The frame's floats and the squares go with the commands, so a frame
+## under way keeps its own. Returns the draws.
 fn Metal.encode_grass(
     mut self,
     enc int,
@@ -5012,25 +5049,17 @@ fn Metal.encode_grass(
     self.lawn_blades = blades
     self.lawn_points = points
     if self.lawn_index.len() == 0
-        self.lawn_index = [0, 0, 0]
-        self.lawn_indexed = [0, 0, 0]
-    for tile in tiles
-        slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
-        if tile.count > self.lawn_indexed[slot]
-            # The triangles of a strip of `points`, blade after blade.
-            most := (tile.count * 2).min(gfx3d.GRASS_MOST)
+        # The triangles of the strips of a lot's blades, one after the other,
+        # for each number of points.
+        for ends in GRASS_POINTS
             mut packed := List[u8]()
-            packed.reserve(most * (tile.points - 2) * 12)
-            for blade in 0..most
-                for j in 0..tile.points - 2
-                    first := blade * tile.points + j
-                    packed.push_u32_le(first)
-                    packed.push_u32_le(first + 1)
-                    packed.push_u32_le(first + 2)
-            if self.lawn_index[slot] != 0
-                msg0(self.lawn_index[slot], "release")
-            self.lawn_index[slot] = byte_buffer(self.device, packed)
-            self.lawn_indexed[slot] = most
+            for blade in 0..GRASS_LOT
+                for j in 0..ends - 2
+                    first := blade * ends + j
+                    packed.push_u16_le(first)
+                    packed.push_u16_le(first + 1)
+                    packed.push_u16_le(first + 2)
+            self.lawn_index.push(byte_buffer(self.device, packed))
     unsafe
         # The frame's part and a field's go with the commands, each under the
         # 4,096 bytes Metal takes so; the field's when another begins.
@@ -5038,13 +5067,19 @@ fn Metal.encode_grass(
         block := pool_take(self.spare, gfx3d.GRASS_FRAME_FLOATS * 4)
         put_floats(block, floats.slice(0, gfx3d.GRASS_FRAME_FLOATS))
         msg3(enc, "setVertexBytes:length:atIndex:", address(block), gfx3d.GRASS_FRAME_FLOATS * 4, 0)
-        patch := pool_take(self.spare, 32)
+        how := pool_take(self.spare, 8)
+        packed := pool_take(self.spare, SET_BYTES_MOST)
         mut piped := 0
-        mut told := -1
+        mut draws := 0
         msg3(enc, "setVertexBuffer:offset:atIndex:", self.land, 0, 1)
         msg2(enc, "setVertexTexture:atIndex:", if shadows then self.map else self.lawn_blank, 0)
-        for tile in tiles
-            by_place := self.grounds[scene.grass[tile.field].ground].growth != none
+        mut from := 0
+        while from < tiles.len()
+            field := tiles[from].field
+            mut to := from
+            while to < tiles.len() and tiles[to].field == field
+                to += 1
+            by_place := self.grounds[scene.grass[field].ground].growth != none
             kind := if by_place then 1 else 0
             mut wanted := if by_place then self.grass_placed else self.grass_pso
             if weathered
@@ -5052,38 +5087,46 @@ fn Metal.encode_grass(
             if wanted != piped
                 msg1(enc, "setRenderPipelineState:", wanted)
                 piped = wanted
-            if tile.field != told
-                told = tile.field
-                at := gfx3d.GRASS_FRAME_FLOATS + told * own
-                put_floats(block, floats.slice(at, at + own))
-                msg3(enc, "setVertexBytes:length:atIndex:", address(block), own * 4, 9)
-            put_floats(patch, [
-                tile.tx.to_float(),
-                tile.tz.to_float(),
-                gfx3d.grass_seed(tile.tx, tile.tz).to_float(),
-                0.0,
-                tile.points.to_float(),
-                if swap then 1.0 else 0.0,
-                tile.first.to_float(),
-                tile.step.to_float(),
-            ])
-            msg3(enc, "setVertexBytes:length:atIndex:", address(patch), 32, 2)
-            corners := tile.count * (tile.points - 2) * 3
-            slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
-            # MTLPrimitiveTypeTriangle is 3, MTLIndexTypeUInt32 is 1.
-            msg6(
-                enc,
-                "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
-                3,
-                corners,
-                1,
-                self.lawn_index[slot],
-                0,
-                0,
-            )
-        pool_give(self.spare, patch, 32)
+            at := gfx3d.GRASS_FRAME_FLOATS + field * own
+            put_floats(block, floats.slice(at, at + own))
+            msg3(enc, "setVertexBytes:length:atIndex:", address(block), own * 4, 9)
+            # The squares keep their order: where two blades are equally far the
+            # first drawn is seen. So a draw ends where the points change, some
+            # twenty times in a field, at the squares nearest to the camera.
+            mut first := from
+            while first < to
+                slot := points_slot(tiles[first].points)
+                ends := GRASS_POINTS[slot]
+                mut last := first
+                while last < to and points_slot(tiles[last].points) == slot
+                    last += 1
+                lots := grass_lots(tiles, first, last)
+                first = last
+                put_floats(how, [ends.to_float(), if swap then 1.0 else 0.0])
+                msg3(enc, "setVertexBytes:length:atIndex:", address(how), 8, 2)
+                mut sent := 0
+                while sent < lots.len()
+                    n := (lots.len() - sent).min(SET_BYTES_MOST)
+                    copy_bytes(address(packed), lots.slice(sent, sent + n))
+                    msg3(enc, "setVertexBytes:length:atIndex:", address(packed), n, 3)
+                    # MTLPrimitiveTypeTriangle is 3, MTLIndexTypeUInt16 is 0.
+                    msg6(
+                        enc,
+                        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:",
+                        3,
+                        GRASS_LOT * (ends - 2) * 3,
+                        0,
+                        self.lawn_index[slot],
+                        0,
+                        n / LOT_BYTES,
+                    )
+                    draws += 1
+                    sent += n
+            from = to
+        pool_give(self.spare, packed, SET_BYTES_MOST)
+        pool_give(self.spare, how, 8)
         pool_give(self.spare, block, gfx3d.GRASS_FRAME_FLOATS * 4)
-    tiles.len()
+        draws
 
 ## Makes the particles' pipelines when first needed.
 fn Metal.sparks_ready(mut self) ! MetalError
