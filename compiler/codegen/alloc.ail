@@ -341,7 +341,7 @@ fn allocate_with(f mir.Func, t Target, heads List[int]) Alloc
     )
 
 ## A value to keep in memory across one loop: the block that ends before the
-## loop and the blocks that start after it.
+## loop and the blocks after it that still need the value.
 struct Cut
     v int
     pre int
@@ -349,10 +349,10 @@ struct Cut
 
 ## Cuts the live range of every value that is live through a loop without
 ## touching it, when the loop needs more registers than the target has: the
-## value waits in a stack slot and its register is free inside the loop
-## (ADR 0848). The loop needs one block before it that only jumps in, blocks
-## that follow each other in layout, and exits whose every predecessor is in
-## the loop. A value that ends up in a slot anyway loses nothing.
+## value waits in a stack slot and its register is free inside the loop, and
+## at an exit that no longer needs the value (ADR 0848). The loop needs one
+## block before it that only jumps in, blocks that follow each other in
+## layout, and exits whose every predecessor is in the loop. A value that ends up in a slot anyway loses nothing.
 fn carve_holes(
     f mir.Func,
     order List[int],
@@ -463,7 +463,9 @@ fn carve_holes(
                         cut.push(to)
                     k += 2
                 ranges[v] = cut
-                cuts.push(Cut(v: v, pre: lp.pre, exits: exits))
+                # An exit that no longer needs `v` gets no load: its register may hold another value there.
+                need := [x for x in exits if live_in[x].contains(v)]
+                cuts.push(Cut(v: v, pre: lp.pre, exits: need))
     cuts
 
 ## Whether one range covers `from..=to`.
