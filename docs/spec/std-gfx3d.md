@@ -182,8 +182,10 @@ GPU too, and `renderer.remove_mesh(handle)` frees it: instances that still name
 it draw and pick nothing. A handle is not given out again. A frame that is
 still being drawn when its mesh or texture goes shows it as it was, and on
 Vulkan the program does not wait for that frame: the memory is let go once the
-card has finished with it. When the GPU has no room for the new mesh,
-`update_mesh` fails and the handle keeps the mesh it had. *(ADR 1692, ADR 1887)*
+card has finished with it, and the new mesh is copied to the card by the next
+frame's own commands. When the GPU has no room for the new mesh,
+`update_mesh` fails and the handle keeps the mesh it had. *(ADR 1692, ADR 1887,
+ADR 1888)*
 
 **std.gfx3d.138** — After `renderer.save_memory()` a renderer with a GPU keeps
 of each mesh, once the GPU has it, only its points, triangles, joints, weights,
@@ -3190,7 +3192,8 @@ first frame after it is there whole; until then an item naming it is not
 drawn. `renderer.ready(handle)` says whether the next frame draws a mesh and
 `renderer.loading()` how many are still on their way. A mesh replaced by
 `update_mesh` while on its way arrives as the new one. The limit is a goal
-measured on the clock, not a promise: one piece may take longer. The CPU's
+measured on the clock, not a promise: one piece may take longer. On Vulkan the
+card's copying is counted by its bytes, as nothing waits for it (ADR 1888). The CPU's
 renderer takes no limit and hands every mesh over at once: `ready` is true and
 `loading` 0. *(ADR 1736)*
 

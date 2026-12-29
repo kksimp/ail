@@ -386,6 +386,33 @@ struct Leaving
 ## leave holes no other mesh fills.
 OWN_BYTES := 8 * 1024 * 1024
 
+## Memory of the computer's that new meshes are written to; the GPU copies them
+## from there with the first commands it gets after that, so nothing waits for a
+## copy. Written again from its start once those commands are done.
+struct Stage
+    ## No buffer once it is freed.
+    from Block
+    bytes int
+    used int = 0
+    ## A batch is still writing into it.
+    writing bool = false
+    ## The window's frame or a live environment's side may still copy from it.
+    frame bool = false
+    side bool = false
+
+## `bytes` of the stage `stage` from `from`, for the buffer `to` from `at`.
+struct MeshCopy
+    stage int
+    from int
+    to int
+    at int
+    bytes int
+
+## The least bytes of a stage, and the most that wait in all of them: with more,
+## as while a world loads, what waits is copied at once and waited for.
+STAGE_LEAST := 512 * 1024
+STAGE_MOST := 64 * 1024 * 1024
+
 ## The bytes of a mesh with no vertices and no triangles, which has no buffer.
 NO_BYTES := 16
 
@@ -841,7 +868,6 @@ pub struct Vulkan
     batch Batch? = none
     ## What the last copy of a batch took for each 1024 bytes, in nanoseconds:
     ## how much of a frame's limit to leave for the next one.
-    copy_cost int = 0
     ## How far past the limit loading went lately, taken off the next frame's.
     load_over int = 0
     ## What this frame has spent on handing meshes over, which its pictures
@@ -1081,6 +1107,11 @@ pub struct Vulkan
     room_kind int = -1
     ## What waits until no frame reads it (`let_go`).
     leaving List[Leaving] = []
+    ## What new meshes wait in for the next commands, and their copies.
+    stages List[Stage] = []
+    mesh_copies List[MeshCopy] = []
+    ## How many of those the commands being recorded hold.
+    copies_in int = 0
     back_regions int = 0
     back_regions_bytes int = 0
     cut_color int = 0
@@ -4004,11 +4035,11 @@ fn Vulkan.mesh_room(mut self, requirements int) Home ! VulkanError
     if size <= OWN_BYTES and (allowed & (1 << self.room_kind)) != 0
         if found := self.rooms.take(size, align)
             return Home(room: found)
-        bytes := self.rooms.next_block(size)
+        block := self.rooms.next_block(size)
         # A card almost full may still have what this mesh needs.
-        memory := memory_of(self.device, bytes, self.room_kind) else 0
+        memory := memory_of(self.device, block, self.room_kind) else 0
         if memory != 0
-            k := self.rooms.add(bytes)
+            k := self.rooms.add(block)
             while self.room_memory.len() <= k
                 self.room_memory.push(0)
             self.room_memory[k] = memory
@@ -4033,6 +4064,9 @@ fn Vulkan.leave(mut self, one Leaving)
     held.frame = self.window != none
     held.side = self.side_fence != 0
     self.leaving.push(held)
+    # Replaced before the GPU ever got it.
+    if one.home.buffer != 0 and self.mesh_copies.any(|c| c.to == one.home.buffer)
+        self.mesh_copies = [c for c in self.mesh_copies if c.to != one.home.buffer]
 
 fn Vulkan.done(self, fence int) bool
     if fence == 0
@@ -4114,42 +4148,133 @@ fn housed(mut made Loaded, home Home)
     made.home = home
 
 ## Makes a buffer in the GPU's own memory for each of `made`, whose bytes follow
-## each other in `staging`, and copies them there with one command for all. A
-## graphics card reads the vertices of every frame from its own memory; from the
-## computer's they cross the bus each time, and filling them there is slow too.
-## An empty mesh gets none. When there is no room for all, none is made.
-fn Vulkan.own(mut self, mut made List[Loaded], staging Block) ! VulkanError
-    for k in 0..made.len()
-        if made[k].bytes <= NO_BYTES
+## each other in the stage `k` from where it is used up to, and has the next
+## commands copy them there. A graphics card reads the vertices of every frame
+## from its own memory; from the computer's they cross the bus each time, and
+## filling them there is slow too. An empty mesh gets none. When there is no room
+## for all, none is made.
+fn Vulkan.own(mut self, mut made List[Loaded], k int) ! VulkanError
+    for j in 0..made.len()
+        if made[j].bytes <= NO_BYTES
             continue
-        home := self.mesh_buffer(made[k].bytes) else err
-            for j in 0..k
-                self.give_home(made[j].home)
+        home := self.mesh_buffer(made[j].bytes) else err
+            for i in 0..j
+                self.give_home(made[i].home)
             return err
-        housed(mut made[k], home)
-    self.begin()?
+        housed(mut made[j], home)
+    for j in 0..made.len()
+        from := self.stages[k].used
+        if made[j].positions != 0
+            self.mesh_copies.push(MeshCopy(
+                stage: k,
+                from: from,
+                to: made[j].positions,
+                at: 0,
+                bytes: made[j].bytes,
+            ))
+        self.stages[k].used = from + made[j].bytes
+
+## A stage with `size` bytes free, which are to be written from `used` on. Called
+## while no commands are being recorded.
+fn Vulkan.stage_for(mut self, size int) int ! VulkanError
+    mut waiting := size
+    for copy in self.mesh_copies
+        waiting += copy.bytes
+    if waiting > STAGE_MOST and self.mesh_copies.len() > 0
+        self.begin()?
+        unsafe
+            check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
+        self.submit()?
+    self.stages_back()
+    mut held := 0
+    mut empty := -1
+    for k in 0..self.stages.len()
+        one := self.stages[k]
+        if one.bytes == 0
+            empty = k
+            continue
+        held += one.bytes
+        if not (one.writing or one.frame or one.side) and one.bytes - one.used >= size
+            return k
+    bytes := held.max(STAGE_LEAST).min(LOAD_BYTES).max(size)
+    # TRANSFER_SRC is 1.
+    made := Stage(from: block(self.device, self.physical, bytes, 1)?, bytes: bytes)
+    if empty >= 0
+        self.stages[empty] = made
+        return empty
+    self.stages.push(made)
+    self.stages.len() - 1
+
+## Takes back the stages whose copies are done, and frees one there is no use
+## for: a large one, or one of many.
+fn Vulkan.stages_back(mut self)
+    if self.stages.len() == 0
+        return
+    mut held := 0
+    for k in 0..self.stages.len()
+        held += self.stages[k].bytes
+        if self.stages[k].frame
+            if win := self.window
+                if not self.done(win.drawn)
+                    continue
+        elif self.stages[k].side
+            if not self.done(self.side_fence)
+                continue
+        else
+            continue
+        self.stages[k].frame = false
+        self.stages[k].side = false
+        self.stages[k].used = 0
+    for k in 0..self.stages.len()
+        one := self.stages[k]
+        if one.bytes == 0 or one.used > 0 or one.writing or one.frame or one.side
+            continue
+        if one.bytes > LOAD_BYTES or held > LOAD_BYTES * 2
+            self.free_block(one.from)
+            self.stages[k] = Stage(from: Block(buffer: 0, memory: 0, map: 0), bytes: 0)
+            return
+
+## Has the commands just begun copy the meshes that wait.
+fn Vulkan.copy_meshes(mut self)
     region := rec(24)
-    mut from := 0
-    for k in 0..made.len()
-        i64_at(region, 0, from)
-        i64_at(region, 16, made[k].bytes)
-        if made[k].positions != 0
-            unsafe
-                vkCmdCopyBuffer(self.command, staging.buffer, made[k].positions, 1, region)
-        from += made[k].bytes
+    for copy in self.mesh_copies
+        i64_at(region, 0, copy.from)
+        i64_at(region, 8, copy.at)
+        i64_at(region, 16, copy.bytes)
+        unsafe
+            vkCmdCopyBuffer(self.command, self.stages[copy.stage].from.buffer, copy.to, 1, region)
     release(region)
+    # Written by the copy (0x1000) before anything reads indices (0x2), vertices
+    # (0x4) or copies from it (0x800, `back_triangles`). Stages: transfer
+    # 0x1000, vertex input 0x4.
+    barrier := info(46, 24)
+    u32_at(barrier, 16, 0x1000)
+    u32_at(barrier, 20, 0x806)
     unsafe
-        check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
-    # `submit` waits for the copy, so the next frame reads whole meshes.
-    self.submit()?
-    # A large staging buffer is not kept: the meshes are in the GPU's memory now.
-    if self.staging_bytes > LOAD_BYTES
-        if old := self.staging
-            unsafe
-                vkDestroyBuffer(self.device, old.buffer, 0)
-                vkFreeMemory(self.device, old.memory, 0)
-        self.staging = none
-        self.staging_bytes = 0
+        vkCmdPipelineBarrier(self.command, 0x1000, 0x1004, 0, 1, barrier, 0, 0, 0, 0)
+    release(barrier)
+    self.copies_in = self.mesh_copies.len()
+
+## The recorded commands are on their way to the GPU, or done when they were
+## `waited` for: the copies in them need not be asked for again.
+fn Vulkan.sent(mut self, waited bool)
+    if self.copies_in >= self.mesh_copies.len()
+        self.mesh_copies.clear()
+    else
+        self.mesh_copies = self.mesh_copies[self.copies_in..]
+    self.copies_in = 0
+    for k in 0..self.stages.len()
+        one := self.stages[k]
+        if one.used == 0 or one.writing or one.frame or one.side
+            continue
+        if self.mesh_copies.any(|c| c.stage == k)
+            continue
+        if waited
+            self.stages[k].used = 0
+        elif self.on_side
+            self.stages[k].side = true
+        else
+            self.stages[k].frame = true
 
 ## Writes where a mesh's streams start in its buffer to `offsets`, the record
 ## vkCmdBindVertexBuffers reads: positions, normals, uvs, the instances (their
@@ -4173,39 +4298,42 @@ fn Vulkan.load(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
             form := gfx3d.mesh_shape(meshes[first + forms.len()])
             total += form.bytes
             forms.push(form)
-        staging := self.staged(total)?
+        k := self.stage_for(total)?
         mut made := List[Loaded]()
-        mut at := staging.map
-        for k in 0..forms.len()
-            made.push(write_mesh(meshes[first + k], forms[k], at))
-            at += forms[k].bytes
-        self.own(mut made, staging)?
+        mut at := self.stages[k].from.map + self.stages[k].used
+        for j in 0..forms.len()
+            made.push(write_mesh(meshes[first + j], forms[j], at))
+            at += forms[j].bytes
+        self.own(mut made, k)?
         self.loaded.extend(made)
 
 ## Meshes on their way to the GPU when loading has a time limit (std.gfx3d.73):
-## they are written to `staging` and copied from there piece by piece, over as
+## they are written to a stage and copied from there piece by piece, over as
 ## many frames as the limit asks for.
 struct Batch
     ## The handle of the first, and each one's place in its buffer.
     first int
     forms List[gfx3d.MeshShape]
-    staging Block
+    ## The stage, where the batch starts in it, and the address of that.
+    stage int
+    start int
+    map int
     ## The mesh being written, counted from `first`, and how far it is.
     k int = 0
     cur gfx3d.MeshFeed
     ## What the meshes written whole keep, in order.
     made List[Loaded] = []
-    ## The bytes of `staging` written, and those copied to the GPU's memory.
+    ## The bytes of it written, and those handed to the GPU to copy.
     fed int = 0
     copied int = 0
     ## The meshes that are whole in the GPU's memory and drawn, where the next
-    ## one starts in `staging`, and its buffer once it has one.
+    ## one starts, and its buffer once it has one.
     passed int = 0
     base int = 0
     home Home
 
 ## The next meshes not yet on the GPU, with room for their bytes.
-fn Vulkan.open_batch(self, meshes List[gfx3d.Mesh]) Batch ! VulkanError
+fn Vulkan.open_batch(mut self, meshes List[gfx3d.Mesh]) Batch ! VulkanError
     first := self.loaded.len()
     mut forms := List[gfx3d.MeshShape]()
     mut total := 0
@@ -4213,17 +4341,26 @@ fn Vulkan.open_batch(self, meshes List[gfx3d.Mesh]) Batch ! VulkanError
         form := gfx3d.mesh_shape(meshes[first + forms.len()])
         total += form.bytes
         forms.push(form)
-    # TRANSFER_SRC is 1.
-    staging := block(self.device, self.physical, total, 1)?
-    Batch(first: first, forms: forms, staging: staging, cur: gfx3d.MeshFeed(), home: Home())
+    k := self.stage_for(total)?
+    start := self.stages[k].used
+    self.stages[k].used = start + total
+    self.stages[k].writing = true
+    Batch(
+        first: first,
+        forms: forms,
+        stage: k,
+        start: start,
+        map: self.stages[k].from.map + start,
+        cur: gfx3d.MeshFeed(),
+        home: Home(),
+    )
 
-## Copies what `b` has written since the last call to the GPU's memory and
-## waits for it; a mesh whose last byte is there joins `loaded` and is drawn
-## from the next frame on.
+## Has the next commands copy what `b` has written since the last call; a mesh
+## whose last byte is among it joins `loaded`, as they draw it after that.
 fn Vulkan.pass_on(mut self, mut b Batch) ! VulkanError
     if b.copied >= b.fed
         return
-    # The buffers of the meshes these bytes are part of, before any command.
+    # The buffers of the meshes these bytes are part of.
     # With no room for one, the meshes before it are handed over all the same.
     mut why := ""
     mut homes := List[Home]()
@@ -4244,20 +4381,20 @@ fn Vulkan.pass_on(mut self, mut b Batch) ! VulkanError
         most += 1
     if homes.len() == 0
         return VulkanError(why: why)
-    self.begin()?
-    region := rec(24)
     mut whole := 0
     mut j := b.passed
     while b.copied < b.fed and j < most
         size := b.forms[j].bytes
         b.home = homes[j - b.passed]
         upto := b.fed.min(b.base + size)
-        i64_at(region, 0, b.copied)
-        i64_at(region, 8, b.copied - b.base)
-        i64_at(region, 16, upto - b.copied)
         if b.home.buffer != 0
-            unsafe
-                vkCmdCopyBuffer(self.command, b.staging.buffer, b.home.buffer, 1, region)
+            self.mesh_copies.push(MeshCopy(
+                stage: b.stage,
+                from: b.start + b.copied,
+                to: b.home.buffer,
+                at: b.copied - b.base,
+                bytes: upto - b.copied,
+            ))
         b.copied = upto
         if upto < b.base + size
             break
@@ -4267,30 +4404,28 @@ fn Vulkan.pass_on(mut self, mut b Batch) ! VulkanError
         b.base += size
         j += 1
         whole += 1
-    release(region)
-    unsafe
-        check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
-    self.submit()?
     for _ in 0..whole
         self.loaded.push(b.made[b.passed])
         b.passed += 1
     if why != ""
         return VulkanError(why: why)
 
-## Frees what a batch holds besides the meshes it has handed to `loaded`.
+## Lets go of what a batch holds besides the meshes it has handed to `loaded`.
 fn Vulkan.close_batch(mut self, b Batch)
-    # No frame has drawn it, and its copies were waited for.
-    self.give_home(b.home)
-    unsafe
-        vkDestroyBuffer(self.device, b.staging.buffer, 0)
-        vkFreeMemory(self.device, b.staging.memory, 0)
+    # Copies into it may be under way.
+    if b.home.buffer != 0
+        self.leave(Leaving(home: b.home))
+    self.stages[b.stage].writing = false
 
 ## Most bytes written between two looks at the clock under a load limit.
 SLICE_BYTES := 64 * 1024
 
+## Nanoseconds the GPU takes to copy 1024 bytes over a bus of 10 GB a second.
+COPY_NS := 100
+
 ## Hands meshes over for at most `load_ns` of this frame (std.gfx3d.73): they
-## are written in pieces until the limit less what the copy of those pieces
-## will take, going by the last copy; half the limit before there was one. One
+## are written in pieces until the limit less what the GPU will take to copy
+## those pieces, which it does at the start of the frame. One
 ## piece is written in every frame, so that loading ends whatever the limit.
 fn Vulkan.load_some(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
     start := time.mono_ns()
@@ -4317,11 +4452,7 @@ fn Vulkan.load_some(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
                     # Written ahead (std.gfx3d.75): copied, in larger pieces.
                     n := (held.data.len() - b.cur.wrote).min(SLICE_BYTES * 16)
                     unsafe
-                        _ := memmove(
-                            b.staging.map + b.fed,
-                            gpu_vec_addr(held.data) + b.cur.wrote,
-                            n,
-                        )
+                        _ := memmove(b.map + b.fed, gpu_vec_addr(held.data) + b.cur.wrote, n)
                     b.fed += n
                     b.cur.wrote += n
                     whole = b.cur.wrote >= held.data.len()
@@ -4335,7 +4466,7 @@ fn Vulkan.load_some(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
                         mut out,
                         SLICE_BYTES,
                     )
-                    copy_bytes(b.staging.map + b.fed, out)
+                    copy_bytes(b.map + b.fed, out)
                     b.fed += out.len()
                     out.clear()
                 if whole
@@ -4343,7 +4474,7 @@ fn Vulkan.load_some(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
                     b.k += 1
                     b.cur = gfx3d.MeshFeed()
                 spent := time.mono_ns() - start
-                copy := if self.copy_cost > 0 then (b.fed - from) / 1024 * self.copy_cost else spent
+                copy := (b.fed - from) / 1024 * COPY_NS
                 # A limit taken away while meshes are on their way: all of them now.
                 over = self.load_ns > 0 and spent + copy + self.load_over >= self.load_ns
             copying := time.mono_ns()
@@ -4351,8 +4482,6 @@ fn Vulkan.load_some(mut self, meshes List[gfx3d.Mesh]) ! VulkanError
                 why = err.why
             passing += time.mono_ns() - copying
             wrote += b.fed - from
-            if b.fed - from >= 16384
-                self.copy_cost = ((time.mono_ns() - copying) * 1024 / (b.fed - from)).max(1)
             if why == "" and b.passed == b.forms.len()
                 t := time.mono_ns()
                 self.close_batch(b)
@@ -4389,8 +4518,8 @@ pub fn Vulkan.loading(self, count int) int
 
 ## Uploads `mesh` in the place of an uploaded one, whose buffer is freed once no
 ## frame reads it; a mesh not yet uploaded is left for the next frame. An empty
-## one takes no memory and waits for nothing. When there is no room for the new
-## one, the old one stays as it was.
+## one takes no memory. The next frame's commands copy it, and this waits for
+## nothing. When there is no room for the new one, the old one stays as it was.
 pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
     if handle < 0 or handle >= self.loaded.len()
         # One on its way starts again, from the mesh it is now.
@@ -4403,9 +4532,9 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
     if form.bytes <= NO_BYTES
         made.push(loaded_of(mesh, form, gfx3d.MeshFeed()))
     else
-        staging := self.staged(form.bytes)?
-        made.push(write_mesh(mesh, form, staging.map))
-        self.own(mut made, staging)?
+        k := self.stage_for(form.bytes)?
+        made.push(write_mesh(mesh, form, self.stages[k].from.map + self.stages[k].used))
+        self.own(mut made, k)?
     self.square_keep.forget()
     old := self.loaded[handle]
     if old.count == 0 or mesh.vertex_count() == 0
@@ -7278,7 +7407,7 @@ fn Vulkan.record(
         release(r)
 
 ## Submits the recorded commands and waits until the device has done them.
-fn Vulkan.submit(self) ! VulkanError
+fn Vulkan.submit(mut self) ! VulkanError
     cell := rec(8)
     i64_at(cell, 0, self.command)
     submit := info(4, 72)
@@ -7287,11 +7416,12 @@ fn Vulkan.submit(self) ! VulkanError
     unsafe
         check(vkQueueSubmit(self.queue, 1, submit, 0), "vkQueueSubmit")?
         check(vkQueueWaitIdle_parked(self.queue), "vkQueueWaitIdle")?
+    self.sent(true)
     release(cell)
     release(submit)
 
 ## Submits the recorded commands; `fence` says when the device has done them.
-fn Vulkan.hand_over(self, fence int) ! VulkanError
+fn Vulkan.hand_over(mut self, fence int) ! VulkanError
     cell := rec(8)
     i64_at(cell, 0, self.command)
     submit := info(4, 72)
@@ -7302,6 +7432,7 @@ fn Vulkan.hand_over(self, fence int) ! VulkanError
     unsafe
         check(vkResetFences(self.device, 1, fences), "vkResetFences")?
         check(vkQueueSubmit(self.queue, 1, submit, fence), "vkQueueSubmit")?
+    self.sent(false)
     for old in [cell, submit, fences]
         release(old)
 
@@ -7358,12 +7489,16 @@ fn Vulkan.begin(mut self) ! VulkanError
     # The command buffer is the frame's too.
     self.own_idle()?
     self.let_go()
+    self.stages_back()
+    self.copies_in = 0
     begin := info(42, 32)
     # ONE_TIME_SUBMIT is 1.
     u32_at(begin, 16, 1)
     unsafe
         check(vkBeginCommandBuffer(self.command, begin), "vkBeginCommandBuffer")?
     release(begin)
+    if self.mesh_copies.len() > 0
+        self.copy_meshes()
     if self.row_waits.len() > 0 or self.row_blocks.len() > 0
         self.copy_rows()
 
@@ -11034,6 +11169,7 @@ pub fn Vulkan.present(
     unsafe
         check(vkResetFences(self.device, 1, done), "vkResetFences")?
         check(vkQueueSubmit(self.queue, 1, submit, win.drawn), "vkQueueSubmit")?
+    self.sent(false)
     self.under_way = (prepared - start - waited).to_float() / 1000000.0
     self.mark()
     chains := rec(8)
