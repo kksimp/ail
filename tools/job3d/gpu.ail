@@ -6083,6 +6083,62 @@ fn level_chosen() ! render.RenderError
     say("level: with time {best}, with none {least} {best == 0 and least == 2}")
     say("level: the card has a name {r.card().len() > 0 and r.card() != "software"}")
 
+## A large ground replaced in play again and again (std.gfx3d.95): every other
+## time it doesn't fit beside the one just let go of and the grounds' buffer is
+## made anew. The driver may give the new one the handle of the one freed, and
+## the lit ground and the blades must read the new one all the same (issue 3636).
+## A renderer that had the ground from the start draws the same picture. With
+## the sun's shadows and without: without, the blades' own set names the buffer
+## a second time.
+fn grounds_grown() ! render.RenderError
+    small := gfx3d.ground([0.0 for _ in 0..9], 3, 24.0)
+    # Two of them are more words than the first buffer has room for
+    # (`gfx3d.GROUND_ROOM`).
+    across := 1100
+    wide := gfx3d.ground([0.0 for _ in 0..across * across], across, 24.0)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    cam := gfx3d.camera(gfx3d.v3(12.0, 2.0, -3.0), gfx3d.v3(12.0, 0.0, 9.0), 60.0, 1.5)
+    for shadows in [false, true]
+        mut played := render.open_gpu()?
+        mut fresh := render.open_gpu()?
+        floor := played.add_mesh(gfx3d.box(48.0, 0.2, 48.0))
+        _ := fresh.add_mesh(gfx3d.box(48.0, 0.2, 48.0))
+        first := played.add_ground(small)
+        second := played.add_ground(small)
+        _ := fresh.add_ground(small)
+        _ := fresh.add_ground(wide)
+        mut scene := gfx3d.Scene(
+            camera: cam,
+            items: [gfx3d.Instance(mesh: floor, at: gfx3d.v3(12.0, -0.1, 12.0), color: 0x55752f)],
+            light: gfx3d.Light(
+                dir: gfx3d.v3(-0.4, -0.8, 0.45).unit(),
+                ambient: 0.35,
+                diffuse: 0.9,
+                shadows: shadows,
+            ),
+            background: 0x9fc4e8,
+            grass: [gfx3d.Grass(ground: first, at: origin, density: 60.0)],
+        )
+        _ := played.render(scene, 192, 128)?
+        scene.grass = [gfx3d.Grass(ground: second, at: origin, density: 60.0)]
+        want := fresh.render(scene, 192, 128)?
+        mut off := 0
+        # Buffers freed first: the C allocator under Mesa's driver sets those handles
+        # aside and gives the ones freed after them again. Without the cure most runs
+        # crash there, and every run with GLIBC_TUNABLES=glibc.malloc.tcache_count=0.
+        many := [played.add_mesh(gfx3d.box(1.0, 1.0, 1.0)) for _ in 0..12]
+        _ := played.render(scene, 192, 128)?
+        for mesh in many
+            played.remove_mesh(mesh)?
+        for _ in 0..24
+            played.set_ground(second, wide)
+            one := played.render(scene, 192, 128)?
+            for y in 0..128
+                for x in 0..192
+                    if not near(one.pixel(x, y), want.pixel(x, y))
+                        off += 1
+        say("a ground replaced in play, shadows {shadows}: {off} pixels of 24 frames differ {off == 0}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     say(gpu.backend())
@@ -6139,6 +6195,7 @@ fn main() ! render.RenderError
     packed_pictures()?
     lean()?
     level_chosen()?
+    grounds_grown()?
     husked()?
     lamp_shadowed(mut gpu, mut cpu)?
     haloed(mut gpu, mut cpu)?

@@ -2480,6 +2480,9 @@ fn Vulkan.hold_grass(
             self.bind_storage(lawn.set, 1, made.buffer, size)
             lawn.land = made
             lawn.land_bytes = size
+            self.lawn_moved()
+            # Without shadows it stands in the map's place too.
+            lawn.shaded = 0
             self.land_changed = [n for n in 0..self.grounds.len()]
         if land := lawn.land
             for handle in self.land_changed
@@ -2530,6 +2533,7 @@ fn Vulkan.hold_grass(
         frame := block(self.device, self.physical, lawn.frame_bytes, 0x20, near: true)?
         self.bind_storage(lawn.set, 0, frame.buffer, lawn.frame_bytes)
         lawn.frame = frame
+        self.lawn_moved()
     for tile in self.lawn_tiles
         slot := if tile.points >= 9 then 0 elif tile.points >= 5 then 1 else 2
         if tile.count > lawn.indexed[slot]
@@ -2561,6 +2565,12 @@ fn Vulkan.hold_grass(
             else
                 self.read_lawn(0, 0, 0, 0)?
     self.lawn = lawn
+
+## Says that a buffer the lit shaders read of the grass was freed: `read_lawn`
+## binds the next one whatever its handle, which can be the freed one's.
+fn Vulkan.lawn_moved(mut self)
+    self.lawn_read = -1
+    self.lawn_land = -1
 
 ## Has the lit shaders read `frame` and `land` as the grass's floats and the
 ## grounds' words (std.gfx3d.115), or the zeros when `frame` is 0.
