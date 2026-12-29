@@ -1,0 +1,91 @@
+# A loop that only copies floats is one call also when it stands in another loop and its list changes from pass to pass
+# (type.bytes.17, ADR 1860): rows of a table, a list picked by an `if`, a field of a struct in a list, lists of `f32`,
+# and a row that is part of a bigger one. The bytes must be those of single pushes, for every length.
+
+struct Joint
+    m List[float]
+
+struct Item
+    pose List[Joint]
+
+fn rows(table List[List[float]], mut out List[u8])
+    for row in table
+        for x in row
+            out.push_f32_le(x)
+
+fn picked(item Item, still List[float], n int, mut out List[u8])
+    for j in 0..n
+        for v in (if j < item.pose.len() then item.pose[j].m else still)
+            out.push_f32_le(v)
+
+fn singles(table List[List[f32]], mut out List[u8])
+    for row in table
+        for x in row
+            out.push_f32_le(x.to_float())
+
+# From the second element on, with a push between the rows.
+fn tails(table List[List[float]], mut out List[u8])
+    for row in table
+        out.push_u8(7)
+        for i in 1..row.len()
+            out.push_f32_le(row[i])
+
+# Two lists filled in turn: neither copy may take the other's place.
+fn two(table List[List[float]], mut a List[u8], mut b List[u8])
+    for row in table
+        for x in row
+            a.push_f32_le(x)
+        for x in row
+            b.push_f32_le(x)
+
+fn single(x float) List[u8]
+    mut o := List[u8]()
+    o.push_f32_le(x)
+    o
+
+fn all(table List[List[float]]) List[u8]
+    mut want := List[u8]()
+    for row in table
+        for x in row
+            want.extend(single(x))
+    want
+
+fn main()
+    mut bad := 0
+    mut checks := 0
+    for n in 0..40
+        table := [[(i * 31 + j * 7).to_float() / 3.0 - 9.0 for j in 0..(i + n) % 19] for i in 0..n]
+        want := all(table)
+        mut a := List[u8]()
+        rows(table, mut a)
+        if a != want
+            bad += 1
+        item := Item(pose: [Joint(m: row) for row in table])
+        still := [1.0, -0.0, 1.0 / 3.0]
+        mut p := List[u8]()
+        picked(item, still, n + 3, mut p)
+        mut longer := table
+        for _ in 0..3
+            longer.push(still)
+        if p != all(longer)
+            bad += 1
+        mut s := List[u8]()
+        singles([[x.to_f32() for x in row] for row in table], mut s)
+        if s != want
+            bad += 1
+        mut t := [3.to_u8()]
+        tails(table, mut t)
+        mut wt := [3.to_u8()]
+        for row in table
+            wt.push(7.to_u8())
+            for i in 1..row.len()
+                wt.extend(single(row[i]))
+        if t != wt
+            bad += 1
+        mut c := List[u8]()
+        mut d := [1.to_u8()]
+        two(table, mut c, mut d)
+        if c != want or d[1..d.len()] != want
+            bad += 1
+        checks += 5
+    print("nested {checks} {bad}")

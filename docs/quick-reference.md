@@ -701,7 +701,7 @@ xs := fs.wait_all()?          # fails with the first error in add order; the res
 ch := Channel[int](8)         # bounded: send waits while full
 ch.send(1)
 v := ch.recv() else break     # none once closed and empty
-w := ch.try_recv() else 0     # none if nothing is waiting now
+w := ch.try_recv() else 0     # none if nothing is waiting now; to wait, use recv or recv_for(ms), never a loop of this
 for v in ch                   # receives until closed and empty
     print(v)
 select                        # waits; runs the first arm in order that can go

@@ -5,7 +5,7 @@
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); number provisional until the integrator assigns it
 - **Topic:** 6 — Memory
 - **Spec rules:** [mem.gc.2](../spec/06-memory.md)
-- **Relates to:** [ADR 0563](0563-conservative-mark-sweep-collector.md), [ADR 0944](0944-parallel-gc-marking.md), [ADR 1187](1187-heap-goal-and-page-return.md), issue #1732
+- **Relates to:** [ADR 0563](0563-conservative-mark-sweep-collector.md), [ADR 0944](0944-parallel-gc-marking.md), [ADR 1187](1187-heap-goal-and-page-return.md), issue #1732; amended by [ADR 1876](1876-stop-points-by-work.md)
 
 ## Context
 

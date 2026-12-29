@@ -1,0 +1,133 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Comparing two ranges of memory (ADR 1853): `==` and the orderings on `bytes`, the orderings on `str`, and `==` on lists of
+## numbers (type.bytes.2, trait.std.1, trait.std.4). From `MEMEQ_WIDE` bytes the assembled kernels `rt.vec_same`,
+## `rt.vec_samed` and `rt.vec_sames` take 32 bytes a step (their bodies here are the definition); the rest goes a
+## word at a time. Only bytes of the two ranges are read.
+
+## The least number of bytes a kernel is called for.
+MEMEQ_WIDE := 64
+## The bytes compared between two looks for a waiting collection: some tens of microseconds.
+MEMEQ_PACE := 1048576
+
+## How many of the first `n` bytes (a multiple of 32) at `p` and `q` are equal, in whole steps of 32.
+fn vec_same(p int, q int, n int) int
+    mut k := 0
+    while k < n
+        x := load64(p + k)
+            .bit_xor(load64(q + k))
+            .bit_or(load64(p + k + 8).bit_xor(load64(q + k + 8)))
+        y := load64(p + k + 16)
+            .bit_xor(load64(q + k + 16))
+            .bit_or(load64(p + k + 24).bit_xor(load64(q + k + 24)))
+        if x.bit_or(y) != 0
+            return k
+        k += 32
+    k
+
+## `vec_same` of doubles: a NaN is unequal to itself, `-0.0` equals `0.0`.
+fn vec_samed(p int, q int, n int) int
+    for i in 0..n / 8
+        if loadf(p + 8 * i) != loadf(q + 8 * i)
+            return (8 * i).bit_and(-32)
+    n
+
+## `vec_same` of singles.
+fn vec_sames(p int, q int, n int) int
+    for i in 0..n / 4
+        if loadf32(p + 4 * i) != loadf32(q + 4 * i)
+            return (4 * i).bit_and(-32)
+    n
+
+## The front of the `m` bytes at `a` and `b` that is equal, in whole steps of 32, as bytes (`size` 0) or as floats of
+## `size` bytes. With `stops` a long compare lets a waiting collection run (mem.gc.2): the ranges stay reachable by `a`
+## and `b`. Only `==` asks for it: a sort of the runtime may hold elements in memory the collector does not look at.
+fn memeq_front(a int, b int, m int, size int, stops bool) int
+    n := m.bit_and(-32)
+    mut k := 0
+    while k < n
+        s := if n - k < MEMEQ_PACE then n - k else MEMEQ_PACE
+        got := if size == 0 then vec_same(
+            a + k,
+            b + k,
+            s,
+        ) elif size == 8 then vec_samed(a + k, b + k, s) else vec_sames(a + k, b + k, s)
+        k += got
+        if got < s
+            return k
+        if stops and k < n and load64(global(MULTI)) != 0 and atomic_load(global(GC_REQ)) != 0
+            gc_park()
+    k
+
+## Whether `m` bytes at `a` and at `b` are equal. The callers hold the short case themselves (`memeq_short` is
+## copied into them), so most compares are one call.
+fn bytes_eq_at(a int, b int, m int) bool
+    if m < MEMEQ_WIDE then memeq_short(a, b, m) else memeq_long(a, b, m, false)
+
+## `bytes_eq_at` of fewer than `MEMEQ_WIDE` bytes.
+fn memeq_short(a int, b int, m int) bool
+    mut k := 0
+    if m >= 8
+        while k + 8 < m
+            if load64(a + k) != load64(b + k)
+                return false
+            k += 8
+        # The last word, which may begin inside the one before it.
+        return load64(a + m - 8) == load64(b + m - 8)
+    while k < m
+        if load8(a + k) != load8(b + k)
+            return false
+        k += 1
+    true
+
+## `bytes_eq_at` of `MEMEQ_WIDE` bytes or more.
+fn memeq_long(a int, b int, m int, stops bool) bool
+    k := memeq_front(a, b, m, 0, stops)
+    m - k < 32 and memeq_short(a + k, b + k, m - k)
+
+## `xs == ys` on lists whose elements are whole numbers, `bool`s or `char`s of `size` bytes (trait.auto.1).
+fn memeq_words(xs List[int], ys List[int], size int) bool
+    p := list_addr(xs)
+    q := list_addr(ys)
+    n := load64(p)
+    if n != load64(q)
+        return false
+    m := n * size
+    a := load64(p + 16)
+    b := load64(q + 16)
+    if m < MEMEQ_WIDE then memeq_short(a, b, m) else memeq_long(a, b, m, true)
+
+## -1, 0 or 1 as the `m` bytes at `a` are before, equal to or after those at `b`: the first byte that differs decides,
+## as an unsigned number.
+fn memeq_cmp(a int, b int, m int) int
+    mut k := if m >= MEMEQ_WIDE then memeq_front(a, b, m, 0, false) else 0
+    while k + 8 <= m
+        x := load64(a + k)
+        y := load64(b + k)
+        d := x.bit_xor(y)
+        if d != 0
+            # The lowest set bit is in the first byte that differs.
+            at := d.trailing_zeros().bit_and(56)
+            return if x.shr(at).bit_and(255) < y.shr(at).bit_and(255) then -1 else 1
+        k += 8
+    while k < m
+        x := load8(a + k)
+        y := load8(b + k)
+        if x != y
+            return if x < y then -1 else 1
+        k += 1
+    0
+
+## Whether `n` floats of `size` bytes at `a` and at `b` are equal, by the `==` of `float` (type.num.6).
+fn memeq_floats(a int, b int, n int, size int) bool
+    m := n * size
+    mut k := if m >= MEMEQ_WIDE then memeq_front(a, b, m, size, true) else 0
+    if m - k >= 32 and k > 0
+        return false
+    while k < m
+        same := if size == 8 then loadf(a + k) == loadf(b + k) else loadf32(a + k) == loadf32(b + k)
+        if not same
+            return false
+        k += size
+    true

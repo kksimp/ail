@@ -3486,19 +3486,30 @@ fn Lw.significand(mut self, t int, x int)(int, int)
     m := self.r(197, u, [self.r(199, u, [bits, self.u32c(2155872255)]), self.u32c(1065353216)])
     (self.r(124, t, [m]), self.exponent(bits))
 
-## `sqrt(x)` in f32, correctly rounded, where the source has `fp contract(off)` (std.gpu.61). One Newton step, then `lo`, the
-## float at or below the root, from the sign of `x - s s`; the root is past the midpoint of `lo` and the next float exactly
-## when `x - lo lo` (`rem_exact`) exceeds `lo` times its ULP. Zero, negative, infinite and NaN inputs keep the device root.
+## `sqrt(x)` in f32, correctly rounded, where the source has `fp contract(off)` (std.gpu.61). The root is taken of `m` in
+## [1, 4), which is `x` with an even power of two taken out, and that power's half is put back: the remainders of a tiny `x`
+## would be subnormal, which a device may flush to zero (the RTX 3070 does), and the products of a huge one could overflow.
+## One Newton step, then `lo`, the float at or below the root, from the sign of `m - s s`; the root is past the midpoint of
+## `lo` and the next float exactly when `m - lo lo` (`rem_exact`) exceeds `lo` times its ULP. Zero, negative, subnormal,
+## infinite and NaN inputs keep the device root.
 fn Lw.fsqrt_exact(mut self, t int, x int) int
     if self.lanes(t) > 1
         return self.exact_lanes(t, x, 0, false)
     u := self.u32()
     bt := self.t_bool()
     zero := self.cfloat_bits(t, 0)
-    s0 := self.ext(t, 31, [x])
+    bits := self.r(124, u, [x])
+    ex := self.exponent(bits)
+    # The exponent field of `m`, 127 or 128, whichever differs from `ex` by an even number
+    em := self.r(130, u, [self.u32c(128), self.r(199, u, [ex, self.u32c(1)])])
+    m := self.r(124, t, [self.r(197, u, [
+        self.r(199, u, [bits, self.u32c(8388607)]),
+        self.r(196, u, [em, self.u32c(23)]),
+    ])])
+    s0 := self.ext(t, 31, [m])
     h := self.r(136, t, [self.cfloat_bits(t, 1056964608), s0])
-    s1 := self.nc(129, t, [s0, self.nc(133, t, [self.rem_exact(t, x, s0, s0), h])])
-    r1 := self.rem_exact(t, x, s1, s1)
+    s1 := self.nc(129, t, [s0, self.nc(133, t, [self.rem_exact(t, m, s0, s0), h])])
+    r1 := self.rem_exact(t, m, s1, s1)
     sb := self.r(124, u, [s1])
     lob := self.r(169, u, [self.r(184, bt, [r1, zero]), self.r(130, u, [sb, self.u32c(1)]), sb])
     lo := self.r(124, t, [lob])
@@ -3507,13 +3518,13 @@ fn Lw.fsqrt_exact(mut self, t int, x int) int
         self.r(124, t, [self.r(199, u, [lob, self.u32c(2139095040)])]),
         self.cfloat_bits(t, 872415232),
     ])
-    e := self.rem_exact(t, x, lo, lo)
+    e := self.rem_exact(t, m, lo, lo)
     s := self.r(169, t, [self.r(186, bt, [e, self.nc(133, t, [lo, ulp])]), hi, lo])
-    ok := self.r(167, bt, [self.r(186, bt, [x, zero]), self.r(184, bt, [
-        x,
-        self.cfloat_bits(t, 2139095040),
-    ])])
-    self.r(169, t, [ok, s, s0])
+    # Half of `ex - em` added to the root's exponent (the difference is even, so `<< 22` is half of `<< 23`)
+    half := self.r(196, u, [self.r(130, u, [ex, em]), self.u32c(22)])
+    scaled := self.r(124, t, [self.r(128, u, [self.r(124, u, [s]), half])])
+    ok := self.r(167, bt, [self.r(186, bt, [x, zero]), self.normal_exponent(ex)])
+    self.r(169, t, [ok, scaled, self.ext(t, 31, [x])])
 
 fn Lw.glsl1(mut self, inst int, args List[int]) Val
     vs := self.float_args(args)

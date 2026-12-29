@@ -32,6 +32,11 @@ which the loop never touches, held registers.
    Cutting every idle value cost loads after the loop and pressure the loop
    did not need: lzr 15.97 G to 14.59 G instructions (-8.6%), fannkuch -0.6%,
    raytrace -0.1%, no program of `tools/perfbench` grows.
+   *Amended 2026-12-28 (AI, delegated):* the load at an exit is made only where the value is still needed. Before, a
+   loop with two exits loaded it at both, and at the one that no longer needed it the register could already hold one
+   of the loop's own values, which was lost: a wrong result without a word. Test: tests/native/run/alloc_parked_exit.ail.
+   `tools/fuzz/press_fuzz.ail` (suite `checkfuzz`) makes 150 such loops and compares each with a twin that keeps its
+   values in lists, on this host and under qemu on `aarch64-linux`; the compiler before the fix fails it on both.
 2. **A checked `mul`'s result avoids its operands' registers** when another
    register is free. The overflow stub reports both operands, so a product in
    an operand's register went through scratch and cost two moves.

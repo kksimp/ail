@@ -1,0 +1,42 @@
+## conc.task.12: more tasks in a timed receive than the pool has threads give their workers back, so the
+## queued sender runs.
+## The name does not start with `conc_`, as those cases also run with `--schedule=fixed`, which takes 64 tasks at most.
+use std.time
+
+fn poll(ch Channel[int]) int
+    while true
+        if v := ch.recv_for(20)
+            return v
+    unreachable("loop")
+
+fn pick(ch Channel[int]) int
+    while true
+        select
+            v := ch.recv() => return v
+            after 20 => continue
+            closed => return -1
+    unreachable("loop")
+
+fn feed(ch Channel[int], n int)
+    for i in 0..n
+        ch.send(i)
+
+fn main()
+    ch := Channel[int](1)
+    g := TaskGroup[int]()
+    for _ in 0..80
+        g.add(spawn poll(ch))
+    f := spawn feed(ch, 80)
+    rs := g.wait_all() else []
+    f.wait() else
+        print("feeder trapped")
+    print(rs.len())
+    other := Channel[int](1)
+    g2 := TaskGroup[int]()
+    for _ in 0..80
+        g2.add(spawn pick(other))
+    f2 := spawn feed(other, 80)
+    rs2 := g2.wait_all() else []
+    f2.wait() else
+        print("feeder trapped")
+    print(rs2.len())

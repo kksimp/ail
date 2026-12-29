@@ -5,6 +5,7 @@
 pub obj.X86_64 := 62  ## ELF machine numbers.
 pub obj.AARCH64 := 183
 pub fn obj.elf(img codegen.Image, machine int) List[u8]
+pub fn obj.elf_with(img codegen.Image, machine int, image List[u8]) List[u8]  ## `elf` with the start-up image `image` (ADR 1191, ADR 1861) at the front of the read-write segment, padded at its own
 pub fn obj.link(img codegen.Image, code int, data int, bss int) List[u8]  ## The code with every relocation patched, for code at address `code`,
 pub fn obj.link_reloc(mut out List[u8], r codegen.Reloc, to int, pc int) [mutates]  ## Patch relocation `r` in `out`: `to` is the symbol's address and `pc` the
 pub fn obj.align_up(n int, a int) int
@@ -24,4 +25,4 @@ pub fn obj.pe_sample() List[u8]  ## A sample program for the writer's test (`ail
 pub fn obj.sha256(bytes List[u8], from int, to int) List[u8]  ## The digest of `bytes[from..to]`, as 32 bytes.
 ```
 
-trimmed to fit 2000 tokens (~668); dropped: private items
+trimmed to fit 2000 tokens (~733); dropped: private items

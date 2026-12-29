@@ -1,7 +1,7 @@
 ## Which built-in names written in AIL (`Grid`, `Heap`, `Json`, ...) a program uses, so the loader reads only the
 ## prelude modules it needs (json.prelude.1). A declaration hides a built-in name in its own module only: a
 ## `pub enum Grid` of module `ed` is `ed.Grid`, and `Grid` stays the built-in one elsewhere (kksimp/ail#2857).
-## The root module's names have no module in front, so its declaration takes the built-in's place in the program.
+## In the root module a declaration hides the other names of its part too (json.prelude.1).
 use ast
 use syntax
 
@@ -49,13 +49,11 @@ fn name_uses(tokens List[syntax.Token], files List[ast.SourceFile], names List[s
             _ => 0
     out
 
-## Whether a module uses one of `names` that neither it nor the root module declares.
+## Whether a module uses one of `names` that it doesn't declare. In the root module one declared name leaves out all.
 fn wants(tokens List[syntax.Token], files List[ast.SourceFile], names List[str]) bool
     seen := name_uses(tokens, files, names)
-    for n in names
-        if seen.declared.contains(item_key("", n))
-            return false
+    root_own := [n for n in names if seen.declared.contains(item_key("", n))].len() > 0
     for k in seen.used
-        if not seen.declared.contains(k)
+        if not seen.declared.contains(k) and not (root_own and k.starts_with("\n"))
             return true
     false

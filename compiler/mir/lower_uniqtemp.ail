@@ -1,0 +1,234 @@
+## A unique value that an expression makes and nothing takes over (own.uniq.3, own.uniq.7):
+## `file.open(path)?.size()`, `peek(make())`, `make().n`, `find(k) == none`. It is released at the end of
+## its statement, or where the statement leaves the block. It is held in a hidden variable with a `live`
+## flag (lower_unique.ail) that is false where the statement begins, so a value made on one way through,
+## or once per turn of a loop, is released once each.
+use ast
+
+## Whether `e` makes a new value: a call, a literal, or an `if` or `match`, whose arms give theirs away.
+fn makes_value(e ast.Expr) bool
+    match e
+        Call | ListLit | MapLit | Comp | If | Match => true
+        Method(_, name, _, _) => not hands_out(name)
+        Try(x, _, _) => makes_value(x)
+        OrElse(x, other, _) =>
+            match other
+                Fallback(y) => makes_value(x) and makes_value(y)
+                _ => makes_value(x)
+        _ => false
+
+## The value of `e`, which is only read here: when `e` made it, it is released after the statement.
+fn Lower.lower_read(mut self, e ast.Expr, want Ty?) Val?
+    v := self.lower_lent(e, want)?
+    self.hold_temp(e, v)
+    v
+
+## The value of `e`, which its user doesn't take over: `o else make()` holds what its fallback made.
+fn Lower.lower_lent(mut self, e ast.Expr, want Ty?) Val?
+    was := uniq.other
+    uniq.other = self.made_other(e)
+    v := lower_value(e, want)
+    uniq.other = was
+    v
+
+## The value of argument `a`.
+fn Lower.lower_arg(mut self, a ast.Arg, want Ty?) Val?
+    if a.moved then lower_value(a.value, want) else self.lower_lent(a.value, want)
+
+## `o else make()`, where only the fallback is a new value: the position of the fallback, which is held
+## where it is worked out.
+fn Lower.made_other(self, e ast.Expr) int
+    if not self.uniq_on()
+        return -1
+    match e
+        OrElse(x, other, _) =>
+            match other
+                Fallback(y) => if makes_value(y)
+                    and not makes_value(x) then place_word(expr_pos(y)) else -1
+                _ => -1
+        _ => -1
+
+## The fallback `x` was worked out as `v`.
+fn Lower.hold_other(mut self, x ast.Expr, v Val)
+    if uniq.other >= 0 and uniq.other == place_word(expr_pos(x))
+        uniq.other = -1
+        self.hold_temp(x, v)
+
+## A hidden variable for a value of type `t`, and its flag.
+fn Lower.temp_var(mut self, t Ty) str
+    nvars += 1
+    key := "#temp{nvars}"
+    var_ty[key] = t
+    self.temp_flag(key)
+    key
+
+fn Lower.temp_flag(mut self, key str)
+    nvars += 1
+    fk := "live#{nvars}"
+    var_ty[fk] = Ty.Bool
+    uniq.flags["{fname}|{key}"] = fk
+
+## Hold `v`, the value of `e`, until the statement ends. The hidden variable, or `""`.
+fn Lower.hold_temp(mut self, e ast.Expr, v Val) str
+    if not self.uniq_on() or uniq.quiet or v.id < 0 or facts.defers.len() == 0 or done()
+        return ""
+    if not self.is_uniq(v.ty) or not makes_value(e)
+        return ""
+    key := self.temp_var(v.ty)
+    fk := uniq.flags.get("{fname}|{key}") else return ""
+    here := cur
+    cur = uniq.at
+    write_var(key, cur, konst(0, v.ty))
+    write_var(fk, cur, konst(0, Ty.Bool))
+    cur = here
+    if here != uniq.at
+        # In a loop the last turn's value goes first.
+        self.uniq_release(key)
+    write_var(key, cur, v.id)
+    write_var(fk, cur, konst(1, Ty.Bool))
+    facts.defers[facts.defers.len() - 1].push(drop_marker(key))
+    uniq.temps.push(key)
+    key
+
+## The value `v` of the part `e` of a unique value that the statement releases at its end, where a
+## `drop` may still change it: a value of its own (own.val.1).
+fn Lower.temp_part(mut self, e ast.Expr, v Val) Val
+    if uniq.drops.len() == 0 or is_uniq(v.ty) or not (needs_copy(v.ty) or v.ty.is_coll())
+        return v
+    mut at := e
+    while true
+        match at
+            Member(x, _, _) => at = x
+            Index(x, _, _) => at = x
+            _ => break
+    if not makes_value(at)
+        return v
+    Val(id: if v.ty.is_coll() then copy_coll(v) else copy_value(v), ty: v.ty)
+
+## The hidden variable `key` no longer owns its value.
+fn Lower.temp_gone(mut self, key str)
+    fk := uniq.flags.get("{fname}|{key}") else return
+    write_var(fk, cur, konst(0, Ty.Bool))
+
+## The `move self` receiver `e`, which was just worked out and held, is the callee's from here on.
+fn Lower.temp_moved(mut self, e ast.Expr)
+    if makes_value(e) and uniq.temps.len() > 0
+        self.temp_gone(uniq.temps[uniq.temps.len() - 1])
+
+struct TempMark
+    at int
+    count int
+
+## A statement begins: where it does, and how many values were held before it.
+fn Lower.temps_begin(mut self) TempMark
+    was := TempMark(at: uniq.at, count: uniq.temps.len())
+    uniq.at = cur
+    was
+
+## The statement ends: release what it held, last first.
+fn Lower.temps_end(mut self, was TempMark)
+    uniq.at = was.at
+    while uniq.temps.len() > was.count
+        key := uniq.temps.pop() else return
+        if not done()
+            self.uniq_release(key)
+            self.temp_gone(key)
+        self.unmark(key)
+
+## The body of a function literal begins: it is one expression, with no block of its own.
+fn Lower.body_begin(mut self) TempMark
+    if self.uniq_on()
+        defer_enter()
+    self.temps_begin()
+
+## The body's result is worked out: release what the body held. A failure (`fails`) outlives that.
+fn Lower.body_end(mut self, was TempMark, fails bool)
+    if fails and uniq.temps.len() > was.count
+        b := call("rt.err_box", [], Ty.Int)
+        self.temps_end(was)
+        call("rt.err_restore", [b], Ty.Unit)
+    self.temps_end(was)
+
+## The condition of an `if`, a `while` or an arm: what it holds goes when it is worked out, before the
+## body runs.
+fn Lower.lower_test(mut self, e ast.Expr) Val?
+    held := self.temps_begin()
+    v := lower_value(e, Ty.Bool)?
+    self.temps_end(held)
+    v
+
+## The value a `match` looks at. What was held to work it out goes before the arms, unless it is a unique
+## value itself, whose parts the arms name.
+fn Lower.lower_subject(mut self, e ast.Expr) Val?
+    held := self.temps_begin()
+    v := lower_value(e, none)?
+    if self.is_uniq(v.ty)
+        uniq.at = held.at
+    else
+        self.temps_end(held)
+    v
+
+# ---- values on their way into a call, a literal or a comprehension ----
+
+## `P(a: make(), b: open(p)?)`: until the whole is built, what is ready belongs to the statement, which
+## releases it when a later part leaves. How many such values were waiting when this one began.
+fn Lower.parts_begin(self) int
+    uniq.waiting.len()
+
+fn Lower.hold_part(mut self, t Ty, id int)
+    if not self.uniq_on() or id < 0 or not self.is_uniq(t)
+        return
+    key := self.temp_var(t)
+    write_var(key, cur, id)
+    self.hold_var(key)
+
+## The variable `key` is a value on its way.
+fn Lower.hold_var(mut self, key str)
+    if facts.defers.len() == 0 or done()
+        return
+    fk := uniq.flags.get("{fname}|{key}") else return
+    write_var(fk, cur, konst(1, Ty.Bool))
+    facts.defers[facts.defers.len() - 1].push(drop_marker(key))
+    uniq.waiting.push(key)
+
+## The whole is built, or the callee runs: it owns its parts.
+fn Lower.parts_end(mut self, was int)
+    while uniq.waiting.len() > was
+        key := uniq.waiting.pop() else return
+        if not done()
+            self.temp_gone(key)
+        self.unmark(key)
+
+fn Lower.unmark(mut self, key str)
+    last := facts.defers.len() - 1
+    if last >= 0
+        facts.defers[last] = facts.defers[last].filter(|s| marker_key(s) != key)
+
+## The type of what a comprehension without a wanted type collects, when that is a unique value a call makes.
+fn Lower.made_uniq(self, e ast.Expr) Ty?
+    if not self.uniq_on()
+        return none
+    t := match e
+        Try(x, _, _) => self.made_uniq(x)
+        Call(callee, _, _) =>
+            match callee
+                Name(n, _) => self.callee_ret(n)
+                _ => none
+        Method(recv, name, _, _) =>
+            mod := module_name(recv) else ""
+            self.callee_ret("{mod}.{name}")
+        _ => none
+    if x := t
+        if self.is_uniq(x)
+            return x
+    none
+
+fn Lower.callee_ret(self, name str) Ty?
+    if s := self.callee_sig(name)
+        return s.ret
+    if s := sigs.get(name)
+        return s.ret
+    none
+
+fn place_word(p ast.Pos) int
+    p.line * 100000 + p.col

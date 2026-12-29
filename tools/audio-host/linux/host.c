@@ -11,6 +11,10 @@
 // `read` -> `dataf RATE CH [BASE64]` (32-bit floats), `close_input` -> `ok`.
 // Audio is little-endian 16-bit PCM, interleaved. The device is "default",
 // or $AIL_ALSA_DEVICE (for example "null" on a machine with no sound card).
+// A device that goes away under a stream is opened anew when it, or another
+// default, comes (std.audio.14); until then `write` answers `error no device`.
+// With $AIL_AUDIO_FAKE=1 streaming uses a pretend device that the requests
+// `unplug` and `plug` take away and bring back, for a test with no sound card.
 // `--null` (or $AIL_AUDIO_NULL=1) makes streaming use a silent device whose
 // clock runs in real time, so a test needs no sound card.
 #include <alsa/asoundlib.h>
@@ -180,6 +184,8 @@ static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     int open, null, paused, quit;
+    int gone;      // the device went away and none has come yet
+    int routes;    // times it was opened anew
     snd_pcm_t *pcm;
     pthread_t th;
     unsigned rate, ch, dc;
@@ -192,19 +198,62 @@ static struct {
 } S = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 
 static int null_mode = 0;
+// The pretend device of $AIL_AUDIO_FAKE=1, and whether it is there.
+static int fake_mode = 0, fake_plugged = 1;
 
 static void free_queue(void) {
     while (S.head) { chunk *c = S.head; S.head = c->next; free(c->d); free(c); }
     S.tail = NULL;
 }
 
+// The device went away: drop what was queued and zero the clock, as a flush
+// does. Caller holds S.mu.
+static void lose(void) {
+    if (S.pcm) { snd_pcm_close(S.pcm); S.pcm = NULL; }
+    free_queue();
+    S.total = S.written = S.delay = 0;
+    S.gone = 1;
+}
+
+// Opens the device again if one is there now. Caller holds S.mu.
+static void back(void) {
+    if (!S.gone) return;
+    if (fake_mode) {
+        if (!fake_plugged) return;
+    } else {
+        unsigned dr = S.rate, dc = S.ch;
+        int e = 0;
+        S.pcm = open_pcm(SND_PCM_STREAM_PLAYBACK, &dr, &dc, &e);
+        if (!S.pcm) return;
+        S.dc = dc;
+    }
+    S.gone = 0;
+    S.routes++;
+}
+
+// Loses a device that says it is disconnected, and takes one that came. Caller holds S.mu.
+static void look(void) {
+    if (!S.null && !S.gone && !fake_mode && snd_pcm_state(S.pcm) == SND_PCM_STATE_DISCONNECTED) lose();
+    back();
+}
+
 static void *writer(void *arg) {
     (void)arg;
     pthread_mutex_lock(&S.mu);
     while (!S.quit) {
+        if (S.gone) {
+            pthread_mutex_unlock(&S.mu);
+            usleep(200000);
+            pthread_mutex_lock(&S.mu);
+            if (!S.quit) back();
+            continue;
+        }
         if (!S.head || S.paused) { pthread_cond_wait(&S.cv, &S.mu); continue; }
-        snd_pcm_sframes_t av = snd_pcm_avail_update(S.pcm);
-        if (av < 0) { snd_pcm_recover(S.pcm, (int)av, 1); av = 0; }
+        snd_pcm_sframes_t av = fake_mode ? (snd_pcm_sframes_t)S.rate : snd_pcm_avail_update(S.pcm);
+        if (av < 0) {
+            if (snd_pcm_recover(S.pcm, (int)av, 1) < 0) { lose(); continue; }
+            av = 0;
+        }
         if (av == 0) {
             pthread_mutex_unlock(&S.mu);
             usleep(5000);
@@ -214,13 +263,9 @@ static void *writer(void *arg) {
         chunk *c = S.head;
         long n = c->frames - c->off;
         if (n > av) n = av;
-        snd_pcm_sframes_t w = snd_pcm_writei(S.pcm, c->d + c->off * S.dc, (snd_pcm_uframes_t)n);
+        snd_pcm_sframes_t w = fake_mode ? n : snd_pcm_writei(S.pcm, c->d + c->off * S.dc, (snd_pcm_uframes_t)n);
         if (w < 0) {
-            if (snd_pcm_recover(S.pcm, (int)w, 1) < 0) {
-                pthread_mutex_unlock(&S.mu);
-                usleep(5000);
-                pthread_mutex_lock(&S.mu);
-            }
+            if (snd_pcm_recover(S.pcm, (int)w, 1) < 0) lose();
             continue;
         }
         c->off += w;
@@ -251,9 +296,12 @@ static void null_tick(void) {
 // Caller holds S.mu.
 static void print_status(void) {
     long played;
+    if (!S.null) look();
     if (S.null) {
         null_tick();
         played = (long)S.nplayed;
+    } else if (fake_mode || S.gone) {
+        played = S.gone ? 0 : S.written;
     } else {
         snd_pcm_sframes_t d = 0;
         snd_pcm_state_t st = snd_pcm_state(S.pcm);
@@ -273,7 +321,7 @@ static void print_status(void) {
         if (played < 0) played = 0;
         if (played > S.written) played = S.written;
     }
-    printf("played %ld buffered %ld routes 0 delay %ld\n", played, S.total - played, S.delay);
+    printf("played %ld buffered %ld routes %d delay %ld\n", played, S.total - played, S.routes, S.delay);
     fflush(stdout);
 }
 
@@ -289,12 +337,13 @@ static void stream_close(void) {
     pthread_mutex_unlock(&S.mu);
     if (S.pcm) { snd_pcm_drop(S.pcm); snd_pcm_close(S.pcm); S.pcm = NULL; }
     S.open = 0;
+    S.gone = 0;
 }
 
 static void stream_open(unsigned rate, unsigned ch) {
     stream_close();
     S.null = null_mode;
-    S.paused = S.quit = 0;
+    S.paused = S.quit = S.gone = S.routes = 0;
     S.total = S.written = S.delay = 0;
     S.nplayed = 0;
     S.rate = rate;
@@ -303,13 +352,17 @@ static void stream_open(unsigned rate, unsigned ch) {
     S.head = S.tail = NULL;
     clock_gettime(CLOCK_MONOTONIC, &S.last);
     if (!S.null) {
-        unsigned dr = rate, dc = ch;
-        int e = 0;
-        S.pcm = open_pcm(SND_PCM_STREAM_PLAYBACK, &dr, &dc, &e);
-        if (!S.pcm) { fail("open", e); return; }
-        S.dc = dc;
+        if (fake_mode) {
+            if (!fake_plugged) { puts("error no device"); fflush(stdout); return; }
+        } else {
+            unsigned dr = rate, dc = ch;
+            int e = 0;
+            S.pcm = open_pcm(SND_PCM_STREAM_PLAYBACK, &dr, &dc, &e);
+            if (!S.pcm) { fail("open", e); return; }
+            S.dc = dc;
+        }
         if (pthread_create(&S.th, NULL, writer, NULL) != 0) {
-            snd_pcm_close(S.pcm);
+            if (S.pcm) snd_pcm_close(S.pcm);
             S.pcm = NULL;
             puts("error cannot start the audio thread");
             fflush(stdout);
@@ -323,15 +376,17 @@ static void stream_open(unsigned rate, unsigned ch) {
 
 // Queues `frames` frames of `S.ch`-channel samples, mixed to the device's channels.
 static int enqueue(const int16_t *src, long frames) {
-    if (frames <= 0) return 1;
+    pthread_mutex_lock(&S.mu);
+    if (!S.null) look();
+    if (S.gone) { pthread_mutex_unlock(&S.mu); puts("error no device"); fflush(stdout); return 0; }
+    if (frames <= 0) { pthread_mutex_unlock(&S.mu); return 1; }
     int16_t *d = malloc((size_t)frames * S.dc * 2);
     chunk *c = malloc(sizeof *c);
-    if (!d || !c) { free(d); free(c); puts("error out of memory"); fflush(stdout); return 0; }
+    if (!d || !c) { pthread_mutex_unlock(&S.mu); free(d); free(c); puts("error out of memory"); fflush(stdout); return 0; }
     for (long i = 0; i < frames; i++)
         for (unsigned k = 0; k < S.dc; k++)
             d[i * S.dc + k] = src[i * S.ch + (k < S.ch ? k : S.ch - 1)];
     c->next = NULL; c->d = d; c->frames = frames; c->off = 0;
-    pthread_mutex_lock(&S.mu);
     if (S.tail) S.tail->next = c; else S.head = c;
     S.tail = c;
     S.total += frames;
@@ -374,12 +429,12 @@ static void stream_cmd(const char *verb) {
     if (S.null) null_tick();
     if (strcmp(verb, "pause") == 0) {
         if (!S.paused) {
-            if (!S.null) snd_pcm_pause(S.pcm, 1);  // ignored if the device cannot pause
+            if (S.pcm) snd_pcm_pause(S.pcm, 1);  // ignored if the device cannot pause
             S.paused = 1;
         }
     } else if (strcmp(verb, "resume") == 0) {
         if (S.paused) {
-            if (!S.null) snd_pcm_pause(S.pcm, 0);
+            if (S.pcm) snd_pcm_pause(S.pcm, 0);
             S.paused = 0;
             pthread_cond_signal(&S.cv);
         }
@@ -387,7 +442,7 @@ static void stream_cmd(const char *verb) {
         free_queue();
         S.total = S.written = 0;
         S.nplayed = 0;
-        if (!S.null) { snd_pcm_drop(S.pcm); snd_pcm_prepare(S.pcm); }
+        if (S.pcm) { snd_pcm_drop(S.pcm); snd_pcm_prepare(S.pcm); }
     }
     print_status();
     pthread_mutex_unlock(&S.mu);
@@ -538,6 +593,8 @@ int main(int argc, char **argv) {
     const char *nv = getenv("AIL_AUDIO_NULL");
     null_mode = nv && *nv && strcmp(nv, "0") != 0;
     for (int i = 1; i < argc; i++) if (strcmp(argv[i], "--null") == 0) null_mode = 1;
+    const char *fv = getenv("AIL_AUDIO_FAKE");
+    fake_mode = !null_mode && fv && strcmp(fv, "1") == 0;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     puts("ready");
@@ -559,6 +616,12 @@ int main(int argc, char **argv) {
             record(a, (unsigned)b, (unsigned)c);
         } else if (strcmp(verb, "open_stream") == 0 && sscanf(line, "open_stream %ld %ld", &a, &b) == 2 && a > 0 && b > 0) {
             stream_open((unsigned)a, (unsigned)b);
+        } else if (fake_mode && (strcmp(verb, "unplug") == 0 || strcmp(verb, "plug") == 0)) {
+            pthread_mutex_lock(&S.mu);
+            fake_plugged = verb[0] == 'p';
+            if (!fake_plugged && S.open && !S.gone) lose();
+            pthread_mutex_unlock(&S.mu);
+            puts("ok");
         } else if (strcmp(verb, "close_stream") == 0 && S.open) {
             stream_close();
             puts("ok");

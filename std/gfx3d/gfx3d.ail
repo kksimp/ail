@@ -177,6 +177,9 @@ pub struct Timings
     ## as (std.gfx3d.95); some of the blades thin themselves away.
     pub blades int = 0
     pub blade_points int = 0
+    ## The GPU's time for the sides `refresh_environment` drew since the frame
+    ## before (std.gfx3d.136), which `gpu_ms` does not hold.
+    pub around_ms float? = none
 
 ## One light everywhere (`ambient`) and one from a direction (`diffuse`);
 ## `dir` is the way the light travels (std.gfx3d.4).
@@ -846,6 +849,12 @@ pub struct Instance
     pub relief_shade bool = false
     ## How far from the eye the relief is gone; it starts to go at two thirds.
     pub relief_far float = 15.0
+    ## Which row of colors the item wears of a `texture` that `Renderer.add_dyes`
+    ## gave, from 0 (std.gfx3d.142), or `none` for that picture as it is. Many
+    ## items of one mesh draw with one call in whatever rows. Not with `layers`,
+    ## a `shader` or a `veil`; `emissive` and `patches` do nothing on such an
+    ## item.
+    pub dye_row int? = none
 
 ## A box around the item's mesh, which lies between `low` and `high` unposed.
 ## `bends` says whether the mesh has joints, `stemmed` whether it has `sway`
@@ -1055,6 +1064,49 @@ pub struct Texture
     ## picture's `pixels` are then its blocks, 16 bytes for 4 by 4 pixels, its
     ## `width` and `height` still in pixels (std.gfx3d.110).
     pub blocks int = 0
+    ## Whether the pictures hold up to `LIVE_RANGE` times the light of white
+    ## (std.gfx3d.136).
+    pub bright bool = false
+    ## Whether they are a live environment's (std.gfx3d.136): a surface then
+    ## takes the copy `live_gloss` asks for.
+    pub live bool = false
+    ## The street a live environment stands in (std.gfx3d.140), or `none`.
+    pub walls Walls? = none
+    ## The rows of colors an item can wear the picture in (std.gfx3d.142).
+    pub dyes Dyes? = none
+
+## What a picture is dyed with (std.gfx3d.142): the slot of each of its pixels,
+## a byte each, `DYE_SLOTS` for one that shows the row's picture at any size, for
+## each row the colors of its `DYE_SLOTS`, and the picture
+## dyed in each row from half its width down, in blocks as `Texture.blocks` are.
+pub struct Dyes
+    pub slots bytes
+    pub colors List[int]
+    pub far List[List[image.Image]]
+    ## How many more rows a card keeps a place for (`Renderer.add_dye_row`).
+    pub room int = 0
+    ## A number worked out of the cloth and its slots, which tells one cut from another.
+    pub cut int = 0
+
+## A row of colors made for the dyes of one texture, with its pictures from half
+## the width down in that texture's blocks (`Texture.dye_row`, std.gfx3d.142).
+pub struct DyeRow
+    pub colors List[int]
+    pub far List[image.Image]
+    pub blocks int = 0
+    ## The `cut` of the dyes it was made for.
+    pub cut int = 0
+
+## How many slots a row of dyes has; the last is the color of the dirt.
+pub DYE_SLOTS := 16
+
+## The slot of a pixel that shows the picture seen from far close by as well,
+## so what `over` lays there is seen at every size (std.gfx3d.142).
+pub DYE_FIXED := 255
+
+## The most rows of colors that dyes hold: as many pictures as any card takes
+## in one.
+pub DYE_ROWS := 256
 
 ## The compressed forms of `Texture.blocks` (std.gfx3d.110): `BC7` for color
 ## with alpha, `BC5` for the two numbers of a normal map.
@@ -1091,6 +1143,48 @@ pub fn Texture.fault(self) str?
                 return "each size of a texture is half the one before, with {held}"
             w = (w / 2).max(1)
             h = (h / 2).max(1)
+    if held := self.dyes
+        return self.dye_fault(held)
+    none
+
+## The rows' colors as a picture for a card, a line a row and one for each it
+## has `room` for: `DYE_SLOTS` colors
+## and a clear one, the color of the pixels that show the row's picture.
+pub fn Dyes.palette(self) image.Image
+    rows := self.colors.len() / DYE_SLOTS
+    mut out := List[u8]()
+    out.reserve(rows * (DYE_SLOTS + 1) * 4)
+    for row in 0..rows
+        for slot in 0..DYE_SLOTS
+            c := self.colors[row * DYE_SLOTS + slot]
+            for shift in [16, 8, 0]
+                out.push(((c >> shift) & 255).to_u8())
+            out.push(255.to_u8())
+        for _ in 0..4
+            out.push(0.to_u8())
+    for _ in 0..self.room * (DYE_SLOTS + 1) * 4
+        out.push(0.to_u8())
+    image.Image(width: DYE_SLOTS + 1, height: rows + self.room, pixels: bytes.from_list(out))
+
+fn Texture.dye_fault(self, held Dyes) str?
+    size := self.levels[0]
+    if self.more.len() > 0
+        or size.width < 2
+        or size.height < 2
+        or held.slots.len() != size.width * size.height
+        return "dyes are for one picture, with a slot for each pixel"
+    rows := held.far.len()
+    if rows < 1
+        or held.room < 0
+        or rows + held.room > DYE_ROWS
+        or held.colors.len() != rows * DYE_SLOTS
+        return "dyes have 1 to {DYE_ROWS} rows of {DYE_SLOTS} colors, those there is room for among them"
+    for levels in held.far
+        if Texture(levels: levels, blocks: self.blocks).fault() != none
+            or levels.len() != held.far[0].len()
+            or levels[0].width != size.width / 2
+            or levels[0].height != size.height / 2
+            return "a dyed picture is half as wide and tall as its cloth, with every smaller size"
     none
 
 ## `tex` with every picture and size in blocks of `blocks`, `BC7` or `BC5`: a
@@ -1099,23 +1193,39 @@ pub fn Texture.fault(self) str?
 ## result; rows of blocks are shared among the cores. BC5 keeps red and green
 ## alone, which is all a normal map needs: the blue is worked out again where
 ## the map is read. A texture already in blocks is returned as it is, and so are
-## surroundings (`environment`), which stay plain.
-pub fn packed(tex Texture, blocks int) Texture
+## surroundings (`environment`), which stay plain. With `quick` BC7 blocks are made
+## by a shorter way, a little farther from the picture, for pictures a game makes
+## while it loads: 1024 by 1024 with its sizes in about 25 ms on four cores.
+pub fn packed(tex Texture, blocks int, quick bool = false) Texture
     requires blocks == BC7 or blocks == BC5
     if tex.blocks != 0 or tex.cube
         return tex
     mut out := tex
-    out.levels = packed_levels(tex.levels, blocks)
-    out.more = [packed_levels(levels, blocks) for levels in tex.more]
+    out.levels = packed_levels(tex.levels, blocks, quick)
+    out.more = [packed_levels(levels, blocks, quick) for levels in tex.more]
+    if held := tex.dyes
+        out.dyes = Dyes(
+            slots: held.slots,
+            colors: held.colors,
+            far: [packed_levels(levels, blocks, quick) for levels in held.far],
+            room: held.room,
+            cut: held.cut,
+        )
     out.blocks = blocks
     out
 
-fn packed_levels(levels List[image.Image], blocks int) List[image.Image]
+fn packed_levels(levels List[image.Image], blocks int, quick bool) List[image.Image]
     [
         image.Image(
             width: level.width,
             height: level.height,
-            pixels: bc.pack(level.pixels, level.width, level.height, blocks),
+            pixels: if quick
+                and blocks == BC7 then bc.pack_quick(level.pixels, level.width, level.height) else bc.pack(
+                    level.pixels,
+                    level.width,
+                    level.height,
+                    blocks,
+                ),
         )
         for level in levels
     ]
@@ -1138,8 +1248,22 @@ pub fn unpacked(tex Texture) Texture
     mut out := tex
     out.levels = plain_levels(tex.levels, tex.blocks)
     out.more = [plain_levels(levels, tex.blocks) for levels in tex.more]
+    if held := tex.dyes
+        out.dyes = Dyes(
+            slots: held.slots,
+            colors: held.colors,
+            far: [plain_levels(levels, tex.blocks) for levels in held.far],
+            room: held.room,
+            cut: held.cut,
+        )
     out.blocks = 0
     out
+
+## `row` as plain pictures, as `unpacked` makes a texture's.
+pub fn unpacked_row(row DyeRow) DyeRow
+    if row.blocks == 0
+        return row
+    DyeRow(colors: row.colors, far: plain_levels(row.far, row.blocks), cut: row.cut)
 
 ## Why bytes are not a texture (std.gfx3d.111).
 pub error struct TextureError "std.gfx3d.111: {self.why}"
@@ -1150,9 +1274,9 @@ TEXTURE_MARK := 0x544c4941
 
 ## `tex` as bytes for a file, so that a game loads it without making its sizes
 ## or its blocks again (std.gfx3d.111): seven 32-bit numbers, then each
-## picture's sizes from the largest down. Surroundings are not written.
+## picture's sizes from the largest down. Surroundings and dyes are not written.
 pub fn texture_bytes(tex Texture) bytes
-    requires not tex.cube
+    requires not tex.cube and tex.dyes == none
     mut head := List[u8]()
     for v in [
         TEXTURE_MARK,
@@ -1231,6 +1355,257 @@ pub fn layered(images List[image.Image], anisotropy int = 1) Texture
         out.more.push(texture(if k < images.len() then images[k] else clear).levels)
     out
 
+## One cut of cloth as a texture that items wear in rows of colors
+## (std.gfx3d.142). `picture` holds its light in red, 128 leaving a dye as it is,
+## its dirt in green and its cut-out in alpha; `slots` the number of a slot, 0
+## to 15 or `DYE_FIXED`, in the red of each pixel; each of `rows` the colors of up to
+## `DYE_SLOTS` slots, white for those not given, the last being what the dirt
+## looks like. `over`, a picture as large, is laid by its alpha over the dyed ones:
+## they are what is seen where the cloth is drawn at half its size and smaller,
+## so a far crowd can have fixed colors in a corner, and close by too where the
+## slot is `DYE_FIXED`. It works out a picture for each row, shared among the
+## cores: a game does it while loading. `room` is how many more rows a card
+## keeps a place for, a third of the picture's own memory each, so that
+## `Renderer.add_dye_row` adds them in play.
+pub fn dyed(
+    picture image.Image,
+    slots image.Image,
+    rows List[List[int]],
+    over image.Image? = none,
+    anisotropy int = 1,
+    room int = 0,
+) Texture
+    requires rows.len() >= 1 and room >= 0 and rows.len() + room <= DYE_ROWS
+    requires rows.all(|row| row.len() <= DYE_SLOTS)
+    requires slots.width == picture.width and slots.height == picture.height
+    requires lies_over(over, picture)
+    requires slots.width >= 2
+        and slots.height >= 2
+        and slots.width <= TEXTURE_SIZE
+        and slots.height <= TEXTURE_SIZE
+    count := slots.width * slots.height
+    held := bytes.from_list([slot_of(slots.pixels[at * 4].to_int()) for at in 0..count])
+    mut colors := List[int]()
+    for row in rows
+        colors.extend(dye_row_of(row))
+    mut out := texture(picture, anisotropy: anisotropy)
+    out.dyes = Dyes(
+        slots: held,
+        colors: colors,
+        far: [dyed_levels(picture, held, dye_row_of(row), over) for row in rows],
+        room: room,
+        cut: number_of(picture.pixels, number_of(held, 1)),
+    )
+    out
+
+## A number of 32 bits that two different `data` hardly ever share, begun with `from`.
+fn number_of(data bytes, from int) int
+    mut h := from ^ data.len()
+    for at in 0..data.len() / 4
+        h = (h ^ data.u32_le(at * 4)) * 0x01000193
+        h = (h ^ (h >> 29)) & 0xffffffff
+    for at in data.len() / 4 * 4..data.len()
+        h = ((h ^ data[at].to_int()) * 0x01000193) & 0xffffffff
+    h
+
+## One more row of colors for the dyes of `self`, for an outfit a game makes in
+## play. It takes some milliseconds and changes nothing, so a game makes it in a
+## task and hands it to `Renderer.add_dye_row` when it is done (std.gfx3d.142).
+pub fn Texture.dye_row(self, colors List[int], over image.Image? = none) DyeRow
+    requires self.takes_row()
+    requires colors.len() <= DYE_SLOTS and lies_over(over, self.levels[0])
+    row := dye_row_of(colors)
+    held := self.dyes else return DyeRow(colors: row, far: [])
+    cut := unpacked(Texture(levels: [self.levels[0]], blocks: self.blocks)).levels[0]
+    levels := dyed_levels(cut, held.slots, row, over)
+    DyeRow(
+        colors: row,
+        far: if self.blocks == 0 then levels else packed_levels(levels, self.blocks, true),
+        blocks: self.blocks,
+        cut: held.cut,
+    )
+
+## Adds a row of colors to the dyes of `self` and gives its number, for an outfit
+## that comes later in the loading; `Renderer.update_prepared` hands the whole
+## texture over again (std.gfx3d.142).
+pub fn Texture.add_dye_row(mut self, colors List[int], over image.Image? = none) int
+    requires self.takes_row()
+    requires colors.len() <= DYE_SLOTS and lies_over(over, self.levels[0])
+    self.take_dye_row(self.dye_row(colors, over: over))
+
+## Puts `row` behind the rows there are and gives its number.
+pub fn Texture.take_dye_row(mut self, row DyeRow) int
+    requires self.dye_row_fault(row) == none
+    mut held := self.dyes else return 0
+    held.colors.extend(row.colors)
+    held.far.push(row.far)
+    held.room = (held.room - 1).max(0)
+    self.dyes = held
+    held.far.len() - 1
+
+## What keeps `row` from being one more row of the dyes of `self`, or `none`.
+pub fn Texture.dye_row_fault(self, row DyeRow) str?
+    held := self.dyes else return "the texture has no dyes"
+    if not self.takes_row()
+        return "dyes have at most {DYE_ROWS} rows"
+    first := held.far[0]
+    if row.blocks != self.blocks
+        return "the row is packed otherwise than the texture"
+    if row.cut != held.cut or row.colors.len() != DYE_SLOTS or row.far.len() != first.len()
+        return "the row was made for another texture"
+    for i, level in row.far.enumerate()
+        size := if row.blocks == 0 then level.width * level.height * 4 else bc.block_bytes(
+            level.width,
+            level.height,
+        )
+        if level.width != first[i].width
+            or level.height != first[i].height
+            or level.pixels.len() != size
+            return "the row was made for another texture"
+    none
+
+## Whether it has dyes, and fewer than the most rows of them.
+fn Texture.takes_row(self) bool
+    held := self.dyes else return false
+    held.far.len() < DYE_ROWS
+
+## Whether `over` is not given or as large as `img`.
+fn lies_over(over image.Image?, img image.Image) bool
+    laid := over else return true
+    laid.width == img.width and laid.height == img.height
+
+fn slot_of(named int) u8
+    (if named == DYE_FIXED then DYE_SLOTS else named.min(DYE_SLOTS - 1)).to_u8()
+
+fn dye_row_of(row List[int]) List[int]
+    [(if at < row.len() then row[at] & 0xffffff else 0xffffff) for at in 0..DYE_SLOTS]
+
+## The cloth in one row's colors, from half its width down. A pixel's color at
+## the full size is looked up, and only the mean of four is written.
+fn dyed_levels(picture image.Image, slots bytes, row List[int], over image.Image?) List[image.Image]
+    # Every slot, and the dirt last, in each of the 256 lights.
+    mut lit := List[int]()
+    lit.reserve((DYE_SLOTS + 2) * 256)
+    for slot in 0..DYE_SLOTS + 2
+        dye := if slot < DYE_SLOTS then row[slot] elif slot
+            == DYE_SLOTS then 0xffffff else row[DYE_SLOTS - 1]
+        for light in 0..256
+            r := ((((dye >> 16) & 255) * light + 64) / 128).min(255)
+            g := ((((dye >> 8) & 255) * light + 64) / 128).min(255)
+            b := (((dye & 255) * light + 64) / 128).min(255)
+            lit.push(r | (g << 20) | (b << 40))
+    w := picture.width / 2
+    h := picture.height / 2
+    strips := [
+        dyed_strip(picture, slots, lit, over, w, at * STRIP, ((at + 1) * STRIP).min(h)) par
+        for at in 0..(h + STRIP - 1) / STRIP
+    ]
+    mut level := image.Image(width: w, height: h, pixels: bytes.concat(strips))
+    mut levels := [level]
+    while level.width > 1 or level.height > 1
+        level = halved(level)
+        levels.push(level)
+    levels
+
+## How many lines of a smaller picture a core works out at a time.
+STRIP := 32
+
+# Red, green and blue side by side in one number, 20 bits each, so that they are
+# added and weighed at once.
+ALL_THREE := 1 | (1 << 20) | (1 << 40)
+
+## The lines `from` up to `to` of the dyed cloth at half its width, `w`.
+fn dyed_strip(
+    picture image.Image,
+    slots bytes,
+    lit List[int],
+    over image.Image?,
+    w int,
+    from int,
+    to int,
+) bytes
+    wide := picture.width
+    mud := (DYE_SLOTS + 1) * 256
+    laid := (over else picture).pixels
+    laying := over != none
+    mut out := List[u8]()
+    out.reserve(w * (to - from) * 4)
+    for y in from..to
+        first := y * 2 * wide
+        second := first + wide
+        for x in 0..w
+            i := first + x * 2
+            j := second + x * 2
+            a := picture.pixels.u32_le(i * 4)
+            b := picture.pixels.u32_le(i * 4 + 4)
+            c := picture.pixels.u32_le(j * 4)
+            d := picture.pixels.u32_le(j * 4 + 4)
+            # Most cloth is clean and has no holes.
+            if not laying and ((a & b & c & d) >> 24) == 255 and ((a | b | c | d) & 0xff00) == 0
+                clean := lit[slots[i].to_int() * 256 + (a & 255)]
+                    + lit[slots[i + 1].to_int() * 256 + (b & 255)]
+                    + lit[slots[j].to_int() * 256 + (c & 255)]
+                    + lit[slots[j + 1].to_int() * 256 + (d & 255)]
+                out.push_u32_le(mean_of(clean, 0, 1020, true))
+                continue
+            mut sum := 0
+            mut weighed := 0
+            mut all := 0
+            mut least := 255
+            mut most := 0
+            for k in 0..4
+                at := (y * 2 + k / 2) * wide + x * 2 + k % 2
+                px := picture.pixels.u32_le(at * 4)
+                light := px & 255
+                dirt := (px >> 8) & 255
+                mut alpha := (px >> 24) & 255
+                mut color := lit[slots[at].to_int() * 256 + light]
+                if dirt > 0
+                    color = over_255(color * (255 - dirt) + lit[mud + light] * dirt + 127 * ALL_THREE)
+                if laying
+                    top := laid.u32_le(at * 4)
+                    much := (top >> 24) & 255
+                    if much > 0
+                        color = over_255(spread_out(top) * much + color * (255 - much) + 127 * ALL_THREE)
+                        alpha = alpha.max(much)
+                sum += color
+                weighed += color * alpha
+                all += alpha
+                least = least.min(alpha)
+                most = most.max(alpha)
+            out.push_u32_le(mean_of(sum, weighed, all, least == most))
+    bytes.from_list(out)
+
+## The red, green and blue of `rgba`, a pixel as it lies in memory, 20 bits each.
+fn spread_out(rgba int) int
+    (rgba & 255) | ((rgba & 0xff00) << 12) | ((rgba & 0xff0000) << 24)
+
+## Each of three numbers up to 65,534 divided by 255.
+fn over_255(three int) int
+    ((three + ALL_THREE + ((three >> 8) & (255 * ALL_THREE))) >> 8) & (255 * ALL_THREE)
+
+## The pixel that stands for four whose colors add up to `sum`, and weighed by
+## their alphas, which add up to `all`, to `weighed`: the weighed mean, or the
+## plain one when the alphas are `alike`.
+fn mean_of(sum int, weighed int, all int, alike bool) int
+    alpha := ((all + 2) / 4) << 24
+    if alike
+        three := ((sum + 2 * ALL_THREE) >> 2) & (255 * ALL_THREE)
+        return (three & 255) | ((three >> 12) & 0xff00) | ((three >> 24) & 0xff0000) | alpha
+    r := ((weighed & 0xfffff) + all / 2) / all
+    g := (((weighed >> 20) & 0xfffff) + all / 2) / all
+    b := ((weighed >> 40) + all / 2) / all
+    r | (g << 8) | (b << 16) | alpha
+
+## What a pixel of cloth looks like (std.gfx3d.142): `dye` is the color of its
+## slots, `held` the light, the dirt and nothing, each 0 to 1, and `mud` the color
+## of the dirt, which lies in the same light.
+pub fn dyed_tint(dye Vec3, held Vec3, mud Vec3) Vec3
+    light := held.x * 255.0 / 128.0
+    cloth := v3((dye.x * light).min(1.0), (dye.y * light).min(1.0), (dye.z * light).min(1.0))
+    soil := v3((mud.x * light).min(1.0), (mud.y * light).min(1.0), (mud.z * light).min(1.0))
+    cloth.times(1.0 - held.y).plus(soil.times(held.y))
+
 ## Six square pictures of one size as the surroundings shiny surfaces mirror
 ## (std.gfx3d.50): what is seen towards +x, -x, +y, -y, +z and -z, each the
 ## right way up as seen from the middle, the two for y with -z and +z at the
@@ -1258,6 +1633,213 @@ pub fn cube_camera(at Vec3, side int, near float = 0.1, far float = 1000.0) Came
         _ => v3(0.0, 1.0, 0.0)
     Camera(view_proj: perspective(90.0, 1.0, near, far).mul(look_at(at, at.plus(towards), up)))
 
+## How many sides a live environment has, and so how many calls of
+## `renderer.refresh_environment` draw it anew (std.gfx3d.136).
+pub LIVE_SIDES := 6
+
+## How many times the light of white a live environment holds in a graded
+## scene, so that a lamp in a car's paint keeps its color and its strength,
+## and what that makes of a screen value: its 1 / 2.2th power.
+pub LIVE_RANGE := 8.0
+pub LIVE_SCALE := 2.5733295
+
+## The color `0xRRGGBB` as a picture that holds `LIVE_RANGE` has it.
+fn dimmed(color int) int
+    mut out := 0
+    for part in [65536, 256, 1]
+        out += ((color / part % 256).to_float() / LIVE_SCALE + 0.5).to_int() * part
+    out
+
+## The camera of side `side` of a live environment seen from `at` (std.gfx3d.136).
+pub fn live_camera(at Vec3, side int, near float, reach float) Camera
+    requires side >= 0 and side < LIVE_SIDES
+    requires near > 0.0 and reach > near
+    cube_camera(at, side, near: near, far: reach.max(1000.0))
+
+## What one side of a live environment can show (std.gfx3d.136): the four
+## planes from its eye through its edges, and what throws a shadow over them.
+pub struct LiveView
+    ## Of each plane, the way in as x, y and z, and how far in a shadow goes for
+    ## each unit of its length, 0 without shadows.
+    planes List[(Vec3, float)]
+    ## The longest shadow that matters.
+    long float
+    ## The lamps that may cast shadows, seen from the eye, and how far each shines.
+    lamps List[(Vec3, float)]
+
+## The view of side `side` of a live environment seen from `at`.
+pub fn live_view(scene Scene, at Vec3, side int, reach float) LiveView
+    requires side >= 0 and side < LIVE_SIDES
+    towards := cube_towards(side, 0.5, 0.5)
+    # An axis of the world, so the others are the edges' ways.
+    across := v3(towards.y.abs(), towards.z.abs(), towards.x.abs())
+    up := v3(towards.z.abs(), towards.x.abs(), towards.y.abs())
+    sun := scene.light.dir.unit()
+    mut planes := List[(Vec3, float)]()
+    for way in [across, across.times(-1.0), up, up.times(-1.0)]
+        inwards := towards.plus(way).unit()
+        planes.push((inwards, if scene.light.shadows then inwards.dot(sun).max(0.0) else 0.0))
+    LiveView(
+        planes: planes,
+        long: reach * 2.0,
+        lamps: if scene.lamp_shadows() == 0 then [] else [
+            (lamp.at.minus(at), lamp.reach)
+            for lamp in scene.light.points
+        ],
+    )
+
+## Whether the side can show anything of an item, a ball `span` around the
+## place `x`, `y`, `z` from the eye, or of its shadow if it `casts` one.
+pub fn LiveView.needs(self, x float, y float, z float, span float, casts bool) bool
+    for k in 0..4
+        inwards, lean := self.planes[k]
+        out := 0.0 - (inwards.x * x + inwards.y * y + inwards.z * z) - span
+        if out <= 0.0 or (casts and out <= lean * (self.long + span * 2.0))
+            continue
+        if not casts
+            return false
+        # A lamp's shadows go every way, as far as it shines.
+        for n in 0..self.lamps.len()
+            lamp, shines := self.lamps[n]
+            if lamp.minus(v3(x, y, z)).length() <= shines + span
+                return true
+        return false
+    true
+
+## The scene as side `side` of a live environment around `at` shows it
+## (std.gfx3d.136), with `items` in place of its own: seen by `cube_camera`,
+## holding, for a graded scene, light from before the exposure and the tone,
+## `LIVE_RANGE` times as dark: the frame that mirrors it adds the three. What
+## is named here is what a side has: shiny things in it mirror `environment`,
+## never the live one, the shadows of the sun have hard edges, and the finishes
+## (std.gfx3d.89), too fine to show there, are left out, and so are grass and
+## what falls.
+pub fn Scene.live_side(self, items List[Instance], at Vec3, side int, near float, reach float) Scene
+    requires side >= 0 and side < LIVE_SIDES
+    requires near > 0.0 and reach > near
+    mut out := Scene(
+        camera: live_camera(at, side, near, reach),
+        items: items,
+        light: self.light,
+        background: self.background,
+        fog: self.fog,
+        veils: self.veils,
+        wetness: self.wetness,
+        environment: self.environment,
+        sky: self.sky,
+        time: self.time,
+        params: self.params,
+        wind: self.wind,
+        gusts: self.gusts,
+        snow_cover: self.snow_cover,
+        probes: self.probes,
+        clouds: self.clouds,
+    )
+    out.light.shafts = 0.0
+    out.light.shadow_steps = 1
+    out.light.contact = 0.0
+    # Water shows its color but not its bed, which takes a copy of the side.
+    for k in 0..out.veils.len()
+        out.veils[k].bend = 0.0
+        out.veils[k].under = none
+    if self.grade != none
+        out.grade = Grade(exposure: 1.0 / LIVE_RANGE, tone: Tone.Clamp)
+        # What is added as it stands (std.gfx3d.38, .39, .59).
+        out.background = dimmed(self.background)
+        if air := self.fog
+            mut thin := air
+            thin.color = dimmed(air.color)
+            out.fog = thin
+        for i in 0..out.light.points.len()
+            out.light.points[i].halo = out.light.points[i].halo / LIVE_SCALE
+    out
+
+## Whether `item` mirrors the scene's surroundings or takes light from them
+## (std.gfx3d.48, .60, .81), so that a live environment shows on it. A custom
+## shader may, so it counts; what only rain makes shiny shows no more than a
+## glow of it and does not.
+pub fn Scene.shows_around(self, item Instance) bool
+    if item.alpha <= 0.0 or not item.eyed()
+        return false
+    self.light.bounce > 0.0
+        or item.material()
+        or item.shader != none
+        or (self.light.mirror > 0.0 and (item.shine > 0.0 or item.roughness != none))
+
+## Where a GPU keeps a side of a live environment (std.gfx3d.136): number
+## `side` of the half `half` of its twelve pictures. Then what is shown takes
+## the share `much` of the way to the half `to`; nothing for 0.
+pub struct LiveSide
+    pub handle int
+    pub side int
+    pub half int
+    pub to int
+    pub much float
+
+## The box that a live environment's pictures are taken to show, from `low` to
+## `high`, and the place `at` they were drawn from (std.gfx3d.140).
+pub struct Walls
+    pub low Vec3
+    pub high Vec3
+    pub at Vec3
+
+## How far outside the walls a place still mirrors by them in full, and from
+## where on not at all (std.gfx3d.140).
+pub WALLS_NEAR := 1.0
+pub WALLS_FAR := 3.0
+
+## Where to look in the pictures of a live environment for what a surface at
+## `place` mirrors towards `way`, of length 1 (std.gfx3d.140): towards the
+## point where the line from there meets the walls, as seen from where the
+## pictures were drawn. Any length.
+pub fn Walls.towards(self, place Vec3, way Vec3) Vec3
+    inside := v3(
+        place.x.max(self.low.x).min(self.high.x),
+        place.y.max(self.low.y).min(self.high.y),
+        place.z.max(self.low.z).min(self.high.z),
+    )
+    off := place.minus(inside).length()
+    if off >= WALLS_FAR
+        return way
+    # Never 0, so that a line along a wall meets the others.
+    x := way.x + 0.000001
+    y := way.y + 0.000001
+    z := way.z + 0.000001
+    far := ((self.high.x - inside.x) / x)
+        .max((self.low.x - inside.x) / x)
+        .min(((self.high.y - inside.y) / y).max((self.low.y - inside.y) / y))
+        .min(((self.high.z - inside.z) / z).max((self.low.z - inside.z) / z))
+    seen := inside.plus(way.times(far)).minus(self.at)
+    share := ((off - WALLS_NEAR) / (WALLS_FAR - WALLS_NEAR)).max(0.0).min(1.0)
+    keeps := share * share * (3.0 - 2.0 * share)
+    seen.times((1.0 - keeps) / seen.length().max(0.000001)).plus(way.times(keeps))
+
+## The walls as a GPU's frame block has them: a 1 behind the first corner says
+## that there are any.
+pub fn walls_block(walls Walls?) List[float]
+    w := walls else return [0.0 for _ in 0..12]
+    [w.low.x, w.low.y, w.low.z, 1.0, w.high.x, w.high.y, w.high.z, 0.0, w.at.x, w.at.y, w.at.z, 0.0]
+
+## The walls of what the scene mirrors, among the renderer's `textures`.
+pub fn Scene.walls_in(self, textures List[Texture]) Walls?
+    t := self.mirrored() else return none
+    if t < 0 or t >= textures.len() or not textures[t].cube
+        return none
+    textures[t].walls
+
+## `from` with the share `much` of the way to `to` gone, for each value of two
+## pictures of one size: a live environment on its way to the round drawn
+## last (std.gfx3d.136).
+pub fn mixed_picture(from image.Image, to image.Image, much float) image.Image
+    requires from.width == to.width and from.height == to.height
+    mut out := List[u8]()
+    out.reserve(from.pixels.len())
+    for k in 0..from.pixels.len()
+        a := from.pixels[k].to_int().to_float()
+        b := to.pixels[k].to_int().to_float()
+        out.push((a + (b - a) * much + 0.5).to_int().max(0).min(255).to_u8())
+    image.Image(width: from.width, height: from.height, pixels: bytes.from_list(out))
+
 ## The smallest copy of an environment that is mirrored: the last one at least
 ## four pixels wide, so that its sides blend alike on every renderer.
 pub fn Texture.blurriest(self) int
@@ -1266,6 +1848,23 @@ pub fn Texture.blurriest(self) int
         if level.width >= 4
             last = k
     last
+
+## `blurriest` as a GPU's frame block takes it: a quarter more for a live
+## environment, and a half more when it holds `LIVE_RANGE` (std.gfx3d.136).
+pub fn Texture.last_copy(self) float
+    self.blurriest().to_float()
+        + (if self.live then 0.25 else 0.0)
+        + (if self.bright then 0.5 else 0.0)
+
+## The gloss that says which copy of a live environment a surface mirrors
+## (std.gfx3d.136): its own, dry, from its `shine` and `gloss` as
+## `look_code` has them, and 0, the blurriest copy, for one that only rain
+## makes shiny. A wet road shows the glow of the street and no small pictures
+## in wrong places; what it mirrors sharply comes from `Scene.mirror_frame`.
+pub fn live_gloss(shine float, gloss float) float
+    if gloss < 0.0
+        return material_gloss(-1.0 - gloss)
+    if shine > 0.0 then gloss else 0.0
 
 ## Which copy of an environment with `last` as its blurriest a surface of that
 ## `gloss` mirrors: 0, the sharpest, from a gloss of 64 (std.gfx3d.50).
@@ -1321,33 +1920,43 @@ pub fn weight_texture(img image.Image) Texture
 fn halved(img image.Image, plain bool = false) image.Image
     w := (img.width / 2).max(1)
     h := (img.height / 2).max(1)
+    # A small one is done before other cores have begun.
+    if w * h <= 16384
+        return image.Image(width: w, height: h, pixels: halved_strip(img, plain, w, 0, h))
+    strips := [
+        halved_strip(img, plain, w, at * STRIP, ((at + 1) * STRIP).min(h)) par
+        for at in 0..(h + STRIP - 1) / STRIP
+    ]
+    image.Image(width: w, height: h, pixels: bytes.concat(strips))
+
+fn halved_strip(img image.Image, plain bool, w int, from int, to int) bytes
     mut out := List[u8]()
-    for y in 0..h
-        upper := (y * 2).min(img.height - 1)
-        lower := (y * 2 + 1).min(img.height - 1)
+    out.reserve(w * (to - from) * 4)
+    for y in from..to
+        upper := (y * 2).min(img.height - 1) * img.width
+        lower := (y * 2 + 1).min(img.height - 1) * img.width
         for x in 0..w
             left := (x * 2).min(img.width - 1)
             right := (x * 2 + 1).min(img.width - 1)
-            a := (upper * img.width + left) * 4
-            b := (upper * img.width + right) * 4
-            c := (lower * img.width + left) * 4
-            d := (lower * img.width + right) * 4
-            wa := img.pixels[a + 3].to_int()
-            wb := img.pixels[b + 3].to_int()
-            wc := img.pixels[c + 3].to_int()
-            wd := img.pixels[d + 3].to_int()
+            a := img.pixels.u32_le((upper + left) * 4)
+            b := img.pixels.u32_le((upper + right) * 4)
+            c := img.pixels.u32_le((lower + left) * 4)
+            d := img.pixels.u32_le((lower + right) * 4)
+            wa := a >> 24
+            wb := b >> 24
+            wc := c >> 24
+            wd := d >> 24
+            sum := spread_out(a) + spread_out(b) + spread_out(c) + spread_out(d)
             all := wa + wb + wc + wd
-            for k in 0..3
-                va := img.pixels[a + k].to_int()
-                vb := img.pixels[b + k].to_int()
-                vc := img.pixels[c + k].to_int()
-                vd := img.pixels[d + k].to_int()
-                if plain or all == 0 or (wa == wb and wb == wc and wc == wd)
-                    out.push(((va + vb + vc + vd + 2) / 4).to_u8())
-                else
-                    out.push(((va * wa + vb * wb + vc * wc + vd * wd + all / 2) / all).to_u8())
-            out.push(((all + 2) / 4).to_u8())
-    image.Image(width: w, height: h, pixels: bytes.from_list(out))
+            if plain or (wa == wb and wb == wc and wc == wd)
+                out.push_u32_le(mean_of(sum, 0, all, true))
+            else
+                weighed := spread_out(a) * wa
+                    + spread_out(b) * wb
+                    + spread_out(c) * wc
+                    + spread_out(d) * wd
+                out.push_u32_le(mean_of(sum, weighed, all, false))
+    bytes.from_list(out)
 
 ## `img` with the color of each wholly see-through pixel taken from the
 ## nearest pixel that is not, by steps to the four neighbours and round the
@@ -1738,6 +2347,10 @@ pub struct Scene
     ## Each frame mixed with the one before, to still what flickers as the
     ## view moves (std.gfx3d.70).
     pub smoothing Smoothing? = none
+    ## Draws this frame alone smaller and enlarges it as far again as
+    ## `set_upscale` does, for a fast turn: 1.25 is four fifths each way. Only
+    ## the factors named to `prepare_shrinks` are drawn (std.gfx3d.133).
+    pub shrink float = 1.0
     ## The finished frame's colors graded: saturation, contrast, a tint and
     ## darker corners (std.gfx3d.76).
     pub look Look? = none
@@ -2293,7 +2906,7 @@ pub fn Scene.item_uses(self) int
             # Only the lamps' shaders read a finish.
             out = out | ITEMS_FINISH | ITEMS_LIT
         if (out & ITEMS_LIT) == 0
-            and (item.shine > 0.0 or item.normals != none or item.roughness != none or item.emissive != none or item.layers != none or item.shader != none or item.through > 0.0 or item.backdrop or item.veil != none)
+            and (item.shine > 0.0 or item.normals != none or item.roughness != none or item.emissive != none or item.dye_row != none or item.layers != none or item.shader != none or item.through > 0.0 or item.backdrop or item.veil != none)
             out = out | ITEMS_LIT
         if item.relief > 0.0 and item.sunk()
             out = out | ITEMS_RELIEF
@@ -2630,6 +3243,9 @@ pub WATER_SPACING := 90.0
 ## cosines to its normal, and is not asked for above the second.
 pub WATER_LEVEL := 0.45
 pub WATER_DOWN := 0.6
+## More of a surface than this share under standing water, and it mirrors the
+## frame before the way water does (std.gfx3d.145).
+pub WATER_STANDS := 0.01
 ## A place counts once the line is this many pixels of the frame above the
 ## surface it left, a pixel being `1 / h` of the distance.
 pub MIRROR_CLEAR := 2.0
@@ -3032,6 +3648,22 @@ pub fn soaked(
     least := WET_GLOSS + (WET_POOL - WET_GLOSS) * film * film * film * film * pool * (1.0 - soak)
     glint := WET_SHINE + (SOAK_SHINE - WET_SHINE) * soak
     (1.0 - dark * kept * wet, shine + (glint - shine).max(0.0) * film, gloss + (least - gloss).max(0.0) * film)
+
+## Whether water stands on a surface that rain wets as in `soaked`, `puddle`
+## being its share of a puddle: it then mirrors the frame before the way water
+## does (std.gfx3d.145).
+pub fn water_stands(
+    wetness float,
+    up float,
+    pool float = 1.0,
+    leaf bool = false,
+    lawn float = 0.0,
+    soak float = 0.0,
+    puddle float = 0.0,
+) bool
+    wet := soak_share(wetness, up, soak)
+    film := if leaf then wet * soak else wet * (1.0 - lawn)
+    (film * film * film * film * pool * (1.0 - soak)).max(puddle) > WATER_STANDS
 
 ## How wet the weather makes a surface whose unit normal has the height `up`
 ## (std.gfx3d.49), of which `soak` is drunk (std.gfx3d.126): what drinks is
@@ -3860,6 +4492,14 @@ pub struct Clouds
     ## How far they have been moved besides: for a wind that changes, set
     ## `speed` to 0 and add the way they went to this in each frame.
     pub moved Vec3? = none
+    ## How far the clouds reach up from `height` (std.gfx3d.141): above 0 they
+    ## are drawn as heaps in the sky, each over its own shadow. With 0 only
+    ## their shadows are there.
+    pub thick float = 0.0
+    ## How ragged the heaps are, 0 to 1.
+    pub ragged float = 0.75
+    ## How far away the heaps have faded into the sky.
+    pub far float = 9000.0
 
 ## The least height of the sun, as the sine of its angle, by which the shadow
 ## of a cloud is laid out: a lower one would throw it over the horizon.
@@ -3869,6 +4509,16 @@ CLOUD_LOW := 0.1
 pub fn Scene.clouded(self) bool
     c := self.clouds else return false
     c.shadow > 0.0 and c.cover > 0.0 and c.size > 0.0 and self.light.dir.y < 0.0
+
+## How much of the pattern is cloud. A heap hides more of a slanted view than
+## its foot is wide, so with `thick` (std.gfx3d.141) this is less than `cover`:
+## the clouds then hide about as much of the sky as flat ones do.
+fn Clouds.share(self) float
+    held := self.cover.max(0.0).min(1.0)
+    if self.thick <= 0.0
+        return held
+    tall := self.thick / self.size
+    held + (held.pow(12.0) - held) * tall / (tall + 0.2)
 
 ## The clouds as the renderers take them, twelve numbers (std.gfx3d.124): the
 ## first two fours give the place (u, v) of the picture over a point `p` of
@@ -3890,7 +4540,7 @@ pub fn Scene.cloud_block(self, ready bool = true) List[float]
     v := 0.0 - down.z / steep * c.height - wind.z * way - moved.z
     per := 1.0 / c.size
     soft := c.soft.max(0.001).min(1.0)
-    first := (1.0 - c.cover.min(1.0)) * (1.0 + soft) - soft
+    first := (1.0 - c.share()) * (1.0 + soft) - soft
     [
         per,
         down.x / steep * per,
@@ -3937,6 +4587,160 @@ pub fn cloud_picture(seed int = 1, side int = 256) image.Image
         out.extend([grey, grey, grey, 255.to_u8()])
     image.Image(width: side, height: side, pixels: bytes.from_list(out))
 
+# ---- Clouds with volume (std.gfx3d.141) ----
+
+## The clouds are worked out on a picture this many times smaller each way.
+pub HEAP_SHRINK := 3
+
+## At how many places along a sight line the clouds are asked for, and at how
+## many from each of those towards the sun.
+pub HEAP_STEPS := 72
+pub HEAP_SUN_STEPS := 4
+
+## How many times the noise repeats over the pattern, and how much light a heap
+## takes from its foot to its top.
+pub HEAP_LUMPS := 5.7
+pub HEAP_DENSE := 16.0
+
+## The depth from which the frame shows only sky: the sky is drawn at
+## `SKY_DEPTH`, just past this.
+pub HEAP_SKY := 0.999895
+
+## The side of the noise that eats at the clouds' edges.
+pub HEAP_NOISE := 64
+
+## Whether the clouds are drawn as heaps (std.gfx3d.141): with `thick` above 0
+## and a camera with an eye.
+pub fn Scene.heaped(self) bool
+    c := self.clouds else return false
+    c.thick > 0.0 and c.cover > 0.0 and c.size > 0.0 and c.far > 0.0 and self.camera.eye() != none
+
+## What the clouds' small picture needs for a frame `w` by `h`, 32 numbers in
+## fours, or `none` without such clouds. The first three fours have the line of
+## sight through the place `x`, `y` of the small picture, in its texels from the
+## top left: the first plus `x` times the second plus `y` times the third. Their
+## last numbers are how far over the eye the layer begins, `thick` and `far`.
+## Then the eye, less how far the pattern has gone, and one over how far apart
+## the pattern repeats; the way to the sun and where the pattern starts; the
+## sun's light and one over how soft the pattern is; the sky's and `ragged`;
+## and the ground's.
+pub fn Scene.heap_block(self, w int, h int) List[float]?
+    if not self.heaped()
+        return none
+    c := self.clouds else return none
+    eye := self.camera.eye() else return none
+    first, across, down := self.heap_rays(w, h) else return none
+    k := HEAP_SHRINK.to_float()
+    wind := self.wind else v3(0.0, 0.0, 0.0)
+    way := self.time * c.speed
+    moved := c.moved else v3(0.0, 0.0, 0.0)
+    soft := c.soft.max(0.001).min(1.0)
+    up := self.light.dir.unit().times(-1.0)
+    sun := part_of(self.light.sun_color).times(if up.y > 0.0 then self.light.diffuse else 0.0)
+    # A low sun colors the sky that lights them too.
+    blue := part_of(self.light.ambient_color).times(self.light.ambient)
+    gold := part_of(self.light.sun_color)
+    low := if up.y > 0.0 then (1.0 - up.y / 0.4).max(0.0) * 0.8 else 0.0
+    even := (blue.x + blue.y + blue.z) / (gold.x + gold.y + gold.z).max(0.001)
+    sky := blue.times(1.0 - low).plus(gold.times(low * even))
+    under := self.light.under()
+    mut out := List[float]()
+    for v, last in [
+        (first, c.height - eye.y),
+        (across.times(k), c.thick),
+        (down.times(k), c.far),
+        (v3(eye.x - wind.x * way - moved.x, eye.y, eye.z - wind.z * way - moved.z), 1.0 / c.size),
+        (up, (1.0 - c.share()) * (1.0 + soft) - soft),
+        (sun, 1.0 / soft),
+        (sky, c.ragged.max(0.0).min(1.0)),
+        (under, 0.0),
+    ]
+        out.extend([v.x, v.y, v.z, last])
+    out
+
+## The line of sight through the place `x`, `y` of a frame `w` by `h`, in
+## pixels from the top left, as the first plus `x` times the second plus `y`
+## times the third: each goes 1 along the camera's direction.
+fn Scene.heap_rays(self, w int, h int)(Vec3, Vec3, Vec3)?
+    middle, side, rise := self.camera.sky_rays() else return none
+    m := self.camera.view_proj.m
+    unit := 1.0 / v3(m[3], m[7], m[11]).dot(middle)
+    across := side.times(2.0 * unit / w.to_float())
+    down := rise.times(-2.0 * unit / h.to_float())
+    (middle.minus(side).plus(rise).times(unit), across, down)
+
+## What laying the clouds over a frame `w` by `h` needs, 12 numbers: how much
+## the line of sight through a pixel rises, as `heap_rays` has it, and the height of
+## the eye; two numbers that turn a depth `z` of the frame into the distance
+## along the camera's direction, `b / (z - a)`, and the clouds' height and
+## `thick`; the exposure and the tone as `graded` has them, `adapted` being what
+## an exposure that adapts has come to, and the small picture's width and height.
+pub fn Scene.heap_over(self, w int, h int, adapted float = 1.0) List[float]?
+    if not self.heaped()
+        return none
+    c := self.clouds else return none
+    eye := self.camera.eye() else return none
+    first, across, down := self.heap_rays(w, h) else return none
+    middle, _, _ := self.camera.sky_rays() else return none
+    m := self.camera.view_proj.m
+    unit := 1.0 / v3(m[3], m[7], m[11]).dot(middle)
+    exposure, tone := self.graded(eye: adapted)
+    [
+        first.y,
+        across.y,
+        down.y,
+        eye.y,
+        v3(m[2], m[6], m[10]).dot(middle) * unit,
+        m[2] * eye.x + m[6] * eye.y + m[10] * eye.z + m[14],
+        c.height,
+        c.thick,
+        exposure,
+        tone,
+        ((w + HEAP_SHRINK - 1) / HEAP_SHRINK).to_float(),
+        ((h + HEAP_SHRINK - 1) / HEAP_SHRINK).to_float(),
+    ]
+
+## The noise that eats at the clouds' edges, `HEAP_NOISE` texels each way, x
+## first and then y: one byte each, 255 in the middle of a lump. Three sizes of round
+## lumps, and it goes on across its sides.
+pub fn heap_noise() List[u8]
+    side := HEAP_NOISE
+    mut sums := [0.0 for _ in 0..side * side * side]
+    for lumps, weight in [(4, 0.55), (8, 0.3), (16, 0.15)]
+        # A point in each cell.
+        mut spots := List[float]()
+        for k in 0..lumps * lumps * lumps
+            for c in 0..3
+                spots.push(sky_speck(k, c * 31 + lumps, 7))
+        for z in 0..side
+            for y in 0..side
+                for x in 0..side
+                    at := (z * side + y) * side + x
+                    sums[at] = sums[at]
+                        + weight * (1.0 - heap_near(spots, x, y, z, side / lumps, lumps))
+    [((v - 0.25) / 0.6 * 255.0 + 0.5).max(0.0).min(255.0).to_int().to_u8() for v in sums]
+
+## How far the texel is from the nearest of `spots`, at most 1, in cells that
+## are `cell` texels wide.
+fn heap_near(spots List[float], x int, y int, z int, cell int, lumps int) float
+    px := (x.to_float() + 0.5) / cell.to_float()
+    py := (y.to_float() + 0.5) / cell.to_float()
+    pz := (z.to_float() + 0.5) / cell.to_float()
+    mut best := 1.0
+    for k in -1..2
+        cz := z / cell + k
+        for j in -1..2
+            cy := y / cell + j
+            for i in -1..2
+                cx := x / cell + i
+                at := (((cz + lumps) % lumps * lumps + (cy + lumps) % lumps) * lumps + (cx + lumps) % lumps)
+                    * 3
+                dx := cx.to_float() + spots[at] - px
+                dy := cy.to_float() + spots[at + 1] - py
+                dz := cz.to_float() + spots[at + 2] - pz
+                best = best.min(dx * dx + dy * dy + dz * dz)
+    best.sqrt()
+
 ## Smooth noise from 0 to 1 at the pixel `x`, `y` of a picture with `lumps`
 ## lumps across that go on at its edges.
 fn cloud_lump(x int, y int, side int, lumps int, seed int) float
@@ -3957,7 +4761,7 @@ fn cloud_lump(x int, y int, side int, lumps int, seed int) float
 ## `patches` as the renderers take it: one of 256 steps from 0 to 1, and 0
 ## for an item with no texture of its own to take them from.
 pub fn Instance.patched(self) float
-    if self.texture == none or self.layers != none
+    if self.texture == none or self.layers != none or self.dye_row != none
         return 0.0
     (self.patches.max(0.0).min(1.0) * 255.0 + 0.5).floor() / 255.0
 
@@ -4228,7 +5032,7 @@ pub fn Scene.beaded(self) bool
 ## item that is no solid cut-out.
 pub fn Scene.fringe_of(self, n int) float
     item := self.items[n]
-    if item.cutoff <= 0.0 or item.clear() or item.alpha <= 0.0
+    if item.cutoff <= 0.0 or item.clear() or item.alpha <= 0.0 or item.dye_row != none
         return 0.0
     at := finish_held(item.finish, self.finishes.len().min(MAX_FINISHES)) else return 0.0
     self.finishes[at].fringe.max(0.0).min(1.0)
@@ -4521,10 +5325,11 @@ pub fn Scene.detail_scale(self, height float) float
 
 ## Whether the item has a finish that the scene holds.
 pub fn Scene.finished(self, item Instance) bool
-    if self.finishes.len() == 0 or (item.finish == none and item.finish_over == none)
-        return false
-    first, over := self.finishes_of(item)
-    first != none or over != none
+    # Asked for every item of a frame: no pair of numbers is made for it.
+    most := self.finishes.len().min(MAX_FINISHES)
+    first := item.finish else -1
+    over := item.finish_over else -1
+    (first >= 0 and first < most) or (over >= 0 and over < most)
 
 ## The numbers of an item's finishes that the scene holds, each `none`
 ## when the item names none or one the scene has not.
@@ -4841,6 +5646,8 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
     mut last := (-1, -1, -1, -1, -1, -1)
     mut last_alpha := 0.0
     mut last_veil := none
+    wears := self.finishes.len() > 0
+    edged := not map and self.fringes()
     for n in order
         item := self.items[n]
         # For the shadow map an item goes by the mesh that casts for it, and
@@ -4859,8 +5666,15 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
             + (if item.shine > 0.0 or item.material() then 4 else 0)
             # Past the mesh's handle: the four bits under the roughness are taken.
             + (if item.unshaded() then 0x20000000000000 else 0)
+            # Dyed items go together in whatever rows (std.gfx3d.142).
+            + (if item.dye_row != none then 0x40000000000000 else 0)
+            # What wears a finish draws apart: a GPU draws the rest without the
+            # finishes' code (std.gfx3d.117). So does what has a soft edge, which
+            # is asked of a draw's first item.
+            + (if wears and not map and self.finished(item) then 0x80000000000000 else 0)
+            + (if edged and self.fringe_of(n) > 0.0 then 0x100000000000000 else 0)
         if not item.clear()
-            and item.emissive == none
+            and (item.emissive == none or item.dye_row != none)
             and item.layers == none
             and item.weights == none
             and item.shader == none
@@ -4872,7 +5686,9 @@ pub fn Scene.batches(self, order List[int], joints List[int] = [], map bool = fa
                 out.push(Batch(item: n, items: [n], bends: bends))
                 keys.push(key)
             continue
-        both := (key, item.emissive else -1, item.layers else -1, item.weights else -1, item.shader else -1, item.fine else -1)
+        # An emissive map does nothing on a dyed item.
+        glows := if item.dye_row != none then -1 else (item.emissive else -1)
+        both := (key, glows, item.layers else -1, item.weights else -1, item.shader else -1, item.fine else -1)
         if not item.clear()
             if at := opaque.get(both)
                 out[at].items.push(n)
@@ -5004,9 +5820,13 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
         drinks, over_drinks := self.soaks(item)
         red += 510.0 * drinks
         green += 510.0 * over_drinks
+    mut blue := (item.color % 256).to_float() / 255.0
+    if row := item.dye_row
+        # With dyes the blue holds their row as well (std.gfx3d.142).
+        blue += 2.0 * row.to_float()
     out.push_f32_le(red)
     out.push_f32_le(green)
-    out.push_f32_le((item.color % 256).to_float() / 255.0)
+    out.push_f32_le(blue)
     # The ambient light and the glow together, never under -0.5; for an item
     # that takes no shade (std.gfx3d.112) as -1 less that, which is -1 or
     # under: a shader finds the light back as `max(v, -1 - v)`.
@@ -5029,7 +5849,7 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     # From 16 up, `through` in 255ths (std.gfx3d.55); from 4096 up, `patches`
     # in 255ths (std.gfx3d.66); from 1,048,576 up, the veil's slot.
     slot := if item.veil == none then 0 else self.veil_slot(n)
-    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none then 4.0 else 0.0) + (if item.layers != none and slot == 0 then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0 + 4096.0 * (if item.patches > 0.0 then item.patched() else 0.0) * 255.0 + 1048576.0 * slot.to_float())
+    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none and item.dye_row == none then 4.0 else 0.0) + (if item.layers != none and slot == 0 then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0 + 4096.0 * (if item.patches > 0.0 then item.patched() else 0.0) * 255.0 + 1048576.0 * slot.to_float())
     # Under 0 for the sky (std.gfx3d.56). A veil's own `alpha` (std.gfx3d.68).
     # From -8 down, a relief (std.gfx3d.125).
     out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile elif item.sunk() then item.relief_code() else item.cutoff.max(0.0).min(FADE_STEP - 0.0625) + FADE_STEP * item.fade_code().to_float())
@@ -5282,25 +6102,25 @@ pub fn Scene.plan_kept_into(
         plan.records.reserve((casters.len() + seen.len()) * INSTANCE_BYTES)
         # Which cells of items lie beside each nearer square (std.gfx3d.96).
         beside := if rects.len() > 0 then self.cells_outside(held, rects) else List[bool]()
-        for batch in self.batches(casters, joints: joints, map: true)
+        # By number, so that no batch's list of items is copied.
+        mut drawn := self.batches(casters, joints: joints, map: true)
+        for at in 0..drawn.len()
             mut near0 := -1
             mut near1 := -1
             mut near2 := -1
-            mut sorted := batch
             if rects.len() > 0
-                items, a, b, c := self.by_square(
-                    batch.items,
+                a, b, c := self.by_square(
+                    mut drawn[at].items,
                     held.reach,
                     held.cell_of,
                     beside,
                     rects,
                 )
-                sorted.items = items
                 near0 = a
                 near1 = b
                 near2 = c
             mut run := self.run_kept(
-                sorted,
+                drawn[at],
                 joints,
                 mut plan.records,
                 mut plan.joints,
@@ -5312,7 +6132,7 @@ pub fn Scene.plan_kept_into(
             run.near2 = near2
             plan.map.push(run)
             if q := under
-                plan.rain_from(run, sorted.items, held, q.matrix)
+                plan.rain_from(run, drawn[at].items, held, q.matrix)
         # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`. Of a
         # lamp in `lamps_held` the renderer still has the squares, from a
@@ -5390,54 +6210,70 @@ fn Scene.cells_outside(self, placed Places, rects List[float]) List[bool]
         out.extend(placed.cells_beside(side, up, mid, half))
     out
 
-## `items` with those over the nearest square of `rects` first, then those
-## over the next, and so on, each group in its order, and how many of them the
-## first one, two and three squares draw (-1 for a square there is not).
-## `spans` is `Places.reach`, `beside` is `cells_outside`.
+## Puts those of `items` over the nearest square of `rects` first, then those
+## over the next, and so on, each group in its order, and returns how many of
+## them the first one, two and three squares draw (-1 for a square there is
+## not). `spans` is `Places.reach`, `beside` is `cells_outside`. Items already
+## in that order, as most are, are left as they are and nothing is allocated.
 fn Scene.by_square(
     self,
-    items List[int],
+    mut items List[int],
     spans List[float],
     cell_of List[int],
     beside List[bool],
     rects List[float],
-)(List[int], int, int, int)
+)(int, int, int)
     steps := rects.len() / 4
     cells := if steps > 0 then beside.len() / steps else 0
-    mut of := List[int]()
-    of.reserve(items.len())
-    mut counts := [0, 0, 0, 0]
+    mut near0 := 0
+    mut near1 := 0
+    mut near2 := 0
     mut ordered := true
     mut last := 0
-    for n in items
-        r := n * 6
-        mut found := steps
-        for k in 0..steps
-            if cells > 0 and beside[k * cells + cell_of[n]]
-                continue
-            if spans[r] <= rects[k * 4 + 1]
-                and spans[r + 3] >= rects[k * 4]
-                and spans[r + 1] <= rects[k * 4 + 3]
-                and spans[r + 4] >= rects[k * 4 + 2]
-                found = k
-                break
-        of.push(found)
-        counts[found] += 1
+    for i in 0..items.len()
+        found := square_of(items[i], spans, cell_of, beside, cells, rects)
+        if found == 0
+            near0 += 1
+        elif found == 1
+            near1 += 1
+        elif found == 2
+            near2 += 1
         if found < last
             ordered = false
         last = found
-    near0 := counts[0]
-    near1 := if steps > 1 then near0 + counts[1] else -1
-    near2 := if steps > 2 then near0 + counts[1] + counts[2] else -1
-    if ordered
-        return (items, near0, near1, near2)
-    mut at := [0, near0, near0 + counts[1], near0 + counts[1] + counts[2]]
-    mut out := [0 for _ in 0..items.len()]
-    for i in 0..items.len()
-        k := of[i]
-        out[at[k]] = items[i]
-        at[k] += 1
-    (out, near0, near1, near2)
+    near1 += near0
+    near2 += near1
+    if not ordered
+        mut out := [0 for _ in 0..items.len()]
+        mut at := [0, near0, near1, near2]
+        for i in 0..items.len()
+            k := square_of(items[i], spans, cell_of, beside, cells, rects)
+            out[at[k]] = items[i]
+            at[k] += 1
+        items = out
+    (near0, if steps > 1 then near1 else -1, if steps > 2 then near2 else -1)
+
+## The first of the squares of `rects` that caster `n` reaches, their number
+## for none.
+fn square_of(
+    n int,
+    spans List[float],
+    cell_of List[int],
+    beside List[bool],
+    cells int,
+    rects List[float],
+) int
+    r := n * 6
+    steps := rects.len() / 4
+    for k in 0..steps
+        if cells > 0 and beside[k * cells + cell_of[n]]
+            continue
+        if spans[r] <= rects[k * 4 + 1]
+            and spans[r + 3] >= rects[k * 4]
+            and spans[r + 1] <= rects[k * 4 + 3]
+            and spans[r + 4] >= rects[k * 4 + 2]
+            return k
+    steps
 
 ## For a renderer's clocks: how many casters and triangles each of the sun's
 ## `squares` squares of the shadow map draws of `plan`. `indices` holds the
@@ -5570,10 +6406,11 @@ fn Scene.run_of(
         # A mesh with more joints than its pose names may reach past the limit
         # where the pose does not: no fraction then, so no joint is wrong.
         if batch.bends and start + joints[self.items[n].mesh] >= RAIN_TAKE_JOINTS
-            mut number := List[u8]()
-            number.push_f32_le(start.to_float())
+            whole := List[u8]()
+            mut start_bytes := whole
+            start_bytes.push_f32_le(start.to_float())
             for k in 0..4
-                records[at + 144 + k] = number[k]
+                records[at + 144 + k] = start_bytes[k]
     Run(item: batch.item, first: first, count: batch.items.len(), bends: batch.bends)
 
 # ---- Between the screen and the world (std.gfx3d.12) ----
@@ -6084,7 +6921,7 @@ pub fn prepared(mesh Mesh, reversed bool = false) Mesh
     mut whole := false
     while not whole
         whole = feed(bare, form, mut cur, mut out, 1 << 20)
-    bare.ready = Prepared(data: bytes.from_list(out), form: form, cur: cur, sizes: mesh.sizes())
+    bare.ready = Prepared(data: bytes.from_list(out), form: form, cur: cur, sizes: bare.sizes())
     bare
 
 ## The bytes `prepared` wrote, if they are still those of this mesh's lists.
@@ -6857,12 +7694,17 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         out.at[k + 20] = z.z * wz
     out.cells_follow()
 
+## The number a renderer gives `Scene.reach`: another whenever a mesh it holds
+## may have gained or lost its vertices.
+pub fn held_key(meshes int, loaded int, hollowed int) int
+    (meshes * 1048576 + loaded) * 1048576 + hollowed % 1048576
+
 ## Fills `out.reach` for the light as it is now, after `Scene.place` into the
 ## same `out`: only for the items placed anew since the last call and those
 ## that started or stopped casting, or for all when the light has turned or a
 ## mesh has gained or lost its vertices. The result is what `light_matrix`,
 ## `shadow_squares` and `casters` take as `spans`.
-pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
+pub fn Scene.reach(self, mut out Places, meshes List[Mesh], held int? = none)
     count := self.items.len()
     side, up, along := self.map_frame(out)
     turned := out.lit.len() != 9
@@ -6884,9 +7726,12 @@ pub fn Scene.reach(self, mut out Places, meshes List[Mesh])
         for n in 0..out.stale.len()
             out.stale[n] = true
     # A mesh that gains or loses its vertices changes what its items cast.
-    mut hollow := 0
-    for mesh in meshes
-        hollow = (hollow * 31 + (if mesh.vertex_count() == 0 then 2 else 1)) % 1000000007
+    # A renderer says when that may have happened (`held`): reading every
+    # mesh it holds each frame costs.
+    mut hollow := held else 0
+    if held == none
+        for mesh in meshes
+            hollow = (hollow * 31 + (if mesh.vertex_count() == 0 then 2 else 1)) % 1000000007
     if hollow != out.hollow
         out.hollow = hollow
         for n in 0..out.stale.len()
@@ -9371,9 +10216,11 @@ pub fn Hider.hide(mut self, scene Scene, mut seen List[int], places Places, mesh
     self.gone.clear()
     if not self.on or seen.len() < 2 or scene.items.len() >= HIDE_ITEMS
         return
+    # Only what is in view is asked: reading every mesh held costs.
     mut some := false
-    for k in 0..meshes.len()
-        if meshes[k].solid.len() == 6
+    for n in seen
+        mesh := scene.items[n].mesh
+        if mesh >= 0 and mesh < meshes.len() and meshes[mesh].solid.len() == 6
             some = true
             break
     if not some
@@ -12178,3 +13025,215 @@ pub fn Scene.grass_block(
         out[o + 29] = dry.y
         out[o + 30] = dry.z
     out
+
+# ---- Quality levels (std.gfx3d.146) ----
+
+## How much of what a scene asks for is drawn, for computers of different
+## strength: `low`, `medium`, `high` and `ultra` give one, any field may be
+## changed after, and `Scene.at_level` applies it. Plain values, so that a game
+## can save one or show it as its settings.
+pub struct Level
+    ## What a settings menu shows and a game saves (`level_named`).
+    pub name str
+    ## How many times smaller each way frames are drawn and then enlarged
+    ## (`Scene.shrink`). A renderer draws only sizes named to
+    ## `prepare_shrinks`.
+    pub drawn float = 1.0
+    ## Multiplies `Scene.quality`: under 1 things get their far forms sooner.
+    pub quality float = 1.0
+    ## Whether anything casts shadows, multiplies how far they reach, and the
+    ## turns the far squares of their map are drawn in at least
+    ## (`Light.shadow_turns`).
+    pub shadows bool = true
+    pub shadow_reach float = 1.0
+    pub shadow_turns int = 1
+    ## The most lamps that cast shadows. Every lamp shines at every level.
+    pub lamp_shadows int = 4
+    ## The shade where surfaces meet, and whether it is worked out for every
+    ## second pixel each way.
+    pub occlusion bool = true
+    pub occlusion_half bool = false
+    ## The sun's small shadows (`Light.contact`).
+    pub contact bool = true
+    pub bloom bool = true
+    pub smoothing bool = true
+    pub probes bool = true
+    ## Whether anything mirrors the frame before, and whether puddles and
+    ## solid things do, not water alone.
+    pub mirror bool = true
+    pub mirror_solids bool = true
+    ## How far a live environment shows its surroundings: what a game gives
+    ## `Renderer.refresh_environment` as `reach`. 0 is for one drawn once,
+    ## while loading, and not again. `at_level` does nothing with it.
+    pub live_reach float = 300.0
+    ## Whether clouds stand in the sky with volume (`Clouds.thick`).
+    pub cloud_volume bool = true
+    ## The most blades on a square unit, and the farthest they reach,
+    ## 0 for no grass.
+    pub grass_density float = 1200.0
+    pub grass_reach float = 150.0
+    ## Multiplies how far off a relief is seen (`Instance.relief_far`); 0
+    ## takes it away.
+    pub relief float = 1.0
+    ## Finishes: the least `near`, whose larger numbers draw them in full only
+    ## closer by, and whether they have fine relief, and soft edges and bands of
+    ## shine on hair.
+    pub finish_near float = 0.0
+    pub fine bool = true
+    pub hair bool = true
+
+## For the slowest computers: the sun's shadows close by, and none of what is
+## worked out over the whole frame. Give shiny things surroundings of their own
+## (`Scene.reflections`, drawn once while loading), or they mirror the bright
+## sky alone. *Estimated*, not timed, for an M1 at 30 frames a second.
+pub fn low() Level
+    Level(
+        name: "low",
+        drawn: 1.5,
+        quality: 0.7,
+        shadow_reach: 0.5,
+        shadow_turns: 3,
+        lamp_shadows: 0,
+        occlusion: false,
+        contact: false,
+        bloom: false,
+        smoothing: false,
+        probes: false,
+        mirror: false,
+        mirror_solids: false,
+        live_reach: 0.0,
+        cloud_volume: false,
+        grass_density: 600.0,
+        grass_reach: 50.0,
+        relief: 0.0,
+        finish_near: 1000.0,
+        fine: false,
+        hair: false,
+    )
+
+## *Estimated*, not timed, for a GTX 1660 at 1920x1080 and 60 frames a second.
+pub fn medium() Level
+    Level(
+        name: "medium",
+        quality: 0.85,
+        shadow_reach: 0.75,
+        shadow_turns: 2,
+        lamp_shadows: 1,
+        occlusion_half: true,
+        contact: false,
+        smoothing: false,
+        live_reach: 0.0,
+        cloud_volume: false,
+        grass_density: 900.0,
+        grass_reach: 70.0,
+        relief: 0.5,
+        finish_near: 700.0,
+        fine: false,
+        hair: false,
+    )
+
+## A village street with every effect takes an RTX 3070 about 8 ms at
+## 2560x1440.
+pub fn high() Level
+    Level(
+        name: "high",
+        shadow_turns: 2,
+        lamp_shadows: 2,
+        live_reach: 30.0,
+        grass_reach: 100.0,
+        finish_near: 500.0,
+    )
+
+## Nearly everything as the scene asks for it, with detail kept farther.
+pub fn ultra() Level
+    Level(name: "ultra", quality: 1.3, finish_near: 250.0)
+
+## All four, the lightest first.
+pub fn levels() List[Level]
+    [low(), medium(), high(), ultra()]
+
+## What a game tries on a computer it does not know, the best first
+## (std.gfx3d.150): the levels, and between them `high` and `medium` drawn
+## smaller. A smaller picture of a better level comes before a lower level,
+## since a graphics card that is a little too slow for a level is mostly slow
+## for the number of its pixels. `drawn` tells two steps of one name apart.
+pub fn level_steps() List[Level]
+    mut steps := [ultra(), high()]
+    mut smaller := high()
+    smaller.drawn = 1.25
+    steps.push(smaller)
+    steps.push(medium())
+    smaller = medium()
+    for size in [1.25, 1.5]
+        smaller.drawn = size
+        steps.push(smaller)
+    steps.push(low())
+    steps
+
+## The level of that name, as a game saved it.
+pub fn level_named(name str) Level?
+    for level in levels()
+        if level.name == name
+            return level
+    none
+
+## Draws the scene at `level` (std.gfx3d.146): takes away or limits what the
+## scene asks for and turns nothing on, so build the scene at its best first.
+## Once for a scene, since some of it multiplies. What tells the player
+## something stays at every level: weather, marks, fog and every lamp's light.
+## Items added later take `Instance.at_level`.
+pub fn Scene.at_level(mut self, level Level)
+    self.quality = self.quality * level.quality
+    self.shrink = self.shrink.max(level.drawn)
+    self.light.shadows = self.light.shadows and level.shadows
+    self.light.shadow_reach = self.light.shadow_reach * level.shadow_reach
+    self.light.shadow_turns = self.light.shadow_turns.max(level.shadow_turns)
+    self.light.lamp_shadows = self.light.lamp_shadows.min(level.lamp_shadows)
+    if not level.contact
+        self.light.contact = 0.0
+    if not level.occlusion
+        self.occlusion = none
+    elif was := self.occlusion
+        mut shade := was
+        shade.half = shade.half or level.occlusion_half
+        self.occlusion = shade
+    if not level.bloom
+        self.bloom = none
+    if not level.smoothing
+        self.smoothing = none
+    if not level.probes
+        self.probes = none
+    if not level.mirror
+        self.mirror_frame = none
+    elif was := self.mirror_frame
+        mut kept := was
+        kept.solids = kept.solids and level.mirror_solids
+        self.mirror_frame = kept
+    if not level.cloud_volume
+        if was := self.clouds
+            mut flat := was
+            flat.thick = 0.0
+            self.clouds = flat
+    if level.grass_reach <= 0.0
+        self.grass = []
+    for i in 0..self.grass.len()
+        self.grass[i].density = self.grass[i].density.min(level.grass_density)
+        self.grass[i].reach = self.grass[i].reach.min(level.grass_reach)
+    for i in 0..self.finishes.len()
+        self.finishes[i].near = self.finishes[i].near.max(level.finish_near)
+        if not level.fine
+            self.finishes[i].fine = 0.0
+        if not level.hair
+            self.finishes[i].fringe = 0.0
+            self.finishes[i].strand = 0.0
+    if level.relief != 1.0
+        for i in 0..self.items.len()
+            if self.items[i].relief > 0.0
+                self.items[i].at_level(level)
+
+## The part of `Scene.at_level` that an item holds, for one that joins the
+## scene later: its relief.
+pub fn Instance.at_level(mut self, level Level)
+    self.relief_far = self.relief_far * level.relief
+    if level.relief <= 0.0
+        self.relief = 0.0
