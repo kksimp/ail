@@ -768,8 +768,6 @@ pub struct Vulkan
     loaded List[Loaded]
     ## The four bytes `put_f32` writes a number through.
     word List[u8]
-    ## How often a mesh was replaced by or with one of nothing.
-    hollowed int = 0
     ## What a fragment shader reads a texture through (std.gfx3d.17): one for
     ## each anisotropy 1, 2, 4, 8 and 16 (std.gfx3d.31).
     samplers List[int]
@@ -4529,8 +4527,6 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
         self.own(mut made, k)?
     self.square_keep.forget()
     old := self.loaded[handle]
-    if old.count == 0 or mesh.vertex_count() == 0
-        self.hollowed += 1
     if old.positions != 0
         # One buffer holds every stream.
         self.leave(Leaving(home: old.home, chunk: old.back_chunk))
@@ -4608,7 +4604,7 @@ fn Vulkan.list_meshes(mut self)
     for k in self.places[0].stemmed.len()..self.loaded.len()
         self.places[0].stemmed.push(self.loaded[k].stemmed)
 
-## Lists the mesh of `handle` anew after it was replaced, and has every item
+## Lists the mesh of `handle` anew after it was replaced, and has its items
 ## placed again, as its box may differ.
 fn Vulkan.relist(mut self, handle int)
     if handle < self.boxes.len()
@@ -4618,7 +4614,7 @@ fn Vulkan.relist(mut self, handle int)
     for set in 0..2
         if handle < self.places[set].stemmed.len()
             self.places[set].stemmed[handle] = self.loaded[handle].stemmed
-        self.places[set].from.clear()
+        self.places[set].renew(handle)
 
 ## Where a frame's items are, worked out once for its shadow map, its culling
 ## and its records.
@@ -4629,11 +4625,7 @@ fn Vulkan.place(mut self, meshes List[gfx3d.Mesh], scene gfx3d.Scene)
     # How far each caster reaches across the light, for the light's matrix,
     # the squares of its shadow map and the choice of casters.
     if scene.light.shadows
-        scene.reach(mut self.places[0], meshes, held: gfx3d.held_key(
-            meshes.len(),
-            self.loaded.len(),
-            self.hollowed,
-        ))
+        scene.reach(mut self.places[0], meshes, held: 0)
 
 ## The squares of a frame's shadow map (std.gfx3d.43).
 fn Vulkan.squares_of(
