@@ -1,0 +1,280 @@
+# Loops that go on after a hit skip 32 bytes of quiet elements a pass (native.vec.16, ADR 1870). Each scan is run
+# with a hit at every place, for buffers shorter and longer than a pass, and checked against the same scan with a step
+# the compiler doesn't know. Each line is `name checks failures`; it is the same with `AIL_OPT_OFF=vskip`.
+
+# Ends of lines, the shape of an HTTP head: three tests, a look at the next byte, a store at a hit.
+fn lines(b bytes, step int) List[int]
+    mut out := List[int]()
+    mut start := 0
+    mut i := 0
+    while i < b.len()
+        c := b[i]
+        if c == 10
+            mut end := i
+            if end > start and b[end - 1] == 13
+                end -= 1
+            out.push(start)
+            out.push(end)
+            start = i + 1
+        elif c == 13 and (i + 1 >= b.len() or b[i + 1] != 10)
+            return [-1, i]
+        elif c == 0
+            return [-2, i]
+        i += step
+    out
+
+fn lines1(b bytes) List[int]
+    mut out := List[int]()
+    mut start := 0
+    mut i := 0
+    while i < b.len()
+        c := b[i]
+        if c == 10
+            mut end := i
+            if end > start and b[end - 1] == 13
+                end -= 1
+            out.push(start)
+            out.push(end)
+            start = i + 1
+        elif c == 13 and (i + 1 >= b.len() or b[i + 1] != 10)
+            return [-1, i]
+        elif c == 0
+            return [-2, i]
+        i += 1
+    out
+
+# A start and an offset, `for`, and a counter kept in a second value.
+fn marks(b bytes, from int, off int, n int, step int) int
+    mut s := 0
+    mut i := from
+    while i < n
+        if b[i + off] == 44
+            s = s * 3 + i
+        i += step
+    s
+
+fn marks1(b bytes, from int, off int, n int) int
+    mut s := 0
+    for i in from..n
+        if b[i + off] == 44
+            s = s * 3 + i
+    s
+
+fn in_i32(xs List[i32], c i32, step int) int
+    mut s := 0
+    mut i := 0
+    while i < xs.len()
+        if xs[i] == c
+            s = s * 5 + i
+        i += step
+    s
+
+fn in_i321(xs List[i32], c i32) int
+    mut s := 0
+    mut i := 0
+    while i < xs.len()
+        if xs[i] == c
+            s = s * 5 + i
+        i += 1
+    s
+
+fn in_int(xs List[int], c int, d int, step int) int
+    mut s := 0
+    mut i := 0
+    while i < xs.len()
+        if xs[i] == c or xs[i] == d
+            s = s * 7 + i * xs[i]
+        i += step
+    s
+
+fn in_int1(xs List[int], c int, d int) int
+    mut s := 0
+    mut i := 0
+    while i < xs.len()
+        if xs[i] == c or xs[i] == d
+            s = s * 7 + i * xs[i]
+        i += 1
+    s
+
+# The list changes at a hit: its length is another one afterwards.
+fn grows(from List[u8], step int) int
+    mut xs := from
+    mut i := 0
+    mut s := 0
+    while i < xs.len()
+        if xs[i] == 1
+            xs.push((2 + i % 7).to_u8())
+            if xs.len() < 120
+                xs.push(1)
+            s += i * xs.len()
+        elif xs[i] == 3
+            xs.pop()
+            s += 1
+        i += step
+    s * 1000 + xs.len()
+
+fn grows1(from List[u8]) int
+    mut xs := from
+    mut i := 0
+    mut s := 0
+    while i < xs.len()
+        if xs[i] == 1
+            xs.push((2 + i % 7).to_u8())
+            if xs.len() < 120
+                xs.push(1)
+            s += i * xs.len()
+        elif xs[i] == 3
+            xs.pop()
+            s += 1
+        i += 1
+    s * 1000 + xs.len()
+
+# Fields of a struct, read again each turn.
+struct Text
+    b bytes
+    at int
+
+fn swaps(mut t Text, other bytes, step int) int
+    mut i := 0
+    mut s := 0
+    while i < t.b.len()
+        if t.b[i] == 44
+            s = s * 3 + i
+            if i % 2 == 0
+                t.b = other
+        i += step
+    s
+
+fn swaps1(mut t Text, other bytes) int
+    mut i := 0
+    mut s := 0
+    while i < t.b.len()
+        if t.b[i] == 44
+            s = s * 3 + i
+            if i % 2 == 0
+                t.b = other
+        i += 1
+    s
+
+# Where two buffers differ.
+fn diffs(a bytes, b bytes, step int) int
+    mut s := 0
+    mut i := 0
+    while i < a.len() and i < b.len()
+        if a[i] != b[i]
+            s = s * 3 + i
+        i += step
+    s
+
+fn diffs1(a bytes, b bytes) int
+    mut s := 0
+    mut i := 0
+    while i < a.len() and i < b.len()
+        if a[i] != b[i]
+            s = s * 3 + i
+        i += 1
+    s
+
+fn places(xs List[i32], c i32, step int) List[int]
+    mut out := List[int]()
+    mut i := 0
+    while i < xs.len()
+        if xs[i] == c
+            out.push(i)
+        i += step
+    out
+
+fn places1(xs List[i32], c i32) List[int]
+    mut out := List[int]()
+    mut i := 0
+    while i < xs.len()
+        if xs[i] == c
+            out.push(i)
+        i += 1
+    out
+
+# Stretches with a hit every few elements between stretches with few: the loop stops trying passes and starts again.
+fn stretches(n int, seed int) List[u8]
+    mut xs := List[u8]()
+    mut r := seed
+    while xs.len() < n
+        r = (r * 1103515245 + 12345) % 2147483648
+        dense := r / 65536 % 2 == 0
+        end := xs.len() + 40 + r / 131072 % 3000
+        while xs.len() < end
+            r = (r * 1103515245 + 12345) % 2147483648
+            gap := if dense then r / 65536 % 5 else r / 65536 % 150
+            for k in 0..gap
+                xs.push((97 + k % 23).to_u8())
+            xs.push(10)
+    xs
+
+fn filled(n int, at int, c int, at2 int, d int) List[u8]
+    mut xs := [(97 + i % 23).to_u8() for i in 0..n]
+    if at < n
+        xs[at] = c.to_u8()
+    if at2 < n
+        xs[at2] = d.to_u8()
+    xs
+
+fn report(name str, runs int, bad int)
+    print("{name} {runs} {bad}")
+
+fn main()
+    one := [i + 1 for i in 0..1][0]
+    mut runs := 0
+    mut bad := [0 for _ in 0..7]
+    for n in [
+        0, 1, 3, 31, 32, 33, 34, 35, 36, 63, 64, 65, 66, 67, 68, 69, 70, 96, 97, 98, 99, 100, 131,
+    ]
+        for at in 0..n + 1
+            for gap in [0, 1, 2, 3, 4, 31, 32, 33, 34]
+                runs += 1
+                c := [10, 0, 13, 44, 1, 3][(at + gap) % 6]
+                xs := filled(n, at, c, at + gap, if gap % 3 == 0 then c else 10)
+                b := bytes.from_list(xs)
+                if lines(b, one) != lines1(b)
+                    bad[0] += 1
+                ys := filled(n, at, 44, at + gap, 44)
+                e := bytes.from_list(ys)
+                if marks(e, gap, 0, n, one) != marks1(e, gap, 0, n)
+                    bad[1] += 1
+                if n > 2 and marks(e, -2, 2, n - 2, one) != marks1(e, -2, 2, n - 2)
+                    bad[1] += 1
+                is := [x.to_int().to_i32() for x in ys]
+                if in_i32(is, (44).to_i32(), one) != in_i321(is, (44).to_i32())
+                    bad[2] += 1
+                ws := [x.to_int() * 4294967297 for x in ys]
+                w := 44 * 4294967297
+                if in_int(
+                    ws,
+                    w,
+                    ws[0..n.min(1)].sum(),
+                    one,
+                ) != in_int1(ws, w, ws[0..n.min(1)].sum())
+                    bad[3] += 1
+                if in_int(ws, 44, -44, one) != 0 or in_int1(ws, 44, -44) != 0
+                    bad[3] += 1
+                zs := filled(n, at, 1, at + gap, if gap % 2 == 0 then 1 else 3)
+                if grows(zs, one) != grows1(zs)
+                    bad[4] += 1
+                mut t := Text(b: e, at: 0)
+                mut u := Text(b: e, at: 0)
+                short := e[0..n / 2]
+                if swaps(mut t, short, one) != swaps1(mut u, short) or t.b != u.b
+                    bad[5] += 1
+                if diffs(b, e, one) != diffs1(b, e) or diffs(e, short, one) != diffs1(e, short)
+                    bad[6] += 1
+    mut long := 0
+    for seed in 1..41
+        xs := stretches(9000, seed * 7919)
+        b := bytes.from_list(xs)
+        if lines(b, one) != lines1(b)
+            long += 1
+        is := [x.to_int().to_i32() for x in xs]
+        if places(is, (10).to_i32(), one) != places1(is, (10).to_i32())
+            long += 1
+    for k, name in ["lines", "marks", "i32", "int", "grows", "fields", "diffs"].enumerate()
+        report(name, runs, bad[k])
+    report("long", 80, long)
+    print(lines1("GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: a longer name than one pass of 32\r\n\r\n".to_bytes()))

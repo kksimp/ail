@@ -691,3 +691,253 @@ fn pack_row(pixels bytes, width int, height int, format int, row int) bytes
             encode4(px, 0, mut out)
             encode4(px, 1, mut out)
     bytes.from_list(out)
+
+# ---- Packing quickly ----
+
+## The end `r`, `g`, `b`, `a` in seven bits a channel and one bit below them
+## all, the nearest: red from bit 0 on, green from 8, blue from 16, alpha from
+## 24 and the shared bit at 32. An opaque block keeps alpha 255 exactly, and a
+## clear end alpha 0.
+fn quick_end(r float, g float, b float, a float, opaque bool) int
+    mut best := 0
+    mut off := 1.0e30
+    for p in 0..2
+        if p == 0 and (opaque or a >= 254.5) or p == 1 and not opaque and a <= 0.5
+            continue
+        low := p.to_float()
+        qr := ((r - low) * 0.5 + 0.5).max(0.0).min(127.0).to_int()
+        qg := ((g - low) * 0.5 + 0.5).max(0.0).min(127.0).to_int()
+        qb := ((b - low) * 0.5 + 0.5).max(0.0).min(127.0).to_int()
+        qa := ((a - low) * 0.5 + 0.5).max(0.0).min(127.0).to_int()
+        dr := (qr * 2 + p).to_float() - r
+        dg := (qg * 2 + p).to_float() - g
+        db := (qb * 2 + p).to_float() - b
+        da := (qa * 2 + p).to_float() - a
+        err := dr * dr + dg * dg + db * db + da * da
+        if err < off
+            off = err
+            best = qr | (qg << 8) | (qb << 16) | (qa << 24) | (p << 32)
+    best
+
+## Appends the mode 6 block of the 16 pixels `px`, four numbers each, to `out`:
+## the line along which they spread most, and once more the line that fits them
+## best with each where the first put it.
+fn quick7(px List[float], shares List[float], mut out List[u8])
+    requires px.len() == 64 and shares.len() == 16
+    mut mr := 0.0
+    mut mg := 0.0
+    mut mb := 0.0
+    mut ma := 0.0
+    mut least := 255.0
+    for i in 0..16
+        mr += px[i * 4]
+        mg += px[i * 4 + 1]
+        mb += px[i * 4 + 2]
+        ma += px[i * 4 + 3]
+        if px[i * 4 + 3] < least
+            least = px[i * 4 + 3]
+    opaque := least == 255.0
+    mr *= 0.0625
+    mg *= 0.0625
+    mb *= 0.0625
+    ma *= 0.0625
+    mut rr := 0.0
+    mut rg := 0.0
+    mut rb := 0.0
+    mut ra := 0.0
+    mut gg := 0.0
+    mut gb := 0.0
+    mut ga := 0.0
+    mut bb := 0.0
+    mut ba := 0.0
+    mut aa := 0.0
+    for i in 0..16
+        r := px[i * 4] - mr
+        g := px[i * 4 + 1] - mg
+        b := px[i * 4 + 2] - mb
+        a := px[i * 4 + 3] - ma
+        rr += r * r
+        rg += r * g
+        rb += r * b
+        ra += r * a
+        gg += g * g
+        gb += g * b
+        ga += g * a
+        bb += b * b
+        ba += b * a
+        aa += a * a
+    # The row of the channel that varies most, turned towards the longest
+    # direction a few times; the numbers grow, but far from too large.
+    mut vr := rr
+    mut vg := rg
+    mut vb := rb
+    mut va := ra
+    if gg > rr and gg >= bb and gg >= aa
+        vr = rg
+        vg = gg
+        vb = gb
+        va = ga
+    elif bb > rr and bb >= aa
+        vr = rb
+        vg = gb
+        vb = bb
+        va = ba
+    elif aa > rr
+        vr = ra
+        vg = ga
+        vb = ba
+        va = aa
+    for _ in 0..4
+        r := rr * vr + rg * vg + rb * vb + ra * va
+        g := rg * vr + gg * vg + gb * vb + ga * va
+        b := rb * vr + gb * vg + bb * vb + ba * va
+        a := ra * vr + ga * vg + ba * vb + aa * va
+        vr = r
+        vg = g
+        vb = b
+        va = a
+    long := vr * vr + vg * vg + vb * vb + va * va
+    mut low := 0.0
+    mut high := 0.0
+    if long > 0.0
+        for i in 0..16
+            t := (px[i * 4] - mr) * vr
+                + (px[i * 4 + 1] - mg) * vg
+                + (px[i * 4 + 2] - mb) * vb
+                + (px[i * 4 + 3] - ma) * va
+            if t < low
+                low = t
+            if t > high
+                high = t
+        low /= long
+        high /= long
+    mut one := quick_end(mr + vr * low, mg + vg * low, mb + vb * low, ma + va * low, opaque)
+    mut two := quick_end(mr + vr * high, mg + vg * high, mb + vb * high, ma + va * high, opaque)
+    mut best := 1.0e30
+    mut kept_one := one
+    mut kept_two := two
+    mut kept_first := 0
+    mut kept_last := 0
+    for pass in 0..2
+        p := one >> 32
+        q := two >> 32
+        er := ((one & 127) * 2 + p).to_float()
+        eg := (((one >> 8) & 127) * 2 + p).to_float()
+        eb := (((one >> 16) & 127) * 2 + p).to_float()
+        ea := (((one >> 24) & 127) * 2 + p).to_float()
+        dr := ((two & 127) * 2 + q).to_float() - er
+        dg := (((two >> 8) & 127) * 2 + q).to_float() - eg
+        db := (((two >> 16) & 127) * 2 + q).to_float() - eb
+        da := (((two >> 24) & 127) * 2 + q).to_float() - ea
+        span := dr * dr + dg * dg + db * db + da * da
+        scale := if span > 0.0 then 15.0 / span else 0.0
+        # The indices, four bits each, of the first eight pixels and the last.
+        mut first := 0
+        mut last := 0
+        mut err := 0.0
+        # Sums for the line that fits best: of the shares, their squares, and
+        # each channel times the share.
+        mut st := 0.0
+        mut tt := 0.0
+        mut tr := 0.0
+        mut tg := 0.0
+        mut tb := 0.0
+        mut ta := 0.0
+        for i in 0..16
+            r := px[i * 4]
+            g := px[i * 4 + 1]
+            b := px[i * 4 + 2]
+            a := px[i * 4 + 3]
+            place := ((r - er) * dr + (g - eg) * dg + (b - eb) * db + (a - ea) * da) * scale + 0.5
+            index := if place > 0.0 then (if place < 15.0 then place.to_int() else 15) else 0
+            t := shares[index]
+            if i < 8
+                first |= index << (i * 4)
+            else
+                last |= index << (i * 4 - 32)
+            xr := er + dr * t - r
+            xg := eg + dg * t - g
+            xb := eb + db * t - b
+            xa := ea + da * t - a
+            err += xr * xr + xg * xg + xb * xb + xa * xa
+            st += t
+            tt += t * t
+            tr += t * r
+            tg += t * g
+            tb += t * b
+            ta += t * a
+        if err < best
+            best = err
+            kept_one = one
+            kept_two = two
+            kept_first = first
+            kept_last = last
+        # Shares s of the first end and t of the second, s = 1 - t.
+        ss := 16.0 - 2.0 * st + tt
+        mixed := st - tt
+        det := ss * tt - mixed * mixed
+        if pass == 1 or err < 16.0 or det < 0.001
+            break
+        over := 1.0 / det
+        sr := mr * 16.0 - tr
+        sg := mg * 16.0 - tg
+        sb := mb * 16.0 - tb
+        sa := ma * 16.0 - ta
+        one = quick_end(
+            (sr * tt - tr * mixed) * over,
+            (sg * tt - tg * mixed) * over,
+            (sb * tt - tb * mixed) * over,
+            (sa * tt - ta * mixed) * over,
+            opaque,
+        )
+        two = quick_end(
+            (tr * ss - sr * mixed) * over,
+            (tg * ss - sg * mixed) * over,
+            (tb * ss - sb * mixed) * over,
+            (ta * ss - sa * mixed) * over,
+            opaque,
+        )
+    # The first pixel's index is written without its top bit.
+    if (kept_first & 8) != 0
+        held := kept_one
+        kept_one = kept_two
+        kept_two = held
+        kept_first ^= 0xffffffff
+        kept_last ^= 0xffffffff
+    g := (kept_two >> 8) & 127
+    out.push_u32_le(64 | ((kept_one & 127) << 7) | ((kept_two & 127) << 14) | (((kept_one >> 8) & 127) << 21) | ((g & 15) << 28))
+    out.push_u32_le((g >> 4) | (((kept_one >> 16) & 127) << 3) | (((kept_two >> 16) & 127) << 10) | (((kept_one >> 24) & 127) << 17) | (((kept_two >> 24) & 127) << 24) | ((kept_one >> 32) << 31))
+    out.push_u32_le((kept_first & 0xfffffff0) | ((kept_first & 7) << 1) | (kept_two >> 32))
+    out.push_u32_le(kept_last)
+
+## As `pack` in `BC7`, with one line through each block's colors and no search:
+## twenty times as fast and more. A block of two unlike hues, or whose alpha goes its
+## own way, is farther from the picture than `pack` leaves it.
+pub fn pack_quick(pixels bytes, width int, height int) bytes
+    requires width > 0 and height > 0
+    requires pixels.len() == width * height * 4
+    tall := (height + 3) / 4
+    # A small picture is done before other cores have begun.
+    if width * height <= 4096
+        return bytes.concat([quick_row(pixels, width, height, row) for row in 0..tall])
+    rows := [quick_row(pixels, width, height, row) par for row in 0..tall]
+    bytes.concat(rows)
+
+fn quick_row(pixels bytes, width int, height int, row int) bytes
+    across := (width + 3) / 4
+    mut out := List[u8]()
+    out.reserve(across * 16)
+    mut px := [0.0 for _ in 0..64]
+    shares := [WEIGHTS[12 + k].to_float() / 64.0 for k in 0..16]
+    for k in 0..across
+        for y in 0..4
+            line_at := (row * 4 + y).min(height - 1) * width
+            for x in 0..4
+                from := (line_at + (k * 4 + x).min(width - 1)) * 4
+                to := (y * 4 + x) * 4
+                px[to] = pixels[from].to_int().to_float()
+                px[to + 1] = pixels[from + 1].to_int().to_float()
+                px[to + 2] = pixels[from + 2].to_int().to_float()
+                px[to + 3] = pixels[from + 3].to_int().to_float()
+        quick7(px, shares, mut out)
+    bytes.from_list(out)

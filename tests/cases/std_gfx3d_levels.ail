@@ -1,0 +1,103 @@
+## Quality levels (std.gfx3d.146): a level takes away or limits what a scene
+## asks for and turns nothing on.
+
+use std.gfx3d
+
+fn plain() gfx3d.Scene
+    gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 2.0, 8.0), gfx3d.v3(0.0, 0.0, 0.0), 50.0, 1.0),
+        [gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x808080)],
+        0x203040,
+    )
+
+## A scene that asks for everything.
+fn best() gfx3d.Scene
+    mut s := plain()
+    s.items.push(gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(1.0, 0.0, 0.0),
+        color: 0x808080,
+        relief: 0.05,
+        relief_far: 20.0,
+    ))
+    s.light.shadows = true
+    s.light.shadow_reach = 80.0
+    s.light.shadow_steps = 3
+    s.light.lamp_shadows = 3
+    s.light.contact = 0.3
+    s.light.points = [gfx3d.PointLight(at: gfx3d.v3(0.0, 3.0, 0.0), color: 0xffd090, reach: 6.0)]
+    s.occlusion = gfx3d.Occlusion(radius: 0.7)
+    s.bloom = gfx3d.Bloom()
+    s.smoothing = gfx3d.Smoothing()
+    s.probes = 1
+    s.reflections = 2
+    s.mirror_frame = gfx3d.MirrorFrame()
+    s.clouds = gfx3d.Clouds(picture: 1, thick: 300.0)
+    s.grass = [gfx3d.Grass(ground: 0, at: gfx3d.v3(0.0, 0.0, 0.0), density: 1500.0, reach: 120.0)]
+    s.finishes = [gfx3d.Finish(near: 300.0, fringe: 0.8, strand: 0.4, fine: 0.7)]
+    s.fog = gfx3d.Fog(color: 0x8090a0, density: 0.01)
+    s.wetness = 0.7
+    s.puddles = gfx3d.Puddles()
+    s.rain = 0.4
+    s.snow_cover = 0.2
+    s.rain_cover = gfx3d.RainCover()
+    s
+
+fn told(s gfx3d.Scene)
+    l := s.light
+    print("  size 1/{s.shrink}, quality {s.quality:.2}; shadows {l.shadows} to {l.shadow_reach} in {l.shadow_turns}, {l.lamp_shadows} lamps', contact {l.contact}")
+    shade := if o := s.occlusion then (if o.half then "half" else "full") else "none"
+    mirror := if m := s.mirror_frame then (if m.solids then "all" else "water") else "none"
+    print("  occlusion {shade}, bloom {s.bloom != none}, smoothing {s.smoothing != none}, probes {s.probes != none}, mirrors {mirror}, thick clouds {if c := s.clouds then c.thick else -1.0}")
+    for g in s.grass
+        print("  grass {g.density} to {g.reach}")
+    for f in s.finishes
+        print("  finish from {f.near}: fringe {f.fringe}, strand {f.strand}, fine {f.fine}")
+    last := s.items[s.items.len() - 1]
+    print("  relief {last.relief} to {last.relief_far}")
+
+## Whether what tells the player something is as it was.
+fn kept(a gfx3d.Scene, b gfx3d.Scene) bool
+    a.fog == b.fog
+        and a.wetness == b.wetness
+        and a.puddles == b.puddles
+        and a.rain == b.rain
+        and a.snow_cover == b.snow_cover
+        and a.rain_cover == b.rain_cover
+        and a.light.points.len() == b.light.points.len()
+        and a.reflections == b.reflections
+        and a.items.len() == b.items.len()
+
+fn main()
+    for level in gfx3d.levels()
+        mut s := best()
+        s.at_level(level)
+        print("{level.name}: live street {level.live_reach}, weather, lamps and items kept {kept(s, best())}")
+        told(s)
+    print("in order {gfx3d.levels() == [gfx3d.low(), gfx3d.medium(), gfx3d.high(), gfx3d.ultra()]}")
+    # A scene that asks for nothing gets nothing.
+    for level in gfx3d.levels()
+        mut s := plain()
+        extras := s.lit_extras()
+        s.at_level(level)
+        print("{level.name} adds nothing {s.lit_extras() == extras and not s.light.shadows and s.light.lamp_shadows == 0 and s.light.contact == 0.0 and s.occlusion == none and s.bloom == none and s.smoothing == none and s.mirror_frame == none and s.clouds == none and s.grass.len() == 0}")
+    # A level is a value: a game changes a field, and finds one by its name.
+    mut own := gfx3d.level_named("medium") else gfx3d.low()
+    own.bloom = false
+    own.grass_reach = 0.0
+    mut s := best()
+    s.at_level(own)
+    print("changed: bloom {s.bloom != none}, grass {s.grass.len()}, probes {s.probes != none}")
+    print("no such level {gfx3d.level_named("best") == none}")
+    # What a game tries on a computer it does not know (std.gfx3d.150).
+    print("steps {["{l.name} 1/{l.drawn}" for l in gfx3d.level_steps()].join(", ")}")
+    mut same := true
+    for step in gfx3d.level_steps()
+        mut full := gfx3d.level_named(step.name) else gfx3d.low()
+        full.drawn = step.drawn
+        same = same and step == full
+    print("a step is its level but for the size {same}")
+    # An item that joins later.
+    mut late := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0, relief: 0.05)
+    late.at_level(gfx3d.medium())
+    print("a later item's relief {late.relief} to {late.relief_far}")

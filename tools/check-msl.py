@@ -27,7 +27,7 @@ float3 make_float3(float); float3 make_float3(float, float, float);
 float3 make_float3(float3); float3 make_float3(packed_float3);
 float4 make_float4(float); float4 make_float4(float, float, float, float);
 float4 make_float4(float2, float, float); float4 make_float4(float3, float);
-uint2 make_uint2(int, int);
+uint2 make_uint2(int, int); uint2 make_uint2(float2);
 float4 operator*(float4x4, float4);
 float4x4 operator*(float4x4, float4x4);
 #define device
@@ -39,7 +39,8 @@ float4x4 operator*(float4x4, float4x4);
 #define thread
 namespace filter { constexpr int linear = 0; constexpr int nearest = 1; }
 namespace coord { constexpr int normalized = 0; }
-namespace address { constexpr int clamp_to_edge = 0; }
+namespace address { constexpr int clamp_to_edge = 0; constexpr int repeat = 1; }
+namespace mip_filter { constexpr int linear = 0; }
 struct sampler { sampler() = default; constexpr sampler(int, int) {} constexpr sampler(int, int, int) {} };
 struct level { level(float); };
 struct gradient2d { gradient2d(float2, float2); };
@@ -48,6 +49,7 @@ template <class T> struct depth2d { float read(uint2) const; float4 gather(sampl
 template <class T> struct texturecube { float4 sample(sampler, float3, level) const; };
 template <class T> struct texture3d { float4 sample(sampler, float3, level) const; };
 template <class T> struct depth2d_ms { float read(uint2, uint) const; };
+template <class T> struct texture2d_array { float4 read(uint2, uint) const; float4 sample(sampler, float2, uint, level) const; };
 template <class T> struct texture2d_ms { float4 read(uint2, uint) const; };
 void discard_fragment();
 float dot(float2, float2); float dot(float3, float3); float dot(float4, float4);
@@ -60,7 +62,7 @@ float sign(float); float saturate(float); float fwidth(float); float pow(float, 
 float3 saturate(float3);
 float2 pow(float2, float2); float3 pow(float3, float3); float3 log2(float3); float3 exp2(float3); float3 abs(float3); float3 min(float3, float3);
 float3 select(float3, float3, int3);
-float mix(float, float, float); float3 mix(float3, float3, float);
+float mix(float, float, float); float3 mix(float3, float3, float); float4 mix(float4, float4, float);
 // What a shader's own function may call (std.gfx3d.41).
 template <class T> T as_type(uint);
 float sin(float); float cos(float); float tan(float); float atan(float); float acos(float); float sqrt(float); float abs(float);
@@ -126,7 +128,48 @@ def built(clang):
         if not found:
             print("check-msl: tools/job3d/spirv.ail wrote no .metal file")
             return 1
-        return max(check(clang, path) for path in found)
+        return max([named(pathlib.Path(out))] + [check(clang, path) for path in found])
+
+
+def named(out):
+    """Whether each pipeline asks for its shader in a library that has it: one
+    in another library fails only on a Mac."""
+    text = (ROOT / "std/gfx3d/metal.ail").read_text()
+    wrong = 0
+    for library, name in re.findall(r'self\.(library|whole|passes),\s*"(\w+)"', text):
+        if not re.search(rf"\b{name}\(", (out / f"gfx3d_{library}.metal").read_text()):
+            print(f"std/gfx3d/metal.ail: no `{name}` in the library `{library}`")
+            wrong = 1
+    return max(wrong, kept(text))
+
+
+def kept(text):
+    """Whether what the Metal renderer keeps for each size of picture is set aside, taken up and let go in full: a picture
+    left out is drawn on at the wrong size or never released, and that shows only on a Mac."""
+    wrong = 0
+
+    def part(start):
+        at = text.index(f"\n{start}") + 1
+        return re.split(r"\n(?=\S)", text[at:])[0]
+
+    def told(ok, what):
+        nonlocal wrong
+        if not ok:
+            print(f"std/gfx3d/metal.ail: {what}")
+            wrong = 1
+
+    fields = re.findall(r"^    (\w+) (int|List\[int\]) =", part("struct Sized"), re.M)
+    told(fields, "`Sized` has no fields")
+    for name, _ in fields:
+        told(re.search(rf"\b{name}: self\.{name}\b", part("fn Metal.stowed(")), f"`Metal.stowed` leaves out `{name}`")
+        told(re.search(rf"self\.{name} = set\.{name}\b", part("fn Metal.take_up(")), f"`Metal.take_up` leaves out `{name}`")
+        if name not in ("w", "h") and not name.endswith(("_size", "_sizes")):
+            told(re.search(rf"self\.{name}\b", part("fn Sized.pictures(")), f"`Sized.pictures` leaves out `{name}`")
+    # What outlives its size is cleared with it.
+    cleared = part("fn Metal.let_go(")
+    for name in re.findall(r"^    (\w+_read\w*) int =", part("struct Aside"), re.M):
+        told(len(re.findall(rf"self\.{name}( = 0$|[,\]])", cleared, re.M)) == 2, f"`Metal.let_go` does not clear `{name}`")
+    return wrong
 
 
 def main():

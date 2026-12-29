@@ -43,6 +43,7 @@ diagnostics, and AI interfaces. Entries are alphabetical.
 | **Blade (grass)** | One leaf of grass in `std.gfx3d`: a thin strip of 9, 5 or 3 points a GPU makes in its vertex shader. `Scene.grass` holds fields of them on a `Ground` (`std.gfx3d.95`, [ADR 1807](decisions/1807-gfx3d-grass.md)). |
 | **Tuft (grass)** | A clump the blades of a field gather in: one middle anywhere in each cell of 0.32 units, and each blade stands part of the way to the nearest (`Grass.tufts`, `grass_tuft`, `std.gfx3d.95`). |
 | **Bloom** | The glow around something bright, as a lens or an eye spreads it. `std.gfx3d` adds it from the finished frame: `Scene.bloom` (`std.gfx3d.46`, [ADR 1714](decisions/1714-gfx3d-bloom.md)). |
+| **Level (quality)** | How much of what a 3D scene asks for is drawn, for a stronger or a weaker computer: a `gfx3d.Level`, from `low()` to `ultra()`, applied by `Scene.at_level` (`std.gfx3d.146`, [ADR 1864](decisions/1864-gfx3d-quality-levels.md)). |
 | **Surroundings (environment)** | Six square pictures around a 3D scene that shiny surfaces mirror, a cube map: `renderer.add_environment`, `Scene.environment` (`std.gfx3d.50`, [ADR 1720](decisions/1720-gfx3d-environment.md)). |
 | **ADR** | Architecture Decision Record: one file per design decision in `docs/decisions/`. See ADR 0001. |
 | **AEAD** | Authenticated encryption with associated data: a cipher that encrypts and authenticates in one step and refuses to decrypt on a bad tag. TLS 1.3 uses ChaCha20-Poly1305 and AES-GCM (ADR 0366). |

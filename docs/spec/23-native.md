@@ -891,6 +891,24 @@ keeps its check, and its result counts as within `int` after it. Where the
 intervals don't rule the trap out, the check stays and traps with the same
 message (native.build.1). *(ADR 1063)*
 
+A loop that counts the whole records of a buffer rules out more. Where `0 <= k` and a branch showed `k < n / S`
+(`S` a constant, `n` the length of a `bytes` or a list), an access of `w` elements at `k * W + c` (`W`, `c` constants,
+`c` not negative) keeps no test when `W <= S` and `c + w <= S`: it lies inside `n`. `n` may be the length of another
+buffer that a branch showed to be equal. Any other shape (a field that runs past its record, a count taken from
+another length, an index or offset that may be below 0) keeps its test and traps where it did, with the same range
+in the message. `AIL_OPT_OFF=vrecord` keeps the tests. *(ADR 1869)*
+
+```ail rules=native.range.1
+fn heights(b bytes) float
+    mut t := 0.0
+    for k in 0..b.len() / 16
+        t += b.f32_le(k * 16 + 4)
+    t
+
+fn main()
+    print(heights(bytes.zeros(64)))
+```
+
 ```ail rules=native.range.1
 fn hash3(a int, b int, c int) int
     x := a.bit_and(255)
@@ -1549,6 +1567,36 @@ fn main()
     print(match_len(xs, 3, 53, 40))
     print(find(xs, 60, (7).to_u8()))
     print(find(xs, 180, (9).to_u8()))
+```
+
+**native.vec.16** — A loop that does something at a few elements and goes on may skip the others in vector passes of
+32 bytes of elements. Its quiet turn is the way through the body on which every element test (`==` or `!=` between an
+integer list element or a byte of a `bytes` at `p + a` and a value fixed in the turn, or between two such elements)
+finds no match, or stays equal where only that keeps the loop going. The quiet turn makes only such tests (at most four),
+limit tests `p + a < b`, range tests, and tests that hold for every later `p`; it writes nothing, calls nothing, and
+changes only the counter `p`, by 1. After a quiet turn come three single turns of the element tests alone, then the
+vector loop: while `p + W - 1` is below every limit (`W` elements are 32 bytes), one compare per element test gives how
+many of the elements `p` to `p + W - 1` are quiet, and `p` advances by the smallest count. The loop as written goes on
+from that `p`, so what happens at a hit, the exits, the values and the traps are the scalar loop's. Where hits come so
+close that the single turns or a pass skip almost nothing, the loop stays as written for about 1,024 elements before it
+tries a pass again, unless a pass paid shortly before. A pass reads only elements the
+limits allow, as in native.vec.15, so none past the last element. A list whose length or place another way through the turn could have changed keeps the loop
+scalar. `AIL_OPT_OFF=vskip` keeps the loops scalar. *(ADR 1870)*
+
+```ail rules=native.vec.16
+fn lines(b bytes) List[int]
+    mut out := List[int]()
+    mut start := 0
+    mut i := 0
+    while i < b.len()
+        if b[i] == 10
+            out.push(i - start)
+            start = i + 1
+        i += 1
+    out
+
+fn main()
+    print(lines("one\ntwo words\n\na line of more than thirty-two bytes, by far\n".to_bytes()))
 ```
 
 **native.vec.10** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `k` of a

@@ -227,19 +227,26 @@ fn main() ! gpu.GpuError
         q := (i * 11 % 101 - 50).min(125 - e).max(-116 - e)
         av.push((1.0 + (i * 7919 % half).to_float() / half.to_float()) * 2.0.pow((e + q).to_float()))
         bv.push((1.0 + (i * 4001 % half).to_float() / half.to_float()) * 2.0.pow(e.to_float()))
-    ab := dev.buffer(4 * ne)?
-    bb := dev.buffer(4 * ne)?
-    eb := dev.buffer(8 * ne)?
+    # Every exponent of a normal number, both ends of the significand among them: the remainders that correct a root of
+    # a tiny input are subnormal unless the input is scaled first, and a device may flush those to zero.
+    for e in -126..128
+        for m in [0, 1, 2, 2796203, 4194304, 5592405, 8388606, 8388607]
+            av.push((1.0 + m.to_float() / 8388608.0) * 2.0.pow(e.to_float()))
+            bv.push(1.0)
+    n2 := av.len()
+    ab := dev.buffer(4 * n2)?
+    bb := dev.buffer(4 * n2)?
+    eb := dev.buffer(8 * n2)?
     ab.write_f32(av)
     bb.write_f32(bv)
     dev.run_all([gpu.Job(
         p: dev.pipeline(exact_source(), "exact")?,
         bufs: [ab, bb, eb],
         consts: [],
-        n: ne,
+        n: n2,
     )])?
-    ev := eb.read_f32(2 * ne)
-    for i in 0..ne
+    ev := eb.read_f32(2 * n2)
+    for i in 0..n2
         if ev[2 * i] != (av[i] / bv[i]).to_f32().to_float()
             or ev[2 * i + 1] != av[i].sqrt().to_f32().to_float()
             bad += 1

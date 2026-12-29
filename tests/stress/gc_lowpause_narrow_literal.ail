@@ -1,0 +1,49 @@
+# Low-pause (mem.gc.5): a short literal of `u8`, `u32` or `bool` fills only part of the words its block has. What an earlier
+# block left in the rest is not the list's, so the collector must not take it for the address of something in use:
+# AIL_GC_VERIFY=snapshot then finds a list that points to an unmarked object.
+
+fn pack(k int) List[u8]
+    mut px := List[u8]()
+    for n in 0..64
+        t := k * 31 + n
+        px.extend([
+            (t & 255).to_u8(),
+            ((t >> 8) & 255).to_u8(),
+            ((t >> 16) & 255).to_u8(),
+            255.to_u8(),
+        ])
+    px
+
+fn wide(k int) List[u32]
+    mut out := List[u32]()
+    for n in 0..16
+        out.extend([(k + n).to_u32(), n.to_u32(), 7.to_u32()])
+    out
+
+fn flags(k int) List[bool]
+    mut out := List[bool]()
+    for n in 0..16
+        out.extend([k > n, n > 3, k % 2 == 0])
+    out
+
+fn main()
+    mut live := [[i, i] for i in 0..100_000]
+    mut bad := 0
+    for i in 0..60_000
+        # Blocks of a few words that hold addresses, dropped at once: a literal gets one of them later.
+        names := [[i], [i + 1], [i + 2], [i + 3]]
+        three := [[i], [i + 1], [i + 2]]
+        live[i * 7 % 100_000] = if i % 2 == 0 then names[i % 4] else three[i % 3]
+        p := pack(i)
+        w := wide(i)
+        f := flags(i)
+        if p.len() != 256 or p[4].to_int() != (i * 31 + 1) % 256 or p[255].to_int() != 255
+            bad += 1
+        if w.len() != 48 or w[45].to_int() != i + 15 or w[47].to_int() != 7
+            bad += 1
+        if f.len() != 48 or f[1] or not f[46]
+            bad += 1
+    if bad > 0 or live.len() != 100_000
+        print("STRESS RED {bad} lists wrong")
+        io.exit(1)
+    print("STRESS GREEN")
