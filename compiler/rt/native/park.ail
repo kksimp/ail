@@ -243,10 +243,18 @@ fn park_run(p int, idx int, rec int) bool
     store_wb_words(w + PW_CTX, PW_REC / 8 + 1)
     r := ctx_save(w + PW_CTX)
     if r != 0
+        park_ctx_drop(idx)
         return r == 1
     store64(w + PW_REC, rec)
     ctx_start(load64(w + PW_BASE), fn_addr("rt.park_body"), rec)
     true
+
+## Worker `idx` is back in its loop: clear the context it came back from. A register saved there named the task it
+## ran, and kept that task's result and all it leads to alive until the worker ran another one (mem.gc.1).
+fn park_ctx_drop(idx int)
+    c := park_block() + PW_SZ * idx + PW_CTX
+    store_wb_words(c, PW_REC / 8)
+    zero_words(c, PW_REC)
 
 ## The park block (0 before the pool first runs a task).
 fn park_block() int
@@ -912,6 +920,7 @@ fn park_due(p int, idx int) int
     store64(w + PW_REC, rec)
     r := ctx_save(w + PW_CTX)
     if r != 0
+        park_ctx_drop(idx)
         return if r == 1 then rec else -1
     copy_bytes(load64(buf + PB_LOW), buf + PB_STACK, load64(buf + PB_LEN))
     ctx_jump(buf + PB_CTX, 1)

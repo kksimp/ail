@@ -832,6 +832,9 @@ fn finish_task(rec int, state int)
     if load64(rec + T_GRP) != 0
         chunk_end(rec, state)
         return
+    # And of what it was given: a handle, or a stale word, keeps no more than the result.
+    store_wb_words(rec + T_ARGS, (T_CANC - T_ARGS) / 8)
+    zero_words(rec + T_ARGS, T_CANC - T_ARGS)
     atomic_xchg(rec + T_STATE, state)
     # Nothing waits for a region's runner: its end needs no wake (a system call a runner, conc.par.22).
     if load64(rec + T_ID) != PAR_RUNNER
@@ -1792,6 +1795,7 @@ fn chunk_keep(rec int, grp int, state int)
         return
     p := load64(global(TASKS))
     k := worker_index()
+    store_wb_put(rec + T_ARGS, 0)
     atomic_xchg(rec + T_STATE, state)
     if state == 3
         atomic_add(g_fast(grp) + 8, 1)
@@ -2179,11 +2183,15 @@ fn par_wait(grp int) bool
     if own
         store64(p_hthr(0) + HT_ACT, 0)
     mut ok := true
+    # No chunk reads what the loop's body was given any more. A thread that ran some may still name the group in a stale
+    # word of its stack, for good when it sleeps from here on: let the group keep the results only (mem.gc.1).
     if load64(g_fast(grp)) != 0
         ok = atomic_load(g_fast(grp) + 8) == 0
+        store_wb_put(g_fast(grp) + 16, 0)
     else
         for c in 0..n
             crec := load64(grp + 8 + 8 * c)
+            store_wb_put(crec + T_ARGS, 0)
             race_join(load64(crec + T_RACE))
             if atomic_load(crec + T_STATE) != 2
                 ok = false
