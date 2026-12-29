@@ -716,7 +716,7 @@ all := rs.wait_all()?       # List[int] in the order added; `?` for Trapped
 fs := TaskGroup[int ! Bad]()  # tasks returning int ! Bad: wait_all fails with the first error added, cancels the rest
 ch := Channel[int](8)       # send waits while full; close() when done
 v := ch.recv() else break   # none once closed and empty
-w := ch.try_recv() else 0   # none if nothing now; recv_for(ms) waits at most ms
+w := ch.try_recv() else 0   # none if nothing now; recv_for(ms) waits at most ms; to wait, never loop on this
 for v in ch                 # receives until closed and empty
     print(v)
 select                      # first ready arm in order; channels of any types
@@ -1635,4 +1635,37 @@ fn main() ! render.RenderError
     scene.shrink = if turning then 1.5 else 1.0
     picture := r.render_enlarged(scene, 320, 180, 320, 180)?
     print("{picture.width} {picture.height}")
+```
+
+## choose 3-D quality for a player's machine
+Words: gfx3d quality level settings low medium high ultra slow computer card fps performance benchmark menu
+
+Build the scene at its best, make one of it for each level, and let `level_for`
+draw them behind the loading screen (std.gfx3d.146, std.gfx3d.147);
+`level_steps()` also has the better levels drawn smaller (std.gfx3d.150). Save
+the level's name and `drawn` with `r.card()` and the window's size. Late frames while playing
+are for the budget of `std.gfx3d.detail` (std.gfx3d.148). The whole program,
+and what each level and effect costs, is in `docs/design/gfx3d-quality.md`.
+
+```ail
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    r.prepare_shrinks([1.25, 1.5])
+    mut best := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 1.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 16.0 / 9.0),
+        [],
+        0x203040,
+    )
+    best.bloom = gfx3d.Bloom()
+    levels := gfx3d.level_steps()
+    mut scenes := List[gfx3d.Scene]()
+    for level in levels
+        mut scene := best
+        scene.at_level(level)
+        scenes.push(scene)
+    r.prepare_all(scenes, 320, 180)?
+    print(levels[r.level_for(scenes, 320, 180, 16.7)?].name)
 ```

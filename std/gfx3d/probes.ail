@@ -1228,6 +1228,77 @@ pub fn Probes.packed(self) List[float]
             out.push(self.shown[at + 18 + t])
     out
 
+# ---- In the open ----
+
+## What `in_the_open` says each probe sees: further than any two are apart.
+FAR := 1000.0
+
+## Whether one picture of a graphics card holds a box of probes of `g`.
+pub fn Grid.fits_card(self) bool
+    self.nx * 6 <= 2048 and self.ny <= 2048 and self.nz <= 2048
+
+## Probes of one box with nothing between them, as over open land, for a program
+## that works their light out itself and casts no rays (std.gfx3d.149): `sides`
+## holds 18 numbers for each, red, green and blue from +x, -x, +y, -y, +z and
+## -z, and `share`, over 0 and up to 1, how much of the ambient light that takes
+## the place of. A view takes a new set with `Renderer.update_open_probes`,
+## which costs far less than this and `update_probes`.
+pub fn in_the_open(g Grid, sides List[float], share List[float]) Probes
+    requires sides.len() == g.len() * 18
+    requires share.len() == g.len()
+    mut out := probes([g])
+    for n in 0..g.len()
+        at := n * FLOATS
+        for c in 0..18
+            out.shown[at + c] = sides[n * 18 + c]
+            out.straight[n * 18 + c] = sides[n * 18 + c]
+        for t in 0..SEE * SEE
+            out.shown[at + 18 + t * 2] = FAR
+            out.shown[at + 19 + t * 2] = FAR * FAR
+        out.shown[at + FLOATS - 1] = share[n]
+        out.clean[n] = g.fits_card()
+    out.goal = out.shown
+    out.queue.clear()
+    for n in 0..g.len()
+        out.waiting[n] = false
+        out.passes[n] = REFINE
+        out.times[n] = ENOUGH
+    out
+
+## What a graphics card is handed for the probes of `in_the_open`, for the
+## renderer: the fours of `Probes.packed` that come before the probes, with -1
+## for the box's first probe, which says that every cell is clean, so that no
+## probe follows; and the picture `Probes.sampled` gives, its width, height and
+## depth and its texels.
+pub fn open_card(
+    g Grid,
+    sides List[float],
+    share List[float],
+)(List[float], (int, int, int), List[u8])
+    requires g.fits_card()
+    requires sides.len() == g.len() * 18
+    requires share.len() == g.len()
+    least := g.spacing.x.min(g.spacing.y).min(g.spacing.z)
+    mut head := [1.0, (g.nx * 6).to_float(), g.ny.to_float(), g.nz.to_float()]
+    head.extend([g.origin.x, g.origin.y, g.origin.z, -1.0])
+    head.extend([g.spacing.x, g.spacing.y, g.spacing.z, least])
+    head.extend([g.nx.to_float(), g.ny.to_float(), g.nz.to_float(), 0.0])
+    head.extend([0.0 for _ in 0..(BOXES - 1) * 12])
+    mut texels := List[u8]()
+    texels.reserve(g.len() * 48)
+    for k in 0..g.nz
+        for j in 0..g.ny
+            for side in 0..6
+                for i in 0..g.nx
+                    n := i + g.nx * (j + g.ny * k)
+                    much := share[n]
+                    at := n * 18 + side * 3
+                    texels.push_f16_le(sides[at] * much)
+                    texels.push_f16_le(sides[at + 1] * much)
+                    texels.push_f16_le(sides[at + 2] * much)
+                    texels.push_f16_le(much)
+    (head, (g.nx * 6, g.ny, g.nz), texels)
+
 # ---- Saving ----
 
 ## The first bytes of saved probes, and the number of their layout.

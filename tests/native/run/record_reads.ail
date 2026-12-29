@@ -1,0 +1,179 @@
+# A loop that counts the whole records of a flat buffer needs no bounds test on the reads of each record (ADR 1869,
+# native.range.1). The results and the traps are the same with `AIL_OPT_OFF=vrecord,recaddr`; each function whose
+# name ends in `_past` breaks one condition of the proof, so its test stays and traps where it did.
+
+fn floats(b bytes) float
+    mut t := 0.0
+    for k in 0..b.len() / 64
+        o := k * 64
+        t += b.f32_le(o) * b.f32_le(o + 20) + b.f32_le(o + 56) - b.f32_le(o + 60)
+    t
+
+# A record of 12, no power of two; mixed widths, the last byte included.
+fn mixed(b bytes) int
+    mut t := 0
+    for k in 0..b.len() / 12
+        t += b.u8(k * 12) + b.u16_le(12 * k + 1) + b.i32_le(k * 12 + 4) % 1000 + b.u8(k * 12 + 11)
+    t
+
+fn wide(b bytes) int
+    mut t := 0
+    for k in 0..b.len() / 16
+        o := k * 16
+        t += b.u64_le(o + 8).to_int() % 1000 + b.u32_be(o + 4) % 7
+    t
+
+fn listed(xs List[int]) int
+    mut t := 0
+    for k in 0..xs.len() / 4
+        t += xs[k * 4] * xs[k * 4 + 1] - xs[k * 4 + 3]
+    t
+
+fn scaled(mut xs List[float])
+    for k in 0..xs.len() / 3
+        o := k * 3
+        xs[o + 2] = xs[o] + xs[o + 1]
+
+# Two buffers shown to be as long as each other.
+fn apart(a bytes, b bytes) float
+    if a.len() != b.len()
+        return -1.0
+    mut t := 0.0
+    for k in 0..a.len() / 8
+        t += a.f32_le(k * 8 + 4) - b.f32_le(k * 8)
+    t
+
+# The record at hand stays readable after a call that makes garbage.
+fn with_calls(b bytes) str
+    mut s := ""
+    for k in 0..b.len() / 16
+        x := b.f32_le(k * 16 + 4)
+        s = "{s}{x} "
+        y := b.f32_le(k * 16 + 8)
+        s = "{s}{y};"
+    s
+
+# One element past its record: 61 + 4 is more than 64.
+fn straddle_past(b bytes) int
+    mut t := 0
+    for k in 0..b.len() / 64
+        t += b.u32_le(k * 64 + 61) % 100
+    t
+
+# The count is of another length, one more than the buffer's.
+fn count_past(b bytes) float
+    mut t := 0.0
+    for k in 0..(b.len() + 1) / 64
+        t += b.f32_le(k * 64 + 60)
+    t
+
+# Steps of 64 over records of 32.
+fn step_past(b bytes) int
+    mut t := 0
+    for k in 0..b.len() / 32
+        t += b.u8(k * 64)
+    t
+
+# A record index below 0.
+fn below_past(b bytes, first int) int
+    mut t := 0
+    for k in first..b.len() / 64
+        t += b.u8(k * 64 + 8)
+    t
+
+# An offset below 0.
+fn before_past(b bytes) int
+    mut t := 0
+    for k in 0..b.len() / 64
+        t += b.u32_le(k * 64 - 4) % 100
+    t
+
+# The records of the other buffer.
+fn other_past(a bytes, b bytes) float
+    mut t := 0.0
+    for k in 0..a.len() / 64
+        t += b.f32_le(k * 64 + 60)
+    t
+
+# A record index that wraps round to a number below 0: its product wraps back to a place inside, or is below 0.
+fn wrapped_past(b bytes, by int) int
+    mut t := 0
+    mut k := 0
+    while k < b.len() / 64
+        t += b.u8(k.wrapping_mul(64) + 1)
+        k = k.wrapping_mul(by).wrapping_add(1)
+    t
+
+# The list loses its last record on the way.
+fn shrunk_past(xs List[int]) int
+    mut ys := xs
+    mut t := 0
+    for k in 0..ys.len() / 4
+        t += ys[k * 4 + 3]
+        if k == 1
+            ys.pop()
+    t
+
+fn filled(n int) bytes
+    mut raw := List[u8]()
+    for i in 0..n / 4
+        raw.push_f32_le(i.to_float() * 0.5)
+    while raw.len() < n
+        raw.push((raw.len() % 251).to_u8())
+    bytes.from_list(raw)
+
+fn main()
+    for n in [0, 63, 64, 127, 128, 640, 700]
+        b := filled(n)
+        print("{n}: {floats(b)} {mixed(b)} {wide(b)} {apart(b, b)}")
+    print(apart(filled(16), filled(24)))
+    for n in 0..10
+        print(listed([i * i for i in 0..n]))
+    mut xs := [i.to_float() for i in 0..10]
+    scaled(mut xs)
+    print(xs)
+    print(with_calls(filled(50)))
+    b := filled(127)
+    whole := filled(128)
+    straddle := spawn straddle_past(whole)
+    if v := straddle.wait()
+        print("straddle {v}")
+    else err
+        print("straddle: {err.message}")
+    count := spawn count_past(b)
+    if v := count.wait()
+        print("count {v}")
+    else err
+        print("count: {err.message}")
+    step := spawn step_past(whole)
+    if v := step.wait()
+        print("step {v}")
+    else err
+        print("step: {err.message}")
+    below := spawn below_past(whole, -1)
+    if v := below.wait()
+        print("below {v}")
+    else err
+        print("below: {err.message}")
+    before := spawn before_past(whole)
+    if v := before.wait()
+        print("before {v}")
+    else err
+        print("before: {err.message}")
+    other := spawn other_past(whole, b)
+    if v := other.wait()
+        print("other {v}")
+    else err
+        print("other: {err.message}")
+    wrapped := spawn wrapped_past(filled(640), -3)
+    if v := wrapped.wait()
+        print("wrapped {v}")
+    else err
+        print("wrapped: {err.message}")
+    shrunk := spawn shrunk_past([i for i in 0..12])
+    if v := shrunk.wait()
+        print("shrunk {v}")
+    else err
+        print("shrunk: {err.message}")
+    print(wrapped_past(filled(640), -288230376151711745))
+    print(below_past(whole, 0))

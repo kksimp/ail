@@ -36,7 +36,9 @@ fn build_hex(str, ast.Program?, str, str) !str [clock env fail fs io proc random
     fails with fs.IoError
 IMAGE_NOTE := "image\tdump"
 fn image_on(str) bool [env io proc]
-fn image_make(codegen.Image, str) List[u8] [clock env fs io proc random]
+fn image_link(mut mir.Module, str, str) List[u8] [clock env fs io mutates proc random]
+fn image_exe(codegen.Image, str, str, List[u8]) List[u8]
+fn image_make(codegen.Image, str, str) List[u8] [clock env fs io proc random]
 fn image_none(str) List[u8] [env io]
 fn image_list(bytes) List[u8] [env io]
 fn finish_build(mut mir.Module, str, str, str) [clock env fs io mutates]
@@ -123,4 +125,4 @@ fn api_syntax(List[str]) [clock env fs io proc]
 fn api_cmd(List[str]) [clock env fs io proc random]
 ```
 
-trimmed to fit 2000 tokens (~1915); dropped: private items, doc comments, parameter names
+trimmed to fit 2000 tokens (~1970); dropped: private items, doc comments, parameter names

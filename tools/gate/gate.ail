@@ -694,22 +694,28 @@ fn prop_run(extra List[str], path str) str
 
 ## `ail api` (ADR 0150) outlines every example and every accepted case,
 ## with and without `--symbols`, and rejects a program with errors (api.out.5).
+## It is some thousand starts of `ail`, so each shard of `cases` takes its share
+## of the files; shard 0 has the two rejected ones.
 fn Gate.api_outlines(mut self)
     mut files := List[str]()
     native_only := stem_list("tests/cases/native_only.txt")
     for dir in ["examples", "tests/cases"]
-        for name in fs.list_dir(dir) else []
+        for name in self.listing(dir)
             stem := name.replace(".ail", "")
             if native_only.contains(stem)
                 continue
             if name.ends_with(".ail") and (dir == "examples" or fs.exists("{dir}/{stem}.out"))
                 files.push("{dir}/{name}")
     for path in files
+        if not self.mine()
+            continue
         for extra in ["", "--symbols", "--pretty", "--text"]
             args := if extra.is_empty() then ["api", path] else ["api", extra, path]
             r := ail_run(args) else return
             if r.status != 0
                 self.red("api {extra} {path}", r.err)
+    if self.part != 0
+        return
     r := ail_run(["api", "--json", "tests/cases/condition_not_bool.ail"]) else return
     if r.status != 2 or not r.err.contains("\"rule\":")
         self.red("api on a rejected program", r.err)
@@ -721,10 +727,10 @@ fn Gate.cases(mut self)
     self.case_dir("examples")
     self.case_dir("tests/cases")
     self.packages(false)
-    # The two small groups have no items of their own to split: shard 0 runs them.
+    # These have no items to split: shard 0 runs them.
     if self.part == 0
         self.cli_checks()
-        self.api_outlines()
+    self.api_outlines()
 
 ## `ail explain` and `ail fix` coverage: every rule a diagnostic can carry has a spec entry, the spec cites
 ## only rules that exist, compiler/explain/fixable.txt matches the fixes the corpora
@@ -5320,6 +5326,10 @@ fn Gate.checkfuzz(mut self, tmp str)
     r := sh_run("perl -e 'alarm 900; exec @ARGV' \"$PWD/ail\" run tools/fuzz/check_fuzz.ail 300 1 \"{tmp}/checkfuzz\" 2>&1")
     if r.status != 0 or not r.out.contains("CHECKFUZZ GREEN")
         self.red("checkfuzz", "exit {r.status}\n{r.out}")
+    # The register-pressure fuzz (fuzz.press.1, ADR 0848): loops with more values than registers against list twins.
+    p := sh_run("perl -e 'alarm 300; exec @ARGV' \"$PWD/ail\" run tools/fuzz/press_fuzz.ail 150 1 \"{tmp}/pressfuzz\" 2>&1")
+    if p.status != 0 or not p.out.contains("PRESSFUZZ GREEN")
+        self.red("pressfuzz", "exit {p.status}\n{p.out}")
 
 ## The tool fuzz in its fast form (fuzz.tool.1-6, ADR 1194): generated programs with a known call graph, a random
 ## edit each, and what `ail ask`, `ask --affected`, `test --affected`, `verify --diff`, `diff` and the fixes report
@@ -5328,6 +5338,19 @@ fn Gate.toolfuzz(mut self, tmp str)
     r := sh_run("perl -e 'alarm 1500; exec @ARGV' \"$PWD/ail\" run tools/fuzz/tool_fuzz.ail 20 1 \"{tmp}/toolfuzz\" 2>&1")
     if r.status != 0 or not r.out.contains("TOOLFUZZ GREEN")
         self.red("toolfuzz", "exit {r.status}\n{r.out}")
+
+## The model fuzz in its fast form (fuzz.model.1-3, ADR 1768): 40 random programs from seed 1, each against the lines
+## that a model in Python says it prints. It stops itself after 15 minutes, and a failure names its seed.
+fn Gate.modelfuzz(mut self, tmp str)
+    # Asked to run, not only looked up: Windows has a `python3` that only opens its shop.
+    names := ["python3", "python", "py"]
+    py := names.find(|n| sh_run("{n} -I -c \"print(1)\" 2>&1").status == 0) else ""
+    if py == ""
+        print("SKIPPED modelfuzz: no Python 3 found")
+        return
+    r := sh_run("{py} tools/fuzz/model/run.py 40 1 \"{tmp}/modelfuzz\" --seconds 900 2>&1")
+    if r.status != 0 or not r.out.contains("MODELFUZZ GREEN")
+        self.red("modelfuzz", "exit {r.status}\n{r.out}")
 
 ## ---- apicontract: the semantic API as a contract (ADR 1117; docs/design/semantic-api.md)
 ## Positions (Unicode, tabs, CRLF, EOF, multi-line), fix edits that carry the text they replace and refuse to apply
@@ -5825,8 +5848,8 @@ fn stress_run(env str, exe str) proc.Output
 ## that end with `STRESS GREEN`. Each is built once (so the setting below does not reach the compiler) and run by default,
 ## on one thread (`AIL_THREADS=1`), with `AIL_GC_VERIFY=1` (every block's header checked at each collection, exit 70 on a
 ## bad one) and with a strided heap check during allocation. Each is also built with `--gc low-pause` and run three times
-## with `AIL_GC_VERIFY=snapshot-poison` (ADRs 1541, 1765). `conc_sched.ail` runs under random schedules instead
-## (`ail run --schedule=random:N`). Then every `par_*` case that has only an `.out` file must print it with
+## with `AIL_GC_VERIFY=snapshot-poison` (ADRs 1541, 1765), then once with `snapshot`. `conc_sched.ail`
+## runs under random schedules instead (`ail run --schedule=random:N`). Then every `par_*` case that has only an `.out` file must print it with
 ## `AIL_THREADS=1`, so a loop that auto-parallelised wrongly (or only gave the right answer on one thread) is red.
 fn Gate.stress(mut self, tmp str)
     modes := [
@@ -5854,7 +5877,8 @@ fn Gate.stress(mut self, tmp str)
         # with no barrier shows as a marked object that points to an unmarked one (native.reuse.3 was found so).
         # `snapshot-poison` also fills what a sweep frees and holds threads where the sweep beside the program
         # meets them (ADR 1765). Which allocation a mark starts at varies from run to run, so each program runs
-        # three times.
+        # three times. The filling also hides what a reused block still holds from before, so a last run goes
+        # without it (gc_lowpause_narrow_literal.ail fails only there).
         if stem == "conc_sched"
             continue
         low := "{exe}_lowpause"
@@ -5872,11 +5896,12 @@ fn Gate.stress(mut self, tmp str)
                 "did not build: {built.err.lines().first() else ""}",
             )
             continue
-        for turn in 1..4
-            r := stress_run("AIL_GC_VERIFY=snapshot-poison", low)
+        for turn in 1..5
+            check := if turn == 4 then "snapshot" else "snapshot-poison"
+            r := stress_run("AIL_GC_VERIFY={check}", low)
             if r.status != 0 or not lf(r.out).trim().ends_with("STRESS GREEN")
                 self.red(
-                    "stress {name} (low-pause, snapshot check, run {turn})",
+                    "stress {name} (low-pause, {check} check, run {turn})",
                     "exit {r.status}\n{r.out}",
                 )
     for seed in 1..9
@@ -5964,6 +5989,7 @@ fn main() !
         "native_matrix",
         "checkfuzz",
         "toolfuzz",
+        "modelfuzz",
         "checkbench",
         "golden",
         "apicontract",
@@ -6042,6 +6068,7 @@ fn main() !
             "parity" => g.parity()
             "checkfuzz" => g.checkfuzz(tmp)
             "toolfuzz" => g.toolfuzz(tmp)
+            "modelfuzz" => g.modelfuzz(tmp)
             "checkbench" => g.checkbench()
             "golden" => g.golden()
             "apicontract" => g.apicontract(tmp)

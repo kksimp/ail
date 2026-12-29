@@ -248,13 +248,13 @@ fn Lower.instr_after(mut self, s ast.Stmt)
     mut via := ""
     if object >= 0
         opened = call("rt.watch_open_alias", [object], Ty.Bool)
-        frame = plain_name(fname)
+        frame = frame_label(fname)
         if rn != instr.watch
             via = rn
     else
         opened = call("rt.watch_open", [], Ty.Bool)
         if instr.tjson
-            frame = plain_name(fname)
+            frame = frame_label(fname)
     self.watch_event(opened, Val(id: read_var(key, cur), ty: ty), pos, frame, via, none)
 
 ## Whether a value of type `t` is one object a callee can reach through a `mut` parameter.
@@ -486,11 +486,11 @@ fn Lower.trace_call(mut self, f ast.FnDecl, tys List[Ty], params List[int])
         labels.push(p.name)
     mut first := true
     if instr.tjson
-        say("\{\"api\":1,\"trace\":\"call\",\"fn\":\"{plain_name(fname)}\",\"depth\":")
+        say("\{\"api\":1,\"trace\":\"call\",\"fn\":\"{frame_label(fname)}\",\"depth\":")
         call("rt.tr_depth_out", [], Ty.Unit)
         say(",\"args\":\{")
     else
-        say("call {plain_name(fname)}(")
+        say("call {frame_label(fname)}(")
     for i in 0..params.len().min(labels.len())
         if not vals_printable(tys[i], structs)
             continue
@@ -519,11 +519,11 @@ fn Lower.trace_returns(mut self)
         cur = b
         call("rt.tr_ret_open", [], Ty.Unit)
         if instr.tjson
-            say("\{\"api\":1,\"trace\":\"return\",\"fn\":\"{plain_name(fname)}\",\"depth\":")
+            say("\{\"api\":1,\"trace\":\"return\",\"fn\":\"{frame_label(fname)}\",\"depth\":")
             call("rt.tr_depth_out", [], Ty.Unit)
             say(",\"value\":\"")
         else
-            say("{plain_name(fname)} returned ")
+            say("{frame_label(fname)} returned ")
         if t.value < 0 or ret.is_unit()
             say("()")
         elif flat_printable(ret, structs)
@@ -574,9 +574,9 @@ fn Lower.trace_spawn(mut self, key str, tys List[Ty], vs List[int], rec int, pos
     call("rt.tr_task_new", [rec], Ty.Unit)
     call("rt.tr_event_open", [konst(3, Ty.Int), konst(0, Ty.Int)], Ty.Unit)
     if instr.tjson
-        say("\{\"api\":1,\"trace\":\"spawn\",\"task\":\"{plain_name(key)}(")
+        say("\{\"api\":1,\"trace\":\"spawn\",\"task\":\"{frame_label(key)}(")
     else
-        say("spawn {plain_name(key)}(")
+        say("spawn {frame_label(key)}(")
     for i in 0..vs.len().min(tys.len())
         if i > 0
             say(", ")
@@ -606,13 +606,13 @@ fn Lower.trace_contract(mut self, label str, kind str, c ast.Contract, v int)
         return
     call("rt.tr_event_open", [konst(5, Ty.Int), konst(1, Ty.Int)], Ty.Unit)
     if instr.tjson
-        say("\{\"api\":1,\"trace\":\"contract\",\"fn\":\"{plain_name(label)}\",\"kind\":\"{kind}\",\"cond\":\"{jq(c.text)}\",\"held\":")
+        say("\{\"api\":1,\"trace\":\"contract\",\"fn\":\"{frame_label(label)}\",\"kind\":\"{kind}\",\"cond\":\"{jq(c.text)}\",\"held\":")
         call("rt.tr_verdict", [v], Ty.Unit)
         say(",")
         say(self.trace_at(c.pos))
         say("}\n")
     else
-        say("contract {plain_name(label)} {kind} `{c.text}`: ")
+        say("contract {frame_label(label)} {kind} `{c.text}`: ")
         call("rt.tr_verdict", [v], Ty.Unit)
         say("\n")
     call("rt.tr_close", [], Ty.Unit)

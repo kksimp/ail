@@ -32,6 +32,10 @@ a trial of its own by the stretch of the picture, about 4 to 1, and wanted it fr
   shaders of the cut-outs and of their depth pass only for a scene with such an item (`EXTRA_EDGE`, the 32nd and last
   bit of Metal's `int`). At first every cut-out did the sum: with the setting off that cost a wood 0.07 ms of 2.55 on
   an RTX 3070 at 2560x1440. Now such a scene's shaders are the ones without it, instruction for instruction.
+- **For what stands near.** Timed in a wood (`tools/job3d/wood.ail`), ten runs each with the order swapped: off, 3.21 ms
+  between frames on an M2 at 1920x1080 and 2.48 ms on an RTX 3070 at 2560x1440, as without the change. At 0.25 for every
+  tree, 4.01 and 2.61 ms. The streaks show on large cards, so a game gives it to
+  the near ones. Making it cheaper on the M2 is open.
 - **Off by default,** as cards that all face one way (a hedge, a banner) would be gone from their edge.
 
 Measured with the software renderer at 0.25, once round a crown in steps of one degree, against the same crown at 0:

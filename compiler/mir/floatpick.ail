@@ -1,0 +1,19 @@
+## `a.max(b)` and `a.min(b)` of `float` without a call (ADR 1854, trait.std.2, type.num.11): the operations `fmax` and
+## `fmin`. The passes before this one know the calls `rt.float_max` and `rt.float_min` (rt/native/math.ail, the
+## definition): the vector loops compute them on lanes (native.vec.12), and no loop has to count them as calls
+## (quietcall.ail). The calls that are left when those passes are done become these operations here, so every other
+## place of a program gets a few instructions and keeps its registers.
+##
+## The result is one of the operands, bit for bit, as the call gives it: a NaN is the greatest value, and of two
+## equal values (two NaNs, `-0.0` and `0.0`) it is the receiver. `AIL_OPT_OFF=floatpick` leaves the calls.
+
+fn float_picks(mut f Func)
+    for b in 0..f.blocks.len()
+        for k in 0..f.blocks[b].insts.len()
+            i := f.blocks[b].insts[k]
+            if i.op == "call" and vmap_minmax(i.name)
+                f.blocks[b].insts[k] = inst(
+                    i.dst,
+                    if i.name == "rt.float_max" then "fmax" else "fmin",
+                    [i.arg(0), i.arg(1)],
+                )
