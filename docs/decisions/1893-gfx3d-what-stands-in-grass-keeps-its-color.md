@@ -28,7 +28,7 @@ the shader of cut-outs asks the cut-off.
 
 The look was chosen from pictures of both ways: the hem of leaves and people
 goes, solid things keep theirs. The human designer has not seen it yet. The rule
-is one commit of its own, apart from the faster look-ups, so that it can be
+is one commit of its own, so that it can be
 taken back alone.
 
 ## Consequences
