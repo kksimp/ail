@@ -26,6 +26,11 @@ items that fade shared the cut-outs' pipeline; in a scene with such a field
 they have their own. On Vulkan what bends has pipelines without the code, and
 the shader of cut-outs asks the cut-off.
 
+The look was chosen from pictures of both ways: the hem of leaves and people
+goes, solid things keep theirs. The human designer has not seen it yet. The rule
+is one commit of its own, apart from the faster look-ups, so that it can be
+taken back alone.
+
 ## Consequences
 
 - The feet of people and the lowest leaves of bushes are no longer darker.
