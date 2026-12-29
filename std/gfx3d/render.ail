@@ -312,14 +312,6 @@ pub fn Renderer.save_memory(mut self, picking bool = true)
 ## Replaces the mesh of `handle`, on the GPU too (std.gfx3d.20).
 pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
     requires handle >= 0 and handle < self.meshes.len()
-    if handle < self.spans.len()
-        self.spans[handle] = -1.0
-    # One that was let go of before stays so: the GPU is given `mesh` below.
-    if handle < self.lightened
-        self.meshes[handle] = self.kept(mesh)
-    else
-        self.meshes[handle] = mesh
-        self.await(handle)
     if gpu := self.gpu
         mut device := gpu
         device.replace(handle, mesh)
@@ -337,6 +329,15 @@ pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
         self.vk = other
     if failed
         return RenderError(why: why)
+    # After the GPU: one it had no room for leaves the old mesh in place.
+    if handle < self.spans.len()
+        self.spans[handle] = -1.0
+    # One that was let go of before stays so.
+    if handle < self.lightened
+        self.meshes[handle] = self.kept(mesh)
+    else
+        self.meshes[handle] = mesh
+        self.await(handle)
 
 ## Frees the mesh of `handle`; instances that still name it draw nothing
 ## (std.gfx3d.20).
@@ -1405,10 +1406,10 @@ pub fn Renderer.update_prepared(mut self, handle int, tex gfx3d.Texture) ! Rende
 pub fn Renderer.remove_texture(mut self, handle int) ! RenderError
     requires handle >= 0 and handle < self.textures.len()
     blank := image.Image(width: 1, height: 1, pixels: bytes.from_list([255.to_u8() for _ in 0..4]))
-    self.put_texture(handle, gfx3d.texture(blank))?
+    self.put_texture(handle, gfx3d.texture(blank), gone: true)?
     self.gone[handle] = true
 
-fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture) ! RenderError
+fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture, gone bool = false) ! RenderError
     self.textures[handle] = if handle < self.bared then bare(tex) else tex
     if gpu := self.gpu
         mut device := gpu
@@ -1418,9 +1419,14 @@ fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture) ! RenderError
     mut failed := false
     if found := self.vk
         mut other := found
-        other.replace_texture(handle, tex) else err
-            failed = true
-            why = err.why
+        if gone
+            other.remove_texture(handle, tex) else err
+                failed = true
+                why = err.why
+        else
+            other.replace_texture(handle, tex) else err
+                failed = true
+                why = err.why
         self.vk = other
     if failed
         return RenderError(why: why)

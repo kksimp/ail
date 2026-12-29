@@ -1,0 +1,239 @@
+## Meshes and pictures that come and go while the card is still drawing them
+## (std.gfx3d.20). Run it under the validation layer, which sees a buffer freed
+## too early or placed over another:
+##
+##     tools/job3d/validate.sh tools/job3d/letgo.ail
+##
+## Meshes of odd sizes, from three vertices to one of 11 MB, are added,
+## replaced and removed for `AIL_STEPS` steps, 120 if not set. A side of a live environment that draws
+## them is under way at each step, and with `AIL_WINDOW=ID` (an X window on
+## `DISPLAY`) a frame of that window too. Then the picture must be the one a
+## new renderer draws that was only ever given what is left. The new one's
+## first picture is no measure: on an RTX 3070 it differs from all its later
+## ones at some edges, before and after ADR 1887 alike.
+use std.env
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+W := 320
+H := 200
+## How many handles take part.
+MANY := 40
+
+struct Dice
+    state int
+
+fn Dice.roll(mut self, most int) int
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    self.state / 256 % most
+
+## A strip of land of `n` by `m` points; an odd `kind` has colors.
+fn land(n int, m int, kind int) gfx3d.Mesh
+    mut at := List[float]()
+    mut up := List[float]()
+    mut uv := List[float]()
+    mut tint := List[float]()
+    mut tris := List[int]()
+    for z in 0..m
+        for x in 0..n
+            u := x.to_float() / (n - 1).to_float()
+            v := z.to_float() / (m - 1).to_float()
+            for one in [u - 0.5, ((x * 7 + z * 13 + kind) % 11).to_float() * 0.02, v - 0.5]
+                at.push(one)
+            for one in [0.0, 1.0, 0.0]
+                up.push(one)
+            uv.push(u)
+            uv.push(v)
+            if kind % 2 == 1
+                for one in [u, v, 0.5]
+                    tint.push(one)
+    for z in 0..m - 1
+        for x in 0..n - 1
+            a := z * n + x
+            for k in [a, a + n, a + 1, a + 1, a + n, a + n + 1]
+                tris.push(k)
+    gfx3d.Mesh(positions: at, normals: up, uvs: uv, indices: tris, colors: tint)
+
+fn some(mut dice Dice) gfx3d.Mesh
+    if dice.roll(6) == 0
+        return gfx3d.empty_mesh()
+    land(2 + dice.roll(29), 2 + dice.roll(31), dice.roll(100))
+
+## A picture of bars, some of them holes.
+fn bars(size int, seed int) image.Image ! render.RenderError
+    mut px := List[u8]()
+    for k in 0..size * size
+        for value in [(seed * 37) % 256, (seed * 91 + k) % 256, 120, if k % 8 < 5 then 255 else 0]
+            px.push(value.to_u8())
+    image.image(size, size, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+
+fn scene_of(mesh_of List[int], picture_of List[int]) gfx3d.Scene
+    mut items := List[gfx3d.Instance]()
+    for k in 0..MANY
+        mut item := gfx3d.Instance(
+            mesh: mesh_of[k],
+            at: gfx3d.v3((k % 8).to_float() * 1.1 - 4.0, 0.0, 0.0 - (k / 8).to_float() * 1.1),
+            color: 0x80a060 + k * 0x010203,
+        )
+        if k % 2 == 0
+            # Cut-outs enough for their depth to be drawn first.
+            item.texture = picture_of[k / 2 % picture_of.len()]
+            item.cutoff = 0.5
+        items.push(item)
+    # What mirrors the live environment, so that its sides are drawn.
+    items.push(gfx3d.Instance(
+        mesh: mesh_of[MANY],
+        at: gfx3d.v3(0.0, 1.0, 1.0),
+        color: 0xffffff,
+        metal: 1.0,
+        rough: 0.1,
+    ))
+    cam := gfx3d.camera(
+        gfx3d.v3(0.0, 5.0, 6.0),
+        gfx3d.v3(0.0, 0.0, -4.0),
+        60.0,
+        W.to_float() / H.to_float(),
+    )
+    mut scene := gfx3d.scene(cam, items, 0x8fb4d8)
+    scene.light.shadows = true
+    scene
+
+struct Handles
+    meshes List[int]
+    pictures List[int]
+
+## Hands `r` the meshes and the pictures in the orders given.
+fn fill(
+    mut r render.Renderer,
+    meshes List[gfx3d.Mesh],
+    seeds List[int],
+    first List[int],
+    pictures List[int],
+) Handles ! render.RenderError
+    mut out := Handles(meshes: [0 for _ in meshes], pictures: [0 for _ in seeds])
+    for k in first
+        out.meshes[k] = r.add_mesh(meshes[k])
+    for k in pictures
+        seed := seeds[k]
+        picture := if seed < 12 then bars(16, seed)? else bars(seed % 100, seed / 100)?
+        out.pictures[k] = r.add_texture(picture)
+    out
+
+## The places of `handles` from the lowest handle to the highest.
+fn by_handle(handles List[int]) List[int]
+    pairs := [(handles[k], k) for k in 0..handles.len()]
+    [p.1 for p in pairs.sorted()]
+
+fn rgb(pixel int) str
+    "{pixel / 16777216}/{pixel / 65536 % 256}/{pixel / 256 % 256}"
+
+## Counts the pixels that differ, and says by how much and where the first are.
+fn apart(what str, a image.Image, b image.Image) int
+    mut off := 0
+    mut most := 0
+    mut places := List[str]()
+    for y in 0..H
+        for x in 0..W
+            p := a.pixel(x, y)
+            q := b.pixel(x, y)
+            if p == q
+                continue
+            off += 1
+            for by in [16777216, 65536, 256]
+                most = most.max((p / by % 256 - q / by % 256).abs())
+            if places.len() < 40
+                places.push("({x} {y}: {rgb(p)} {rgb(q)})")
+    print("{what}: {off} pixels differ, by at most {most} of 255 {places.join(" ")}")
+    off
+
+fn main() ! render.RenderError
+    mut r := render.open()
+    print("letgo: {r.backend()}")
+    steps := (env.get("AIL_STEPS") else "120").to_int() else 120
+    mut dice := Dice(state: 20261228)
+    mut meshes := [some(mut dice) for _ in 0..MANY]
+    meshes.push(gfx3d.box(1.0, 1.0, 1.0))
+    mut handles := [r.add_mesh(mesh) for mesh in meshes]
+    mut seeds := [k for k in 0..12]
+    mut pictures := List[int]()
+    for seed in seeds
+        pictures.push(r.add_texture(bars(16, seed)?))
+    street := r.add_live_environment(size: 32)
+    window := (env.get("AIL_WINDOW") else "0").to_int() else 0
+    if window != 0
+        r.attach(window, env.get("DISPLAY") else ":0", W, H)?
+    big := land(400, 400, 1)
+    middle := gfx3d.v3(0.0, 1.0, 1.0)
+    for step in 0..steps
+        if step == steps / 2
+            r.set_load_limit(1.0)
+        mut scene := scene_of(handles, pictures)
+        scene.reflections = street
+        _ := r.refresh_environment(street, scene, middle, cut: step == 0)?
+        if window != 0
+            r.present(scene)?
+        elif step % 7 == 0
+            _ := r.render(scene, W, H)?
+        # Now a side draws them, and the window's frame.
+        for _ in 0..1 + dice.roll(12)
+            k := dice.roll(MANY)
+            # Not a cut-out: the layer takes minutes over the copy of its triangles, last to first.
+            mesh := if step % 47 == 20 and k % 2 == 1 then big else some(mut dice)
+            if dice.roll(2) == 0
+                r.update_mesh(handles[k], mesh)?
+            else
+                r.remove_mesh(handles[k])?
+                handles[k] = r.add_mesh(mesh)
+            meshes[k] = mesh
+        if step % 5 == 0
+            k := dice.roll(pictures.len())
+            seeds[k] = dice.roll(200)
+            made := bars(8 + dice.roll(3) * 8, seeds[k])?
+            if dice.roll(2) == 0
+                r.update_texture(pictures[k], made)?
+            else
+                r.remove_texture(pictures[k])?
+                pictures[k] = r.add_texture(made)
+            seeds[k] = seeds[k] * 100 + made.width
+    r.set_load_limit(0.0)
+    if window != 0
+        r.detach()
+    a := r.render(scene_of(handles, pictures), W, H)?
+    mut fresh := render.open()
+    made := fill(
+        mut fresh,
+        meshes,
+        seeds,
+        [k for k in 0..meshes.len()],
+        [k for k in 0..seeds.len()],
+    )?
+    mut last := scene_of(made.meshes, made.pictures)
+    b := fresh.render(last, W, H)?
+    apart("the old renderer and a new one", a, b)
+    # A new renderer that has drawn what the old one had: its pipelines and
+    # what it keeps from frame to frame are then the same, only the memory is not.
+    mirror := fresh.add_live_environment(size: 32)
+    last.reflections = mirror
+    _ := fresh.refresh_environment(mirror, last, middle, cut: true)?
+    _ := fresh.render(last, W, H)?
+    last.reflections = none
+    warm := fresh.render(last, W, H)?
+    apart("the new renderer's first picture and a later one", b, warm)
+    off := apart("the old renderer and the new one's later picture", a, warm)
+    # The meshes and pictures in the order the old renderer got them, which is
+    # the order they are drawn in.
+    mut alike := render.open()
+    same := fill(mut alike, meshes, seeds, by_handle(handles), by_handle(pictures))?
+    c := alike.render(scene_of(same.meshes, same.pictures), W, H)?
+    apart("the old renderer and a new one filled in the same order", a, c)
+    apart("two new renderers filled in two orders", b, c)
+    again := r.render(scene_of(handles, pictures), W, H)?
+    apart("the old renderer twice", a, again)
+    mut drawn := 0
+    for y in 0..H
+        for x in 0..W
+            if b.pixel(x, y) != b.pixel(0, 0)
+                drawn += 1
+    print("after {steps} steps {off} pixels differ from a new renderer's, {drawn} show something: {off == 0 and drawn > W * H / 10}")

@@ -1,0 +1,93 @@
+## The places of meshes in shared blocks of a graphics card's memory
+## (std.gfx3d.20): odd sizes and alignments never overlap, what is given back
+## is joined and used again, and a block that ran empty may go. Numbers only,
+## so no card is needed.
+
+use std.gfx3d
+
+struct Dice
+    state int
+
+fn Dice.roll(mut self, most int) int
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    self.state / 256 % most
+
+## A place, in a new block when no block has one.
+fn place(mut r gfx3d.Rooms, size int, align int)(int, int, int)
+    if room := r.take(size, align)
+        return room
+    _ := r.add(r.next_block(size))
+    r.take(size, align) else (-1, -1, -1)
+
+## Whether two of `given` share a byte, or one starts off its alignment.
+fn wrong(given List[(int, int, int)], aligns List[int]) bool
+    for k in 0..given.len()
+        b, at, size := given[k]
+        if b < 0 or at % aligns[k] != 0
+            return true
+        for j in k + 1..given.len()
+            c, from, many := given[j]
+            if b == c and at < from + many and from < at + size
+                return true
+    false
+
+fn small()
+    mut r := gfx3d.rooms()
+    print("empty: {r.count()} blocks, {r.take(1, 1) == none}, next {r.next_block(10)}, for a large one {r.next_block(50000000)}")
+    b := r.add(1000)
+    first := r.take(100, 16) else (-1, 0, 0)
+    second := r.take(33, 1) else (-1, 0, 0)
+    third := r.take(200, 256) else (-1, 0, 0)
+    print("block {b}: {first} {second} {third}")
+    print("too large: {r.take(600, 1) == none}; behind an alignment: {r.take(540, 512) == none}")
+    # The gap that an alignment left is used.
+    gap := r.take(120, 4) else (-1, 0, 0)
+    print("gap {gap}, used {r.used()} of {r.held()}")
+    r.give(second)
+    r.give(first)
+    r.give(gap)
+    r.give(third)
+    print("all given back, whole again: {r.take(1000, 1) else (-1, 0, 0)}")
+    r.give((0, 0, 1000))
+    print("one empty block stays: {r.spare()}")
+    c := r.add(2000)
+    print("of two one may go: {r.spare() == c}")
+    r.remove(c)
+    print("{r.count()} blocks, {r.held()} bytes; its number is used again: {r.add(3000) == c}")
+
+## A walk: a world of meshes, then some dropped and as many of other sizes
+## added, again and again.
+fn walk()
+    mut dice := Dice(state: 1887)
+    mut r := gfx3d.rooms()
+    mut given := List[(int, int, int)]()
+    mut aligns := List[int]()
+    for _ in 0..1288
+        size := 200 + dice.roll(270000)
+        aligns.push([4, 16, 256, 1024][dice.roll(4)])
+        given.push(place(mut r, size, aligns[aligns.len() - 1]))
+    print("start: {r.used() / 1048576} MB in {r.count()} blocks of {r.held() / 1048576} MB, wrong: {wrong(given, aligns)}")
+    mut most := 0
+    for _ in 0..8000
+        k := dice.roll(given.len())
+        r.give(given[k])
+        aligns[k] = [4, 16, 256, 1024][dice.roll(4)]
+        given[k] = place(mut r, 200 + dice.roll(270000), aligns[k])
+        spare := r.spare()
+        if spare >= 0
+            r.remove(spare)
+        most = most.max(r.held() - r.used())
+    print("after 8000 changes: {r.used() / 1048576} MB in {r.count()} blocks of {r.held() / 1048576} MB, wrong: {wrong(given, aligns)}, at most {most / 1048576} MB not in use")
+    mut sum := 0
+    for room in given
+        sum += room.2
+        r.give(room)
+    for _ in 0..r.count()
+        spare := r.spare()
+        if spare >= 0
+            r.remove(spare)
+    print("the sizes add up: {sum > 0}, all given back: {r.used()} used in {r.count()} block")
+
+fn main()
+    small()
+    walk()
