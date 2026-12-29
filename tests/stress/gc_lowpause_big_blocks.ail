@@ -79,11 +79,12 @@ fn small(rounds int) int
             keep = keep.take(20000)
     bad
 
-fn load(turns int) int
-    a := spawn maker(1, 300 * turns)
-    b := spawn maker(2, 300 * turns)
-    c := spawn grower(12 * turns)
-    bad := small(400 * turns)
+## `n` 20 for the whole work.
+fn load(n int) int
+    a := spawn maker(1, 30 * n)
+    b := spawn maker(2, 30 * n)
+    c := spawn grower(1 + n)
+    bad := small(40 * n)
     bad + (a.wait() else 1) + (b.wait() else 1) + (c.wait() else 1)
 
 fn plain(seed int) List[int]
@@ -151,8 +152,10 @@ fn main()
         crowded()
         return
     task.set_threads(5)
-    live := [ints(20000, i) for i in 0..1500]
-    mut bad := load(2)
+    # With a check of the whole heap every so many allocations the work must be small.
+    strided := (env.get("AIL_GC_VERIFY") else "").contains(",")
+    live := [ints(20000, i) for i in 0..(if strided then 50 else 1500)]
+    mut bad := load(if strided then 1 else 20)
     for i, b in live.enumerate()
         if not whole(b, i)
             bad += 1
