@@ -3987,8 +3987,6 @@ pub struct Metal
     boxes List[(gfx3d.Vec3, gfx3d.Vec3)]
     bent List[bool]
     jointed List[int]
-    ## How often a mesh was replaced by or with one of nothing.
-    hollowed int = 0
     ## The textures uploaded, after the plain white one that untextured items use.
     textures List[int]
     ## The buffer of the frame's instance records, 0 before the first, and its size.
@@ -5967,7 +5965,7 @@ fn Metal.list_meshes(mut self)
     for k in self.places[0].stemmed.len()..self.loaded.len()
         self.places[0].stemmed.push(self.loaded[k].stemmed)
 
-## Lists the mesh of `handle` anew after it was replaced, and has every item
+## Lists the mesh of `handle` anew after it was replaced, and has its items
 ## placed again, as its box may differ.
 fn Metal.relist(mut self, handle int)
     if handle < self.boxes.len()
@@ -5977,7 +5975,7 @@ fn Metal.relist(mut self, handle int)
     for set in 0..2
         if handle < self.places[set].stemmed.len()
             self.places[set].stemmed[handle] = self.loaded[handle].stemmed
-        self.places[set].from.clear()
+        self.places[set].renew(handle)
 
 ## Frees the buffers of an uploaded mesh and uploads `mesh` in its place; a mesh
 ## not yet uploaded is left for the next frame.
@@ -5994,8 +5992,6 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
             self.coming = none
         return
     old := self.loaded[handle]
-    if old.count == 0 or mesh.vertex_count() == 0
-        self.hollowed += 1
     for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]
         if buffer != 0
             msg0(buffer, "release")
@@ -8390,11 +8386,7 @@ fn Metal.run(
     shadows := scene.light.shadows
     scene.hold_sun(mut self.square_keep, mut self.places[0])
     if shadows
-        scene.reach(mut self.places[0], meshes, held: gfx3d.held_key(
-            meshes.len(),
-            self.loaded.len(),
-            self.hollowed,
-        ))
+        scene.reach(mut self.places[0], meshes, held: 0)
     c1 := time.mono_ns()
     self.seen.clear()
     self.places[0].seen_into(mut self.seen, self.order, scene.camera.sight())

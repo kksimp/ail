@@ -7468,10 +7468,12 @@ pub struct Places
     pub at List[float] = []
     ## What each item's numbers were worked out from, `PLACE_KEYS` numbers an
     ## item, and how many meshes had boxes then: `Scene.place` works out again
-    ## only the items that differ (most of a world stands still). A renderer
-    ## empties `from` when a mesh's box changes.
+    ## only the items that differ (most of a world stands still), those of
+    ## meshes that got their box since, and those of `renewed`.
     pub from List[float] = []
     pub meshes int = 0
+    ## The meshes replaced since the last `Scene.place` (`Places.renew`).
+    pub renewed List[int] = []
     ## For each mesh, whether it has `sway` numbers (std.gfx3d.114). A renderer
     ## fills it.
     pub stemmed List[bool] = []
@@ -7531,6 +7533,39 @@ pub PLACE_FLOATS := 21
 ## The numbers `Places.from` holds for one item: its mesh, where it is, its
 ## size and its three turns.
 pub PLACE_KEYS := 10
+
+## The most replaced meshes `Places.renewed` keeps.
+RENEWED_MOST := 4096
+
+## Says that `mesh` was replaced: the next `Scene.place` works out its items
+## again, as its box may differ, and no others.
+pub fn Places.renew(mut self, mesh int)
+    if self.from.len() == 0
+        return
+    self.renewed.push(mesh)
+    # A set that is not placed for long, such as that of a live environment no
+    # longer drawn, starts anew instead of keeping an ever longer list.
+    if self.renewed.len() > RENEWED_MOST
+        self.renewed.clear()
+        self.from.clear()
+
+## Has `Scene.place` work out again the items of the meshes that changed:
+## those of `renewed` and those past the `meshes` that had boxes before.
+fn Places.forget_changed(mut self, boxes int)
+    mut again := [false for _ in 0..self.meshes]
+    for mesh in self.renewed
+        if mesh >= 0 and mesh < again.len()
+            again[mesh] = true
+    for n in 0..self.from.len() / PLACE_KEYS
+        mesh := self.from[n * PLACE_KEYS]
+        # An item without a mesh, one that is worked out every frame, or one
+        # whose mesh still has no box.
+        if mesh < 0.0 or mesh >= boxes.to_float()
+            continue
+        if mesh >= again.len().to_float() or again[mesh.to_int()]
+            self.from[n * PLACE_KEYS] = -1.0e30
+    self.renewed.clear()
+    self.meshes = boxes
 
 ## How many items it places.
 pub fn Places.len(self) int
@@ -7908,7 +7943,7 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
     out.fresh = false
     if out.at.len() != count * PLACE_FLOATS
         or out.from.len() != count * PLACE_KEYS
-        or out.meshes != boxes.len()
+        or out.meshes > boxes.len()
         out.fresh = true
         out.at.clear()
         out.at.reserve(count * PLACE_FLOATS)
@@ -7920,7 +7955,10 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         for _ in 0..count * PLACE_KEYS
             out.from.push(-1.0e30)
         out.meshes = boxes.len()
+        out.renewed.clear()
         out.stale.clear()
+    elif out.meshes != boxes.len() or out.renewed.len() > 0
+        out.forget_changed(boxes.len())
     if out.stale.len() != count
         out.stale.clear()
         out.stale.reserve(count)
@@ -8034,11 +8072,6 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         out.at[k + 20] = z.z * wz
     out.cells_follow()
 
-## The number a renderer gives `Scene.reach`: another whenever a mesh it holds
-## may have gained or lost its vertices.
-pub fn held_key(meshes int, loaded int, hollowed int) int
-    (meshes * 1048576 + loaded) * 1048576 + hollowed % 1048576
-
 ## Fills `out.reach` for the light as it is now, after `Scene.place` into the
 ## same `out`: only for the items placed anew since the last call and those
 ## that started or stopped casting, or for all when the light has turned or a
@@ -8066,8 +8099,9 @@ pub fn Scene.reach(self, mut out Places, meshes List[Mesh], held int? = none)
         for n in 0..out.stale.len()
             out.stale[n] = true
     # A mesh that gains or loses its vertices changes what its items cast.
-    # A renderer says when that may have happened (`held`): reading every
-    # mesh it holds each frame costs.
+    # A renderer gives `held`, always the same number, when it says itself
+    # which meshes changed (`Places.renew`): reading every mesh it holds each
+    # frame costs.
     mut hollow := held else 0
     if held == none
         for mesh in meshes
