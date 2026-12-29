@@ -405,8 +405,13 @@ fn heap_pages_try(np int, tried int, zero int) int
             return heap_pages_try(np, tried, zero)
         if tried.bit_and(1) == 0
             # Room is needed now: this collection sweeps at once.
+            # In a low-pause mark it only ends that mark, which keeps all that was
+            # allocated or let go since it began: a second one frees that too.
             hset(H_SWEAGER, 1)
+            marking := hs(H_MARKING) != 0
             gc_collect()
+            if marking
+                gc_collect()
             hset(H_SWEAGER, 0)
             return heap_pages_try(np, 1, zero)
         limits_trap()
@@ -1180,7 +1185,8 @@ fn tb_run_grow(s int) int
 
 ## Give the running thread a new run of pages, the rest of its old run
 ## handed back first; the caller holds the allocation lock. False when counting the
-## run started a low-pause mark: the block then comes from `alloc_locked`.
+## run started a low-pause mark, or when no run fits under the memory cap (`run.limit.2`): the
+## block then comes from `alloc_locked`.
 fn tb_large_take() bool
     s := heap_tb(heap_state())
     if load64(s + 8 * TB_LCUR) != 0
@@ -1195,7 +1201,8 @@ fn tb_large_take() bool
     # collection then gives back and the next run faults in again (#3079).
     mut np := want
     mut p := 0
-    if want > LR_PAGES and hs(H_SWTOP) == 0 and hr_ready()
+    near := limits_over(hs(H_TOP) - hs(H_BASE) + want * PAGE)
+    if (want > LR_PAGES or near) and hs(H_SWTOP) == 0 and hr_ready()
         t := hr_take_upto(LR_PAGES, want)
         if t >= 0
             np = t.bit_and(255)
@@ -1203,6 +1210,10 @@ fn tb_large_take() bool
             hset(H_REUSED, 1)
             hg_reuse(p, np)
             hset(H_ALLOCD, hs(H_ALLOCD) - (want - np) * PAGE)
+    if p == 0 and near
+        # A run is more than the block needs: it must not end the program where the block has room.
+        hset(H_ALLOCD, hs(H_ALLOCD) - want * PAGE)
+        return false
     if p == 0
         p = heap_pages(np, 0)
     lr_tag(p, np)

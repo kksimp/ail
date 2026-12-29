@@ -31,3 +31,18 @@ moves to its chunk request.
   with no message, and address space is not resident memory.
 - **Read `/proc/self/status` as the interpreter does.** Linux only, and a
   read per check.
+
+## Amendment (2026-12-29): only what the block needs, near the limit
+
+With several threads, a thread takes a run of up to 64 pages (1 MB) at a time for its larger blocks (#2640). Where no
+free run was that long, the program ended with `run.limit.2`, although the block itself, 8 pages say, had room. Four
+tasks with 80 MB in use, in blocks of 128 KB, ended in every run at limits up to 105 MB and in 17 of 24 at 120 MB; now
+in none, down to 86 MB (`tests/limits/limit_memory_tasks.ail`).
+
+- When a run would pass the limit, the thread takes a free run of 16 pages or more, else just the block's pages
+  (`tb_large_take`).
+- In a low-pause build the last collection before the trap only ended a mark that was running, and such a mark keeps
+  what was let go since it began. A second collection follows then.
+- What stays: the limit counts the heap up to its highest page, and blocks do not move. With blocks of many sizes a
+  large one may find no hole. Four threads, blocks of up to 3 MB, 115 to 130 MB in use: about 6 of 10 runs still end
+  at a limit of 200 MB, and 1 of 25 at 230 MB. A program should have a limit of about twice what it keeps.
