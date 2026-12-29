@@ -8140,6 +8140,10 @@ pub struct ShadowStep
     pub shift_y float = 0.0
     pub deep float = 1.0
     pub shift_z float = 0.0
+    ## For the rain's square of the picture before: how many texels farther
+    ## along x and z this picture's own lies (std.gfx3d.85).
+    pub ahead_x int = 0
+    pub ahead_z int = 0
     ## What the depth a surface must be behind a caster by is multiplied by:
     ## 1 for a map of one square, and with steps what makes it a texel of the
     ## square, in the world, and up to four more on a surface the light grazes.
@@ -8354,6 +8358,10 @@ fn Scene.stirred(self, k int, rects List[float], placed Places, casters List[int
 ## `size` of the world's units across, around the camera.
 pub struct RainCover
     pub size float = 64.0
+    ## A picture reads the cover as the picture before had it, which a GPU has
+    ## done by then, so that nothing waits for it. Without `late` it reads its
+    ## own: for single pictures of scenes that differ.
+    pub late bool = true
 
 ## How far above and below the camera's eye the rain's square of the map
 ## reaches, the step by which that height moves, how far under a cover a place
@@ -8362,6 +8370,9 @@ pub RAIN_ABOVE := 96.0
 pub RAIN_STEP := 8.0
 pub RAIN_BIAS := 0.2
 pub RAIN_EDGE := 6.0
+## How far the square's middle may have gone since the picture before for its
+## drawing to be read, in half widths of the square.
+pub COVER_STRIDE := 0.125
 
 ## Whether the scene keeps rain off what lies under a cover: with
 ## `rain_cover`, wetness, shadows and a camera with an eye.
@@ -8414,26 +8425,87 @@ pub fn Scene.rain_square(self) ShadowStep?
         side: side,
     )
 
+## What a renderer remembers from picture to picture of the rain's square.
+## It keeps two drawings of it and draws into them in turn.
+pub struct CoverKeep
+    ## The square as the last picture drew it, `none` without one.
+    pub drawn ShadowStep? = none
+    ## Which of the two drawings this picture draws, 0 or 1, and which it reads.
+    pub turn int = 0
+    pub read int = 0
+
+## The rain's square this picture reads, and in `keep` which drawing that is:
+## the one of the picture before, or this picture's own when there was none,
+## with `RainCover.late` off, and when the camera has gone a sixteenth of the
+## square's width since, or the square has another size. `none` without
+## `covered`. To be called once a picture.
+pub fn Scene.turn_cover(self, mut keep CoverKeep) ShadowStep?
+    now := self.rain_square() else
+        keep.drawn = none
+        return none
+    before := keep.drawn
+    keep.drawn = now
+    keep.turn = 1 - keep.turn
+    keep.read = keep.turn
+    how := self.rain_cover else return now
+    old := before else return now
+    # The squares' middles, in half widths; and their widths.
+    far := (old.matrix.m[12] - now.matrix.m[12])
+        .abs()
+        .max((old.matrix.m[13] - now.matrix.m[13]).abs())
+    if not how.late
+        or old.side != now.side
+        or old.matrix.m[0] != now.matrix.m[0]
+        or not (far <= COVER_STRIDE)
+        return now
+    keep.read = 1 - keep.turn
+    # Both middles lie on whole texels.
+    half := 0.5 * now.side.to_float()
+    ShadowStep(
+        matrix: old.matrix,
+        x: old.x,
+        y: old.y,
+        side: old.side,
+        ahead_x: ((old.matrix.m[12] - now.matrix.m[12]) * half).round().to_int(),
+        ahead_z: ((old.matrix.m[13] - now.matrix.m[13]) * half).round().to_int(),
+    )
+
+## The same square drawn somewhere else: its first texel at `x`, `y`.
+pub fn ShadowStep.laid_at(self, x int, y int) ShadowStep
+    ShadowStep(
+        matrix: self.matrix,
+        x: x,
+        y: y,
+        side: self.side,
+        ahead_x: self.ahead_x,
+        ahead_z: self.ahead_z,
+    )
+
 ## What a shader reads to find a place in the rain's square (std.gfx3d.85),
 ## 12 floats: `ax, ay, bx, by`, so that the world's `x`, `z` is at texel `x *
 ## ax + bx`, `z * ay + by` of the map; the first and last texel of the square
 ## each way; and `az, bz, bias, 1`, so that the world's `y` is at the depth `y
 ## * az + bz` and a place more than `bias` deeper than the map is under a
 ## cover. All 0 without a square. With `flip` the map's first row is at y = 1,
-## as Metal has it.
+## as Metal has it. The first and last texels of the picture before's square
+## are those of this picture's own, so that the cover ends where it would, as
+## long as every texel read (one more than `RAIN_EDGE` leaves) is in it: up to
+## 3 texels away.
 pub fn rain_slot(square ShadowStep?, flip bool = false) List[float]
     q := square else return [0.0 for _ in 0..12]
     m := q.matrix.m
     half := q.side.to_float() * 0.5
+    left := q.ahead_x.max(-3).min(3)
+    up := (if flip then 0 - q.ahead_z else q.ahead_z).max(-3).min(3)
     [
         m[0] * half,
         if flip then 0.0 - m[9] * half else m[9] * half,
         (m[12] + 1.0) * half + q.x.to_float(),
         (if flip then 1.0 - m[13] else m[13] + 1.0) * half + q.y.to_float(),
-        q.x.to_float(),
-        q.y.to_float(),
-        (q.x + q.side - 1).to_float(),
-        (q.y + q.side - 1).to_float(),
+        (q.x + left).to_float(),
+        (q.y + up).to_float(),
+        (q.x + left + q.side - 1).to_float(),
+        (q.y + up + q.side - 1).to_float(),
         m[6],
         m[14],
         RAIN_BIAS * (0.0 - m[6]),
@@ -8594,8 +8666,16 @@ fn folded(v float, period float) float
 ## (35); their ripple, steady part and share (36); the drops' number with its
 ## part (39); the light's color (40) and the alpha (43); `rain_slot` (44); the
 ## lamps (56); the fog's density, start, falloff and color (57); and from 64
-## eight a lamp: place and reach, color times strength.
-pub fn Scene.rain_block(self, seen Mat4, w int, h int, flip bool = false) List[float]
+## eight a lamp: place and reach, color times strength. `roof` is the rain's
+## square that is read, the scene's own without.
+pub fn Scene.rain_block(
+    self,
+    seen Mat4,
+    w int,
+    h int,
+    flip bool = false,
+    roof ShadowStep? = none,
+) List[float]
     mut out := [0.0 for _ in 0..RAIN_FLOATS]
     for i in 0..16
         out[i] = seen.m[i]
@@ -8646,7 +8726,10 @@ pub fn Scene.rain_block(self, seen Mat4, w int, h int, flip bool = false) List[f
     out[41] = sky.y * self.light.ambient + sun.y * glint
     out[42] = sky.z * self.light.ambient + sun.z * glint
     out[43] = RAIN_ALPHA
-    for i, v in rain_slot(self.rain_square(), flip: flip).enumerate()
+    mut under := self.rain_square()
+    if roof != none
+        under = roof
+    for i, v in rain_slot(under, flip: flip).enumerate()
         out[44 + i] = v
     # Fog (std.gfx3d.38) by the drop's distance.
     if fog := self.haze()

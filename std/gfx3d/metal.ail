@@ -142,6 +142,8 @@ SHADERS := """
     // neither its code nor its pictures.
     constant int dyes_worn [[function_constant(2)]];
     constant bool dyed = dyes_worn != 0;
+    // Whether it reads what keeps the rain off (gfx3d.EXTRA_COVER).
+    constant bool covers = (fx_set & 16384) != 0;
     static float3 rgb_of(float packed) \{
         uint c = uint(packed);
         return float3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0;
@@ -1047,7 +1049,8 @@ SHADERS := """
                            texture2d<float> cloud [[texture(13)]],
                            texture2d_array<float> dye_far [[texture(14), function_constant(dyed)]],
                            texture2d<float> dye_slots [[texture(15), function_constant(dyed)]],
-                           texture2d<float> dye_colors [[texture(16), function_constant(dyed)]]) \{
+                           texture2d<float> dye_colors [[texture(16), function_constant(dyed)]],
+                           depth2d<float> cover [[texture(17), function_constant(covers)]]) \{
         float3 n = normalize(in.n);
         float cut = in.mat.w;
         float3 px = dfdx(in.world);
@@ -1293,11 +1296,11 @@ SHADERS := """
                 // (w, z, x, y are the lower and upper row), summed in the
                 // order the reads were.
                 constexpr sampler four(coord::normalized, filter::nearest, address::clamp_to_edge);
-                float2 per = 1.0 / float2(map.get_width(), map.get_height());
-                float4 sw = map.gather(four, float2(ix, iz) * per);
-                float4 se = map.gather(four, float2(ix + 1, iz) * per);
-                float4 nw = map.gather(four, float2(ix, iz + 1) * per);
-                float4 ne = map.gather(four, float2(ix + 1, iz + 1) * per);
+                float2 per = 1.0 / float2(cover.get_width(), cover.get_height());
+                float4 sw = cover.gather(four, float2(ix, iz) * per);
+                float4 se = cover.gather(four, float2(ix + 1, iz) * per);
+                float4 nw = cover.gather(four, float2(ix, iz + 1) * per);
+                float4 ne = cover.gather(four, float2(ix + 1, iz + 1) * per);
                 float clear = 0.0;
                 clear += under <= sw.w ? over.x * along.x : 0.0;
                 clear += under <= sw.z ? over.y * along.x : 0.0;
@@ -2097,11 +2100,11 @@ SHADERS := """
         return t;
     }
     // Works out blade `here` of `lot` as gfx3d.Scene.grass_blade and
-    // Scene.grass_shown make it; false when nothing of it is drawn. `map` is read
+    // Scene.grass_shown make it; false when nothing of it is drawn. `cover` is read
     // only for weather that differs by place. With `one` only the color of the
     // pair `only` is worked out, the first of `w.color`, and no place in the map.
     static bool grass_worked(thread Worked& w, uint2 lot, uint here, int points, bool swap, bool one, int only,
-                             constant float* g, device const uint* land, constant float* field, depth2d<float> map) \{
+                             constant float* g, device const uint* land, constant float* field, depth2d<float> cover) \{
 
         uint square_tx = lot.x & 0xFFFFu;
         uint square_tz = lot.x >> 16;
@@ -2240,7 +2243,7 @@ SHADERS := """
         float widen = 1.0 / (share_root * sqrt(share_root));
         float keep = share * field[25] * dense;
         // Whether the sky is open over the root (gfx3d.rain_bare), one texel of
-        // the map: from 84 on is gfx3d.rain_slot, at 54 Scene.snow_cover.
+        // the cover: from 84 on is gfx3d.rain_slot, at 54 Scene.snow_cover.
         float3 ground_n = normalize(float3(-along_x, 1.0, -along_z));
         float open_sky = 1.0;
         float snowed = 0.0;
@@ -2249,7 +2252,7 @@ SHADERS := """
             float ty = root.z * g[85] + g[87];
             if (g[95] > 0.0 && tx >= g[88] + 6.0 && tx <= g[90] - 5.0 && ty >= g[89] + 6.0 && ty <= g[91] - 5.0) \{
                 float under = min(root.y * g[92] + g[93], 1.0) - g[94];
-                open_sky = under <= map.read(uint2(uint(tx), uint(ty))) ? 1.0 : 0.0;
+                open_sky = under <= cover.read(uint2(uint(tx), uint(ty))) ? 1.0 : 0.0;
             }
             snowed = g[54] * open_sky;
         }
@@ -2598,13 +2601,13 @@ SHADERS := """
                            device uint* out [[buffer(4)]],
                            device Row* rows [[buffer(5)]],
                            constant float* field [[buffer(9)]],
-                           depth2d<float> map [[texture(0), function_constant(grass_covered)]],
+                           depth2d<float> cover [[texture(0), function_constant(grass_covered)]],
                            threadgroup atomic_uint* alive [[threadgroup(0)]]) \{
         if (here < 8u) atomic_store_explicit(&alive[here], 0u, memory_order_relaxed);
         Worked w;
         uint2 lot = uint2(lots[which].square, lots[which].part);
         uint points = uint(told.points);
-        bool drawn = here <= (lot.y & 255u) && grass_worked(w, lot, here, int(points), told.swap > 0.5, false, 0, g, land, field, map);
+        bool drawn = here <= (lot.y & 255u) && grass_worked(w, lot, here, int(points), told.swap > 0.5, false, 0, g, land, field, cover);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (drawn) atomic_fetch_or_explicit(&alive[here >> 5], 1u << (here & 31u), memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2710,13 +2713,13 @@ SHADERS := """
                          constant Told& told [[buffer(2)]],
                          constant Lot* lots [[buffer(3)]],
                          constant float* field [[buffer(9)]],
-                         depth2d<float> map [[texture(0), function_constant(grass_covered)]]) \{
+                         depth2d<float> cover [[texture(0), function_constant(grass_covered)]]) \{
         uint2 lot = uint2(lots[which].square, lots[which].part);
         uint here = at >> 4;
         uint vid = at & 15u;
         int points = int(told.points);
         Worked w;
-        if (here > (lot.y & 255u) || !grass_worked(w, lot, here, points, told.swap > 0.5, true, int(vid >> 1), g, land, field, map))
+        if (here > (lot.y & 255u) || !grass_worked(w, lot, here, points, told.swap > 0.5, true, int(vid >> 1), g, land, field, cover))
             return grass_none();
         Sward made;
         made.pos = grass_at(vid, points, w.root, w.lean * w.tall, w.side, w.wide, w.head, w.broken, g);
@@ -2800,7 +2803,7 @@ SHADERS := """
     struct Rained \{ float4 pos [[position]]; float4 color [[flat]]; float along; float across; };
     vertex Rained rain_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                          constant float* b [[buffer(0)]],
-                         depth2d<float> map [[texture(0)]]) \{
+                         depth2d<float> cover [[texture(0)]]) \{
         float part = float(iid * 3266489917u) / 4294967296.0;
         float cls = part * 15.0;
         // The flakes come after the streaks.
@@ -2844,7 +2847,7 @@ SHADERS := """
             && tx >= b[48] + 6.0 && tx <= b[50] - 5.0
             && ty >= b[49] + 6.0 && ty <= b[51] - 5.0) \{
             float under = min(at.y * b[52] + b[53], 1.0) - b[54];
-            if (!(under <= map.read(uint2(uint(tx), uint(ty))))) alpha = 0.0;
+            if (!(under <= cover.read(uint2(uint(tx), uint(ty))))) alpha = 0.0;
         }
         float4 cx = float4(b[0], b[1], b[2], b[3]);
         float4 cy = float4(b[4], b[5], b[6], b[7]);
@@ -2912,7 +2915,7 @@ SHADERS := """
     struct Splashed \{ float4 pos [[position]]; float4 color [[flat]]; float2 uv; float2 gap [[flat]]; };
     vertex Splashed splash_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                              constant float* b [[buffer(0)]],
-                             depth2d<float> map [[texture(0)]]) \{
+                             depth2d<float> cover [[texture(0)]]) \{
         Splashed o;
         o.pos = float4(0.0, 0.0, -1.0, 1.0);
         o.color = float4(0.0);
@@ -2931,13 +2934,13 @@ SHADERS := """
         if (!(b[55] > 0.0
               && tx >= b[48] + 6.0 && tx <= b[50] - 5.0
               && ty >= b[49] + 6.0 && ty <= b[51] - 5.0)) return o;
-        float deep = map.read(uint2(uint(tx), uint(ty)));
+        float deep = cover.read(uint2(uint(tx), uint(ty)));
         // Flat ground only, so no rings on leaves (gfx3d.SPLASH_FLAT).
         float step_over = 0.07 * abs(b[52]);
-        if (abs(map.read(uint2(uint(tx) + 1, uint(ty))) - deep) > step_over
-            || abs(map.read(uint2(uint(tx) - 1, uint(ty))) - deep) > step_over
-            || abs(map.read(uint2(uint(tx), uint(ty) + 1)) - deep) > step_over
-            || abs(map.read(uint2(uint(tx), uint(ty) - 1)) - deep) > step_over) return o;
+        if (abs(cover.read(uint2(uint(tx) + 1, uint(ty))) - deep) > step_over
+            || abs(cover.read(uint2(uint(tx) - 1, uint(ty))) - deep) > step_over
+            || abs(cover.read(uint2(uint(tx), uint(ty) + 1)) - deep) > step_over
+            || abs(cover.read(uint2(uint(tx), uint(ty) - 1)) - deep) > step_over) return o;
         float y = (deep - b[53]) / b[52];
         float flat = length(float2(x - b[16], z - b[18]));
         float alpha = 1.4 * b[43] * (1.0 - age) * saturate(10.0 - flat)
@@ -4321,6 +4324,11 @@ pub struct Metal
     ## `AIL_3D_STAGES=1`: a line a frame on standard error with when the points
     ## and the pixels of each pass began and ended (`staged_encoder`); else 0.
     stages int = 0
+    ## The two drawings of what keeps the rain off, none until there is rain,
+    ## what is known of them, and the square this picture reads (std.gfx3d.85).
+    roofs List[int] = []
+    cover_keep gfx3d.CoverKeep
+    roof gfx3d.ShadowStep? = none
     ## Whether each square of the shadow map draws only what lies over it
     ## (std.gfx3d.96); `AIL_3D_SQUARE_CULL=0` draws every caster into each.
     culls_squares bool = true
@@ -4401,7 +4409,7 @@ pub struct Metal
     land_places gfx3d.GroundPlaces
     land_changed List[int] = []
     lawn_blades int = 0
-    ## A depth texture of one texel, for the grass of a frame without shadows.
+    ## A depth texture of one texel, for what may read a cover in a frame without.
     lawn_blank int = 0
     ## Grass (ADR 1884): the passes that work out its blades, for fields without
     ## and with a growth picture and both again for weather that differs by
@@ -5245,8 +5253,9 @@ fn worked_bytes(points int) int
 
 ## Works out the frame's blades of grass, each once for all its points, in a
 ## compute pass of its own before the main pass (ADR 1884); what draws nothing
-## is left out there. It reads the shadow map, and so waits for it, only for
-## weather that differs by place. Not for a sun without shadows (`encode_plain`).
+## is left out there. It reads nothing that this picture draws, or it would wait
+## for that: in weather that differs by place the cover the picture before drew
+## (ADR 1882). Not for a sun without shadows (`encode_plain`).
 fn Metal.work_grass(
     mut self,
     command int,
@@ -5274,7 +5283,7 @@ fn Metal.work_grass(
         eye: self.eye_used,
         lm: lm,
         slots: slots,
-        rain: gfx3d.rain_slot(scene.rain_square(), flip: true),
+        rain: gfx3d.rain_slot(self.roof, flip: true),
     )
     if self.lawn_tally == 0
         self.lawn_tally = room_buffer(self.device, TALLY_TURNS * 3 * TALLY_BYTES)
@@ -5341,7 +5350,7 @@ fn Metal.work_grass(
         msg3(enc, "setBytes:length:atIndex:", address(block), gfx3d.GRASS_FRAME_FLOATS * 4, 0)
         msg3(enc, "setBuffer:offset:atIndex:", self.land, 0, 1)
         if weathered
-            msg2(enc, "setTexture:atIndex:", self.map, 0)
+            msg2(enc, "setTexture:atIndex:", self.cover_or_blank()?, 0)
         # A bit for each blade of a lot.
         msg2(enc, "setThreadgroupMemoryLength:atIndex:", 32, 0)
         mut given := [0, 0, 0]
@@ -5476,21 +5485,6 @@ fn Metal.encode_plain(
     self.grass_ready(scene)?
     self.hold_land()?
     weathered := scene.grass_weathered()
-    if weathered and self.lawn_blank == 0
-        # MTLPixelFormatDepth32Float is 252; shader read is usage 1.
-        desc := msg4(
-            class_of("MTLTextureDescriptor"),
-            "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
-            252,
-            1,
-            1,
-            0,
-        )
-        msg1(desc, "setUsage:", 1)
-        msg1(desc, "setStorageMode:", 2)
-        self.lawn_blank = msg1(self.device, "newTextureWithDescriptor:", desc)
-        if self.lawn_blank == 0
-            return MetalError(why: "std.gfx3d.8: cannot make the grass's empty shadow map")
     floats := scene.grass_block(
         self.grounds,
         self.land_places.starts,
@@ -5516,7 +5510,7 @@ fn Metal.encode_plain(
         mut draws := 0
         msg3(enc, "setVertexBuffer:offset:atIndex:", self.land, 0, 1)
         if weathered
-            msg2(enc, "setVertexTexture:atIndex:", self.lawn_blank, 0)
+            msg2(enc, "setVertexTexture:atIndex:", self.cover_or_blank()?, 0)
         mut from := 0
         while from < tiles.len()
             field := tiles[from].field
@@ -5731,6 +5725,7 @@ pub fn open() Metal ! MetalError
         stages: if (env.get("AIL_3D_STAGES") else "") == "1" then stage_clock(device) else 0,
         culls_squares: (env.get("AIL_3D_SQUARE_CULL") else "") != "0",
         square_keep: gfx3d.SquareKeep(),
+        cover_keep: gfx3d.CoverKeep(),
         keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
         trips: (env.get("AIL_3D_TRIP") else "") == "1",
         lately: (env.get("AIL_3D_LATE") else "") != "0",
@@ -6787,6 +6782,7 @@ fn frame_values(
     glass_h int = 1,
     cloudy bool = false,
     walls gfx3d.Walls? = none,
+    roof gfx3d.ShadowStep? = none,
 ) List[float]
     mut block := List[float]()
     block.extend((vp else scene.camera.view_proj).m)
@@ -6841,8 +6837,8 @@ fn frame_values(
         block.extend(glass)
     else
         block.extend([0.0 for _ in 0..24])
-    # Where the rain's square of the shadow map lies (std.gfx3d.85).
-    block.extend(gfx3d.rain_slot(scene.rain_square(), flip: true))
+    # Where the rain's square lies in the cover that is read (std.gfx3d.85).
+    block.extend(gfx3d.rain_slot(roof, flip: true))
     # Whether the lamps are found by cells (std.gfx3d.87).
     # lots.y: what gives the pixels a metre covers at a distance
     # (std.gfx3d.89), then the finishes.
@@ -7302,7 +7298,50 @@ fn Metal.map_ready(mut self, held bool) ! MetalError
         self.wipe_depth = msg1(self.device, "newDepthStencilStateWithDescriptor:", wipe_desc)
         msg0(wipe_desc, "release")
 
-## Encodes the pass that draws the shadow map of `scene` into `command`.
+## A picture of `side` by `side` depths that is drawn into and read.
+fn depth_picture(device int, side int) int
+    # MTLPixelFormatDepth32Float is 252.
+    desc := msg4(
+        class_of("MTLTextureDescriptor"),
+        "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+        252,
+        side,
+        side,
+        0,
+    )
+    # Usage: shader read 1, render target 4. MTLStorageModePrivate is 2.
+    msg1(desc, "setUsage:", 5)
+    msg1(desc, "setStorageMode:", 2)
+    msg1(device, "newTextureWithDescriptor:", desc)
+
+## Which drawing of the rain's square this picture reads and which it draws
+## (std.gfx3d.85). They are pictures of their own and not a part of the shadow
+## map: the points of the main pass read the cover, and all of them wait for a
+## picture they read that the same frame draws (ADR 1882).
+fn Metal.turn_roof(mut self, scene gfx3d.Scene) ! MetalError
+    self.roof = none
+    square := scene.turn_cover(mut self.cover_keep) else return
+    if self.roofs.len() == 0
+        for _ in 0..2
+            made := depth_picture(self.device, gfx3d.SHADOW_SIZE / 2)
+            if made == 0
+                return MetalError(why: "std.gfx3d.14: cannot make the pictures of the rain's cover")
+            self.roofs.push(made)
+    self.roof = square.laid_at(0, 0)
+
+## The cover this picture's points read, or one texel that none of them reads.
+fn Metal.cover_or_blank(mut self) int ! MetalError
+    if self.roof != none
+        return self.roofs[self.cover_keep.read]
+    if self.lawn_blank == 0
+        self.lawn_blank = depth_picture(self.device, 1)
+        if self.lawn_blank == 0
+            return MetalError(why: "std.gfx3d.8: cannot make the empty cover")
+    self.lawn_blank
+
+## Encodes the pass that draws the shadow map of `scene` into `command`, or
+## with `roof` the one that draws what keeps the rain off (std.gfx3d.85), into
+## the picture whose turn it is.
 fn Metal.encode_map(
     mut self,
     command int,
@@ -7311,29 +7350,20 @@ fn Metal.encode_map(
     slots List[float],
     plan gfx3d.Plan,
     faces List[int] = [],
+    roof bool = false,
 ) ! MetalError
     # A square held from before (std.gfx3d.104) is kept as a lamp's held
     # squares are.
-    lamps_held := faces.any(|sides| sides != 63) or self.square_keep.draw.any(|drawn| not drawn)
+    lamps_held := not roof
+        and (faces.any(|sides| sides != 63) or self.square_keep.draw.any(|drawn| not drawn))
     self.map_ready(lamps_held)?
-    if self.map == 0
-        desc := msg4(
-            class_of("MTLTextureDescriptor"),
-            "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
-            252,
-            gfx3d.SHADOW_SIZE,
-            gfx3d.SHADOW_SIZE,
-            0,
-        )
-        # Usage: shader read 1, render target 4. MTLStorageModePrivate is 2.
-        msg1(desc, "setUsage:", 5)
-        msg1(desc, "setStorageMode:", 2)
-        self.map = msg1(self.device, "newTextureWithDescriptor:", desc)
+    if self.map == 0 and not roof
+        self.map = depth_picture(self.device, gfx3d.SHADOW_SIZE)
         if self.map == 0
             return MetalError(why: "std.gfx3d.14: cannot make the shadow map")
     pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
     zs := msg0(pass_desc, "depthAttachment")
-    msg1(zs, "setTexture:", self.map)
+    msg1(zs, "setTexture:", if roof then self.roofs[self.cover_keep.turn] else self.map)
     # Clear (2) to the default 1, and keep the result (store is 1). With a
     # lamp's squares held the map is loaded (1), and every other square is
     # emptied before it is drawn.
@@ -7351,7 +7381,14 @@ fn Metal.encode_map(
         # reference.
         inner := mem.cast(pool_take(self.spare, 4 * 8), 0)
         port := pool_take(self.spare, 48)
-        for part in gfx3d.map_parts(scene, squares, plan, flip: true, lamps: self.lamps_now)
+        for one in gfx3d.map_parts(scene, squares, plan, flip: true, lamps: self.lamps_now)
+            if one.rain != roof
+                continue
+            mut part := one
+            if roof
+                # Its picture holds nothing else.
+                part.x = 0
+                part.y = 0
             if part.step >= 0
                 and part.step < self.square_keep.draw.len()
                 and not self.square_keep.draw[part.step]
@@ -8036,6 +8073,8 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
     msg1(enc, "setFrontFacingWinding:", 1)
     if scene.light.shadows
         msg2(enc, "setFragmentTexture:atIndex:", self.map, 0)
+    if self.roof != none
+        msg2(enc, "setFragmentTexture:atIndex:", self.roofs[self.cover_keep.read], 17)
     self.bind_probes(enc, scene)
     # What a veil reads of the surfaces behind it (std.gfx3d.68): the depths
     # `encode_creases` wrote, or anything where none is read.
@@ -8779,11 +8818,18 @@ fn Metal.run(
         self.loaded.len() * 65536 + self.textures.len() + (if self.map == 0 then 1 << 40 else 0),
     )
     slots := gfx3d.shadow_slots(squares, flip: true)
+    if side == none
+        self.turn_roof(scene)?
+    else
+        # A live environment's side has no cover.
+        self.roof = none
     # The shadow map has its own command buffer, so that its GPU time is known.
     mut first_command := command
     if shadows
         first_command = msg0(self.queue, "commandBuffer")
         self.encode_map(first_command, scene, squares, slots, plan, faces: self.lamp_keep[0].faces)?
+        if self.roof != none
+            self.encode_map(first_command, scene, squares, slots, plan, roof: true)?
         msg0(first_command, "commit")
     c4 := time.mono_ns()
     mut draws := 0
@@ -8879,6 +8925,7 @@ fn Metal.run(
                     1.0,
                     slots,
                     last: last_copy,
+                    roof: self.roof,
                     vp: shaken,
                     eye: self.eye_used,
                 ))
@@ -8934,6 +8981,7 @@ fn Metal.run(
                         slots,
                         last: last_copy,
                         walls: walls,
+                        roof: self.roof,
                         vp: shaken,
                         eye: self.eye_used,
                         tall: h.to_float(),
@@ -9023,6 +9071,7 @@ fn Metal.run(
                     slots,
                     last: last_copy,
                     walls: walls,
+                    roof: self.roof,
                     vp: (if laying then gfx3d.laid_matrix(shaken, scene.camera.eye()) else shaken),
                     eye: self.eye_used,
                     tall: h.to_float(),
@@ -9069,6 +9118,7 @@ fn Metal.run(
                 slots,
                 last: last_copy,
                 walls: walls,
+                roof: self.roof,
                 vp: shaken,
                 eye: self.eye_used,
                 tall: h.to_float(),
@@ -9111,6 +9161,7 @@ fn Metal.run(
                         2.0,
                         slots,
                         last: last_copy,
+                        roof: self.roof,
                         vp: shaken,
                         eye: self.eye_used,
                         tall: h.to_float(),
@@ -9148,7 +9199,7 @@ fn Metal.run(
                 indices += self.loaded[on].count * run.count
         streaks := scene.fallen()
         if streaks > 0
-            mut seen := scene.rain_block(shaken, self.w, self.h, flip: true)
+            mut seen := scene.rain_block(shaken, self.w, self.h, flip: true, roof: self.roof)
             seen[63] = if swap then 1.0 else 0.0
             rained := pool_take(self.spare, gfx3d.RAIN_FLOATS * 4)
             put_floats(rained, seen)
@@ -9156,8 +9207,8 @@ fn Metal.run(
             msg1(enc, "setDepthStencilState:", self.clear_depth)
             msg1(enc, "setCullMode:", 0)
             msg3(enc, "setVertexBytes:length:atIndex:", address(rained), gfx3d.RAIN_FLOATS * 4, 0)
-            if self.map != 0
-                msg2(enc, "setVertexTexture:atIndex:", self.map, 0)
+            # Read only where the block has a square (`Metal.roof`).
+            msg2(enc, "setVertexTexture:atIndex:", self.cover_or_blank()?, 0)
             # MTLPrimitiveTypeTriangleStrip is 4.
             msg4(enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:", 4, 0, 4, streaks)
             draws += 1
@@ -9178,6 +9229,7 @@ fn Metal.run(
                 swap,
                 1.0,
                 slots,
+                roof: self.roof,
                 vp: shaken,
                 eye: self.eye_used,
                 tall: h.to_float(),

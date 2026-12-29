@@ -2263,7 +2263,7 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
     game.light.dir = high
     game.light.shadows = true
     # And the rain kept off what lies under the boxes (std.gfx3d.85).
-    game.rain_cover = gfx3d.RainCover(size: 24.0)
+    game.rain_cover = gfx3d.RainCover(size: 24.0, late: false)
     say("rain cover: on {game.covered()}")
     mut roofed := gpu.render(game, 256, 256)?
     for _ in 0..12
@@ -4056,6 +4056,18 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         if times := timed
             sent = times.blades
         say("grass (round {round}): {off} of 256 blocks differ {off < 8}, worst {worst}, {changed > 20000} drawn, {sent > 100000} sent")
+        # The least snow has another copy of the blades' shaders draw them, on
+        # Metal with the cover bound to the points (ADR 1882): one picture.
+        if round == 3
+            scene.snow_cover = 0.000000001
+            c := gpu.render(scene, 256, 256)?
+            scene.snow_cover = 0.0
+            mut apart := 0
+            for y in 0..256
+                for x in 0..256
+                    if not near(a.pixel(x, y), c.pixel(x, y))
+                        apart += 1
+            say("grass (whoever looks up the shadow): {apart} pixels differ {apart == 0}")
     scene.grass = []
     scene.wetness = 0.0
     scene.puddles = none
@@ -4150,7 +4162,7 @@ fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
         # Its haze greys the blades too.
         scene.snow = if round == 2 then 0.8 else 0.0
         scene.wetness = if round == 1 or round == 4 then 1.0 else 0.0
-        scene.rain_cover = if round > 0 then gfx3d.RainCover() else none
+        scene.rain_cover = if round > 0 then gfx3d.RainCover(late: false) else none
         scene.light.shadows = round > 0
         if round == 3
             gpu.set_ground(land, gfx3d.ground([0.1 for _ in 0..33 * 33], 33, 64.0, cover: path))
@@ -5082,6 +5094,112 @@ fn faded(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
                 neither += 1
     say("fade: at a half {left} of {own} pixels left {(left * 2 - own).abs() * 50 < own}, the same ones as on the CPU {agree} of {own} {agree == own}; one going and one coming {first} and {next}, neither {neither} {neither == 0 and (first * 4 - own * 3).abs() * 25 < own}; gone with its shadow left, {shadow} pixels {shadow > 100}")
 
+## How many pixels of the two pictures differ at all, and by how much the
+## most: levels of 255.
+fn unlike(a image.Image, b image.Image)(int, int)
+    mut off := 0
+    mut worst := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            pa := a.pixel(x, y)
+            pb := b.pixel(x, y)
+            if pa == pb
+                continue
+            off += 1
+            for c in 0..3
+                worst = worst.max((((pa >> (c * 8 + 8)) & 255) - ((pb >> (c * 8 + 8)) & 255)).abs())
+    (off, worst)
+
+## The cover over rain and snow as the picture before had it (std.gfx3d.85,
+## ADR 1882): a gate slides under the sky over wet or snowy ground, grass,
+## streaks and splashes. A picture whose gate stood still, the first with rain
+## the one after a step of the camera and the one after it jumped are what
+## `late: false` gives, to the bit;
+## the one after a step of the gate is the processor's as nearly as any.
+fn covered_late(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(64.0, 0.2, 64.0))
+    floor_there := cpu.add_mesh(gfx3d.box(64.0, 0.2, 64.0))
+    gate := gpu.add_mesh(gfx3d.box(4.0, 0.2, 4.0))
+    gate_there := cpu.add_mesh(gfx3d.box(4.0, 0.2, 4.0))
+    flat := gfx3d.ground([0.1 for _ in 0..33 * 33], 33, 64.0)
+    land := gpu.add_ground(flat)
+    land_there := cpu.add_ground(flat)
+    # Where the gate is, whether it is wet, and where the camera is.
+    steps := [
+        ("dry", 30.0, false, 18.0),
+        ("the first picture of rain", 30.0, true, 18.0),
+        ("nothing moved", 30.0, true, 18.0),
+        ("the gate moved", 30.5, true, 18.0),
+        ("the gate stands again", 30.5, true, 18.0),
+        ("the camera walks", 30.5, true, 18.1),
+        ("the camera runs", 30.5, true, 18.5),
+        ("the camera jumped and the gate moved", 33.0, true, 26.0),
+    ]
+    for snow in [false, true]
+        name := if snow then "snow" else "rain"
+        # A renderer of its own would draw each picture's own cover; the same one
+        # must not be asked in between, or it would remember that.
+        mut late := List[image.Image]()
+        mut there := List[image.Image]()
+        mut own := List[image.Image]()
+        for way in 0..3
+            for _, at, wet, z in steps
+                mut field := gfx3d.Grass(
+                    ground: if way == 1 then land_there else land,
+                    at: gfx3d.v3(0.0, 0.0, 0.0),
+                    reach: 30.0,
+                )
+                field.density = 200.0
+                cam := gfx3d.camera(
+                    gfx3d.v3(32.0, 3.0, z),
+                    gfx3d.v3(32.0, 0.3, z + 12.0),
+                    55.0,
+                    1.0,
+                )
+                mut scene := gfx3d.Scene(
+                    camera: cam,
+                    items: [
+                        gfx3d.Instance(
+                            mesh: if way == 1 then floor_there else floor,
+                            at: gfx3d.v3(32.0, 0.0, 32.0),
+                            color: 0x605040,
+                        ),
+                        gfx3d.Instance(
+                            mesh: if way == 1 then gate_there else gate,
+                            at: gfx3d.v3(at, 3.2, 27.0),
+                            color: 0x808080,
+                        ),
+                    ],
+                    light: gfx3d.default_light(),
+                    background: 0x203040,
+                )
+                scene.light.shadows = true
+                scene.time = 1.0
+                scene.rain_cover = gfx3d.RainCover(late: way < 2)
+                if snow
+                    scene.grass = [field]
+                    if wet
+                        scene.snow_cover = 0.7
+                        scene.snow = 0.5
+                elif wet
+                    scene.wetness = 1.0
+                    scene.puddles = gfx3d.Puddles(amount: 0.8)
+                    scene.rain = 1.0
+                    scene.splashes = 1.0
+                if way == 1
+                    there.push(cpu.render(scene, 256, 256)?)
+                elif way == 0
+                    late.push(gpu.render(scene, 256, 256)?)
+                else
+                    own.push(gpu.render(scene, 256, 256)?)
+        for k in 0..steps.len()
+            off, worst := unlike(late[k], own[k])
+            same := k != 3 and k != 6
+            apart, most, _ := blocks_off(late[k], there[k], late[k])
+            told := if same then "the same as with its own cover {off < 5 and worst < 2} ({off} pixels, worst {worst})" elif k
+                == 3 then "{off} pixels off its own cover's, {off > 50}, worst {worst} levels" else "{off} pixels off its own cover's, worst {worst} levels, {off < 100}"
+            say("late cover ({name}, {steps[k].0}): {told}; {apart} of 256 blocks off the processor's {apart < 4}, worst {most}")
+
 ## Rain in the air (std.gfx3d.116): under a roof and in the open, the GPU's
 ## streaks against the CPU's. Their edges differ, so what is held is that few
 ## pixels do and that the pictures are as bright.
@@ -5111,7 +5229,7 @@ fn rained(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
             mut scene := gfx3d.scene(camera, items, 0x203040)
             scene.light.shadows = true
             scene.rain = 1.0
-            scene.rain_cover = gfx3d.RainCover()
+            scene.rain_cover = gfx3d.RainCover(late: false)
             scene.wind = gfx3d.v3(1.0, 0.0, 0.3)
             scene.time = 1.0
             pictures.push(
@@ -5405,7 +5523,7 @@ fn fine_relief(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Render
         scene.wetness = wetness
         scene.snow_cover = if name.contains("snow") then 0.35 else 0.0
         # The upper two keep the rain off the lower two.
-        scene.rain_cover = if name.contains("cover") then gfx3d.RainCover() else none
+        scene.rain_cover = if name.contains("cover") then gfx3d.RainCover(late: false) else none
         scene.light.shadows = name.contains("cover")
         bare := name.contains("corner")
         scene.occlusion = if bare then gfx3d.Occlusion(radius: 0.5, strength: 1.0) else none
@@ -5634,7 +5752,7 @@ fn lying_snow(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderE
                 at: gfx3d.v3(-2.0, 1.2, 0.0),
                 color: 0x303030,
             ))
-            scene.rain_cover = gfx3d.RainCover()
+            scene.rain_cover = gfx3d.RainCover(late: false)
             scene.light.shadows = true
         mut apart := 0
         mut changed := 0
@@ -5947,6 +6065,7 @@ fn main() ! render.RenderError
     patched(mut gpu, mut cpu)?
     veiled(mut gpu, mut cpu)?
     rained(mut gpu, mut cpu)?
+    covered_late(mut gpu, mut cpu)?
     rain_placed(mut gpu, mut cpu)?
     snowed(mut gpu, mut cpu)?
     settled(mut gpu, mut cpu)?

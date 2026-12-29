@@ -150,7 +150,23 @@ def named(out):
         if not re.search(rf"\b{name}\(", (out / f"gfx3d_{library}.metal").read_text()):
             print(f"std/gfx3d/metal.ail: no `{name}` in the library `{library}`")
             wrong = 1
-    return max(wrong, kept(text))
+    return max(wrong, kept(text), waits(text))
+
+
+def waits(text):
+    """Whether a vertex function reads a texture that is not known to. One that a picture draws and its main pass's points
+    read holds back all the points of the pass until it is drawn, behind the picture before (ADR 1884): on Apple's chips
+    the points then no longer run beside the pixels of the picture before. Those here read the cover over rain and
+    snow, which the picture before drew (ADR 1882)."""
+    known = {"rain_v", "splash_v"}
+    wrong = 0
+    for name, taken in re.findall(r"^    vertex \w+ (\w+)\((.*?)\) \\\{", text, re.M | re.S):
+        # A texture that is there only in the copies of `grass_v`.
+        textures = re.findall(r"\[\[texture\(\d+\)(?!, function_constant\(grass_covered\))", taken)
+        if textures and name not in known:
+            print(f"std/gfx3d/metal.ail: the points of `{name}` read a texture; see ADR 1884")
+            wrong = 1
+    return wrong
 
 
 def kept(text):
