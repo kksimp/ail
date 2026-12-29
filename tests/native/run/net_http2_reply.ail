@@ -1,7 +1,8 @@
 # std.net.http2.13 and std.net.http2.19: `reply` sends a whole response, `respond_fields` takes a
 # list whose names may repeat (`set-cookie`), in both modes; with `ServeOpts.fields_only` a
 # parallel handler finds the request in `fields` alone. The client's window is 10 bytes, so the
-# 25-byte body waits for WINDOW_UPDATEs. Then 40 streams at once each get their own answer.
+# 25-byte body waits for WINDOW_UPDATEs. A handler that traps in a task of its own ends its stream
+# with a 500. Then 40 streams at once each get their own answer.
 use std.net.http2
 
 COOKIES := [
@@ -28,6 +29,10 @@ fn on_stream(s http2.Stream)
             print("write: {err}")
         s.finish({"x-end": "yes"}) else err
             print("finish: {err}")
+    elif s.path == "/trap"
+        # The handler's task ends, the stream gets a 500 and the connection goes on.
+        none_here := List[int]()
+        print(none_here[s.fields.len()])
     elif s.path == "/bad"
         s.reply(200, [http2.Field(name: "x", value: "a\r\nb: c")], b"x") else err
             print("bad: {err.kind}")
@@ -157,7 +162,10 @@ fn round(name str, opts http2.ServeOpts) !
     mut d := http2.decoder()
     c.conn.write_bytes(PREFACE + frame(4, 0, 0, b"\x00\x04\x00\x00\x00\x0a"))?
     mut sid := 1
-    for target in ["/long", "/empty", "/parts", "/bad", "/q?a=1"]
+    for target in ["/long", "/empty", "/parts", "/trap", "/bad", "/q?a=1"]
+        # A trap in a handler that runs in the connection's own task ends the connection.
+        if target == "/trap" and not opts.parallel
+            continue
         c.ask(mut d, sid, target)?
         sid += 2
     print("{c.many(101, 40)?} of 40")

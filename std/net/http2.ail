@@ -2286,14 +2286,10 @@ fn par_read(conn net.Conn, got Channel[Got], stop Atomic[int], idle_ms int)
 ## A handler call in a task of its own, so that a trap ends the stream, not
 ## the connection. The connection's task hears of its end from the `defer`,
 ## which runs after a trap too (own.defer.1), with `code` still 1.
-fn par_call(peer str, sid int, fields List[Field], link Link, fields_only bool, handler fn(Stream))
+fn par_call(peer str, sid int, fields List[Field], link Link, handler fn(Stream))
     mut code := 1
     defer link.cmds.send(done_cmd(sid, link, code))
     link.turns.begin()
-    if fields_only
-        handler(bare_stream(peer, sid, fields, link))
-        code = 0
-        return
     st := StreamState(
         fields: fields,
         data: List[u8](),
@@ -2316,6 +2312,16 @@ fn par_call(peer str, sid int, fields List[Field], link Link, fields_only bool, 
         protocol: protocol_of(fields),
         link: link,
     ))
+    code = 0
+
+## A `ServeOpts.fields_only` handler call in a task of its own, as `par_call`. The `Stream` is
+## made by the connection's task and handed over whole, so the fields are copied once, out of
+## the session, and not again inside the task.
+fn par_bare(strm Stream, link Link, handler fn(Stream))
+    mut code := 1
+    defer link.cmds.send(done_cmd(strm.id, link, code))
+    link.turns.begin()
+    handler(strm)
     code = 0
 
 ## `Stream` for `ServeOpts.fields_only`: `headers` and `query` stay empty.
@@ -2676,7 +2682,11 @@ fn par_serve(first Session, opts ServeOpts, handler fn(Stream)) ! H2Error
             )
             s.busy += 1
             turns.fresh.add(1)
-            g.add(spawn par_call(s.peer, sid, s.streams[sid].fields, link, bare, handler))
+            if bare
+                strm := bare_stream(s.peer, sid, s.streams[sid].fields, link)
+                g.add(spawn par_bare(strm, link, handler))
+            else
+                g.add(spawn par_call(s.peer, sid, s.streams[sid].fields, link, handler))
         # The frames of the calls that are ready go out in one write, not one each
         # (std.net.http2.19): a reply's head, body and end, and those of other streams.
         if batch < PAR_BATCH
