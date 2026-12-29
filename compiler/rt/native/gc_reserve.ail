@@ -24,6 +24,12 @@ fn gc_reserve(mb int)
         os_usage_trap("mem.gc.13", "gc.reserve takes 0 to 1048576 megabytes")
     rs_lock()
     hset(RS_BUSY, hs(RS_BUSY) + 1)
+    while hs(HV_PG) != 0
+        # The piece in hand is no free page now, and must not be touched. No new one comes (`RS_BUSY`).
+        rs_unlock()
+        hv_wait()
+        rs_lock()
+        hv_finish()
     rs_find((mb * 1048576 + PAGE - 1) / PAGE)
     mut at := rs_take()
     while at != 0

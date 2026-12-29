@@ -8,21 +8,24 @@
 ## time they come to the slow path. Giving 1.4 GB back in one call took 51 ms, and every thread
 ## that allocated waited for it.
 ##
-## A piece in hand is the address range `HV_A` to `HV_B`, set under the lock; the one who gives it
-## back clears `HV_B` when the system's call is over. Its pages are free and marked `HG_GIVEN`
-## before the lock is let go, so whoever takes a page meets them in `hg_reuse`, which waits for the
-## call when the page is in the piece (`hv_wait`): one piece long at most.
+## The pages of the piece in hand are tagged `HV_TAG` in the page table and off the free-run index
+## before the lock is let go: nobody is handed one, so nobody waits for the system's call. After it
+## the lock is taken again for a moment and they are free pages marked `HG_GIVEN` (`hv_finish`).
+## Until 2026-12-29 they were free ones at once, and a taker waited for the call with the lock held:
+## when the giver lost its processor inside the call, every thread that allocated waited too.
 
 # Words of the heap state block.
 ## The next page to look at, and the end of the pages the last collection looked at (`HV_AT` at or
 ## past `HV_END`: nothing left).
 HV_AT := 513
 HV_END := 514
-## The piece in hand; `HV_B` is 0 when there is none.
+## The piece in hand: the addresses the system is told about, `HV_B` 0 once its call is over, and the
+## pages, as `first * 256 + pages`, 0 when no piece is in hand.
 HV_A := 515
 HV_B := 516
-## 1 once a thread waited for the piece in hand (`gsc_hold_giver`).
-HV_MET := 517
+HV_PG := 517
+## The page table's tag of those pages: neither free nor a block's, so every walk steps over them.
+HV_TAG := 7
 ## Pages of a piece (half a megabyte), and pages looked at in one hold of the lock.
 HV_PIECE := 32
 HV_LOOK := 2048
@@ -95,19 +98,40 @@ fn hv_window(keep int, top_i int) int
 fn hv_owed() bool
     hs(HV_AT) < hs(HV_END) and hs(H_MARKING) == 0 and hs(H_SWTOP) == 0 and hs(RS_BUSY) == 0
 
-## The caller is about to use the `n` bytes at `p`, the lock held: wait for a piece in hand that
-## holds any of them.
-fn hv_wait(p int, n int)
-    b := heap_state() + 8 * HV_B
-    e := atomic_load(b)
-    if e == 0 or p >= e or p + n <= hs(HV_A)
-        return
-    atomic_store(heap_state() + 8 * HV_MET, 1)
-    while atomic_load(b) == e
+## Wait until the system's call for the piece in hand is over. For the two callers that cannot do
+## without its pages: a program at its memory cap (`heap_pages_try`), and `gc.reserve`, which touches
+## every page between two free ones. The one who gives needs no lock to end the wait.
+fn hv_wait()
+    while atomic_load(heap_state() + 8 * HV_B) != 0
         cpu_pause()
 
-## Find the next piece and mark its pages given; the caller holds the lock. False when this look
-## found none.
+## The system's call is over: the pages of the piece are free again. The caller holds the lock; does
+## nothing when there is no piece or its call still runs.
+fn hv_finish()
+    pg := hs(HV_PG)
+    if pg == 0 or atomic_load(heap_state() + 8 * HV_B) != 0
+        return
+    first := pg / 256
+    n := pg % 256
+    pt := hs(H_PAGES)
+    pm := hs(H_PMARK)
+    mut new := 0
+    for i in first..first + n
+        # The pages in front may have been given before (`hv_take`).
+        if load8(pm + i) != HG_GIVEN
+            store8(pm + i, HG_GIVEN)
+            new += 1
+        store64(pt + 8 * i, 0)
+    hset(HG_OUT, hs(HG_OUT) + new)
+    hset(HV_NGIVE, hs(HV_NGIVE) + new)
+    hset(HV_PG, 0)
+    hr_free(first, first + n)
+    if hs(H_HINT) > first
+        hset(H_HINT, first)
+    hset(H_NOFIT, 0)
+
+## Find the next piece and take its pages out of reach; the caller holds the lock. False when this
+## look found none.
 fn hv_take() bool
     pt := hs(H_PAGES)
     pm := hs(H_PMARK)
@@ -131,10 +155,6 @@ fn hv_take() bool
     if run < HG_RUN
         return false
     first := pi - run
-    for k in 0..run
-        store8(pm + first + k, HG_GIVEN)
-    hset(HG_OUT, hs(HG_OUT) + run)
-    hset(HV_NGIVE, hs(HV_NGIVE) + run)
     # The system's page a piece shares with free pages given before it goes back too: else half a
     # megabyte would leave up to one behind at every piece.
     start := base + first * PAGE
@@ -147,10 +167,15 @@ fn hv_take() bool
         k -= 1
     a := if base + k * PAGE <= low then low else low + HG_ALIGN
     b := (base + pi * PAGE) / HG_ALIGN * HG_ALIGN
+    for i in k..pi
+        store64(pt + 8 * i, HV_TAG)
+    hr_use(k, pi)
+    hset(HV_PG, k * 256 + pi - k)
     if b <= a
+        # Nothing to tell the system: the next piece takes these pages with it.
+        hv_finish()
         return false
     hset(HV_A, a)
-    hset(HV_MET, 0)
     atomic_store(heap_state() + 8 * HV_B, b)
     true
 
@@ -161,8 +186,8 @@ fn hv_step() bool
     if many
         lock(global(ALLOC_LOCK))
         atomic_store(global(ALLOC_OWNER), thread_id())
-    mine := hv_owed() and hs(HV_B) == 0 and hv_take()
-    more := hv_owed() and (mine or hs(HV_B) == 0)
+    mine := hv_owed() and hs(HV_PG) == 0 and hv_take()
+    more := hv_owed() and (mine or hs(HV_PG) == 0)
     a := hs(HV_A)
     b := hs(HV_B)
     if many
@@ -171,8 +196,15 @@ fn hv_step() bool
     if mine
         gsc_hold_giver(a)
         hg_advise(a, b)
-        # The release store that ends the piece: a taker that sees it takes the page after the call.
+        # The release store that ends the call: who sees it may make the pages free.
         atomic_store(heap_state() + 8 * HV_B, 0)
+        if many
+            lock(global(ALLOC_LOCK))
+            atomic_store(global(ALLOC_OWNER), thread_id())
+        hv_finish()
+        if many
+            atomic_store(global(ALLOC_OWNER), 0)
+            unlock(global(ALLOC_LOCK))
     more
 
 ## After an allocation on the slow path, the lock let go: with no idle worker to do it, this thread
