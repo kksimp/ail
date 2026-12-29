@@ -890,7 +890,7 @@ fn main()
 ```
 
 **std.env.4** — `program() str` returns the program's file path as it was
-given to `ail run`. *(ADR 0159)*
+given to `ail run`. A program that this one starts has its own path, not that one. *(ADR 0159)*
 
 ```ail rules=std.env.4
 use std.env
