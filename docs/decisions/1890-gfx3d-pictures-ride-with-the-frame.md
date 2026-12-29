@@ -21,6 +21,19 @@ frame of 24 ms, 23.6 of it in the draw call, when a picture of 1024 by 1024 pixe
 - Pictures count toward the 64 MB that may wait, and under a load limit as 100 ns for each KB, both as meshes do.
 - The staging buffer of its own is gone.
 
+## Measured
+
+`tools/job3d/clouds.ail` on an RTX 3070 at 2560x1440, a side of a live environment being drawn, the middle of the frames:
+
+| | before | after |
+|---|---|---|
+| no picture | 8.3 ms | 8.3 ms |
+| a picture of 5.6 MB replaced | 10.4 ms | 8.8 ms |
+| a new one of 5.6 MB | 9.7 ms | 9.5 ms |
+
+A new one costs 0.7 ms more than one replaced: its image and memory are made. No frame of the old build came near the
+24 ms the game met once, so this does not show that frame cured.
+
 ## Rejected
 
 - **Pictures in shared blocks of memory, as meshes.** A picture has one allocation, made in the frame it arrives. Images and
