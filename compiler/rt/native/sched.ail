@@ -203,6 +203,16 @@ fn det_deadlock(d int, report bool)
         flush_to(2)
         sys_exit(1)
 
+## A deterministic run holds a thread for each unfinished task, so it has a limit
+## that a free run does not (conc.sched.3).
+fn det_full()
+    flush()
+    out_str("trap[conc.sched.3]: --deterministic and --schedule run at most ")
+    out_int(MAXW)
+    out_str(" unfinished tasks at once; run without them, or wait for tasks before starting more\n")
+    flush_to(2)
+    sys_exit(1)
+
 ## `task_start` in a deterministic run: hand the task to an idle worker or a new one, and either
 ## switch to it now (the spawner is first in line again) or leave it in the line.
 fn det_spawn(p int, rec int)
@@ -217,7 +227,7 @@ fn det_spawn(p int, rec int)
     else
         idx := load64(p + P_LIVE)
         if idx >= MAXW
-            fail(1, 0, 0)
+            det_full()
         store64(p + P_LIVE, idx + 1)
         slot = idx + 1
         store64(d + D_ASSIGN + 8 * slot, rec)
