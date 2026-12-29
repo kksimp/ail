@@ -1693,6 +1693,16 @@ fn Gate.misc(mut self, tmp str)
         if x.status != 0 or not x.out.ends_with("4 passed, 0 failed\n")
             self.red("schedule cancel seed {seed}", x.out)
 
+    # conc.sched.3: more unfinished tasks than a scheduled run holds is said, not "out of memory".
+    full := "tests/schedule/full.ail"
+    free := ail_run(["run", full]) else return
+    if free.status != 0 or free.out != "3160\n"
+        self.red("80 tasks, free schedule", "exit {free.status}\n{free.out}{free.err}")
+    for schedule in ["--schedule=fixed", "--schedule=random:1"]
+        y := ail_run(["run", schedule, full]) else return
+        if y.status != 1 or not y.err.starts_with("trap[conc.sched.3]:")
+            self.red("80 tasks, {schedule}", "exit {y.status}\n{y.out}{y.err}")
+
 ## The documentation checks in tools/ (doc_scripts.rs, ported; ADR 0002), and what mac-gate.sh picks to run (ADR 1658).
 fn Gate.docs(mut self)
     if (env.get("OS") else "") != "Windows_NT"
