@@ -3211,7 +3211,9 @@ bytes, and `load(bytes)` gives the probes back, or `none`. A renderer takes a
 copy with `add_probes`, `update_probes` replaces it, and `Scene.probes` names
 it: where a box holds a place (up to half a spacing past its outer probes,
 fading out over the next), the probes' light stands in for the ambient light of
-lit items, items with a shader included. A scene without probes is drawn as
+lit items, items with a shader included. Only the light of the
+place is replaced: what an item gives off itself (`Instance.glow`) is added as
+without probes, and a mirrored sky (std.gfx3d.48) holds none of it. A scene without probes is drawn as
 before. A place in a cell that is not clean costs a graphics card more, so a
 game lays its grids inside its rooms where it can. *(ADR 1806)*
 

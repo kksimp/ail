@@ -1,0 +1,97 @@
+## What an item gives off itself (`Instance.glow`) is no light of its place
+## (std.gfx3d.94): probes leave it as it is, and a glossy surface mirrors the
+## sky without it (std.gfx3d.48). A graphics card shows what the software
+## renderer shows, with probes that have walls and with probes that have none.
+## Nothing opens on the screen; every true or false should say true.
+##
+##     ./ail run tools/job3d/glow.ail [FOLDER]
+
+use std.fs
+use std.gfx3d
+use std.gfx3d.probes
+use std.gfx3d.render
+
+fn street(mut r render.Renderer, glow float, mirror float) gfx3d.Scene
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xc0c0b0, glow: glow / 4.0),
+        gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(-1.0, 0.5, 0.0),
+            color: 0xc08060,
+            glow: glow,
+            shine: 1.0,
+        ),
+        gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(1.5, 0.5, -1.0),
+            color: 0x8090c0,
+            glow: glow,
+            shine: 1.0,
+            shade: false,
+        ),
+    ]
+    camera := gfx3d.camera(gfx3d.v3(0.0, 3.0, 6.0), gfx3d.v3(0.0, 0.5, 0.0), 55.0, 16.0 / 9.0)
+    mut scene := gfx3d.scene(camera, items, 0x88aadd)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.7, -0.62, -0.1),
+        ambient: 0.15,
+        diffuse: 0.3,
+        mirror: mirror,
+    )
+    scene
+
+fn grid() probes.Grid
+    probes.grid(gfx3d.v3(-4.0, 0.3, -4.0), gfx3d.v3(1.3, 0.9, 1.3), 7, 3, 7)
+
+## Probes that hide the sky and send no light back: a dark room.
+fn dark() probes.Probes
+    g := grid()
+    probes.in_the_open(g, [0.0 for _ in 0..g.len() * 18], [1.0 for _ in 0..g.len()])
+
+## Probes traced among the street's items, so that some cells have walls.
+fn traced(scene gfx3d.Scene) probes.Probes
+    meshes := [gfx3d.box(12.0, 0.2, 12.0), gfx3d.box(1.0, 1.0, 1.0), gfx3d.box(1.0, 1.0, 1.0)]
+    mut held := probes.probes([grid()])
+    world := probes.world(meshes, scene)
+    while held.fill(world, scene, 64) > 0
+        _ := 0
+    held
+
+## The mean brightness of a picture, 0 to 255.
+fn light_of(a bytes) float
+    mut sum := 0
+    for i, v in a.to_list().enumerate()
+        if i % 4 < 3
+            sum += v.to_int()
+    sum.to_float() / (a.len() / 4 * 3).to_float()
+
+## The mean difference of two pictures a channel.
+fn apart(a bytes, b bytes) float
+    mut sum := 0
+    for i in 0..a.len()
+        sum += (a[i].to_int() - b[i].to_int()).abs()
+    sum.to_float() / a.len().to_float()
+
+fn main() ! render.RenderError
+    args := env.args()
+    if render.open().backend() == "software"
+        print("glow: no graphics card")
+        return
+    for name in ["no probes", "probes without walls", "probes with walls"]
+        for mirror in [0.0, 1.0]
+            mut card := render.open()
+            mut cpu := render.software()
+            mut scene := street(mut card, 0.6, mirror)
+            mut plain := street(mut cpu, 0.6, mirror)
+            if name != "no probes"
+                made := if name == "probes with walls" then traced(scene) else dark()
+                scene.probes = card.add_probes(made)
+                plain.probes = cpu.add_probes(made)
+            got := card.render(scene, 320, 180)?.pixels
+            want := cpu.render(plain, 320, 180)?.pixels
+            print("glow on {card.backend()}, {name}, mirror {mirror}: {light_of(got)} against {light_of(want)} in software, {apart(got, want)} apart {apart(got, want) < 2.0}")
+            if args.len() > 0
+                fs.write_bytes("{args[0]}/{name} {mirror}.rgba", got) else _
+                    print("could not write to {args[0]}")

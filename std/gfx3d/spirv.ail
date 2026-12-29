@@ -186,6 +186,10 @@ fn mesh_vertex(shadows bool, lit bool, bends bool, drinks bool = false) List[int
     out_tint := m.id()
     in_rest := m.id()
     out_ambient := m.id()
+    # What the item gives off, beside it: neither the light probes nor a
+    # mirrored sky has it (std.gfx3d.94, std.gfx3d.48).
+    out_glow := m.id()
+    out_f_t := m.id()
     out_sun := m.id()
     sixteen := m.id()
     eight := m.id()
@@ -229,6 +233,7 @@ fn mesh_vertex(shadows bool, lit bool, bends bool, drinks bool = false) List[int
         seen.push(out_s)
     if lit
         seen.push(out_world)
+        seen.push(out_glow)
     if bends
         seen.extend([in_joints, in_weights])
     # OpCapability Shader; OpMemoryModel Logical GLSL450; OpEntryPoint Vertex.
@@ -258,6 +263,11 @@ fn mesh_vertex(shadows bool, lit bool, bends bool, drinks bool = false) List[int
     m.op(71, [out_tint, 30, 7])
     m.op(71, [in_rest, 30, 12])
     m.op(71, [out_ambient, 30, 8])
+    if lit
+        # The fourth part of the same place: Component is 31.
+        m.op(71, [out_glow, 30, 8])
+        m.op(71, [out_glow, 31, 3])
+        m.op(71, [out_glow, 14])
     m.op(71, [out_sun, 30, 9])
     for flat in [out_mat, out_color, out_dir, out_ambient, out_sun]
         m.op(71, [flat, 14])
@@ -312,6 +322,9 @@ fn mesh_vertex(shadows bool, lit bool, bends bool, drinks bool = false) List[int
     m.op(59, [in_v3, in_tint, 1])
     m.op(59, [out_v3_t, out_tint, 3])
     m.op(59, [out_v3_t, out_ambient, 3])
+    if lit
+        m.op(32, [out_f_t, 3, b.float_t])
+        m.op(59, [out_f_t, out_glow, 3])
     m.op(59, [out_v3_t, out_sun, 3])
     m.op(43, [b.int_t, sixteen, 16])
     m.op(43, [b.int_t, eight, 8])
@@ -549,6 +562,8 @@ fn mesh_vertex(shadows bool, lit bool, bends bool, drinks bool = false) List[int
         emit(mut m, 142, b.v3, [colors[1], plain]),
         all,
     ])])
+    if lit
+        m.op(62, [out_glow, glow])
     m.op(62, [out_mat, given[8]])
     m.op(62, [out_uv, emit(mut m, 61, v2, [in_uv])])
     if shadows
@@ -953,10 +968,14 @@ fn mesh_fragment(
     in_dir := m.id()
     in_tint := m.id()
     in_ambient := m.id()
+    in_glow := m.id()
+    in_f_t := m.id()
     in_sun := m.id()
     flat_v4 := m.id()
     mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c, in_uv, in_color, in_dir, in_tint]
     entry_args.extend([in_ambient, in_sun])
+    if lit
+        entry_args.push(in_glow)
     if shadows
         entry_args.push(in_s)
     if lit
@@ -1008,6 +1027,10 @@ fn mesh_fragment(
     m.op(71, [in_ambient, 30, 8])
     m.op(71, [in_sun, 30, 9])
     m.op(71, [in_ambient, 14])
+    if lit
+        m.op(71, [in_glow, 30, 8])
+        m.op(71, [in_glow, 31, 3])
+        m.op(71, [in_glow, 14])
     m.op(71, [in_sun, 14])
     # A ground of layers reads an array of pictures at set 0 instead.
     if layered
@@ -1196,6 +1219,9 @@ fn mesh_fragment(
     m.op(59, [in_v3, in_dir, 1])
     m.op(59, [in_v3, in_tint, 1])
     m.op(59, [in_v3, in_ambient, 1])
+    if lit
+        m.op(32, [in_f_t, 1, b.float_t])
+        m.op(59, [in_f_t, in_glow, 1])
     m.op(59, [in_v3, in_sun, 1])
     m.op(59, [out_v4_t, out_c, 3])
     if cutting
@@ -2649,7 +2675,12 @@ fn mesh_fragment(
             )
     sun := emit(mut m, 61, b.v3, [in_sun])
     mut ambient := emit(mut m, 61, b.v3, [in_ambient])
+    mut own_glow := 0
     if lit
+        # What a thing gives off itself is no light of its place.
+        gives := emit(mut m, 61, b.float_t, [in_glow])
+        own_glow = emit(mut m, 80, b.v3, [gives, gives, gives])
+        ambient = emit(mut m, 131, b.v3, [ambient, own_glow])
         # A sky's light: less of it from below, by the block's sixth vector
         # (std.gfx3d.44). ambient - under * (0.5 - 0.5 * n.y).
         more := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, lamps.nth[6]])])
@@ -2662,6 +2693,11 @@ fn mesh_fragment(
         # OpFunctionCall is 57.
         world_at := emit(mut m, 61, b.v3, [lamps.in_world])
         ambient = emit(mut m, 57, b.v3, [probed.light, world_at, unit, ambient])
+    # What a mirrored sky is made of: the light of the sky alone.
+    mut plain_sky := emit(mut m, 61, b.v3, [in_ambient])
+    if lit
+        plain_sky = emit(mut m, 131, b.v3, [plain_sky, own_glow])
+        ambient = emit(mut m, 129, b.v3, [ambient, own_glow])
     mut total := emit(mut m, 129, b.v3, [ambient, emit(mut m, 142, b.v3, [sun, added])])
     if lit and lamps.finishes
         # Skin (std.gfx3d.92): the sun's light begins past the edge of its
@@ -2914,7 +2950,7 @@ fn mesh_fragment(
             shine,
             gloss,
             sun,
-            emit(mut m, 61, b.v3, [in_ambient]),
+            plain_sky,
             facing,
             through,
             backdrop,
