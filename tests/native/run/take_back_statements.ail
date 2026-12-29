@@ -1,0 +1,330 @@
+## A field taken out, changed and stored back is changed in place whatever stands in between, as long as it
+## can't leave the block or see the field (lower_back.ail, own.val.1). The `p` cases take each kind of
+## statement; in the `q` cases something keeps or reads a part, and must have the value it had.
+use std.time
+
+STEP := 3
+LIMITS := [1, 2, 4]
+
+enum Shape
+    Dot
+    Line(xs List[int])
+    Named(name str, at int)
+
+struct Item
+    n int
+    xs List[int]
+    kind Shape
+    more Item2?
+
+struct Item2
+    n int
+    xs List[int]
+
+struct Tool
+    n int
+
+fn Tool.make(n int) int
+    n + 1
+
+struct Box
+    item Item
+    side Item
+    opt Item?
+    k int
+
+fn item(n int) Item
+    Item(n: n, xs: [n], kind: Shape.Line([n]), more: Item2(n: n, xs: [n, n]))
+
+fn box() Box
+    Box(item: item(1), side: item(7), opt: item(5), k: 2)
+
+fn maybe(n int) int?
+    if n > 0
+        return n
+    none
+
+fn risky(n int) int ! Fail
+    if n > 2
+        return Fail(msg: "big {n}")
+    n
+
+fn area(s Shape) int
+    match s
+        Dot => 0
+        Line(xs) => xs.len()
+        Named(_, at) => at
+
+fn show(i Item) str
+    m := if v := i.more then "{v.n}{v.xs}" else "-"
+    "{i.n} {i.xs} {i.kind} {m}"
+
+fn Item.add(mut self, n int)
+    self.n += n
+    self.xs.push(n)
+
+fn Box.p_clock(mut self) int
+    mut it := self.item
+    t := time.mono_ns()
+    it.add(1)
+    spent := time.mono_ns() - t
+    it.n += (if spent < 0 then 1000 else 0)
+    self.item = it
+    self.item.n
+
+fn Box.p_names(mut self)
+    mut it := self.item
+    it.n += STEP + LIMITS[1] + LIMITS.len() + Tool.make(4)
+    it.kind = Shape.Named("a", 4)
+    s := Shape.Dot
+    it.n += area(s) + area(Shape.Line([1, 2])) + self.side.n + k
+    self.item = it
+
+fn Box.p_else(mut self)
+    mut it := self.item
+    a := maybe(3) else 0
+    b := maybe(0) else 9
+    c := maybe(0) else
+        it.xs.push(100)
+        8
+    d := risky(5) else err
+        it.xs.push(err.msg.len())
+        6
+    it.n += a + b + c + d + (maybe(-1) else 2)
+    self.item = it
+
+fn Box.p_bind(mut self)
+    mut it := self.item
+    if v := maybe(3)
+        it.n += v
+    elif it.n > 1000
+        it.n = 0
+    else
+        it.n = -1
+    if m := it.more
+        it.n += m.xs.len()
+    self.item = it
+
+fn Box.p_match(mut self)
+    mut it := self.item
+    match it.n % 3
+        0 => it.n += 10
+        1 =>
+            z := it.n
+            it.n += z
+        _ if it.n > 500 => it.n = 0
+        _ => it.n += 1
+    w := match self.side.kind
+        Line(xs) => xs.len()
+        _ => 0
+    it.add(w)
+    self.item = it
+
+fn Box.p_loops(mut self)
+    mut it := self.item
+    for i in 0..10
+        if i % 2 == 0
+            continue
+        if i > 6
+            break
+        it.add(i)
+    mut j := 0
+    while true
+        j += 1
+        v := maybe(3 - j) else break
+        it.n += v
+    for i in 0..3
+        u := maybe(i) else continue
+        it.n += u * 100
+    self.item = it
+
+fn Box.p_values(mut self)
+    mut it := self.item
+    a, b := (it.n, "ab")
+    m := {"x": a, b: 2}
+    s := {1, 2, a}
+    mut l := List[int]()
+    l.push(m["x"])
+    sq := [x * x + a for x in LIMITS if x > 1]
+    it.xs.extend(l)
+    it.xs.extend(sq)
+    it.n += s.len() + m.len()
+    self.item = it
+
+fn Box.p_opt(mut self)
+    if found := self.opt
+        mut it := found
+        t := time.mono_ns()
+        it.add(STEP)
+        it.n += (if time.mono_ns() < t then 1000 else 0)
+        self.opt = it
+
+# What a statement in between took from the value stays as it was.
+fn Box.q_tuple(mut self) str
+    mut it := self.item
+    a, b := (it.xs, it.more)
+    self.item = it
+    self.item.xs.push(50)
+    self.item.more = none
+    m := b else Item2(n: 0, xs: [])
+    "{a} {m.xs}"
+
+fn Box.q_bind(mut self) str
+    mut kept := List[int]()
+    mut it := self.item
+    if v := it.more
+        kept = v.xs
+    match it.kind
+        Line(xs) => kept.extend(xs)
+        _ => kept.push(-1)
+    got := match it.kind
+        Line(xs) => xs
+        _ => [0]
+    it.more = Item2(n: 1, xs: [9])
+    it.kind = Shape.Line([8, 8])
+    self.item = it
+    mut m := self.item.more else Item2(n: 0, xs: [])
+    m.xs.push(1)
+    self.item.more = m
+    self.item.kind = Shape.Dot
+    "{kept} {got}"
+
+fn Box.q_else(mut self) List[int]
+    mut it := self.item
+    one := it.more else Item2(n: 0, xs: [])
+    it.more = none
+    self.item = it
+    self.item.more = Item2(n: 3, xs: [3])
+    one.xs
+
+fn Box.q_comp(mut self) List[List[int]]
+    mut it := self.item
+    rows := [it.xs for _ in 0..2]
+    it.xs.push(77)
+    self.item = it
+    self.item.xs.push(78)
+    rows
+
+# These see the field, or may leave with it unchanged.
+fn Box.q_bare(mut self) int
+    mut it := self.item
+    it.add(1)
+    seen := item.n
+    self.item = it
+    seen
+
+fn Box.q_match(mut self) int
+    mut it := self.item
+    it.add(1)
+    seen := match self.item.kind
+        Line(xs) => xs.len() + self.item.n
+        _ => self.item.n
+    self.item = it
+    seen
+
+fn Box.q_name(mut self) int
+    mut it := self.item
+    it.add(1)
+    seen := count()
+    self.item = it
+    seen
+
+fn Box.count(self) int
+    self.item.n
+
+fn Box.q_type(mut self) int
+    mut it := self.item
+    it.add(1)
+    seen := Box.count(self)
+    self.item = it
+    seen
+
+fn Box.q_break(mut self) int
+    mut total := 0
+    for i in 0..4
+        mut it := self.item
+        it.add(1)
+        v := maybe(2 - i) else break
+        total += v
+        self.item = it
+    total
+
+fn Box.q_try(mut self, n int) int ! Fail
+    mut it := self.item
+    it.add(1)
+    v := risky(n)?
+    self.item = it
+    v
+
+fn Box.q_closure(mut self) int
+    mut it := self.item
+    f := |x int| x + it.n
+    it.add(1)
+    self.item = it
+    f(0)
+
+# A root that may be in a `ref` cell something in between leads to keeps its copy.
+struct Seer
+    see fn() int
+
+fn call(s Seer) int
+    f := s.see
+    f()
+
+fn Box.r_field(mut self, s Seer) int
+    mut it := self.item
+    it.add(1)
+    seen := call(s)
+    self.item = it
+    seen
+
+fn Box.r_clock(mut self, s Seer) int
+    mut it := self.item
+    t := time.mono_ns()
+    it.add(STEP)
+    it.n += (if t < 0 then 1000 else 0)
+    self.item = it
+    call(s)
+
+fn main()
+    mut b := box()
+    before := b
+    print("clock {b.p_clock()} {show(b.item)}")
+    b.p_names()
+    print("names {show(b.item)}")
+    b.p_else()
+    print("else {show(b.item)}")
+    b.p_bind()
+    print("bind {show(b.item)}")
+    b.p_match()
+    print("match {show(b.item)}")
+    b.p_loops()
+    print("loops {show(b.item)}")
+    b.p_values()
+    print("values {show(b.item)}")
+    b.p_opt()
+    if o := b.opt
+        print("opt {show(o)}")
+    if o := before.opt
+        print("before {show(before.item)} {show(o)}")
+    b = box()
+    print("q_tuple {b.q_tuple()} {show(b.item)}")
+    b = box()
+    print("q_bind {b.q_bind()} {show(b.item)}")
+    b = box()
+    print("q_else {b.q_else()} {show(b.item)}")
+    print("q_comp {b.q_comp()} {show(b.item)}")
+    b = box()
+    print("q_bare {b.q_bare()} {b.item.n}")
+    print("q_match {b.q_match()} {b.item.n}")
+    print("q_name {b.q_name()} {b.item.n}")
+    print("q_type {b.q_type()} {b.item.n}")
+    print("q_break {b.q_break()} {b.item.n}")
+    print("q_try {b.q_try(1) else -1} {b.item.n}")
+    print("q_try {b.q_try(9) else -1} {b.item.n}")
+    print("q_closure {b.q_closure()} {b.item.n}")
+    c := ref box()
+    d := ref box()
+    s := Seer(see: || d.item.n)
+    print("r_field {c.r_field(s)} {c.item.n} {d.item.n}")
+    print("r_clock {c.r_clock(s)} {c.item.n}")
