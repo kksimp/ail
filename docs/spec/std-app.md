@@ -681,16 +681,24 @@ fn main()
 ```
 
 ```ail rules=std.app.30
+use std.app
+
 ## A view that follows the system theme: `appearance` picks the background.
 struct Themed
     dark bool
+
 impl app.App for Themed
-        if ev.kind == Appearance
+    fn update(mut self, ev app.Event)
+        if ev.kind == app.EventKind.Appearance
             dark = ev.text == "dark"
+
+    fn view(self) app.Node
         bg := if dark then 0x1f1f1f else 0xffffff
         app.canvas("c", 0.0, 0.0, [app.draw_rect(0.0, 0.0, 10.0, 10.0, bg)])
+
+fn main()
     mut t := Themed(dark: false)
-    mut ev := app.event(Appearance)
+    mut ev := app.event(app.EventKind.Appearance)
     ev.text = "dark"
     print(app.step(mut t, ev))
     ev.text = "light"
