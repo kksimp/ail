@@ -15,6 +15,7 @@ pub fn inline_module(mut out Module)
     own_args(mut out)
     own_fields(mut out)
     own_takes(mut out)
+    own_parts(mut out)
     specialise_closures(mut out)
     if not opt_off("stack") and not opt_off("optret")
         optret_convert(mut out)
@@ -70,12 +71,15 @@ pub fn inline_module(mut out Module)
                 merge_blocks_in(mut f)
             if not opt_off("fold")
                 fold_addresses(mut f)
+                record_addresses(mut f)
             lane_fuse(mut f)
             f = vec_bdots(f, bdots)
             vec_maps(mut f, want, mut loop_notes)
             if not opt_off("slp")
                 slp_pairs(mut f)
             promote_elements(mut f)
+            if not opt_off("bytepush")
+                f = byte_pushes(f)
             if want
                 lines := rk_explain(
                     orig.name,
@@ -97,6 +101,8 @@ pub fn inline_module(mut out Module)
             out.funcs[k] = rewrite_nonneg(out.funcs[k])
             thread_consts(mut out.funcs[k])
             select_branches(mut out.funcs[k])
+        if not opt_off("floatpick")
+            float_picks(mut out.funcs[k])
     build_phase("loops")
     if not opt_off("pure")
         pure_calls(mut out)
@@ -352,6 +358,9 @@ fn inlinable_upto(f Func, allocs bool, limit int) bool
                 continue
             # The failed range test of a binary read notes the length for its trap message (type.bytes.15).
             if i.op == "call" and i.name == "rt.note_len"
+                continue
+            # `max` and `min` of floats are no calls in the code (floatpick.ail, ADR 1854).
+            if i.op == "call" and vmap_minmax(i.name) and not opt_off("floatpick")
                 continue
             if i.op == "call"
                 or i.op == "icall"

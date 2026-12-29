@@ -54,9 +54,12 @@ fn Lower.before_defers(mut self, e ast.Expr, v Val) Val
     mut named := Set[str]()
     mut some := false
     for s in facts.defers[facts.defers.len() - 1]
-        if marker_key(s) == none
+        key := marker_key(s) else
             some = true
             ast.stmt_names(s, mut named)
+            continue
+        # The `drop` of the value that `e` is read from may change it too (own.uniq.7).
+        some = some or self.drop_reaches(key, e)
     if not some
         return v
     match e
@@ -70,6 +73,24 @@ fn Lower.before_defers(mut self, e ast.Expr, v Val) Val
                 return v
     Val(id: if v.ty.is_coll() then copy_coll(v) else copy_value(v), ty: v.ty)
 
+## Whether releasing the local `key` may change what `e` gives: `a.xs` of a unique `a`.
+fn Lower.drop_reaches(self, key str, e ast.Expr) bool
+    if uniq.drops.len() == 0
+        return false
+    match e
+        Name => false
+        Member(x, _, _) => self.drop_reaches(key, x) or self.root_is(x, key)
+        Index(x, _, _) => self.drop_reaches(key, x) or self.root_is(x, key)
+        _ => true
+
+fn Lower.root_is(self, e ast.Expr, key str) bool
+    match e
+        Name(n, _) =>
+            k := lookup(n) else return true
+            # A name bound in an arm or by a loop may be a part of the value.
+            k == key or borrowed.contains(k)
+        _ => false
+
 ## Run the deferred statements of the blocks from index `first` outwards-in,
 ## innermost block first and each block's last `defer` first.
 fn Lower.defer_run_from(mut self, first int)
@@ -82,7 +103,9 @@ fn Lower.defer_run_from(mut self, first int)
             if key := marker_key(sts[k])
                 uniq_release(key)
             else
+                held := temps_begin()
                 lower_stmt(sts[k])
+                temps_end(held)
             k -= 1
         i -= 1
 

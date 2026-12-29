@@ -1,0 +1,121 @@
+## Records in a flat buffer (ADR 1869, native.range.1): a loop that counts whole records,
+##
+##     for k in 0..b.len() / 64
+##         x := b.f32_le(k * 64 + 20)
+##
+## shows by itself that every read is inside. From `0 <= k` and `k < n / S` follows `k * S + S <= n`, so with a record
+## step `W <= S` the element `k * W + c` and the `w - 1` after it are inside whenever `0 <= c` and `c + w <= S`.
+## Neither the product nor the sum can overflow there: both are at most `n`.
+##
+## The late range walk (`late_ranges`, vrange.ail) asks here about a `bounds` check, and about a test of the form
+## `at <= n - w` whose failing edge only traps. Nothing is copied and nothing is tested before the loop, so a check
+## goes only where the loop's own test proves it. `AIL_OPT_OFF=vrecord` turns it off.
+
+## The most constant steps followed from an index to its product.
+VC_STEPS := 4
+
+## `k * step + off`, or `k * step` with `off` 0.
+struct VcPlace
+    k int
+    step int
+    off int
+
+struct VcCtx
+    where List[int]
+    at List[int]
+    ## The lists whose length nothing in the function changes (native.range.4).
+    stable Set[int]
+
+## Whether the `w` elements from index `e` on are inside a length `n` in block `b`, by the loop that counts records.
+fn vc_inside(s VrState, g Func, c VcCtx, e int, w int, n int, b int) bool
+    p := vc_place(g, c, e) else return false
+    if w < 1 or p.off + w > VR_LEN or vr_at(s, p.k, b).lo < 0
+        return false
+    fs := s.facts.get(p.k) else return false
+    for f in fs
+        if f.rel == "lt" and vr_holds(s, f, b)
+            size := vc_count_of(s, g, c, f.w, n, b)
+            if p.step <= size and p.off + w <= size
+                return true
+    false
+
+## 1 when `i`, which is `at <= n - w`, `at + w <= n` or `at < n`, always holds in block `b` by the loop that counts records.
+fn vc_test(s VrState, g Func, c VcCtx, i Inst, b int) bool
+    if i.argc() != 2 or (i.op != "le" and i.op != "lt") or g.vals[i.arg(1)] != Ty.Int
+        return false
+    if i.op == "lt"
+        return vc_inside(s, g, c, i.arg(0), 1, i.arg(1), b)
+    d := vc_def(g, c, i.arg(1)) else return false
+    if d.op != "sub"
+        return false
+    w := vr_const(g, c.where, c.at, d.arg(1)) else return false
+    vc_inside(s, g, c, i.arg(0), w, d.arg(0), b)
+
+fn vc_def(g Func, c VcCtx, v int) Inst?
+    if v < 0 or c.where[v] < 0
+        return none
+    g.blocks[c.where[v]].insts[c.at[v]]
+
+## The record index and place of `e`, when it is a product by a constant plus constants that are not negative.
+fn vc_place(g Func, c VcCtx, e int) VcPlace?
+    mut v := e
+    mut off := 0
+    for _ in 0..VC_STEPS
+        d := vc_def(g, c, v) else return none
+        if d.op == "mul" or d.op == "shl"
+            mut k := d.arg(0)
+            mut m := vr_const(g, c.where, c.at, d.arg(1))
+            if m == none and d.op == "mul"
+                k = d.arg(1)
+                m = vr_const(g, c.where, c.at, d.arg(0))
+            step := m else return none
+            if d.op == "mul"
+                return if step >= 1 then VcPlace(k: k, step: step, off: off) else none
+            return if step >= 0 and step < 48 then VcPlace(
+                k: k,
+                step: 1.shl(step),
+                off: off,
+            ) else none
+        if d.op != "add"
+            return none
+        mut y := d.arg(0)
+        mut a := vr_const(g, c.where, c.at, d.arg(1))
+        if a == none
+            y = d.arg(1)
+            a = vr_const(g, c.where, c.at, d.arg(0))
+        more := a else return none
+        if more < 0 or more > VR_LEN
+            return none
+        off += more
+        v = y
+    none
+
+## The `S` when `h` is `n / S`, the whole records of `S` elements in a length `n`; else 0.
+fn vc_count_of(s VrState, g Func, c VcCtx, h int, n int, b int) int
+    d := vc_def(g, c, h) else return 0
+    if d.op != "div" and d.op != "shr"
+        return 0
+    by := vr_const(g, c.where, c.at, d.arg(1)) else return 0
+    if by < 1 or d.op == "shr" and by > 47
+        return 0
+    if vr_at(s, d.arg(0), b).lo < 0 or not vc_same_len(s, g, c, d.arg(0), n, b)
+        return 0
+    if d.op == "div" then by else 1.shl(by)
+
+## Whether `x` and `y` are one length: the same value, two lengths of one thing that can't change, or two values
+## that a branch before block `b` showed to be equal.
+fn vc_same_len(s VrState, g Func, c VcCtx, x int, y int, b int) bool
+    if x == y or vc_twins(g, c, x, y)
+        return true
+    fs := s.facts.get(x) else return false
+    for f in fs
+        if f.rel == "eq" and vr_holds(s, f, b) and (f.w == y or vc_twins(g, c, f.w, y))
+            return true
+    false
+
+fn vc_twins(g Func, c VcCtx, x int, y int) bool
+    p := vc_def(g, c, x) else return false
+    q := vc_def(g, c, y) else return false
+    if p.op != "len" or q.op != "len" or p.arg(0) != q.arg(0)
+        return false
+    g.vals[p.arg(0)] == Ty.Bytes or c.stable.contains(p.arg(0))

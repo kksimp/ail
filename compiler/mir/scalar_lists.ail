@@ -12,12 +12,16 @@
 ## name (reuse, bce, forward, licm, alias, interchange), so none sees a new
 ## name. A push that regrows the list keeps the kind (`list_grown_kind`).
 
+## A literal (`[r, g, b, 255.to_u8()]`) of narrower elements is made by `rt.list_new` too, with room for as many
+## words as it has elements. It gets the never-scanned kind for a second reason: its elements fill only
+## part of those words, and what an earlier block left in the rest is not the list's.
+
 ## Whether a list of `t` holds only words that are not heap addresses.
 fn scalar_elems(t Ty) bool
     match t
         Int | Float | F32 | Char => true
         # The sized numbers kept as one word each (`u64`, `i64`, `i16`, `i8`); the
-        # narrower ones have blocks that are never scanned already (`data_kind`).
+        # narrower ones have blocks that are never scanned already (`data_kind`), except a literal's.
         Sized(_) => t.elem_bytes() == 8
         _ => false
 
@@ -35,6 +39,6 @@ pub fn scalar_lists(mut m Module)
                 if i.name != "rt.list_new" and i.name != "rt.list_new_for"
                     continue
                 e := m.funcs[k].vals[i.dst].elem() else continue
-                if scalar_elems(e)
+                if scalar_elems(e) or i.name == "rt.list_new" and e.elem_bytes() < 8
                     m.funcs[k].blocks[b].insts[j].name = if i.name
                         == "rt.list_new" then "rt.list_news" else "rt.list_new_fors"

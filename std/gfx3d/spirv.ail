@@ -11881,11 +11881,16 @@ fn probed_function(mut m Module, b Base, d Depth, r Probed, glsl int)
         first_[2],
     ))))
     low_at := s.iadd(mut m, k[0], s.imul(mut m, s.iadd(mut m, start, s.whole(mut m, low)), k[1]))
-    flag := s.part(mut m, s.read(mut m, s.iadd(mut m, low_at, b.c1)), 3)
+    # A box whose first probe is below 0 is clean everywhere and holds none of
+    # them (`probes.open_card`): its flags are not there to read. OpSLessThan is
+    # 177, OpSelect 169, OpLogicalOr 166.
+    open_ := emit(mut m, 177, d.bool_t, [start, b.c0])
+    flag_at := emit(mut m, 169, b.int_t, [open_, b.c0, s.iadd(mut m, low_at, b.c1)])
+    flag := s.part(mut m, s.read(mut m, flag_at), 3)
     nearby := m.id()
     every := m.id()
     joined := m.id()
-    clean := s.more(mut m, flag, c[2])
+    clean := emit(mut m, 166, d.bool_t, [open_, s.more(mut m, flag, c[2])])
     m.op(247, [joined, 0])
     m.op(250, [clean, nearby, every])
     m.op(248, [nearby])

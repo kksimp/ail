@@ -1,0 +1,43 @@
+# std.net.http2.10: Huffman-coded strings in a header block (RFC 7541 5.2). A
+# string decodes to its bytes; padding of more than 7 bits, padding that is not
+# all ones and the EOS symbol fail with kind `Protocol`.
+use std.net.http2
+
+## A block of one literal field without indexing: name `x`, the value Huffman-coded as `hex`.
+fn show(what str, hex str)
+    raw := bytes.from_hex(hex) else b""
+    mut head := List[u8]()
+    head.push_u8(0)
+    head.push_u8(1)
+    head.push_u8(120)
+    head.push_u8(128 + raw.len())
+    mut h := http2.decoder()
+    fields := h.decode(bytes.from_list(head) + raw) else err
+        print("{what}: {err.kind == http2.H2Kind.Protocol} {err.message}")
+        return
+    v := fields[0].value
+    print("{what}: {fields[0].name}={v.to_bytes().hex()} ({v.byte_len()} bytes)")
+
+fn main()
+    # RFC 7541 C.4 and C.6.
+    show("www.example.com", "f1e3c2e5f23a6ba0ab90f4ff")
+    show("no-cache", "a8eb10649cbf")
+    show("custom-key", "25a849e95ba97d7f")
+    show("custom-value", "25a849e95bb8e8b4bf")
+    show("a date", "d07abe941054d444a8200595040b8166e082a62d1bff")
+    show("a cookie", "94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007")
+    show("empty", "")
+    # '0' is 00000: 5 bits and 3 of padding.
+    show("one short code", "07")
+    show("zero padding", "00")
+    show("mixed padding", "05")
+    # 'a' is 00011, then '0', then 6 bits of padding.
+    show("six bits of padding", "183f")
+    show("a whole byte of padding", "07ff")
+    show("only padding", "ff")
+    show("four bytes of ones", "ffffffff")
+    show("EOS after a", "1fffffffff")
+    # Codes longer than a byte.
+    show("a 13-bit code", "ffc7")
+    show("a longer code", "ffffffbf")
+    show("cut in a long code", "ffffff")

@@ -487,10 +487,10 @@ fn main() !
 `Json`, `JsonMember`, `JsonError`, `parse_json`, `ToJson`, `FromJson`,
 `JsonView` or `parse_json_view`, in code or
 inside a string's `{...}`; `with_opt` (json.query.7) reads the `ToJson` part too. A
-program that declares one of those names itself gets its own and none of the
-module's. The other prelude modules work the same way, one at a time: a
-program with its own `struct Heap` gets no prelude `Heap` but still gets
-`Grid`, `Deque` and the JSON items. *(ADR 0162, ADR 0308)*
+module that declares one of those names itself means its own by it; every
+other module of the program still means the prelude's (`mod.unit.6`). The other
+prelude parts work the same way: beside a program's own `struct Heap`, a module
+that names `Heap` gets the prelude's. *(ADR 0162, ADR 0308, ADR 1842)*
 
 ```ail rules=json.prelude.1
 fn main()

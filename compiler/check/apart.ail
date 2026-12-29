@@ -1,0 +1,103 @@
+## The checker's side of `load/apart.ail` (mod.unit.6, ADR 1842): it checks the program whose root items are marked, and
+## what it reports names them as the program does.
+use ast
+use fix
+
+## Ends the name of an item of the root module that another file could take for something else. No source name has it.
+pub ROOT_MARK := "\u{e000}"
+
+## Around the two names of a standard module that a file imports under another one.
+STD_MARK := "\u{e001}"
+
+## The checker's name of standard module `m` imported as `alias` (`use std.path as p`): a local or an item called `path`
+## doesn't hide it, and a message still says `p`.
+pub fn aliased_std(alias str, m str) str
+    "{STD_MARK}{alias}{STD_MARK}{m}{STD_MARK}"
+
+## The module of a name `aliased_std` made.
+fn std_aliased(n str) str?
+    parts := n.split(STD_MARK)
+    if parts.len() == 4 then parts[2] else none
+
+## A name every module has and no program may declare (mod.unit.1).
+pub fn built_in_name(name str) bool
+    BUILTIN_TYPES.contains(name) or SPEC_TYPES_NOT_YET.contains(name) or PRELUDE_FNS.contains(name)
+
+## The program to check for `p`: the one with the root's names marked, when it has one.
+fn checked_view(p ast.Program) ast.Program
+    views := p.apart else return p
+    if views.len() == 0
+        return p
+    mut out := views[0]
+    out.files = p.files
+    out.grants = p.grants
+    out.unsafe_allowed = p.unsafe_allowed
+    out.driver_allowed = p.driver_allowed
+    out.generated = p.generated
+    out
+
+## A type's name with the module's own name in place of `aliased_std`: a pattern's type can't be hidden, and is compared
+## as text.
+pub fn by_own_name(n str) str
+    if not n.contains(STD_MARK)
+        return n
+    parts := n.split(STD_MARK)
+    [parts[k] for k in 0..parts.len() if k % 3 != 1].join("")
+
+## `s` with its names as the program writes them.
+pub fn unmark(s str) str
+    plain := if s.contains(ROOT_MARK) then s.replace(ROOT_MARK, "") else s
+    if not plain.contains(STD_MARK)
+        return plain
+    # Text, alias and module take turns.
+    parts := plain.split(STD_MARK)
+    [parts[k] for k in 0..parts.len() if k % 3 != 2].join("")
+
+fn unmark_edit(e fix.Edit) fix.Edit
+    mut out := e
+    out.text = unmark(e.text)
+    if o := e.old
+        out.old = unmark(o)
+    out
+
+fn unmark_diag(d Diag) Diag
+    mut out := d
+    out.message = unmark(d.message)
+    if h := d.help
+        out.help = unmark(h)
+    out.notes = [Note(pos: n.pos, message: unmark(n.message)) for n in d.notes]
+    out.fixes = [
+        fix.Fix(title: unmark(f.title), edits: [unmark_edit(e) for e in f.edits], sure: f.sure)
+        for f in d.fixes
+    ]
+    out
+
+fn unmark_symbols(m Map[int, str]) Map[int, str]
+    {k: unmark(m[k]) for k in m.keys()}
+
+fn unmark_analysis(a Analysis) Analysis
+    mut out := a
+    out.report.diags = [unmark_diag(d) for d in a.report.diags]
+    out.errors = {k: [unmark(e) for e in a.errors[k]] for k in a.errors.keys()}
+    out.symbols = unmark_symbols(a.symbols)
+    out.weak_symbols = unmark_symbols(a.weak_symbols)
+    out.exprs = [(x.0, unmark(x.1)) for x in a.exprs]
+    for k in 0..out.locals.len()
+        out.locals[k].ty = unmark(out.locals[k].ty)
+    for k in 0..out.fail_paths.len()
+        out.fail_paths[k].call = unmark(out.fail_paths[k].call)
+        out.fail_paths[k].errors = [unmark(e) for e in out.fail_paths[k].errors]
+    out
+
+fn unmark_par(row ParRow) ParRow
+    mut out := row
+    out.func = unmark(row.func)
+    out.reason = unmark(row.reason)
+    out
+
+fn unmark_fork(row ForkRow) ForkRow
+    mut out := row
+    out.func = unmark(row.func)
+    out.reason = unmark(row.reason)
+    out.callees = [unmark(c) for c in row.callees]
+    out

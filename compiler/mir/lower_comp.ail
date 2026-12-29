@@ -76,6 +76,8 @@ fn Lower.lower_comp(
             mut et := Ty.Unknown
             if w := want
                 et = w.elem() else Ty.Unknown
+            if et.is_unknown()
+                et = made_uniq(elem) else Ty.Unknown
             t := Ty.List(et)
             declare(name, t, call("rt.list_new", [konst(0, Ty.Int)], t))
         SetComp =>
@@ -104,8 +106,13 @@ fn Lower.lower_comp(
                 pos: pos,
             )
     body := comp_loops([push], clauses, pos)
-    lower_stmt(body[0])
+    waiting := self.parts_begin()
     key := lookup(name) else return none
+    if self.is_uniq(var_ty[key])
+        self.temp_flag(key)
+        self.hold_var(key)
+    lower_stmt(body[0])
+    self.parts_end(waiting)
     if form == ast.CompKind.ListComp
         and (var_ty[key].elem() == none or (var_ty[key].elem() else Ty.Unknown).is_unknown())
         # An earlier problem in this function (an unsupported call whose result

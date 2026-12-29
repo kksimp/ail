@@ -160,6 +160,33 @@ pub struct Detail
     alone_cost float = 0.0
     past_quality List[float] = []
     past_cost List[float] = []
+    ## The sizes drawn the budget may turn to (std.gfx3d.148), the largest
+    ## picture first, which of them it is at, and by what each made the work
+    ## shorter when it was last turned to from the one before.
+    sizes List[float] = []
+    size int = 0
+    shorter List[float] = []
+    ## The work before the last step down, until the next reading, else 0.
+    stepped float = 0.0
+    ## The size a way down began at, or -1, and the two readings then.
+    size_from int = -1
+    size_long float = 0.0
+    size_work float = 0.0
+    ## How long the sizes are left alone because they did not help, the wait
+    ## after that, and the reading it was for.
+    size_alone float = 0.0
+    size_alone_wait float = 0.0
+    size_cost float = 0.0
+    ## Seconds since the last step up, how long there is none after one that
+    ## did not hold, and the wait after that.
+    since_up float = 1.0e9
+    up_left float = 0.0
+    up_wait float = 0.0
+    ## Whether the last rise of the quality, and of the size, was taken back.
+    fell bool = false
+    up_fell bool = false
+    ## Whether the last judgement found frames too long with nothing left.
+    bottom bool = false
 
 ## The state of a view. `AIL_DETAIL=N` in the environment holds the budget's
 ## quality at `N`, for pictures that must be the same from run to run.
@@ -594,6 +621,11 @@ pub WORTH := 0.1
 pub RETRY := 30.0
 pub RETRY_MOST := 300.0
 
+## A larger picture is tried after room for this many seconds, when it would
+## take no more than this share of the wanted time.
+pub SIZE_CALM := 10.0
+pub SIZE_FITS := 0.95
+
 ## The wanted time between frames in milliseconds (std.gfx3d.107): 16.7 for
 ## 60 pictures a second, 33.3 for 30. 0 turns the budget off; the quality
 ## stays where it is.
@@ -607,7 +639,40 @@ pub fn Detail.pace(mut self, ms float)
         self.warm = WARM
         self.top = 0.0
         self.alone = 0.0
+        self.size_from = -1
+        self.stepped = 0.0
+        self.size_alone = 0.0
+        self.up_left = 0.0
+        self.bottom = false
     self.wanted = if ms > 0.0 then ms else 0.0
+
+## Lets the budget turn the size drawn as well (std.gfx3d.148): `factors` are
+## those of `Renderer.prepare_shrinks` it may use, and 1 where the full size is
+## one of them. It starts at the least, the largest picture. With none, as at
+## first, the size stays 1.
+pub fn Detail.set_sizes(mut self, factors List[float])
+    self.sizes = [f.max(1.0).min(2.0) for f in factors]
+    self.sizes.sort()
+    self.shorter = [1.0 for _ in factors]
+    self.size = 0
+    self.size_from = -1
+    self.stepped = 0.0
+    self.size_alone = 0.0
+    self.size_alone_wait = 0.0
+    self.since_up = 1.0e9
+    self.up_left = 0.0
+    self.up_wait = 0.0
+
+## How many times smaller the frame is to be drawn: the program writes it to
+## `Scene.shrink`.
+pub fn Detail.shrink(self) float
+    self.sizes.get(self.size) else 1.0
+
+## Whether frames were too long at the last judgement with nothing left to turn
+## down, or nothing that helps: a game may then offer a lower level or a slower
+## pace.
+pub fn Detail.at_least(self) bool
+    self.bottom
 
 ## The quality the budget has come to, from `QUALITY_LEAST` to
 ## `QUALITY_MOST`: the program writes it to `Scene.quality`.
@@ -620,6 +685,7 @@ pub fn Detail.hold(mut self, quality float?)
     if q := quality
         self.level = q.max(QUALITY_LEAST).min(QUALITY_MOST)
         self.held = true
+        self.bottom = false
     else
         self.held = false
 
@@ -677,9 +743,15 @@ pub fn Detail.spent(mut self, frame_ms float, work_ms float? = none, loading boo
             self.past_quality.remove_at(0)
             self.past_cost.remove_at(0)
     self.alone = (self.alone - span).max(0.0)
-    if long > self.wanted * TOO_LONG or (worked and work > self.wanted)
+    self.bottom = false
+    late := long > self.wanted * TOO_LONG or (worked and work > self.wanted)
+    if self.sizes.len() > 1
+        if self.sized(long, work, worked, late, span)
+            return
+    if late
         if self.alone > 0.0
             if long.max(work) <= self.alone_cost * 1.25
+                self.bottom = true
                 # Going down did not help a moment ago.
                 self.calm = 0.0
                 return
@@ -690,6 +762,7 @@ pub fn Detail.spent(mut self, frame_ms float, work_ms float? = none, loading boo
             self.ceiling = self.before
             self.wait = (self.wait * 2.0).max(RETRY).min(RETRY_MOST)
             self.ceiling_left = self.wait
+            self.fell = true
             self.since_rise = 1.0e9
             self.top = 0.0
         else
@@ -705,6 +778,7 @@ pub fn Detail.spent(mut self, frame_ms float, work_ms float? = none, loading boo
                 self.alone_cost = self.top_long.max(self.top_work)
                 self.top = 0.0
             else
+                self.bottom = self.level <= QUALITY_LEAST
                 self.level = (self.level * QUALITY_DOWN).max(QUALITY_LEAST)
         self.calm = 0.0
         self.skip = SKIPPED
@@ -721,20 +795,109 @@ pub fn Detail.spent(mut self, frame_ms float, work_ms float? = none, loading boo
     # Much room: the work, or a frame that does not wait for the screen, is
     # far under the wanted time.
     much := work < self.wanted * MUCH
-    if self.calm < (if much then JUDGE else CALM) or self.level >= QUALITY_MOST
+    # No finer than the scene asks for while its picture is smaller.
+    most := if self.size > 0 then 1.0 else QUALITY_MOST
+    if self.calm < (if much then JUDGE else CALM) or self.level >= most
         return
-    up := (self.level * (if much then QUALITY_FAST else QUALITY_UP)).min(QUALITY_MOST)
+    up := (self.level * (if much then QUALITY_FAST else QUALITY_UP)).min(most)
     if self.ceiling_left > 0.0 and up > self.ceiling
         return
-    if self.ceiling_left <= 0.0 and self.since_rise > 4.0 * CALM
-        # The last rise held: the next failed one waits the short time again.
-        self.wait = 0.0
+    if self.ceiling_left <= 0.0
+        if not self.fell
+            # The last rise held: the next failed one waits the short time again.
+            self.wait = 0.0
+        self.fell = false
     self.alone_wait = 0.0
     self.before = self.level
     self.level = up
     self.since_rise = 0.0
     self.calm = 0.0
     self.skip = SKIPPED
+
+## The part of a judgement that is about the size drawn (std.gfx3d.148).
+## True when it settled the judgement; else the quality is next.
+fn Detail.sized(mut self, long float, work float, worked bool, late bool, span float) bool
+    self.since_up += span
+    self.up_left = (self.up_left - span).max(0.0)
+    self.size_alone = (self.size_alone - span).max(0.0)
+    if self.stepped > 0.0 and worked and work > 0.0
+        self.shorter[self.size] = (self.stepped / work).max(1.0)
+    self.stepped = 0.0
+    last := self.sizes.len() - 1
+    if not late
+        if self.size_from >= 0
+            self.size_from = -1
+            self.size_alone_wait = 0.0
+        if self.size == 0 or self.level < 1.0
+            return false
+        if worked and work >= self.wanted * ROOM
+            self.calm = 0.0
+            return true
+        self.calm += span
+        if self.calm < SIZE_CALM or self.up_left > 0.0
+            return true
+        # What it cost when it was last left says what it will.
+        if worked and work * self.shorter[self.size] > self.wanted * SIZE_FITS
+            return true
+        if not self.up_fell
+            # The last step up held.
+            self.up_wait = 0.0
+        self.up_fell = false
+        self.resize(self.size - 1)
+        self.since_up = 0.0
+        return true
+    if self.since_up < 2.0 * JUDGE + 0.1
+        # The step up did not hold.
+        self.resize(self.size + 1)
+        self.up_wait = (self.up_wait * 2.0).max(RETRY).min(RETRY_MOST)
+        self.up_left = self.up_wait
+        self.up_fell = true
+        self.since_up = 1.0e9
+        return true
+    if self.size_from >= 0 and (self.size == last or (worked and work > self.wanted))
+        helped := long < self.size_long * (1.0 - WORTH)
+            or (worked and work < self.size_work * (1.0 - WORTH))
+        from := self.size_from
+        self.size_from = -1
+        if not helped
+            # What is slow is not the pixels: the program, or the points.
+            self.resize(from)
+            self.size_alone_wait = (self.size_alone_wait * 2.0).max(RETRY).min(RETRY_MOST)
+            self.size_alone = self.size_alone_wait
+            self.size_cost = self.size_long.max(self.size_work)
+            return true
+        self.size_alone_wait = 0.0
+    if self.since_rise < 2.0 * JUDGE + 0.1
+        # The quality just rose: that is taken back first.
+        return false
+    if self.size == last or (self.size_alone > 0.0 and long.max(work) <= self.size_cost * 1.25)
+        return false
+    if self.level > 1.0
+        # What the scene did not ask for goes first, at once when it is far
+        # too much.
+        far := long.max(work) > self.wanted * 1.25
+        self.level = if far then 1.0 else (self.level * QUALITY_DOWN).max(1.0)
+        self.top = 0.0
+        self.calm = 0.0
+        self.skip = SKIPPED
+        return true
+    if self.size_from < 0
+        self.size_from = self.size
+        self.size_long = long
+        self.size_work = work
+    self.resize(self.size + 1)
+    if worked
+        self.stepped = work
+    true
+
+## Turns to size `to`; what was read before says nothing about it.
+fn Detail.resize(mut self, to int)
+    self.size = to
+    self.top = 0.0
+    self.calm = 0.0
+    self.skip = SKIPPED
+    self.past_quality.clear()
+    self.past_cost.clear()
 
 ## Whether going down from `top` to this level was for nothing: with the work
 ## known, once a quarter of the quality is gone, by what the lowest quality

@@ -1751,6 +1751,36 @@ pub fn Renderer.update_probes(mut self, handle int, made probes.Probes) ! Render
     self.held_probes[handle] = made
     self.card_probes(handle)
 
+## `update_probes` for probes in the open (std.gfx3d.149): what
+## `probes.in_the_open` takes, without making the probes. On a graphics card it
+## costs what one look at each number costs, under a millisecond for 8,192
+## probes, so a frame can call it; no work has to be moved to another task.
+pub fn Renderer.update_open_probes(
+    mut self,
+    handle int,
+    g probes.Grid,
+    sides List[float],
+    share List[float],
+) ! RenderError
+    if handle < 0 or handle >= self.held_probes.len()
+        return RenderError(why: "std.gfx3d.94: no probes have this handle")
+    if sides.len() != g.len() * 18 or share.len() != g.len()
+        return RenderError(why: "std.gfx3d.149: 18 numbers and one share are needed for each probe")
+    if not g.fits_card()
+        return RenderError(why: "std.gfx3d.149: the box is too large for a graphics card")
+    if self.gpu == none and self.vk == none
+        self.held_probes[handle] = probes.in_the_open(g, sides, share)
+        return
+    head, size, texels := probes.open_card(g, sides, share)
+    if found := self.gpu
+        mut device := found
+        device.hold_probes(handle, head, size, texels)
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        other.hold_probes(handle, head, size, texels)
+        self.vk = other
+
 ## Hands the probes of `handle` to the graphics card, where there is one.
 fn Renderer.card_probes(mut self, handle int)
     if self.gpu == none and self.vk == none
@@ -1975,14 +2005,22 @@ pub fn Renderer.can_present(self) bool
     device.can_present()
 
 ## Presents into the native window `handle` from now on, `w` by `h` frames.
-pub fn Renderer.attach(mut self, handle int, display str, w int, h int) ! RenderError
+pub fn Renderer.attach(
+    mut self,
+    handle int,
+    display str,
+    w int,
+    h int,
+    over_w int = 0,
+    over_h int = 0,
+) ! RenderError
     if self.vk == none
         return RenderError(why: "std.gfx3d.9: there is no GPU")
     mut why := ""
     mut failed := false
     if found := self.vk
         mut other := found
-        other.attach(handle, display, w, h) else err
+        other.attach(handle, display, w, h, over_w: over_w, over_h: over_h) else err
             failed = true
             why = err.why
         self.vk = other

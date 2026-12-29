@@ -1,0 +1,136 @@
+## The budget turns the size drawn before the detail (std.gfx3d.148), against
+## made-up loads.
+
+use std.gfx3d.detail
+
+## The time between frames for `work` ms on a screen that shows one every
+## `pace` ms.
+fn shown(work float, pace float) float
+    (work / pace).ceil().max(1.0) * pace
+
+## A load: the program's ms, the ms of the points at quality 1 and of the
+## pixels at full size.
+struct Load
+    program float
+    points float
+    pixels float
+
+fn Load.takes(self, d detail.Detail) float
+    self.program + self.points * d.quality() + self.pixels / (d.shrink() * d.shrink())
+
+struct Told
+    size float
+    quality float
+    sizes int
+    ## The turns of size in the last half of the run.
+    late int
+    least bool
+
+fn run(mut d detail.Detail, load Load, seconds float, known bool) Told
+    mut t := 0.0
+    mut sizes := 0
+    mut late := 0
+    mut last := d.shrink()
+    while t < seconds
+        work := load.takes(d)
+        frame := shown(work, 16.7)
+        d.spent(frame, work_ms: if known then work else none)
+        t += frame / 1000.0
+        if d.shrink() != last
+            last = d.shrink()
+            sizes += 1
+            if t > seconds / 2.0
+                late += 1
+    Told(size: last, quality: d.quality(), sizes: sizes, late: late, least: d.at_least())
+
+fn fresh() detail.Detail
+    mut d := detail.detail()
+    d.pace(16.7)
+    d.set_sizes([1.5, 1.0, 1.25])
+    d
+
+fn say(name str, told Told)
+    print("{name}: size {told.size}, quality {told.quality:.2}, {told.sizes} turns, {told.late} in the last half, nothing left {told.least}")
+
+fn main()
+    for known in [true, false]
+        print("work known {known}")
+        # Pixels are what is slow: a smaller picture, and no less detail.
+        mut d := fresh()
+        say("  many pixels", run(mut d, Load(program: 2.0, points: 3.0, pixels: 14.0), 40.0, known))
+        # It eases: the full size comes back.
+        say("  fewer again", run(mut d, Load(program: 2.0, points: 3.0, pixels: 5.0), 60.0, known))
+
+        # Points are what is slow: the size is tried, given back, and the
+        # detail goes down.
+        d = fresh()
+        say("  many points", run(mut d, Load(program: 2.0, points: 16.0, pixels: 1.0), 25.0, known))
+
+        # The program is what is slow, and nothing helps.
+        d = fresh()
+        say("  a slow program", run(
+            mut d,
+            Load(program: 40.0, points: 0.5, pixels: 0.5),
+            28.0,
+            known,
+        ))
+
+        # Just too much for the full size, for ten minutes.
+        d = fresh()
+        say("  on the edge", run(
+            mut d,
+            Load(program: 2.0, points: 3.0, pixels: 12.5),
+            600.0,
+            known,
+        ))
+
+        # Both, far too much.
+        d = fresh()
+        say("  far too much", run(
+            mut d,
+            Load(program: 4.0, points: 20.0, pixels: 30.0),
+            40.0,
+            known,
+        ))
+
+    # Finer than asked for goes before the picture gets smaller.
+    mut rich := fresh()
+    _ := run(mut rich, Load(program: 1.0, points: 2.0, pixels: 3.0), 30.0, true)
+    print("room: size {rich.shrink()}, quality over 1 {rich.quality() > 1.0}")
+    mut frames := 0
+    while rich.shrink() == 1.0 and frames < 600
+        work := Load(program: 2.0, points: 3.0, pixels: 16.0).takes(rich)
+        rich.spent(shown(work, 16.7), work_ms: work)
+        frames += 1
+    print("then too much: size {rich.shrink()}, quality {rich.quality()}, in under 2 s {frames < 60}")
+
+    # Without sizes there is one, and a list of one is that one.
+    mut plain := detail.detail()
+    print("none named {plain.shrink()}")
+    plain.set_sizes([1.25])
+    plain.pace(16.7)
+    for _ in 0..300
+        work := 10.0 + 10.0 * plain.quality()
+        plain.spent(work, work_ms: work)
+    print("one named {plain.shrink()}, quality under 1 {plain.quality() < 1.0}")
+
+    # A rise of the detail that does not hold is tried after 30 s, then 60,
+    # 120, 240 and 300: five times in ten minutes and not twenty.
+    mut edge := detail.detail()
+    edge.pace(16.7)
+    mut t := 0.0
+    mut falls := 0
+    mut last := 1.0
+    while t < 600.0
+        frame := shown(9.9 + 6.0 * edge.quality(), 16.7)
+        edge.spent(frame)
+        t += frame / 1000.0
+        if edge.quality() < last
+            falls += 1
+        last = edge.quality()
+    print("rises taken back in ten minutes: {falls}")
+
+    # Held, nothing turns.
+    mut held := fresh()
+    held.hold(1.0)
+    say("held", run(mut held, Load(program: 2.0, points: 3.0, pixels: 40.0), 20.0, true))
