@@ -74,11 +74,12 @@ SHADERS := """
     struct Lamp \{ float4 at; float4 color; float4 cone; };
     struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world;
                float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; float3 tint;
-               float3 ambient [[flat]]; float3 sun [[flat]]; };
-    // Which copy of grass_v this is: 1 for fields whose ground has a growth
+               float3 ambient [[flat]]; float glow [[flat]]; float3 sun [[flat]]; };
+    // Which copy of grass_work this is: 1 for fields whose ground has a growth
     // picture (std.gfx3d.132), 2 more for snow or a cover over the grass
     // (gfx3d.Scene.grass_weathered). A copy has no code for what it is not for.
     constant int grass_kind [[function_constant(1)]];
+    constant bool grass_covered = grass_kind > 1;
     // gfx3d.AGX_SHARES, gfx3d.curved and gfx3d.untoned_color (std.gfx3d.100).
     // The second curve is Khronos PBR Neutral, Copyright 2024 The Khronos
     // Group Inc., Apache License 2.0, changed: with no branches.
@@ -144,6 +145,8 @@ SHADERS := """
     // neither its code nor its pictures.
     constant int dyes_worn [[function_constant(2)]];
     constant bool dyed = dyes_worn != 0;
+    // Whether it reads what keeps the rain off (gfx3d.EXTRA_COVER).
+    constant bool covers = (fx_set & 16384) != 0;
     static float3 rgb_of(float packed) \{
         uint c = uint(packed);
         return float3(float((c >> 16) & 255), float((c >> 8) & 255), float(c & 255)) / 255.0;
@@ -241,6 +244,7 @@ SHADERS := """
         // color.w is the ambient light and the glow, or -1 less that for an
         // item that takes no shade (std.gfx3d.112).
         o.ambient = (max(d.color.w, -1.0 - d.color.w) - d.bones.w) * rgb_of(d.bones.z) + d.bones.w;
+        o.glow = d.bones.w;
         return o;
     }
     // Where a vertex's four joints take it, each times its weight (std.gfx3d.26).
@@ -662,7 +666,9 @@ SHADERS := """
         // A first probe below 0 says the box is clean everywhere and holds none of
         // them (`probes.open_card`).
         int low = 13 + (int(o4.w) + int(first.x + counts.x * (first.y + counts.y * first.z))) * 38;
-        if (o4.w < 0.0 || pr[low + 1].w > 0.5) \{
+        // Without bit 524288 (gfx3d.EXTRA_WALLS) every cell is clean, and
+        // the slow sum below is not in the shader (std.gfx3d.153).
+        if ((fx_set & 524288) == 0 || o4.w < 0.0 || pr[low + 1].w > 0.5) \{
             constexpr sampler blend(filter::linear, address::clamp_to_edge);
             float3 size = pr[0].yzw;
             float3 at3 = min(max(fr, float3(0.0)), counts - 1.0) + float3(0.5, 0.5, 0.5 + pr[3 + 3 * b].w);
@@ -1051,7 +1057,8 @@ SHADERS := """
                            texture2d<float> cloud [[texture(13)]],
                            texture2d_array<float> dye_far [[texture(14), function_constant(dyed)]],
                            texture2d<float> dye_slots [[texture(15), function_constant(dyed)]],
-                           texture2d<float> dye_colors [[texture(16), function_constant(dyed)]]) \{
+                           texture2d<float> dye_colors [[texture(16), function_constant(dyed)]],
+                           depth2d<float> cover [[texture(17), function_constant(covers)]]) \{
         float3 n = normalize(in.n);
         float cut = in.mat.w;
         float3 px = dfdx(in.world);
@@ -1095,6 +1102,10 @@ SHADERS := """
         // well. A ground's number is how often its layers repeat.
         float fading = (veil == 0 && (int(in.mat.z + 0.5) & 8) == 0) ? max(floor(cut * 0.25), 0.0) : 0.0;
         cut -= fading * 4.0;
+        // What is left out edge-on (std.gfx3d.128): above the 33 codes of a
+        // fade, gfx3d.EDGE_STEP.
+        float edge = fx_set < 0 ? floor(fading / 64.0) : 0.0;
+        fading -= edge * 64.0;
         if ((fx_set & 4) != 0 && cut < 0.0) \{
             // The sky (std.gfx3d.56): the surroundings at their sharpest along
             // the line of sight, graded as light is and clear of fog.
@@ -1141,7 +1152,8 @@ SHADERS := """
         // A cut-out's edge (std.gfx3d.47): how much of the pixel is inside, 0.5
         // where the alpha crosses the cutoff and all or none a pixel to either
         // side. A solid item's pipeline turns it into samples; flags.w is 2 there.
-        float inside = saturate((sampled.a - cut) / max(fwidth(sampled.a), 1.0e-6) + 0.5);
+        float blur = max(fwidth(sampled.a), 1.0e-6);
+        float inside = saturate((sampled.a - cut) / blur + 0.5);
         bool solid = f.flags.w > 1.5;
         // A hole is thrown away at the end, after every sample that asks its
         // neighbours. What lights it is not worked out: the lamps, the
@@ -1163,6 +1175,19 @@ SHADERS := """
         float4 rough_held = carved ? rough.sample(smooth_rough, in.uv, gradient2d(tx, ty))
                                    : rough.sample(smooth_rough, in.uv);
         float roughness = rough_held.g;
+        float stays = 1.0;
+        if (fx_set < 0 && edge > 0.0) \{
+            // gfx3d.edge_share, by the triangle's own plane.
+            float3 plane = cross(px, py);
+            float3 to_eye = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
+            float facing = abs(dot(plane, to_eye)) / max(length(plane), 1.0e-20);
+            float share = saturate((facing * 32.0 / edge - 1.0) * 2.0);
+            float raised = mix(1.0, cut, share);
+            inside = saturate((sampled.a - raised) / blur + 0.5) * share;
+            if (solid ? inside <= 0.0 : (sampled.a < raised || share < 0.5)) hole = true;
+            cut = raised;
+            stays = share;
+        }
         if ((maps & 1) != 0) \{
             // Where u and v grow across the surface, in the world.
             float side = sign(tx.x * ty.y - ty.x * tx.y);
@@ -1219,7 +1244,9 @@ SHADERS := """
         under_grass.own = float3(1.0, 1.0, 1.0);
         under_grass.laid = float3(0.0, 0.0, 0.0);
         under_grass.share = 0.0;
-        if ((fx_set & 4194304) != 0 && veil == 0) under_grass = lawn_kept(in.world, lawn, land);
+        // What stands on the ground keeps its colour (gfx3d.Instance.stands);
+        // what bends has pipelines without this.
+        if ((fx_set & 4194304) != 0 && veil == 0 && !leaf) under_grass = lawn_kept(in.world, lawn, land);
         float leafy = leaf ? 1.0 : under_grass.share;
         // How much of the wetness the item takes (gfx3d.rain_taken).
         float soak = 0.0;
@@ -1297,11 +1324,11 @@ SHADERS := """
                 // (w, z, x, y are the lower and upper row), summed in the
                 // order the reads were.
                 constexpr sampler four(coord::normalized, filter::nearest, address::clamp_to_edge);
-                float2 per = 1.0 / float2(map.get_width(), map.get_height());
-                float4 sw = map.gather(four, float2(ix, iz) * per);
-                float4 se = map.gather(four, float2(ix + 1, iz) * per);
-                float4 nw = map.gather(four, float2(ix, iz + 1) * per);
-                float4 ne = map.gather(four, float2(ix + 1, iz + 1) * per);
+                float2 per = 1.0 / float2(cover.get_width(), cover.get_height());
+                float4 sw = cover.gather(four, float2(ix, iz) * per);
+                float4 se = cover.gather(four, float2(ix + 1, iz) * per);
+                float4 nw = cover.gather(four, float2(ix, iz + 1) * per);
+                float4 ne = cover.gather(four, float2(ix + 1, iz + 1) * per);
                 float clear = 0.0;
                 clear += under <= sw.w ? over.x * along.x : 0.0;
                 clear += under <= sw.z ? over.y * along.x : 0.0;
@@ -1602,10 +1629,12 @@ SHADERS := """
         // A relief's own shadow (std.gfx3d.125).
         if (carved) share *= unshaded;
         // A sky's light: less of it from below (std.gfx3d.44).
-        float3 spread = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y);
+        // What a thing gives off itself is no light of its place: neither
+        // the probes nor a mirrored sky has it (std.gfx3d.94, std.gfx3d.48).
+        float3 spread = in.ambient - in.glow - f.more.yzw * (0.5 - 0.5 * n.y);
         // The probes' light where their boxes reach (std.gfx3d.94).
         if ((fx_set & 2097152) != 0) spread = probe_light(probed, probe_pic, in.world, n, spread);
-        lit = spread + in.sun * (lambert * share * cloth_kept);
+        lit = spread + in.glow + in.sun * (lambert * share * cloth_kept);
         if (wrapped) \{
             // gfx3d.skin_wrap for each channel, in place of the cosine.
             float3 round = skin_wrap(sun_facing / sun_strength, wrap) * sun_strength;
@@ -1850,7 +1879,7 @@ SHADERS := """
                 float facing_eye = dot(n, sight);
                 float grazing = 1.0 - min(abs(facing_eye), 1.0);
                 float high_up = min(max(0.5 + (2.0 * facing_eye * n.y - sight.y) * (0.5 + 0.125 * gloss), 0.0), 1.0);
-                float3 seen_sky = in.ambient - f.more.yzw * (1.0 - high_up);
+                float3 seen_sky = in.ambient - in.glow - f.more.yzw * (1.0 - high_up);
                 if (f.sky.z >= 0.0) \{
                     // Surroundings stand in for the two colors (std.gfx3d.50), at
                     // the copy gfx3d.mirror_level names, in linear light under a grade.
@@ -2026,20 +2055,23 @@ SHADERS := """
         return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);
     }
     /*SHADED*/
-    // Grass (std.gfx3d.95): point `vid` of blade `iid` of one square, as
-    // gfx3d.Scene.grass_blade, Blade.point and Scene.grass_shown make it.
+    // Grass (std.gfx3d.95): a compute pass works each blade out once and keeps
+    // those that are drawn, and the vertex stage makes their points (ADR 1884),
+    // as gfx3d.Scene.grass_blade, Blade.point and Scene.grass_shown do.
     // `g` is the frame's part of Scene.grass_block and `field` the part of the
     // square's field: constants at places the compiler knows, so that it works
-    // out what depends on them alone once a draw. `land` is
-    // gfx3d.ground_words, `lots` which blades of which square an instance has.
-    // All light is worked out here: the fragment stage only hands it on.
+    // out what depends on them alone once a pass. `land` is
+    // gfx3d.ground_words, `lots` which blades of which square a group has.
+    // All light is worked out there: the fragment stage only looks up the
+    // sun's shadow.
     struct Sward \{ float4 pos [[position]]; float3 color; };
-    // Up to 256 blades of one square, an instance of a draw: the square, x in
+    // Up to 256 blades of one square, a group of threads: the square, x in
     // the low half; then how many blades less 1 (8 bits), the step to the next
     // (2 bits: 1, 4 or 16) and the first of them.
-    struct Lot \{ uint square; uint part; };
-    // The points of a blade, and 1 when red and blue are exchanged.
-    struct Told \{ float points; float swap; };
+    struct Lot \{ uint square; uint part; uint slot; };
+    // The points of a blade, 1 when red and blue are exchanged, and the number
+    // of the first of these lots among those of blades of as many points.
+    struct Told \{ float points; float swap; float first; };
     static uint grass_hash(uint n) \{
         uint h = n & 0xFFFFFu;
         h = (h * 1597u + 51749u) & 0xFFFFFu;
@@ -2085,28 +2117,30 @@ SHADERS := """
             || cw + cy < -far * length(aw + ay) || cw - cy < -far * length(aw - ay)
             || cw < -far * length(aw);
     }
-    vertex Sward grass_v(uint drawn [[vertex_id]], uint which [[instance_id]],
-                         constant float* g [[buffer(0)]],
-                         device const uint* land [[buffer(1)]],
-                         constant Told& told [[buffer(2)]],
-                         constant Lot* lots [[buffer(3)]],
-                         constant float* field [[buffer(9)]],
-                         depth2d<float> map [[texture(0)]]) \{
-        uint2 lot = uint2(lots[which].square, lots[which].part);
-        int points = int(told.points);
+    // A blade worked out once, for all its points (ADR 1884): where it stands
+    // and how it leans, and the color of each pair of its points in the sun
+    // (0 to 4) and out of it (5 to 9). `texel` and `depth` are the root's place
+    // in the shadow map.
+    struct Worked \{ float3 root; float3 lean; float2 side; float tall; float wide; float head; bool broken;
+                    uint texel; float depth; float3 color[10]; };
+    // How far up a blade the pair of points `pair` is (gfx3d.Blade.along).
+    static float grass_along(int pair, int points, float head) \{
+        float t = float(pair) / float((points - 1) / 2);
+        if (pair == 2 || pair == 3) t += ((pair == 2 ? 0.7 : 0.85) - t) * head;
+        return t;
+    }
+    // Works out blade `here` of `lot` as gfx3d.Scene.grass_blade and
+    // Scene.grass_shown make it; false when nothing of it is drawn. `cover` is read
+    // only for weather that differs by place. With `one` only the color of the
+    // pair `only` is worked out, the first of `w.color`, and no place in the map.
+    static bool grass_worked(thread Worked& w, uint2 lot, uint here, int points, bool swap, bool one, int only,
+                             constant float* g, device const uint* land, constant float* field, depth2d<float> cover) \{
+
         uint square_tx = lot.x & 0xFFFFu;
         uint square_tz = lot.x >> 16;
-        // The blade and its point. An instance is up to 256 blades of a
-        // square, an indexed list of triangles: an instance a blade costs this
-        // chip ten times as much (ADR 1807), and a draw a square costs the
-        // program (ADR 1881). The blades go by ones for a whole square, by 4
-        // or 16 for a part of a near one.
-        uint here = drawn / uint(points);
-        if (here > (lot.y & 255u)) return grass_none();
         uint iid = (lot.y >> 10) + (here << (((lot.y >> 8) & 3u) * 2u));
         // gfx3d.grass_seed.
         uint seed = grass_hash((square_tx & 1023u) + (square_tz & 1023u) * 1024u);
-        uint vid = drawn % uint(points);
         // gfx3d.grass_place: every fourth blade is in the same quarter, every
         // sixteenth in the same quarter of that.
         uint nth = iid >> 4;
@@ -2120,14 +2154,14 @@ SHADERS := """
         // A fifth of the blades sent are thinned away by their own distance;
         // most are told here, before anything is read. Its own shift moves a
         // blade up to half a spacing, a tuft up to 0.23 units.
-        if (grass_gone(square_x, square_z, 0.25 + 0.5 * field[34], fi, 1.0, g, field)) return grass_none();
+        if (grass_gone(square_x, square_z, 0.25 + 0.5 * field[34], fi, 1.0, g, field)) return false;
         uint a = grass_hash(seed + iid * 9973u);
         // With nothing to keep the snow off, a cover buries the same blades
         // wherever they stand (own_left and `sent` below).
         if (grass_kind > 1 && g[95] <= 0.0 && fi < field[25]) \{
             float some = 1.0 - 0.9 * g[54] * g[54];
             float sent = min(3.0 * some, 1.0);
-            if (some / sent * 1.1 - float((a >> 8) & 255u) / 255.0 <= 0.0) return grass_none();
+            if (some / sent * 1.1 - float((a >> 8) & 255u) / 255.0 <= 0.0) return false;
         }
         uint b = grass_hash(a + 0x2B3C5u);
         // The blade's own small shift (gfx3d.grass_shift), in spacings.
@@ -2163,7 +2197,7 @@ SHADERS := """
             dense = float((kind >> 8) & 255u) / 255.0;
             dry_here = float((kind >> 16) & 255u) / 255.0;
             high_share = float(kind >> 24) / 255.0;
-            if (grass_gone(x, z, 0.25, fi, dense, g, field)) return grass_none();
+            if (grass_gone(x, z, 0.25, fi, dense, g, field)) return false;
         }
         // The blades after the square's own are the low ones at the feet.
         bool low_one = fi >= field[25];
@@ -2239,7 +2273,7 @@ SHADERS := """
         float widen = 1.0 / (share_root * sqrt(share_root));
         float keep = share * field[25] * dense;
         // Whether the sky is open over the root (gfx3d.rain_bare), one texel of
-        // the map: from 84 on is gfx3d.rain_slot, at 54 Scene.snow_cover.
+        // the cover: from 84 on is gfx3d.rain_slot, at 54 Scene.snow_cover.
         float3 ground_n = normalize(float3(-along_x, 1.0, -along_z));
         float open_sky = 1.0;
         float snowed = 0.0;
@@ -2248,7 +2282,7 @@ SHADERS := """
             float ty = root.z * g[85] + g[87];
             if (g[95] > 0.0 && tx >= g[88] + 6.0 && tx <= g[90] - 5.0 && ty >= g[89] + 6.0 && ty <= g[91] - 5.0) \{
                 float under = min(root.y * g[92] + g[93], 1.0) - g[94];
-                open_sky = under <= map.read(uint2(uint(tx), uint(ty))) ? 1.0 : 0.0;
+                open_sky = under <= cover.read(uint2(uint(tx), uint(ty))) ? 1.0 : 0.0;
             }
             snowed = g[54] * open_sky;
         }
@@ -2267,13 +2301,13 @@ SHADERS := """
         // A blade its own place thins away, past the ground's edge or where
         // the cover grows none.
         if (!(stays && x < field[3] && z < field[3] && away < reach && own_left > 0.0 && grows > 0.0))
-            return grass_none();
+            return false;
         // A blade outside the picture, one in six of those sent, needs no
         // color. No point of a blade is further from its root than it is tall
         // and 0.6 of its width: the most `tall` and `wide` below can be, with
         // a little over for rounding.
         float longest = field[10] * 1.4 * (1.0 + 0.5 * field[26]) * (1.0 + 0.6 * tufts) + 0.78 * field[11] * widen;
-        if (grass_outside(float3(root.x, root.y - sunk, root.z), longest * 1.02 + 0.01, g)) return grass_none();
+        if (grass_outside(float3(root.x, root.y - sunk, root.z), longest * 1.02 + 0.01, g)) return false;
         float grow = low_one ? min((3.5 - away) / 1.5, 1.0) * 0.45 : min((keep - fi) / (keep * 0.1 + 1.0), 1.0);
         // gfx3d.snow_share of the ground at the root, without its grains.
         float white = 0.0;
@@ -2315,6 +2349,8 @@ SHADERS := """
         float tall = max(field[10] * (0.6 + 0.8 * tall_r) * grow * left * grows * high_share
             * (1.0 + field[26] * (patch_tall - 0.5)) * (1.0 + tufts * (tuft_r * 1.2 - 0.6)), 0.0);
         if (weathered) tall *= snow_low;
+        // One with no height draws nothing.
+        if (tall <= 0.0) return false;
         float sn = sin(turn);
         float cs = cos(turn);
         // Where the ground keeps it short it lies over more.
@@ -2344,8 +2380,9 @@ SHADERS := """
         own = many + (own - many) * share;
         // The sun's shadow at the root (std.gfx3d.14, .43): one texel of the
         // map, of the first square the root lies in, as the air reads it.
-        float sunlit = 1.0;
-        if (g[49] > 0.5) \{
+        w.texel = 0u;
+        w.depth = -1.0;
+        if (!one && g[49] > 0.5) \{
             float3 s = float3(g[96] * root.x + g[100] * root.y + g[104] * root.z + g[108],
                               g[97] * root.x + g[101] * root.y + g[105] * root.z + g[109],
                               g[98] * root.x + g[102] * root.y + g[106] * root.z + g[110]);
@@ -2360,17 +2397,15 @@ SHADERS := """
             }
             int mx = clamp(int(min(max(s.x * g[q] + g[q + 2], 0.0), 2048.0)), int(g[q + 4]), int(g[q + 6]));
             int my = clamp(int(min(max(s.y * g[q + 1] + g[q + 3], 0.0), 2048.0)), int(g[q + 5]), int(g[q + 7]));
-            float root_depth = min(s.z * g[q + 8] + g[q + 9], 1.0) - 0.0015 * g[q + 10];
-            sunlit = root_depth <= map.read(uint2(mx, my)) ? 1.0 : 0.0;
+            w.depth = min(s.z * g[q + 8] + g[q + 9], 1.0) - 0.0015 * g[q + 10];
+            w.texel = uint(mx) + uint(my) * 4096u;
         }
-        float lambert = (own * (1.0 - far_share) + level_light * far_share) * g[27] * sunlit;
         float down = 0.5 - 0.5 * ground_n.y;
         float3 sky_light = float3(g[32], g[33], g[34]) * field[33] - float3(g[36], g[37], g[38]) * down;
         // A wet blade darkens as the ground under it (std.gfx3d.123).
         float dry = 1.0 - g[53] * ground_n.y;
         // Less under a cover, and none where snow lies.
         if (weathered) dry = 1.0 - g[53] * open_sky * (1.0 - snowed) * ground_n.y;
-        float3 lit = (sky_light + float3(g[28], g[29], g[30]) * lambert) * dry;
         bool graded = g[35] > 0.5;
         if (graded) tint = pow(tint, float3(2.2, 2.2, 2.2));
         float shade = 0.8 + 0.4 * shade_r + 0.6 * dry_here * (shade_r - 0.5);
@@ -2415,7 +2450,7 @@ SHADERS := """
             beyond = near_floor * open;
             laid = mix(mix(green, far_straw, dry_here), near_laid, open);
         }
-        if (grown && vid < 2u) \{
+        if (grown) \{
             // gfx3d.Ground.under_at, between four pixels of the state.
             float sw = field[43];
             float sh = field[44];
@@ -2449,9 +2484,6 @@ SHADERS := """
         float3 ends = sink * (1.0 + (beyond - 1.0) * hides) + laid * hides;
         float3 low = mix(green_low * shade, ends, 1.0 - left) * tint;
         float3 high = mix(green_high * shade, ends, 1.0 - left) * tint;
-        // The ground's own color and light, which a blade's foot starts at.
-        float3 floor_light = sky_light + float3(g[28], g[29], g[30]) * (level_light * g[27] * sunlit);
-        float3 lit_floor = sink * tint * floor_light * dry;
         float3 flakes = float3(0.80, 0.83, 0.88);
         float tips = 0.0;
         float drift = 0.0;
@@ -2464,7 +2496,6 @@ SHADERS := """
         }
         float3 foot_own = 1.0 + (beyond + (near_floor - beyond) * close_by_floor - 1.0) * hides;
         float3 foot_strewn = (laid + (near_laid - laid) * close_by_floor) * hides;
-        float3 foot = lawn_over(lit_floor, foot_own, foot_strewn * laid_light);
         // The same mean color at any distance (gfx3d.grass_seen): what the
         // eye sees of the grass at its slant, against a look from close by.
         float slant = still ? 1.0 : max(dot(ground_n, normalize(to_eye)), 0.0);
@@ -2480,79 +2511,287 @@ SHADERS := """
         float far_fall = deep - deep * far_ground;
         float near_ground = exp(-1.0 / seen_near);
         float near_fall = seen_near - seen_near * near_ground;
-        float3 tip_lit = high * lit;
-        float3 root_lit = low * lit;
-        float3 at_camera = foot + (lawn_over(lit_floor, 1.0 + (near_floor - 1.0) * hides, near_laid * hides * laid_light) - foot) * hidden;
-        float3 even = ((root_lit - tip_lit) * (near_fall - far_fall) + (at_camera - root_lit) * near_ground
-            - (foot - root_lit) * far_ground) * left;
-        if (weathered) even *= 1.0 - tips - drift;
-        // This point of the blade; a blade that is not drawn is all at its root.
-        float t = float(int(vid) / 2) / float((points - 1) / 2);
-        float wide = field[11] * (0.7 + 0.6 * lean_r) * widen * thin;
         // A seed head (gfx3d.Blade.along and Blade.point): on the tallest
         // of the dry blades, gone 8 units off.
-        float head = 0.0;
+        w.head = 0.0;
         if (points == 9 && dry_here > 0.5 && !low_one && tall_r > 1.0 - field[51] * (dry_here * 2.0 - 1.0) / 6.0)
-            head = saturate((8.0 * (2.0 + shade_r) / 3.0 - away) / 2.0);
-        if (vid >= 4u && vid <= 7u) t += ((vid < 6u ? 0.7 : 0.85) - t) * head;
-        float across_t = 1.0 - t * t;
-        if (vid >= 2u && vid <= 7u) across_t += ((vid >= 6u ? 1.2 : 0.45) - across_t) * head;
-        float aside = wide * across_t * ((vid & 1u) == 1u ? 0.5 : -0.5);
+            w.head = saturate((8.0 * (2.0 + shade_r) / 3.0 - away) / 2.0);
         // A broken blade goes on straight and hanging from half the way up.
-        bool broken = !low_one && tall_r < 0.8 && float((b >> 13) & 7u) < 3.0 * dry_here;
-        float tb = broken ? min(t, 0.5) : t;
-        float hang = (t - tb) * tall;
-        float up = tall * tb * tb;
-        float3 place = root;
-        if (tall > 0.0) place = root + float3(lean.x * up + cs * aside - 0.85 * sn * hang,
-                                              tall * tb * (1.0 - tb) + lean.y * up - 0.35 * hang,
-                                              lean.z * up + sn * aside + 0.85 * cs * hang);
-        place.y -= sunk;
-        // The foot of a blade of three points is half the ground's color.
-        float3 own_color = mix(low, high, t);
-        if (t > 0.74 && t < 0.999) own_color = mix(own_color, straw * tint * float3(1.0, 0.88, 0.8), head);
-        float3 own_lit = own_color * lit;
-        float at_foot = points > 3 ? max(1.0 - 4.0 * t, 0.0) : 0.5 - 0.5 * t;
-        float3 shown_foot = grown ? lawn_over(lit_floor, under_foot, foot_laid * laid_light) : foot;
-        if (weathered) \{
-            // Snow from GRASS_SNOW_FROM of the way up on, and on the ground at
-            // the foot (gfx3d.GroundColor.snowed).
-            float up_t = saturate((t - 0.3) / 0.7);
-            own_lit = mix(own_lit, flakes * floor_light,
-                          tips * (points > 3 ? 1.0 : 0.6) * (up_t * up_t * (3.0 - 2.0 * up_t)) + drift);
-            // The next point of a blade of few is higher up, and white ground
-            // shows that.
-            if (points < 9) at_foot *= 1.0 - 0.5 * white;
-            float3 snowy = mix(sink * tint, flakes, white) * floor_light
-                * (1.0 - g[53] * open_sky * (1.0 - white) * ground_n.y);
-            float3 kept = grown ? under_foot : foot_own;
-            float3 strewn = grown ? foot_laid : foot_strewn;
-            shown_foot = lawn_over(snowy, kept + (1.0 - kept) * white, strewn * (1.0 - white) * laid_light);
-        }
-        float3 color = mix(own_lit, shown_foot, at_foot) + even;
-        float3 seen = saturate(color);
-        if (graded) \{
-            // The grade (std.gfx3d.39): exposure, the tone's curve, the screen's gamma.
-            float3 e = color * g[31];
-            float3 fit = e;
-            if (g[35] > 2.5) fit = (e * (e * 2.51 + 0.03)) / (e * (e * 2.43 + 0.59) + 0.14);
-            else if (g[35] > 1.5) fit = e / (e + 1.0);
-            // The tones that mix the channels (std.gfx3d.100) end encoded.
-            seen = g[35] > 3.5 ? curved(e, g[35]) : pow(saturate(fit), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
-        }
+        w.broken = !low_one && tall_r < 0.8 && float((b >> 13) & 7u) < 3.0 * dry_here;
+        w.root = float3(root.x, root.y - sunk, root.z);
+        w.lean = lean;
+        w.side = float2(cs, sn);
+        w.tall = tall;
+        w.wide = field[11] * (0.7 + 0.6 * lean_r) * widen * thin;
         // Fog (std.gfx3d.38) by the root's distance.
         float taken = 0.0;
         if (!still) \{
             float thick = g[39] * exp(-g[44] * max(root.y, 0.0));
             taken = 1.0 - exp(-thick * max(away - g[43], 0.0));
         }
-        seen = mix(seen, float3(g[40], g[41], g[42]), taken);
-        if (told.swap > 0.5) seen = seen.bgr;
-        Sward made;
-        made.pos = float4(g[0], g[1], g[2], g[3]) * place.x + float4(g[4], g[5], g[6], g[7]) * place.y
+        // The color of each pair of points, in the sun and, where the shadow
+        // map tells which it is, out of it.
+        for (int way = 0; way < (!one && g[49] > 0.5 ? 2 : 1); way++) \{
+            float sunlit = way == 0 ? 1.0 : 0.0;
+            float lambert = (own * (1.0 - far_share) + level_light * far_share) * g[27] * sunlit;
+            float3 lit = (sky_light + float3(g[28], g[29], g[30]) * lambert) * dry;
+            // The ground's own color and light, which a blade's foot starts at.
+            float3 floor_light = sky_light + float3(g[28], g[29], g[30]) * (level_light * g[27] * sunlit);
+            float3 lit_floor = sink * tint * floor_light * dry;
+            float3 foot = lawn_over(lit_floor, foot_own, foot_strewn * laid_light);
+            float3 tip_lit = high * lit;
+            float3 root_lit = low * lit;
+            float3 at_camera = foot + (lawn_over(lit_floor, 1.0 + (near_floor - 1.0) * hides, near_laid * hides * laid_light) - foot) * hidden;
+            float3 even = ((root_lit - tip_lit) * (near_fall - far_fall) + (at_camera - root_lit) * near_ground
+                - (foot - root_lit) * far_ground) * left;
+            if (weathered) even *= 1.0 - tips - drift;
+            float3 shown_foot = grown ? lawn_over(lit_floor, under_foot, foot_laid * laid_light) : foot;
+            if (weathered) \{
+                float3 snowy = mix(sink * tint, flakes, white) * floor_light
+                    * (1.0 - g[53] * open_sky * (1.0 - white) * ground_n.y);
+                float3 kept = grown ? under_foot : foot_own;
+                float3 strewn = grown ? foot_laid : foot_strewn;
+                shown_foot = lawn_over(snowy, kept + (1.0 - kept) * white, strewn * (1.0 - white) * laid_light);
+            }
+            for (int pair = one ? only : 0; pair <= (one ? only : points / 2); pair++) \{
+                float t = grass_along(pair, points, w.head);
+                float3 own_color = mix(low, high, t);
+                if (t > 0.74 && t < 0.999) own_color = mix(own_color, straw * tint * float3(1.0, 0.88, 0.8), w.head);
+                // The foot of a blade of three points is half the ground's color.
+                float at_foot = points > 3 ? max(1.0 - 4.0 * t, 0.0) : 0.5 - 0.5 * t;
+                float3 own_lit = own_color * lit;
+                if (weathered) \{
+                    // Snow from GRASS_SNOW_FROM of the way up on, and on the ground at
+                    // the foot (gfx3d.GroundColor.snowed).
+                    float up_t = saturate((t - 0.3) / 0.7);
+                    own_lit = mix(own_lit, flakes * floor_light,
+                                  tips * (points > 3 ? 1.0 : 0.6) * (up_t * up_t * (3.0 - 2.0 * up_t)) + drift);
+                    // The next point of a blade of few is higher up, and white
+                    // ground shows that.
+                    if (points < 9) at_foot *= 1.0 - 0.5 * white;
+                }
+                float3 color = mix(own_lit, shown_foot, at_foot) + even;
+                float3 seen = saturate(color);
+                if (graded) \{
+                    // The grade (std.gfx3d.39): exposure, the tone's curve, the screen's gamma.
+                    float3 e = color * g[31];
+                    float3 fit = e;
+                    if (g[35] > 2.5) fit = (e * (e * 2.51 + 0.03)) / (e * (e * 2.43 + 0.59) + 0.14);
+                    else if (g[35] > 1.5) fit = e / (e + 1.0);
+                    // The tones that mix the channels (std.gfx3d.100) end encoded.
+                    seen = g[35] > 3.5 ? curved(e, g[35]) : pow(saturate(fit), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+                }
+                seen = mix(seen, float3(g[40], g[41], g[42]), taken);
+                w.color[one ? 0 : way * 5 + pair] = swap ? seen.bgr : seen;
+            }
+        }
+        return true;
+    }
+    // What a draw of worked blades is told (MTLDrawIndexedPrimitivesIndirectArguments),
+    // and how many blades there are.
+    struct Tally \{ uint indices; uint instances; uint start; uint base; uint first; uint blades; uint spare[2]; };
+    // What is known of a lot once its blades are worked out: where its words
+    // begin and how many blades are drawn; and of one with any, how many the
+    // lots before it have.
+    struct Row \{ uint slot; uint living; };
+    struct Found \{ uint slot; uint place; };
+    // The words of a blade: 10, and 3 for each pair of points. Fewer bits for
+    // where it goes or for a color, and one pixel in ten is another than when
+    // each point works out its blade.
+    static uint grass_words(uint points) \{ return 10u + (points + 1u) / 2u * 3u; }
+    static void grass_pack(device uint* out, thread const Worked& w, uint points) \{
+        out[0] = as_type<uint>(w.root.x);
+        out[1] = as_type<uint>(w.root.y);
+        out[2] = as_type<uint>(w.root.z);
+        float3 tip = w.lean * w.tall;
+        out[3] = as_type<uint>(tip.x);
+        out[4] = as_type<uint>(tip.y);
+        out[5] = as_type<uint>(tip.z);
+        out[6] = pack_float_to_snorm2x16(w.side);
+        out[7] = as_type<uint>(w.wide);
+        out[8] = w.texel | (uint(w.head * 127.0 + 0.5) << 24) | (w.broken ? 0x80000000u : 0u);
+        out[9] = as_type<uint>(w.depth);
+        for (uint pair = 0u; pair < (points + 1u) / 2u; pair++) \{
+            float3 sun = w.color[pair];
+            float3 dark = w.color[5u + pair];
+            device uint* to = out + 10u + pair * 3u;
+            to[0] = pack_float_to_unorm2x16(sun.xy);
+            to[1] = pack_float_to_unorm2x16(float2(sun.z, dark.x));
+            to[2] = pack_float_to_unorm2x16(dark.yz);
+        }
+    }
+    // A group of threads is one lot. Its blades that are drawn go one after the
+    // other into the lot's own part of `out`, in the order of their numbers.
+    [[max_total_threads_per_threadgroup(256)]]
+    kernel void grass_work(uint here [[thread_index_in_threadgroup]], uint which [[threadgroup_position_in_grid]],
+                           constant float* g [[buffer(0)]],
+                           device const uint* land [[buffer(1)]],
+                           constant Told& told [[buffer(2)]],
+                           constant Lot* lots [[buffer(3)]],
+                           device uint* out [[buffer(4)]],
+                           device Row* rows [[buffer(5)]],
+                           constant float* field [[buffer(9)]],
+                           depth2d<float> cover [[texture(0), function_constant(grass_covered)]],
+                           threadgroup atomic_uint* alive [[threadgroup(0)]]) \{
+        if (here < 8u) atomic_store_explicit(&alive[here], 0u, memory_order_relaxed);
+        Worked w;
+        uint2 lot = uint2(lots[which].square, lots[which].part);
+        uint points = uint(told.points);
+        bool drawn = here <= (lot.y & 255u) && grass_worked(w, lot, here, int(points), told.swap > 0.5, false, 0, g, land, field, cover);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (drawn) atomic_fetch_or_explicit(&alive[here >> 5], 1u << (here & 31u), memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint before = 0u;
+        uint living = 0u;
+        for (uint n = 0u; n < 8u; n++) \{
+            uint some = atomic_load_explicit(&alive[n], memory_order_relaxed);
+            living += popcount(some);
+            if (n < (here >> 5)) before += popcount(some);
+            else if (n == (here >> 5)) before += popcount(some & ((1u << (here & 31u)) - 1u));
+        }
+        uint slot = lots[which].slot;
+        if (here == 0u) \{
+            uint n = uint(told.first) + which;
+            rows[n].slot = slot;
+            rows[n].living = living;
+        }
+        if (drawn) grass_pack(out + (slot + before) * grass_words(points), w, points);
+    }
+    // Counts the blades of the lots before each one, so that they are drawn in
+    // the order the program gave: of two equally far the first is seen, and it
+    // must be the same one in each picture. Leaves out the lots with none.
+    // `heads` has the lot each 256th blade is of, then the last. One group.
+    [[max_total_threads_per_threadgroup(256)]]
+    kernel void grass_order(uint here [[thread_index_in_threadgroup]],
+                            constant uint& count [[buffer(2)]],
+                            device Tally& tally [[buffer(3)]],
+                            device Found* found [[buffer(4)]],
+                            device const Row* rows [[buffer(5)]],
+                            device uint* heads [[buffer(6)]],
+                            threadgroup uint2* sums [[threadgroup(0)]]) \{
+        uint each = (count + 255u) / 256u;
+        uint from = min(here * each, count);
+        uint to = min(from + each, count);
+        uint blades = 0u;
+        uint some = 0u;
+        for (uint n = from; n < to; n++) \{
+            blades += rows[n].living;
+            some += rows[n].living > 0u ? 1u : 0u;
+        }
+        sums[here] = uint2(blades, some);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint at = 0u;
+        uint nth = 0u;
+        for (uint n = 0u; n < here; n++) \{
+            at += sums[n].x;
+            nth += sums[n].y;
+        }
+        for (uint n = from; n < to; n++) \{
+            uint living = rows[n].living;
+            if (living == 0u) continue;
+            found[nth].slot = rows[n].slot;
+            found[nth].place = at;
+            uint head = (at + 255u) / 256u;
+            if (head * 256u < at + living) heads[head] = nth;
+            at += living;
+            nth += 1u;
+        }
+        if (here == 255u) \{
+            uint many = (at + 255u) / 256u;
+            tally.blades = at;
+            tally.instances = many;
+            heads[many] = max(nth, 1u) - 1u;
+        }
+    }
+    // Where the words of the `blade`th blade drawn are, one of the 256 from
+    // `which` times 256.
+    static uint grass_slot(uint blade, uint which, device const Found* found, device const uint* heads) \{
+        uint low = heads[which];
+        uint high = heads[which + 1u];
+        while (low < high) \{
+            uint mid = (low + high + 1u) / 2u;
+            if (found[mid].place <= blade) low = mid;
+            else high = mid - 1u;
+        }
+        return found[low].slot + blade - found[low].place;
+    }
+    // Where the point `vid` of a blade is in the picture; `tip` is how far its
+    // tip is from the root along the way it leans.
+    static float4 grass_at(uint vid, int points, float3 root, float3 tip, float2 side, float wide, float head,
+                           bool broken, constant float* g) \{
+        int pair = int(vid >> 1);
+        float tall = length(tip);
+        float t = grass_along(pair, points, head);
+        float across_t = 1.0 - t * t;
+        if (pair >= 1 && pair <= 3) across_t += ((pair == 3 ? 1.2 : 0.45) - across_t) * head;
+        float aside = wide * across_t * ((vid & 1u) == 1u ? 0.5 : -0.5);
+        float tb = broken ? min(t, 0.5) : t;
+        float hang = (t - tb) * tall;
+        float3 place = root + (tip * (tb * tb) + float3(side.x * aside - 0.85 * side.y * hang,
+                                                       tall * tb * (1.0 - tb) - 0.35 * hang,
+                                                       side.y * aside + 0.85 * side.x * hang));
+        return float4(g[0], g[1], g[2], g[3]) * place.x + float4(g[4], g[5], g[6], g[7]) * place.y
             + float4(g[8], g[9], g[10], g[11]) * place.z + float4(g[12], g[13], g[14], g[15]);
-        made.color = seen;
+    }
+    // A point's index is 16 times the blade of its 256 and the point.
+    //
+    // Without the sun's shadows each point works out its blade: no picture then
+    // waits for another, and the pass before would only take the pace down.
+    vertex Sward grass_v(uint at [[vertex_id]], uint which [[instance_id]],
+                         constant float* g [[buffer(0)]],
+                         device const uint* land [[buffer(1)]],
+                         constant Told& told [[buffer(2)]],
+                         constant Lot* lots [[buffer(3)]],
+                         constant float* field [[buffer(9)]],
+                         depth2d<float> cover [[texture(0), function_constant(grass_covered)]]) \{
+        uint2 lot = uint2(lots[which].square, lots[which].part);
+        uint here = at >> 4;
+        uint vid = at & 15u;
+        int points = int(told.points);
+        Worked w;
+        if (here > (lot.y & 255u) || !grass_worked(w, lot, here, points, told.swap > 0.5, true, int(vid >> 1), g, land, field, cover))
+            return grass_none();
+        Sward made;
+        made.pos = grass_at(vid, points, w.root, w.lean * w.tall, w.side, w.wide, w.head, w.broken, g);
+        made.color = w.color[0];
         return made;
+    }
+    // A point of a worked blade. The pixels look up the shadow of its root, so
+    // that the points wait for no shadow map.
+    struct Shaded \{ float4 pos [[position]]; float3 color; float3 dark;
+                    uint texel [[flat]]; float depth [[flat]]; };
+    vertex Shaded grass_late_v(uint at [[vertex_id]], uint which [[instance_id]],
+                               constant float* g [[buffer(0)]],
+                               device const uint* blades [[buffer(1)]],
+                               constant uint& points [[buffer(2)]],
+                               device const uint* tally [[buffer(3)]],
+                               device const Found* found [[buffer(4)]],
+                               device const uint* heads [[buffer(5)]]) \{
+        uint blade = which * 256u + (at >> 4);
+        Shaded made;
+        made.pos = float4(2.0, 2.0, 2.0, 1.0);
+        made.color = float3(0.0, 0.0, 0.0);
+        made.dark = float3(0.0, 0.0, 0.0);
+        made.texel = 0u;
+        made.depth = 0.0;
+        if (blade >= tally[5]) return made;
+        device const uint* w = blades + grass_slot(blade, which, found, heads) * grass_words(points);
+        uint vid = at & 15u;
+        made.pos = grass_at(vid, int(points),
+                            float3(as_type<float>(w[0]), as_type<float>(w[1]), as_type<float>(w[2])),
+                            float3(as_type<float>(w[3]), as_type<float>(w[4]), as_type<float>(w[5])),
+                            unpack_snorm2x16_to_float(w[6]), as_type<float>(w[7]),
+                            float((w[8] >> 24) & 127u) / 127.0, (w[8] >> 31) != 0u, g);
+        device const uint* from = w + 10u + (vid >> 1) * 3u;
+        made.color = float3(unpack_unorm2x16_to_float(from[0]), unpack_unorm2x16_to_float(from[1]).x);
+        made.dark = float3(unpack_unorm2x16_to_float(from[1]).y, unpack_unorm2x16_to_float(from[2]));
+        made.texel = w[8] & 0xFFFFFFu;
+        made.depth = as_type<float>(w[9]);
+        return made;
+    }
+    fragment float4 grass_late_f(Shaded in [[stage_in]], depth2d<float> map [[texture(0)]]) \{
+        float there = map.read(uint2(in.texel & 4095u, in.texel >> 12));
+        return float4(in.depth <= there ? in.color : in.dark, 1.0);
     }
     fragment float4 grass_f(Sward in [[stage_in]]) \{
         return float4(in.color, 1.0);
@@ -2594,7 +2833,7 @@ SHADERS := """
     struct Rained \{ float4 pos [[position]]; float4 color [[flat]]; float along; float across; };
     vertex Rained rain_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                          constant float* b [[buffer(0)]],
-                         depth2d<float> map [[texture(0)]]) \{
+                         depth2d<float> cover [[texture(0)]]) \{
         float part = float(iid * 3266489917u) / 4294967296.0;
         float cls = part * 15.0;
         // The flakes come after the streaks.
@@ -2638,7 +2877,7 @@ SHADERS := """
             && tx >= b[48] + 6.0 && tx <= b[50] - 5.0
             && ty >= b[49] + 6.0 && ty <= b[51] - 5.0) \{
             float under = min(at.y * b[52] + b[53], 1.0) - b[54];
-            if (!(under <= map.read(uint2(uint(tx), uint(ty))))) alpha = 0.0;
+            if (!(under <= cover.read(uint2(uint(tx), uint(ty))))) alpha = 0.0;
         }
         float4 cx = float4(b[0], b[1], b[2], b[3]);
         float4 cy = float4(b[4], b[5], b[6], b[7]);
@@ -2706,7 +2945,7 @@ SHADERS := """
     struct Splashed \{ float4 pos [[position]]; float4 color [[flat]]; float2 uv; float2 gap [[flat]]; };
     vertex Splashed splash_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                              constant float* b [[buffer(0)]],
-                             depth2d<float> map [[texture(0)]]) \{
+                             depth2d<float> cover [[texture(0)]]) \{
         Splashed o;
         o.pos = float4(0.0, 0.0, -1.0, 1.0);
         o.color = float4(0.0);
@@ -2725,13 +2964,13 @@ SHADERS := """
         if (!(b[55] > 0.0
               && tx >= b[48] + 6.0 && tx <= b[50] - 5.0
               && ty >= b[49] + 6.0 && ty <= b[51] - 5.0)) return o;
-        float deep = map.read(uint2(uint(tx), uint(ty)));
+        float deep = cover.read(uint2(uint(tx), uint(ty)));
         // Flat ground only, so no rings on leaves (gfx3d.SPLASH_FLAT).
         float step_over = 0.07 * abs(b[52]);
-        if (abs(map.read(uint2(uint(tx) + 1, uint(ty))) - deep) > step_over
-            || abs(map.read(uint2(uint(tx) - 1, uint(ty))) - deep) > step_over
-            || abs(map.read(uint2(uint(tx), uint(ty) + 1)) - deep) > step_over
-            || abs(map.read(uint2(uint(tx), uint(ty) - 1)) - deep) > step_over) return o;
+        if (abs(cover.read(uint2(uint(tx) + 1, uint(ty))) - deep) > step_over
+            || abs(cover.read(uint2(uint(tx) - 1, uint(ty))) - deep) > step_over
+            || abs(cover.read(uint2(uint(tx), uint(ty) + 1)) - deep) > step_over
+            || abs(cover.read(uint2(uint(tx), uint(ty) - 1)) - deep) > step_over) return o;
         float y = (deep - b[53]) / b[52];
         float flat = length(float2(x - b[16], z - b[18]));
         float alpha = 1.4 * b[43] * (1.0 - age) * saturate(10.0 - flat)
@@ -3839,6 +4078,8 @@ FX_FULL := 131071
     + gfx3d.EXTRA_FINE
     + gfx3d.EXTRA_BEADS
     + gfx3d.EXTRA_SNOW
+    + gfx3d.EXTRA_WALLS
+    + gfx3d.EXTRA_EDGE
 
 FX_TOLD := FX_FULL - 256
 
@@ -3863,6 +4104,8 @@ struct LitSet
     ## and those of meshes that bend; for dyed cloth (std.gfx3d.142) the first
     ## three of those for each kind of mesh; then four for each shader: solid,
     ## see-through and the two for meshes that bend. 0 where one is not made.
+    ## Before those, for solid items that fade over the ground under grass, the
+    ## first with that ground's code, which cut-outs do without (`FADE_SLOT`).
     pipes List[int]
 
 ## What `Metal.prepare` was told of, all its scenes added together: a frame
@@ -3883,14 +4126,16 @@ fn covers(mask int, used int) bool
 ## game's shaders.
 FRINGE_SLOT := 8
 DYED_SLOT := 10
-OWN_SLOTS := 16
+FADE_SLOT := 16
+OWN_SLOTS := 17
 
 ## Where in a `LitSet` the pipeline of a cut-out's soft edge stands.
 fn fringe_slot(bends bool) int
     FRINGE_SLOT + (if bends then 1 else 0)
 
 ## Where in a `LitSet` the pipeline of `item` stands, with `shaders` known.
-fn lit_slot(item gfx3d.Instance, bends bool, shaders int) int
+## `lawned` is `Scene.lawned()`.
+fn lit_slot(item gfx3d.Instance, bends bool, shaders int, lawned bool) int
     clear := item.clear()
     side := if bends then 4 else 0
     if item.veil != none
@@ -3902,6 +4147,8 @@ fn lit_slot(item gfx3d.Instance, bends bool, shaders int) int
     kind := if clear then 2 elif item.cutoff <= 0.0 and item.fade == 0.0 then 1 else 0
     if item.dye_row != none
         return DYED_SLOT + (if bends then 3 else 0) + kind
+    if lawned and kind == 0 and not item.stands(bends)
+        return FADE_SLOT
     side + kind
 
 ## The device, the pipelines, the textures of the last size drawn and the
@@ -3987,8 +4234,6 @@ pub struct Metal
     boxes List[(gfx3d.Vec3, gfx3d.Vec3)]
     bent List[bool]
     jointed List[int]
-    ## How often a mesh was replaced by or with one of nothing.
-    hollowed int = 0
     ## The textures uploaded, after the plain white one that untextured items use.
     textures List[int]
     ## The buffer of the frame's instance records, 0 before the first, and its size.
@@ -4019,6 +4264,10 @@ pub struct Metal
     probed List[List[u8]]
     probes int
     probes_in int
+    ## By handle, whether the probes need the slow sum (`Probes.walled`).
+    walls List[bool]
+    ## Whether `prepare` made pipelines without the slow sum.
+    open_made bool
     ## Each handle's probes as a picture (`Probes.sampled`), its size, and the
     ## texture that holds the one in `probes_in`, with that texture's size.
     pics List[bytes]
@@ -4157,6 +4406,14 @@ pub struct Metal
     ## `AIL_3D_CLOCKS=1`: a line a frame on standard error with the time of
     ## each step, as the Vulkan renderer prints.
     clocks bool
+    ## `AIL_3D_STAGES=1`: a line a frame on standard error with when the points
+    ## and the pixels of each pass began and ended (`staged_encoder`); else 0.
+    stages int = 0
+    ## The two drawings of what keeps the rain off, none until there is rain,
+    ## what is known of them, and the square this picture reads (std.gfx3d.85).
+    roofs List[int] = []
+    cover_keep gfx3d.CoverKeep
+    roof gfx3d.ShadowStep? = none
     ## Whether each square of the shadow map draws only what lies over it
     ## (std.gfx3d.96); `AIL_3D_SQUARE_CULL=0` draws every caster into each.
     culls_squares bool = true
@@ -4232,25 +4489,38 @@ pub struct Metal
     spare_bones int = 0
     spare_bone_bytes int = 0
     spare_flakes int = 0
-    ## Grass (std.gfx3d.95): its pipelines, made by `prepare` or for the first
-    ## frame with any; the grounds by handle; the buffer of their words, where
-    ## each one's are and which changed since it was written; and the blades
-    ## and points of the frame being drawn.
-    grass_pso int = 0
-    ## The pipeline of fields whose ground has a growth picture (std.gfx3d.132).
-    grass_placed int = 0
-    ## Both again for weather that differs by place (Scene.grass_weathered).
-    grass_weathered List[int] = []
     grounds List[gfx3d.Ground] = []
     land int = 0
     land_places gfx3d.GroundPlaces
     land_changed List[int] = []
     lawn_blades int = 0
-    ## A depth texture of one texel, for the grass of a frame without shadows.
+    ## A depth texture of one texel, for what may read a cover in a frame without.
     lawn_blank int = 0
-    ## The index buffers of a square's blades of 9, 5 and 3
-    ## points, and how many blades each holds.
-    lawn_index List[int] = []
+    ## Grass (ADR 1884): the passes that work out its blades, for fields without
+    ## and with a growth picture and both again for weather that differs by
+    ## place (Scene.grass_weathered); the pipeline that draws them, and those for
+    ## a sun without shadows, whose points work out their blades, one for each of
+    ## the four; the triangles of 256 blades of 9, 5 and 3 points; the blades'
+    ## words and the room for them.
+    lawn_works List[int] = []
+    ## The one that puts the blades drawn in the program's order.
+    lawn_order int = 0
+    lawn_draw int = 0
+    lawn_plain List[int] = []
+    lawn_marks List[int] = []
+    lawn_worked int = 0
+    lawn_worked_bytes int = 0
+    ## What each draw of worked blades is told, for `TALLY_TURNS` frames in
+    ## turn, and whose turn it is.
+    lawn_tally int = 0
+    lawn_turn int = 0
+    lawn_starts List[int] = []
+    lawn_founds List[int] = []
+    lawn_heads List[int] = []
+    ## The matrix to the picture its blades were worked out with.
+    lawn_seen List[float] = []
+    ## Whether this frame has worked blades to draw.
+    lawn_once bool = false
     lawn_points int = 0
     spare_flake_bytes int = 0
     spare_many int = 0
@@ -4544,6 +4814,7 @@ pub fn whole_source() str
             "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
             "bool hole = false;",
         )
+        .replace("float edge = fx_set < 0 ? floor(fading / 64.0) : 0.0;", "const float edge = 0.0;")
 
 ## The same part with the shader of the soft edge of a cut-out
 ## (std.gfx3d.113): the pixels its cutoff leaves out, each as see-through as
@@ -4558,8 +4829,12 @@ pub fn fringe_source() str
             "bool hole = cut <= 0.0 || inside >= 1.0 || sampled.a <= 0.0;",
         )
         .replace(
+            "if (solid ? inside <= 0.0 : (sampled.a < raised || share < 0.5)) hole = true;",
+            "hole = inside >= 1.0;",
+        )
+        .replace(
             "if (hole) discard_fragment();",
-            "float edge_share = min(sampled.a / max(cut, 1.0e-6), 1.0) * fringe;\n        if (hole || edge_share <= 0.0) discard_fragment();",
+            "float edge_share = min(sampled.a / max(cut, 1.0e-6), 1.0) * fringe * stays;\n        if (hole || edge_share <= 0.0) discard_fragment();",
         )
         .replace(
             "return float4(done, solid ? (cut > 0.0 ? inside : 1.0) : f.flags.w);",
@@ -4890,12 +5165,19 @@ fn blended_pipeline(
         pso
 
 ## The pipeline of grass: solid, of four samples, with the depth.
-fn grass_pipeline(device int, library int, kind int = 0) int ! MetalError
+## `vertex_name` and `fragment_name` are its shaders.
+fn grass_pipeline(
+    device int,
+    library int,
+    vertex_name str,
+    fragment_name str,
+    kind int = 0,
+) int ! MetalError
     desc := msg0(class_of("MTLRenderPipelineDescriptor"), "new")
-    vf := constant_function(library, "grass_v", kind, 1)
-    ff := msg1(library, "newFunctionWithName:", ns_string("grass_f"))
+    vf := constant_function(library, vertex_name, kind, 1)
+    ff := msg1(library, "newFunctionWithName:", ns_string(fragment_name))
     if desc == 0 or vf == 0 or ff == 0
-        return MetalError(why: "std.gfx3d.8: cannot load the shader `grass_v`")
+        return MetalError(why: "std.gfx3d.8: cannot load the shader `{vertex_name}`")
     msg1(desc, "setVertexFunction:", vf)
     msg1(desc, "setFragmentFunction:", ff)
     msg1(desc, "setRasterSampleCount:", 4)
@@ -4922,6 +5204,29 @@ fn grass_pipeline(device int, library int, kind int = 0) int ! MetalError
             return MetalError(why: "std.gfx3d.8: {why}")
         pso
 
+## The compute pipeline that works out the blades of fields of `kind`.
+fn grass_work_pipeline(device int, library int, kind int, name str = "grass_work") int ! MetalError
+    of := constant_function(library, name, kind, 1)
+    if of == 0
+        return MetalError(why: "std.gfx3d.8: cannot load the shader `{name}`")
+    unsafe
+        err := mem.alloc(1, 0)
+        err.write(0)
+        began := time.mono_ns()
+        pso := msg2(
+            device,
+            "newComputePipelineStateWithFunction:error:",
+            of,
+            address(mem.cast(err, 0.to_u8())),
+        )
+        pipe_made(began)
+        why := if pso == 0 then error_text(err.read()) else ""
+        mem.free(err)
+        msg0(of, "release")
+        if pso == 0
+            return MetalError(why: "std.gfx3d.8: {why}")
+        pso
+
 ## Keeps a ground for grass and returns its handle (std.gfx3d.95).
 pub fn Metal.add_ground(mut self, ground gfx3d.Ground) int
     self.grounds.push(ground)
@@ -4934,19 +5239,43 @@ pub fn Metal.set_ground(mut self, handle int, ground gfx3d.Ground)
     self.grounds[handle] = ground
     self.land_changed.push(handle)
 
-## Makes the two pipelines of grass, once: with both there from the start no
-## frame in play waits for one. The two for weather that differs by place come
+## Makes the pipelines of grass, once: with them there from the start no frame
+## in play waits for one. The two passes for weather that differs by place come
 ## with the first scene that has it, here or in `prepare`.
 fn Metal.grass_ready(mut self, scene gfx3d.Scene) ! MetalError
-    if self.grass_pso == 0
-        self.grass_pso = grass_pipeline(self.device, self.passes)?
-    if self.grass_placed == 0
-        self.grass_placed = grass_pipeline(self.device, self.passes, kind: 1)?
-    if scene.grass_weathered() and self.grass_weathered.len() == 0
-        self.grass_weathered = [
-            grass_pipeline(self.device, self.passes, kind: 2)?,
-            grass_pipeline(self.device, self.passes, kind: 3)?,
+    if self.lawn_draw == 0
+        self.lawn_draw = grass_pipeline(self.device, self.passes, "grass_late_v", "grass_late_f")?
+    if self.lawn_order == 0
+        self.lawn_order = grass_work_pipeline(self.device, self.passes, 0, name: "grass_order")?
+    if self.lawn_works.len() == 0
+        self.lawn_works = [
+            grass_work_pipeline(self.device, self.passes, 0)?,
+            grass_work_pipeline(self.device, self.passes, 1)?,
         ]
+        self.lawn_plain = [
+            grass_pipeline(self.device, self.passes, "grass_v", "grass_f", kind: 0)?,
+            grass_pipeline(self.device, self.passes, "grass_v", "grass_f", kind: 1)?,
+        ]
+    if scene.grass_weathered() and self.lawn_works.len() == 2
+        self.lawn_works.push(grass_work_pipeline(self.device, self.passes, 2)?)
+        self.lawn_works.push(grass_work_pipeline(self.device, self.passes, 3)?)
+        self.lawn_plain.push(
+            grass_pipeline(self.device, self.passes, "grass_v", "grass_f", kind: 2)?,
+        )
+        self.lawn_plain.push(
+            grass_pipeline(self.device, self.passes, "grass_v", "grass_f", kind: 3)?,
+        )
+    # The triangles of 256 blades: a point's index is 16 times its blade and
+    # the point.
+    if self.lawn_marks.len() == 0
+        for ends in GRASS_POINTS
+            mut packed := List[u8]()
+            for blade in 0..GRASS_LOT
+                for j in 0..ends - 2
+                    packed.push_u16_le(blade * 16 + j)
+                    packed.push_u16_le(blade * 16 + j + 1)
+                    packed.push_u16_le(blade * 16 + j + 2)
+            self.lawn_marks.push(byte_buffer(self.device, packed))
 
 ## Hands the GPU the words of the grounds that changed since the last frame,
 ## each at a place no frame under way reads.
@@ -4977,18 +5306,25 @@ SET_BYTES_MOST := 4096
 ## that tell the shader of one (its `Lot`).
 GRASS_POINTS := [9, 5, 3]
 GRASS_LOT := 256
-LOT_BYTES := 8
+LOT_BYTES := 12
 
 ## Which of `GRASS_POINTS` a square's blades are drawn with.
 fn points_slot(points int) int
     if points >= 9 then 0 elif points >= 5 then 1 else 2
 
-## What the shader is told of the squares `from` to before `to`: a `Lot` for
-## each 256 blades of one or what is left.
-fn grass_lots(tiles List[gfx3d.GrassTile], from int, to int) List[u8]
+## The bytes of a `Row` of the shader, and of a `Found`.
+ROW_BYTES := 8
+
+## What the shader is told of the squares `from` to before `to` whose blades
+## have `points` points: a `Lot` for each 256 blades of one or what is left.
+## `given` blades have their place already.
+fn grass_lots(tiles List[gfx3d.GrassTile], from int, to int, points int, given int) List[u8]
     mut out := List[u8]()
+    mut slot := given
     for n in from..to
         tile := tiles[n]
+        if GRASS_POINTS[points_slot(tile.points)] != points
+            continue
         square := (tile.tx & 0xFFFF) + (tile.tz & 0xFFFF) * 65536
         step := if tile.step >= 16 then 2 elif tile.step >= 4 then 1 else 0
         mut at := 0
@@ -4996,85 +5332,126 @@ fn grass_lots(tiles List[gfx3d.GrassTile], from int, to int) List[u8]
             blades := (tile.count - at).min(GRASS_LOT)
             out.push_u32_le(square)
             out.push_u32_le(blades - 1 + step * 256 + (tile.first + at * tile.step) * 1024)
+            out.push_u32_le(slot)
+            slot += blades
             at += GRASS_LOT
     out
 
-## Draws the frame's squares of grass into the main pass (std.gfx3d.95): a
-## few draws a field, an instance for each 256 blades of a square and a strip
-## a blade, solid, so a chip that draws in tiles shades each pixel once and
-## never the ground under a blade. `seen` is the camera's matrix as the pass
-## has it. The frame's floats and the squares go with the commands, so a frame
-## under way keeps its own. Returns the draws.
-fn Metal.encode_grass(
+## The frames whose tallies are kept apart: those the GPU may still have, and
+## the pictures a frame draws for itself.
+TALLY_TURNS := 8
+
+## The bytes of a `Tally` of the shader.
+TALLY_BYTES := 32
+
+## The bytes of a worked blade of `points` points (`grass_words`).
+fn worked_bytes(points int) int
+    (10 + (points + 1) / 2 * 3) * 4
+
+## Works out the frame's blades of grass, each once for all its points, in a
+## compute pass of its own before the main pass (ADR 1884); what draws nothing
+## is left out there. It reads nothing that this picture draws, or it would wait
+## for that: in weather that differs by place the cover the picture before drew
+## (ADR 1882). Not for a sun without shadows (`encode_plain`).
+fn Metal.work_grass(
     mut self,
-    enc int,
+    command int,
     scene gfx3d.Scene,
     seen gfx3d.Mat4,
     swap bool,
     lm gfx3d.Mat4,
     slots List[float],
-) int ! MetalError
+) ! MetalError
+    self.lawn_once = false
     self.lawn_blades = 0
     self.lawn_points = 0
+    if scene.grass.len() == 0 or not scene.light.shadows or self.map == 0
+        return
     tiles := scene.grass_tiles(self.grounds)
     if tiles.len() == 0
-        return 0
+        return
+    weathered := scene.grass_weathered()
     self.grass_ready(scene)?
     self.hold_land()?
-    shadows := scene.light.shadows and self.map != 0
-    if not shadows and self.lawn_blank == 0
-        # MTLPixelFormatDepth32Float is 252; shader read is usage 1.
-        desc := msg4(
-            class_of("MTLTextureDescriptor"),
-            "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
-            252,
-            1,
-            1,
-            0,
-        )
-        msg1(desc, "setUsage:", 1)
-        msg1(desc, "setStorageMode:", 2)
-        self.lawn_blank = msg1(self.device, "newTextureWithDescriptor:", desc)
-        if self.lawn_blank == 0
-            return MetalError(why: "std.gfx3d.8: cannot make the grass's empty shadow map")
     floats := scene.grass_block(
         self.grounds,
         self.land_places.starts,
         seen,
         eye: self.eye_used,
-        lm: if shadows then lm else none,
-        slots: if shadows then slots else [],
-        rain: if shadows then gfx3d.rain_slot(scene.rain_square(), flip: true) else [],
+        lm: lm,
+        slots: slots,
+        rain: gfx3d.rain_slot(self.roof, flip: true),
     )
-    weathered := scene.grass_weathered()
-    blades, points := gfx3d.grass_sent(tiles)
-    self.lawn_blades = blades
-    self.lawn_points = points
-    if self.lawn_index.len() == 0
-        # The triangles of the strips of a lot's blades, one after the other,
-        # for each number of points.
-        for ends in GRASS_POINTS
-            mut packed := List[u8]()
-            for blade in 0..GRASS_LOT
-                for j in 0..ends - 2
-                    first := blade * ends + j
-                    packed.push_u16_le(first)
-                    packed.push_u16_le(first + 1)
-                    packed.push_u16_le(first + 2)
-            self.lawn_index.push(byte_buffer(self.device, packed))
+    if self.lawn_tally == 0
+        self.lawn_tally = room_buffer(self.device, TALLY_TURNS * 3 * TALLY_BYTES)
+    # Room for every blade sent, those of each number of points together: their
+    # words, a `Row` and a `Found` a lot, and a word for each 256 blades.
+    mut starts := List[int]()
+    mut rows := List[int]()
+    mut founds := List[int]()
+    mut heads := List[int]()
+    mut size := 0
+    for ends in GRASS_POINTS
+        mut sent := 0
+        mut lots := 0
+        for tile in tiles
+            if GRASS_POINTS[points_slot(tile.points)] == ends
+                sent += tile.count
+                lots += (tile.count + GRASS_LOT - 1) / GRASS_LOT
+        starts.push(size)
+        # Where a buffer may be taken up from: a multiple of 256.
+        size += (sent * worked_bytes(ends) + 255) / 256 * 256
+        rows.push(size)
+        size += (lots * ROW_BYTES + 255) / 256 * 256
+        founds.push(size)
+        size += ((lots + 1) * ROW_BYTES + 255) / 256 * 256
+        heads.push(size)
+        size += ((sent / GRASS_LOT + 2) * 4 + 255) / 256 * 256
+    if size > self.lawn_worked_bytes
+        if self.lawn_worked != 0
+            # A frame under way holds on to the old one until it is done.
+            msg0(self.lawn_worked, "release")
+        # A tenth over, so that a walk does not make one every few frames.
+        # MTLResourceStorageModePrivate is 32.
+        self.lawn_worked_bytes = size + size / 10
+        self.lawn_worked = msg2(
+            self.device,
+            "newBufferWithLength:options:",
+            self.lawn_worked_bytes,
+            32,
+        )
+    if self.lawn_tally == 0 or self.lawn_worked == 0
+        self.lawn_worked_bytes = 0
+        return MetalError(why: "std.gfx3d.8: no memory for {size} bytes of grass")
+    self.lawn_turn = (self.lawn_turn + 1) % TALLY_TURNS
+    tally := self.lawn_turn * 3 * TALLY_BYTES
+    told := msg0(self.lawn_tally, "contents") + tally
+    for slot, ends in GRASS_POINTS.enumerate()
+        # The indices of 256 blades; then all counts from 0.
+        put_word(told + slot * TALLY_BYTES, GRASS_LOT * (ends - 2) * 3)
+        for n in 1..4
+            put_word(told + slot * TALLY_BYTES + n * 8, 0)
+    enc := work_encoder(self.stages, command)
     unsafe
-        # The frame's part and a field's go with the commands, each under the
-        # 4,096 bytes Metal takes so; the field's when another begins.
         own := gfx3d.GRASS_FIELD_FLOATS
         block := pool_take(self.spare, gfx3d.GRASS_FRAME_FLOATS * 4)
-        put_floats(block, floats.slice(0, gfx3d.GRASS_FRAME_FLOATS))
-        msg3(enc, "setVertexBytes:length:atIndex:", address(block), gfx3d.GRASS_FRAME_FLOATS * 4, 0)
-        how := pool_take(self.spare, 8)
+        how := pool_take(self.spare, 12)
         packed := pool_take(self.spare, SET_BYTES_MOST)
-        mut piped := 0
-        mut draws := 0
-        msg3(enc, "setVertexBuffer:offset:atIndex:", self.land, 0, 1)
-        msg2(enc, "setVertexTexture:atIndex:", if shadows then self.map else self.lawn_blank, 0)
+        # Two MTLSize: the groups and the threads of each, passed by reference.
+        sizes := mem.cast(pool_take(self.spare, 6 * 8), 0)
+        for n in 0..6
+            sizes.offset(n).write(1)
+        sizes.offset(3).write(GRASS_LOT)
+        sizes_at := address(mem.cast(sizes, 0.to_u8()))
+        put_floats(block, floats.slice(0, gfx3d.GRASS_FRAME_FLOATS))
+        msg3(enc, "setBytes:length:atIndex:", address(block), gfx3d.GRASS_FRAME_FLOATS * 4, 0)
+        msg3(enc, "setBuffer:offset:atIndex:", self.land, 0, 1)
+        if weathered
+            msg2(enc, "setTexture:atIndex:", self.cover_or_blank()?, 0)
+        # A bit for each blade of a lot.
+        msg2(enc, "setThreadgroupMemoryLength:atIndex:", 32, 0)
+        mut given := [0, 0, 0]
+        mut lotted := [0, 0, 0]
         mut from := 0
         while from < tiles.len()
             field := tiles[from].field
@@ -5082,10 +5459,164 @@ fn Metal.encode_grass(
             while to < tiles.len() and tiles[to].field == field
                 to += 1
             by_place := self.grounds[scene.grass[field].ground].growth != none
-            kind := if by_place then 1 else 0
-            mut wanted := if by_place then self.grass_placed else self.grass_pso
-            if weathered
-                wanted = self.grass_weathered[kind]
+            kind := (if by_place then 1 else 0) + (if weathered then 2 else 0)
+            msg1(enc, "setComputePipelineState:", self.lawn_works[kind])
+            at := gfx3d.GRASS_FRAME_FLOATS + field * own
+            put_floats(block, floats.slice(at, at + own))
+            msg3(enc, "setBytes:length:atIndex:", address(block), own * 4, 9)
+            for slot, ends in GRASS_POINTS.enumerate()
+                lots := grass_lots(tiles, from, to, ends, given[slot])
+                if lots.len() == 0
+                    continue
+                for n in from..to
+                    if GRASS_POINTS[points_slot(tiles[n].points)] == ends
+                        given[slot] += tiles[n].count
+                msg3(enc, "setBuffer:offset:atIndex:", self.lawn_worked, starts[slot], 4)
+                msg3(enc, "setBuffer:offset:atIndex:", self.lawn_worked, rows[slot], 5)
+                mut sent := 0
+                while sent < lots.len()
+                    n := (lots.len() - sent).min(SET_BYTES_MOST / LOT_BYTES * LOT_BYTES)
+                    copy_bytes(address(packed), lots.slice(sent, sent + n))
+                    msg3(enc, "setBytes:length:atIndex:", address(packed), n, 3)
+                    put_floats(how, [
+                        ends.to_float(),
+                        if swap then 1.0 else 0.0,
+                        lotted[slot].to_float(),
+                    ])
+                    msg3(enc, "setBytes:length:atIndex:", address(how), 12, 2)
+                    lotted[slot] += n / LOT_BYTES
+                    sizes.write(n / LOT_BYTES)
+                    msg2(
+                        enc,
+                        "dispatchThreadgroups:threadsPerThreadgroup:",
+                        sizes_at,
+                        sizes_at + 24,
+                    )
+                    sent += n
+            from = to
+        # The blades drawn, in the program's order. MTLBarrierScopeBuffers is 1.
+        msg2(enc, "setThreadgroupMemoryLength:atIndex:", GRASS_LOT * 8, 0)
+        msg1(enc, "memoryBarrierWithScope:", 1)
+        msg1(enc, "setComputePipelineState:", self.lawn_order)
+        sizes.write(1)
+        for slot in 0..3
+            if lotted[slot] == 0
+                continue
+            put_word(address(how), lotted[slot])
+            msg3(enc, "setBytes:length:atIndex:", address(how), 4, 2)
+            msg3(enc, "setBuffer:offset:atIndex:", self.lawn_tally, tally + slot * TALLY_BYTES, 3)
+            msg3(enc, "setBuffer:offset:atIndex:", self.lawn_worked, founds[slot], 4)
+            msg3(enc, "setBuffer:offset:atIndex:", self.lawn_worked, rows[slot], 5)
+            msg3(enc, "setBuffer:offset:atIndex:", self.lawn_worked, heads[slot], 6)
+            msg2(enc, "dispatchThreadgroups:threadsPerThreadgroup:", sizes_at, sizes_at + 24)
+        pool_give(self.spare, mem.cast(sizes, 0.to_u8()), 6 * 8)
+        pool_give(self.spare, packed, SET_BYTES_MOST)
+        pool_give(self.spare, how, 12)
+        pool_give(self.spare, block, gfx3d.GRASS_FRAME_FLOATS * 4)
+    msg0(enc, "endEncoding")
+    self.lawn_starts = starts
+    self.lawn_founds = founds
+    self.lawn_heads = heads
+    self.lawn_seen = floats.slice(0, 16)
+    blades, points := gfx3d.grass_sent(tiles)
+    self.lawn_blades = blades
+    self.lawn_points = points
+    self.lawn_once = true
+
+## Draws the blades `work_grass` worked out into the main pass: a draw for each
+## number of points, whose count the GPU has. Returns the draws.
+fn Metal.encode_worked(self, enc int) int
+    unsafe
+        block := pool_take(self.spare, 16 * 4)
+        put_floats(block, self.lawn_seen)
+        msg3(enc, "setVertexBytes:length:atIndex:", address(block), 16 * 4, 0)
+        msg1(enc, "setRenderPipelineState:", self.lawn_draw)
+        for slot, ends in GRASS_POINTS.enumerate()
+            tally := (self.lawn_turn * 3 + slot) * TALLY_BYTES
+            msg3(
+                enc,
+                "setVertexBuffer:offset:atIndex:",
+                self.lawn_worked,
+                self.lawn_starts[slot],
+                1,
+            )
+            msg3(
+                enc,
+                "setVertexBuffer:offset:atIndex:",
+                self.lawn_worked,
+                self.lawn_founds[slot],
+                4,
+            )
+            msg3(enc, "setVertexBuffer:offset:atIndex:", self.lawn_worked, self.lawn_heads[slot], 5)
+            put_word(address(block), ends)
+            msg3(enc, "setVertexBytes:length:atIndex:", address(block), 4, 2)
+            msg3(enc, "setVertexBuffer:offset:atIndex:", self.lawn_tally, tally, 3)
+            # MTLPrimitiveTypeTriangle is 3, MTLIndexTypeUInt16 is 0.
+            msg6(
+                enc,
+                "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:",
+                3,
+                0,
+                self.lawn_marks[slot],
+                0,
+                self.lawn_tally,
+                tally,
+            )
+        pool_give(self.spare, block, 16 * 4)
+    3
+
+## Draws the frame's squares of grass for a sun without shadows into the main
+## pass: a few draws a field, an instance for each 256 blades of a square, each
+## point working out its blade (ADR 1884). `seen` is the camera's matrix as the
+## pass has it. Returns the draws.
+fn Metal.encode_plain(
+    mut self,
+    enc int,
+    scene gfx3d.Scene,
+    seen gfx3d.Mat4,
+    swap bool,
+) int ! MetalError
+    tiles := scene.grass_tiles(self.grounds)
+    if tiles.len() == 0
+        return 0
+    self.grass_ready(scene)?
+    self.hold_land()?
+    weathered := scene.grass_weathered()
+    floats := scene.grass_block(
+        self.grounds,
+        self.land_places.starts,
+        seen,
+        eye: self.eye_used,
+        lm: none,
+        slots: [],
+        rain: [],
+    )
+    blades, points := gfx3d.grass_sent(tiles)
+    self.lawn_blades = blades
+    self.lawn_points = points
+    unsafe
+        # The frame's part and a field's go with the commands, each under the
+        # 4,096 bytes Metal takes so; the field's when another begins.
+        own := gfx3d.GRASS_FIELD_FLOATS
+        block := pool_take(self.spare, gfx3d.GRASS_FRAME_FLOATS * 4)
+        put_floats(block, floats.slice(0, gfx3d.GRASS_FRAME_FLOATS))
+        msg3(enc, "setVertexBytes:length:atIndex:", address(block), gfx3d.GRASS_FRAME_FLOATS * 4, 0)
+        how := pool_take(self.spare, 12)
+        packed := pool_take(self.spare, SET_BYTES_MOST)
+        mut piped := 0
+        mut draws := 0
+        msg3(enc, "setVertexBuffer:offset:atIndex:", self.land, 0, 1)
+        if weathered
+            msg2(enc, "setVertexTexture:atIndex:", self.cover_or_blank()?, 0)
+        mut from := 0
+        while from < tiles.len()
+            field := tiles[from].field
+            mut to := from
+            while to < tiles.len() and tiles[to].field == field
+                to += 1
+            by_place := self.grounds[scene.grass[field].ground].growth != none
+            kind := (if by_place then 1 else 0) + (if weathered then 2 else 0)
+            wanted := self.lawn_plain[kind]
             if wanted != piped
                 msg1(enc, "setRenderPipelineState:", wanted)
                 piped = wanted
@@ -5102,13 +5633,13 @@ fn Metal.encode_grass(
                 mut last := first
                 while last < to and points_slot(tiles[last].points) == slot
                     last += 1
-                lots := grass_lots(tiles, first, last)
+                lots := grass_lots(tiles, first, last, ends, 0)
                 first = last
-                put_floats(how, [ends.to_float(), if swap then 1.0 else 0.0])
-                msg3(enc, "setVertexBytes:length:atIndex:", address(how), 8, 2)
+                put_floats(how, [ends.to_float(), if swap then 1.0 else 0.0, 0.0])
+                msg3(enc, "setVertexBytes:length:atIndex:", address(how), 12, 2)
                 mut sent := 0
                 while sent < lots.len()
-                    n := (lots.len() - sent).min(SET_BYTES_MOST)
+                    n := (lots.len() - sent).min(SET_BYTES_MOST / LOT_BYTES * LOT_BYTES)
                     copy_bytes(address(packed), lots.slice(sent, sent + n))
                     msg3(enc, "setVertexBytes:length:atIndex:", address(packed), n, 3)
                     # MTLPrimitiveTypeTriangle is 3, MTLIndexTypeUInt16 is 0.
@@ -5118,7 +5649,7 @@ fn Metal.encode_grass(
                         3,
                         GRASS_LOT * (ends - 2) * 3,
                         0,
-                        self.lawn_index[slot],
+                        self.lawn_marks[slot],
                         0,
                         n / LOT_BYTES,
                     )
@@ -5126,7 +5657,7 @@ fn Metal.encode_grass(
                     sent += n
             from = to
         pool_give(self.spare, packed, SET_BYTES_MOST)
-        pool_give(self.spare, how, 8)
+        pool_give(self.spare, how, 12)
         pool_give(self.spare, block, gfx3d.GRASS_FRAME_FLOATS * 4)
         draws
 
@@ -5272,6 +5803,8 @@ pub fn open() Metal ! MetalError
         probed: [],
         probes: 0,
         probes_in: -1,
+        walls: [],
+        open_made: false,
         pics: [],
         pic_sizes: [],
         pic: 0,
@@ -5290,8 +5823,10 @@ pub fn open() Metal ! MetalError
         lamp_keep: [gfx3d.LampKeep(), gfx3d.LampKeep()],
         aside: Aside(sized: Sized(), square_keep: gfx3d.SquareKeep()),
         clocks: (env.get("AIL_3D_CLOCKS") else "") != "",
+        stages: if (env.get("AIL_3D_STAGES") else "") == "1" then stage_clock(device) else 0,
         culls_squares: (env.get("AIL_3D_SQUARE_CULL") else "") != "0",
         square_keep: gfx3d.SquareKeep(),
+        cover_keep: gfx3d.CoverKeep(),
         keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
         trips: (env.get("AIL_3D_TRIP") else "") == "1",
         lately: (env.get("AIL_3D_LATE") else "") != "0",
@@ -5967,7 +6502,7 @@ fn Metal.list_meshes(mut self)
     for k in self.places[0].stemmed.len()..self.loaded.len()
         self.places[0].stemmed.push(self.loaded[k].stemmed)
 
-## Lists the mesh of `handle` anew after it was replaced, and has every item
+## Lists the mesh of `handle` anew after it was replaced, and has its items
 ## placed again, as its box may differ.
 fn Metal.relist(mut self, handle int)
     if handle < self.boxes.len()
@@ -5977,7 +6512,7 @@ fn Metal.relist(mut self, handle int)
     for set in 0..2
         if handle < self.places[set].stemmed.len()
             self.places[set].stemmed[handle] = self.loaded[handle].stemmed
-        self.places[set].from.clear()
+        self.places[set].renew(handle)
 
 ## Frees the buffers of an uploaded mesh and uploads `mesh` in its place; a mesh
 ## not yet uploaded is left for the next frame.
@@ -5994,8 +6529,6 @@ pub fn Metal.replace(mut self, handle int, mesh gfx3d.Mesh)
             self.coming = none
         return
     old := self.loaded[handle]
-    if old.count == 0 or mesh.vertex_count() == 0
-        self.hollowed += 1
     for buffer in [old.positions, old.normals, old.uvs, old.indices, old.skin, old.colors]
         if buffer != 0
             msg0(buffer, "release")
@@ -6356,6 +6889,7 @@ fn frame_values(
     glass_h int = 1,
     cloudy bool = false,
     walls gfx3d.Walls? = none,
+    roof gfx3d.ShadowStep? = none,
 ) List[float]
     mut block := List[float]()
     block.extend((vp else scene.camera.view_proj).m)
@@ -6410,8 +6944,8 @@ fn frame_values(
         block.extend(glass)
     else
         block.extend([0.0 for _ in 0..24])
-    # Where the rain's square of the shadow map lies (std.gfx3d.85).
-    block.extend(gfx3d.rain_slot(scene.rain_square(), flip: true))
+    # Where the rain's square lies in the cover that is read (std.gfx3d.85).
+    block.extend(gfx3d.rain_slot(roof, flip: true))
     # Whether the lamps are found by cells (std.gfx3d.87).
     # lots.y: what gives the pixels a metre covers at a distance
     # (std.gfx3d.89), then the finishes.
@@ -6488,6 +7022,11 @@ fn Metal.lit_set(mut self, mask int) int
 fn dry(mask int) int
     mask - (mask & gfx3d.EXTRA_WATER)
 
+## The same without the ground under grass (std.gfx3d.115), for what stands on
+## the ground (`gfx3d.Instance.stands`).
+fn off_lawn(mask int) int
+    dry(mask) - (mask & gfx3d.EXTRA_LAWN)
+
 ## What the pipeline at `slot` of a `LitSet` of `mask` is made of.
 fn Metal.lit_want(self, mask int, slot int) Want
     mut part := slot % 4
@@ -6496,22 +7035,25 @@ fn Metal.lit_want(self, mask int, slot int) Want
             library: if part == 1 then self.whole else self.library,
             part: [Part.Cut, Part.Whole, Part.Clear, Part.Veil][part],
             bends: slot >= 4,
-            effects: if part == 3 then mask else dry(mask),
+            effects: if part == 3 then mask elif slot == 0
+                or slot >= 4 then off_lawn(mask) else dry(mask),
         )
     if slot < DYED_SLOT
         return Want(
             library: self.fringe_lib,
             part: Part.Fringe,
             bends: slot == FRINGE_SLOT + 1,
-            effects: dry(mask),
+            effects: off_lawn(mask),
         )
-    if slot < OWN_SLOTS
+    if slot == FADE_SLOT
+        return Want(library: self.library, part: Part.Cut, bends: false, effects: dry(mask))
+    if slot < FADE_SLOT
         part = (slot - DYED_SLOT) % 3
         return Want(
             library: if part == 1 then self.whole else self.library,
             part: [Part.Cut, Part.Whole, Part.Clear][part],
             bends: slot >= DYED_SLOT + 3,
-            effects: dry(mask),
+            effects: if slot >= DYED_SLOT + 3 then off_lawn(mask) else dry(mask),
             dyed: true,
         )
     part = (slot - OWN_SLOTS) % 4
@@ -6519,7 +7061,7 @@ fn Metal.lit_want(self, mask int, slot int) Want
         library: self.paint_libs[(slot - OWN_SLOTS) / 4],
         part: if part % 2 == 1 then Part.Clear else Part.Cut,
         bends: part >= 2,
-        effects: dry(mask),
+        effects: if part >= 2 then off_lawn(mask) else dry(mask),
     )
 
 ## Whether the set `at` lacks the pipeline at `slot`.
@@ -6576,7 +7118,12 @@ fn Metal.stand_ins(mut self, mut wanted List[(int, int)])
 ## effects. Without a `prepare` the set with every effect is made first.
 fn Metal.choose_lit(mut self, scene gfx3d.Scene, slots List[int]) ! MetalError
     self.shaders_ready()?
-    mask := scene.lit_extras() & FX_TOLD
+    mut walls := self.walls_of(scene)
+    # Only `prepare` makes the pipelines without the slow sum, with those that
+    # have it: a wall that goes up then finds them (std.gfx3d.153).
+    if scene.probes != none and not self.open_made
+        walls = gfx3d.EXTRA_WALLS
+    mask := (scene.lit_extras() & FX_TOLD) + walls
     at := self.set_of(mask)
     self.lit_now = at
     bare_mask := mask - (mask & FX_WORN)
@@ -6722,10 +7269,14 @@ fn Metal.scene_ready(mut self, mut wanted List[(int, int)], scene gfx3d.Scene) !
         self.grass_ready(scene)?
     mut slots := List[int]()
     mut worn := List[int]()
+    lawned := scene.lawned()
     for k in 0..scene.items.len()
-        slot := lit_slot(scene.items[k], scene.items[k].is_posed(), self.paint_libs.len())
+        slot := lit_slot(scene.items[k], scene.items[k].is_posed(), self.paint_libs.len(), lawned)
         if not slots.contains(slot)
             slots.push(slot)
+            # A solid item of a scene with cut-outs may fade later.
+            if lawned and slot == 0 and not slots.contains(FADE_SLOT)
+                slots.push(FADE_SLOT)
         if scene.finished(scene.items[k]) and not worn.contains(slot)
             worn.push(slot)
         edge := fringe_slot(scene.items[k].is_posed())
@@ -6734,6 +7285,27 @@ fn Metal.scene_ready(mut self, mut wanted List[(int, int)], scene gfx3d.Scene) !
             # Only a finish gives a soft edge.
             worn.push(edge)
     mask := scene.lit_extras() & FX_TOLD
+    if scene.probes == none
+        self.sets_ready(mut wanted, scene, mask, slots, worn)
+        return
+    # A scene with walls has the pipelines with the slow sum of the probes
+    # only. A scene without has both, so that a wall that goes up in play makes
+    # no pipeline (std.gfx3d.153).
+    self.sets_ready(mut wanted, scene, mask + gfx3d.EXTRA_WALLS, slots, worn)
+    if self.walls_of(scene) == 0
+        self.open_made = true
+        self.sets_ready(mut wanted, scene, mask, slots, worn)
+
+## The part of `scene_ready` for the set of effects `mask`, with the kinds of
+## item of the scene in `slots` and those that wear a finish in `worn`.
+fn Metal.sets_ready(
+    mut self,
+    mut wanted List[(int, int)],
+    scene gfx3d.Scene,
+    mask int,
+    slots List[int],
+    worn List[int],
+)
     self.told.mask = self.told.mask | mask
     at := self.set_of(mask)
     bare := self.set_of(mask - (mask & FX_WORN))
@@ -6871,7 +7443,50 @@ fn Metal.map_ready(mut self, held bool) ! MetalError
         self.wipe_depth = msg1(self.device, "newDepthStencilStateWithDescriptor:", wipe_desc)
         msg0(wipe_desc, "release")
 
-## Encodes the pass that draws the shadow map of `scene` into `command`.
+## A picture of `side` by `side` depths that is drawn into and read.
+fn depth_picture(device int, side int) int
+    # MTLPixelFormatDepth32Float is 252.
+    desc := msg4(
+        class_of("MTLTextureDescriptor"),
+        "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+        252,
+        side,
+        side,
+        0,
+    )
+    # Usage: shader read 1, render target 4. MTLStorageModePrivate is 2.
+    msg1(desc, "setUsage:", 5)
+    msg1(desc, "setStorageMode:", 2)
+    msg1(device, "newTextureWithDescriptor:", desc)
+
+## Which drawing of the rain's square this picture reads and which it draws
+## (std.gfx3d.85). They are pictures of their own and not a part of the shadow
+## map: the points of the main pass read the cover, and all of them wait for a
+## picture they read that the same frame draws (ADR 1882).
+fn Metal.turn_roof(mut self, scene gfx3d.Scene) ! MetalError
+    self.roof = none
+    square := scene.turn_cover(mut self.cover_keep) else return
+    if self.roofs.len() == 0
+        for _ in 0..2
+            made := depth_picture(self.device, gfx3d.SHADOW_SIZE / 2)
+            if made == 0
+                return MetalError(why: "std.gfx3d.14: cannot make the pictures of the rain's cover")
+            self.roofs.push(made)
+    self.roof = square.laid_at(0, 0)
+
+## The cover this picture's points read, or one texel that none of them reads.
+fn Metal.cover_or_blank(mut self) int ! MetalError
+    if self.roof != none
+        return self.roofs[self.cover_keep.read]
+    if self.lawn_blank == 0
+        self.lawn_blank = depth_picture(self.device, 1)
+        if self.lawn_blank == 0
+            return MetalError(why: "std.gfx3d.8: cannot make the empty cover")
+    self.lawn_blank
+
+## Encodes the pass that draws the shadow map of `scene` into `command`, or
+## with `roof` the one that draws what keeps the rain off (std.gfx3d.85), into
+## the picture whose turn it is.
 fn Metal.encode_map(
     mut self,
     command int,
@@ -6880,35 +7495,26 @@ fn Metal.encode_map(
     slots List[float],
     plan gfx3d.Plan,
     faces List[int] = [],
+    roof bool = false,
 ) ! MetalError
     # A square held from before (std.gfx3d.104) is kept as a lamp's held
     # squares are.
-    lamps_held := faces.any(|sides| sides != 63) or self.square_keep.draw.any(|drawn| not drawn)
+    lamps_held := not roof
+        and (faces.any(|sides| sides != 63) or self.square_keep.draw.any(|drawn| not drawn))
     self.map_ready(lamps_held)?
-    if self.map == 0
-        desc := msg4(
-            class_of("MTLTextureDescriptor"),
-            "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
-            252,
-            gfx3d.SHADOW_SIZE,
-            gfx3d.SHADOW_SIZE,
-            0,
-        )
-        # Usage: shader read 1, render target 4. MTLStorageModePrivate is 2.
-        msg1(desc, "setUsage:", 5)
-        msg1(desc, "setStorageMode:", 2)
-        self.map = msg1(self.device, "newTextureWithDescriptor:", desc)
+    if self.map == 0 and not roof
+        self.map = depth_picture(self.device, gfx3d.SHADOW_SIZE)
         if self.map == 0
             return MetalError(why: "std.gfx3d.14: cannot make the shadow map")
     pass_desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
     zs := msg0(pass_desc, "depthAttachment")
-    msg1(zs, "setTexture:", self.map)
+    msg1(zs, "setTexture:", if roof then self.roofs[self.cover_keep.turn] else self.map)
     # Clear (2) to the default 1, and keep the result (store is 1). With a
     # lamp's squares held the map is loaded (1), and every other square is
     # emptied before it is drawn.
     msg1(zs, "setLoadAction:", if lamps_held then 1 else 2)
     msg1(zs, "setStoreAction:", 1)
-    enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
+    enc := staged_encoder(self.stages, command, pass_desc, 0)
     msg1(enc, "setRenderPipelineState:", self.map_pso)
     msg1(enc, "setDepthStencilState:", self.depth)
     mut current := self.map_pso
@@ -6920,7 +7526,14 @@ fn Metal.encode_map(
         # reference.
         inner := mem.cast(pool_take(self.spare, 4 * 8), 0)
         port := pool_take(self.spare, 48)
-        for part in gfx3d.map_parts(scene, squares, plan, flip: true, lamps: self.lamps_now)
+        for one in gfx3d.map_parts(scene, squares, plan, flip: true, lamps: self.lamps_now)
+            if one.rain != roof
+                continue
+            mut part := one
+            if roof
+                # Its picture holds nothing else.
+                part.x = 0
+                part.y = 0
             if part.step >= 0
                 and part.step < self.square_keep.draw.len()
                 and not self.square_keep.draw[part.step]
@@ -7150,7 +7763,7 @@ fn Metal.encode_meter(self, command int, frame int)
         msg1(first, "setTexture:", self.meter)
         msg1(first, "setLoadAction:", 0)
         msg1(first, "setStoreAction:", 1)
-        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        enc := staged_encoder(self.stages, command, desc, 8)
         msg1(enc, "setRenderPipelineState:", self.meter_pso)
         msg2(enc, "setFragmentTexture:atIndex:", frame, 0)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), 16, 0)
@@ -7217,7 +7830,7 @@ fn Metal.encode_look(self, command int, block List[float], frame int, swap bool)
         msg1(first, "setTexture:", self.graded)
         msg1(first, "setLoadAction:", 0)
         msg1(first, "setStoreAction:", 1)
-        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        enc := staged_encoder(self.stages, command, desc, 8)
         msg1(enc, "setRenderPipelineState:", self.look_pso)
         msg2(enc, "setFragmentTexture:atIndex:", frame, 0)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
@@ -7263,7 +7876,7 @@ fn Metal.encode_whole(self, command int, pso int, values List[float], from int, 
         msg1(first, "setTexture:", to)
         msg1(first, "setLoadAction:", 0)
         msg1(first, "setStoreAction:", 1)
-        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        enc := staged_encoder(self.stages, command, desc, 8)
         msg1(enc, "setRenderPipelineState:", pso)
         msg2(enc, "setFragmentTexture:atIndex:", from, 0)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), values.len() * 4, 0)
@@ -7294,7 +7907,7 @@ fn Metal.encode_focus(mut self, command int, block List[float])
         msg1(first, "setTexture:", self.lensed)
         msg1(first, "setLoadAction:", 0)
         msg1(first, "setStoreAction:", 1)
-        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        enc := staged_encoder(self.stages, command, desc, 8)
         msg1(enc, "setRenderPipelineState:", self.focus_pso)
         msg2(enc, "setFragmentTexture:atIndex:", self.resolved, 0)
         msg2(enc, "setFragmentTexture:atIndex:", self.deep, 1)
@@ -7328,7 +7941,7 @@ fn Metal.encode_motion(self, command int, block List[float], frame int, deep int
         msg1(first, "setTexture:", self.streaks)
         msg1(first, "setLoadAction:", 0)
         msg1(first, "setStoreAction:", 1)
-        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        enc := staged_encoder(self.stages, command, desc, 8)
         msg1(enc, "setRenderPipelineState:", self.motion_pso)
         msg2(enc, "setFragmentTexture:atIndex:", frame, 0)
         msg2(enc, "setFragmentTexture:atIndex:", deep, 1)
@@ -7371,7 +7984,7 @@ fn Metal.encode_settle(mut self, command int, scene gfx3d.Scene) int
             msg1(first, "setTexture:", self.kept[next])
             msg1(first, "setLoadAction:", 0)
             msg1(first, "setStoreAction:", 1)
-            enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+            enc := staged_encoder(self.stages, command, desc, 8)
             msg1(enc, "setRenderPipelineState:", self.settle_pso)
             msg2(enc, "setFragmentTexture:atIndex:", self.resolved, 0)
             msg2(enc, "setFragmentTexture:atIndex:", self.kept[self.kept_turn], 1)
@@ -7419,7 +8032,7 @@ fn Metal.encode_haze(self, command int, block List[float], frame int, swap bool,
         # Kept (MTLStoreActionStore is 1).
         msg1(first, "setLoadAction:", 0)
         msg1(first, "setStoreAction:", 1)
-        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        enc := staged_encoder(self.stages, command, desc, 4)
         # Halos of lamps that cast shadows or are cones are marched, through
         # the shadow map (std.gfx3d.88).
         if self.haze_psos.len() > 2 and scene.halo_marches()
@@ -7534,6 +8147,7 @@ fn Metal.encode_heaps(self, command int, scene gfx3d.Scene)
     turn := self.heap_now else return
     whole := turn.fill.len() == 0
     flat_draw(
+        self.stages,
         self.spare,
         command,
         self.heap_psos[0],
@@ -7543,6 +8157,7 @@ fn Metal.encode_heaps(self, command int, scene gfx3d.Scene)
     )
     if not whole
         flat_draw(
+            self.stages,
             self.spare,
             command,
             self.heap_psos[2],
@@ -7553,7 +8168,15 @@ fn Metal.encode_heaps(self, command int, scene gfx3d.Scene)
 
 ## One draw over the whole of `target` that reads the pictures of `from` and the
 ## numbers `values`.
-fn flat_draw(spare int, command int, pso int, target int, from List[int], values List[float])
+fn flat_draw(
+    stages int,
+    spare int,
+    command int,
+    pso int,
+    target int,
+    from List[int],
+    values List[float],
+)
     unsafe
         held := pool_take(spare, values.len() * 4)
         put_floats(held, values)
@@ -7563,7 +8186,7 @@ fn flat_draw(spare int, command int, pso int, target int, from List[int], values
         # Kept (MTLStoreActionStore is 1).
         msg1(first, "setLoadAction:", 0)
         msg1(first, "setStoreAction:", 1)
-        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        enc := staged_encoder(stages, command, desc, 5)
         msg1(enc, "setRenderPipelineState:", pso)
         for i, picture in from.enumerate()
             msg2(enc, "setFragmentTexture:atIndex:", picture, i)
@@ -7587,7 +8210,7 @@ fn Metal.encode_air(self, command int, block List[float], frame int, swap bool)
         # Kept (MTLStoreActionStore is 1).
         msg1(first, "setLoadAction:", 0)
         msg1(first, "setStoreAction:", 1)
-        enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+        enc := staged_encoder(self.stages, command, desc, 4)
         msg1(enc, "setRenderPipelineState:", self.air_psos[0])
         msg2(enc, "setFragmentTexture:atIndex:", self.deep, 0)
         msg2(enc, "setFragmentTexture:atIndex:", self.map, 1)
@@ -7634,7 +8257,7 @@ fn Metal.encode_creases(self, command int, block List[float])
             # Both are kept (MTLStoreActionStore is 1).
             msg1(first, "setLoadAction:", 0)
             msg1(first, "setStoreAction:", 1)
-            enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+            enc := staged_encoder(self.stages, command, desc, 1)
             msg1(enc, "setRenderPipelineState:", self.crease_psos[i])
             msg2(enc, "setFragmentTexture:atIndex:", from, 0)
             msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
@@ -7649,6 +8272,8 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
     msg1(enc, "setFrontFacingWinding:", 1)
     if scene.light.shadows
         msg2(enc, "setFragmentTexture:atIndex:", self.map, 0)
+    if self.roof != none
+        msg2(enc, "setFragmentTexture:atIndex:", self.roofs[self.cover_keep.read], 17)
     self.bind_probes(enc, scene)
     # What a veil reads of the surfaces behind it (std.gfx3d.68): the depths
     # `encode_creases` wrote, or anything where none is read.
@@ -7725,7 +8350,11 @@ pub fn Metal.hold_probes(
     floats List[float],
     size (int, int, int),
     texels List[u8],
+    walls bool,
 )
+    while self.walls.len() <= handle
+        self.walls.push(false)
+    self.walls[handle] = walls
     while self.probed.len() <= handle
         self.probed.push([])
         self.pics.push(bytes.from_list([]))
@@ -7737,6 +8366,11 @@ pub fn Metal.hold_probes(
     self.probed[handle] = bytes_
     if self.probes_in == handle
         self.probes_in = -1
+
+## `gfx3d.EXTRA_WALLS` when `scene`'s probes need the slow sum, else 0.
+fn Metal.walls_of(self, scene gfx3d.Scene) int
+    want := scene.probes else return 0
+    if want >= 0 and want < self.walls.len() and self.walls[want] then gfx3d.EXTRA_WALLS else 0
 
 ## Copies `scene`'s probes into the buffer the mesh shader reads.
 fn Metal.ready_probes(mut self, scene gfx3d.Scene)
@@ -7873,7 +8507,7 @@ fn Metal.resume_main(
     msg1(first, "setResolveTexture:", if apart then solid else resolve)
     msg1(first, "setStoreAction:", if apart then 3 else 2)
     msg1(zs, "setStoreAction:", if apart then 1 else 0)
-    mut enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
+    mut enc := staged_encoder(self.stages, command, pass_desc, 3)
     # The frame times the shares, then the light of the air and the lamps'
     # halos added to it.
     if creases.len() > 0
@@ -8038,7 +8672,7 @@ fn Metal.air_over(
         msg1(first, "setResolveTexture:", resolve)
         msg1(first, "setStoreAction:", 2)
         msg1(msg0(pass_desc, "depthAttachment"), "setStoreAction:", 0)
-        next = msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
+        next = staged_encoder(self.stages, command, pass_desc, 3)
     self.start_main(next, scene)
     next
 
@@ -8088,7 +8722,7 @@ fn Metal.encode_glow(self, command int, block List[float], resolve int)
             # kept (MTLStoreActionStore is 1).
             msg1(first, "setLoadAction:", if i == 3 then 1 else 0)
             msg1(first, "setStoreAction:", 1)
-            enc := msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+            enc := staged_encoder(self.stages, command, desc, 6)
             msg1(enc, "setRenderPipelineState:", pso)
             msg2(enc, "setFragmentTexture:atIndex:", from, 0)
             msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
@@ -8390,11 +9024,7 @@ fn Metal.run(
     shadows := scene.light.shadows
     scene.hold_sun(mut self.square_keep, mut self.places[0])
     if shadows
-        scene.reach(mut self.places[0], meshes, held: gfx3d.held_key(
-            meshes.len(),
-            self.loaded.len(),
-            self.hollowed,
-        ))
+        scene.reach(mut self.places[0], meshes, held: 0)
     c1 := time.mono_ns()
     self.seen.clear()
     self.places[0].seen_into(mut self.seen, self.order, scene.camera.sight())
@@ -8466,11 +9096,13 @@ fn Metal.run(
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
     mut kinds := List[int]()
+    lawned := scene.lawned()
     for q in 0..plan.main.len()
         slot := lit_slot(
             scene.items[plan.main[q].item],
             plan.main[q].bends,
             self.paint_libs.len(),
+            lawned,
         ) + (if scene.finished(scene.items[plan.main[q].item]) then 0 else BARE)
         if not kinds.contains(slot)
             kinds.push(slot)
@@ -8494,14 +9126,20 @@ fn Metal.run(
         self.loaded.len() * 65536 + self.textures.len() + (if self.map == 0 then 1 << 40 else 0),
     )
     slots := gfx3d.shadow_slots(squares, flip: true)
+    if side == none
+        self.turn_roof(scene)?
+    else
+        # A live environment's side has no cover.
+        self.roof = none
     # The shadow map has its own command buffer, so that its GPU time is known.
     mut first_command := command
     if shadows
         first_command = msg0(self.queue, "commandBuffer")
         self.encode_map(first_command, scene, squares, slots, plan, faces: self.lamp_keep[0].faces)?
+        if self.roof != none
+            self.encode_map(first_command, scene, squares, slots, plan, roof: true)?
         msg0(first_command, "commit")
     c4 := time.mono_ns()
-    mut enc := msg1(command, "renderCommandEncoderWithDescriptor:", pass_desc)
     mut draws := 0
     mut indices := 0
     # The camera's matrix, shaken when frames are smoothed (std.gfx3d.70).
@@ -8511,6 +9149,8 @@ fn Metal.run(
     shaken := scene.shaken(self.smooth_count, self.w, self.h)
     if scene.smoothing != none
         self.smooth_count += 1
+    self.work_grass(command, scene, shaken, swap, lm, slots)?
+    mut enc := staged_encoder(self.stages, command, pass_desc, 2)
     family := if self.family.0 > 0 then self.family else (self.w, self.h)
     mirrored_from := if self.glass_family == family then self.glass_vp else none
     mirror := scene.mirror_block(
@@ -8538,13 +9178,12 @@ fn Metal.run(
         if scene.lawned()
             self.hold_land()?
         self.start_main(enc, scene)
-        if scene.grass.len() > 0
-            # Grass first (std.gfx3d.95), then the items' pipeline.
-            draws += self.encode_grass(enc, scene, shaken, swap, lm, slots)?
-            indices += (self.lawn_points - 2 * self.lawn_blades) * 3
-        elif self.lawn_blades != 0
-            self.lawn_blades = 0
-            self.lawn_points = 0
+        if self.lawn_once
+            # Grass first (std.gfx3d.95), worked out before this pass.
+            draws += self.encode_worked(enc)
+        elif scene.grass.len() > 0
+            draws += self.encode_plain(enc, scene, shaken, swap)?
+        indices += (self.lawn_points - 2 * self.lawn_blades) * 3
         mut blending := false
         mut unculled := false
         mut current := 0
@@ -8587,6 +9226,7 @@ fn Metal.run(
                 2.0,
                 slots,
                 last: last_copy,
+                roof: self.roof,
                 vp: shaken,
                 eye: self.eye_used,
                 tall: h.to_float(),
@@ -8598,6 +9238,7 @@ fn Metal.run(
                 swap,
                 1.0,
                 slots,
+                roof: self.roof,
                 vp: shaken,
                 eye: self.eye_used,
                 tall: h.to_float(),
@@ -8622,6 +9263,7 @@ fn Metal.run(
                     1.0,
                     slots,
                     last: last_copy,
+                    roof: self.roof,
                     vp: shaken,
                     eye: self.eye_used,
                 ))
@@ -8677,6 +9319,7 @@ fn Metal.run(
                         slots,
                         last: last_copy,
                         walls: walls,
+                        roof: self.roof,
                         vp: shaken,
                         eye: self.eye_used,
                         tall: h.to_float(),
@@ -8723,6 +9366,7 @@ fn Metal.run(
                     scene.items[run.item],
                     run.bends,
                     self.paint_libs.len(),
+                    lawned,
                 ) + (if scene.finished(scene.items[run.item]) then 0 else BARE),
             )
             # A veil shows both sides (std.gfx3d.68): cull none is 0.
@@ -8783,6 +9427,7 @@ fn Metal.run(
                     slots,
                     last: last_copy,
                     walls: walls,
+                    roof: self.roof,
                     vp: (if laying then gfx3d.laid_matrix(shaken, scene.camera.eye()) else shaken),
                     eye: self.eye_used,
                     tall: h.to_float(),
@@ -8829,6 +9474,7 @@ fn Metal.run(
                 slots,
                 last: last_copy,
                 walls: walls,
+                roof: self.roof,
                 vp: shaken,
                 eye: self.eye_used,
                 tall: h.to_float(),
@@ -8851,7 +9497,7 @@ fn Metal.run(
             cut_next += 1
         streaks := scene.fallen()
         if streaks > 0
-            mut seen := scene.rain_block(shaken, self.w, self.h, flip: true)
+            mut seen := scene.rain_block(shaken, self.w, self.h, flip: true, roof: self.roof)
             seen[63] = if swap then 1.0 else 0.0
             rained := pool_take(self.spare, gfx3d.RAIN_FLOATS * 4)
             put_floats(rained, seen)
@@ -8859,8 +9505,8 @@ fn Metal.run(
             msg1(enc, "setDepthStencilState:", self.clear_depth)
             msg1(enc, "setCullMode:", 0)
             msg3(enc, "setVertexBytes:length:atIndex:", address(rained), gfx3d.RAIN_FLOATS * 4, 0)
-            if self.map != 0
-                msg2(enc, "setVertexTexture:atIndex:", self.map, 0)
+            # Read only where the block has a square (`Metal.roof`).
+            msg2(enc, "setVertexTexture:atIndex:", self.cover_or_blank()?, 0)
             # MTLPrimitiveTypeTriangleStrip is 4.
             msg4(enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:", 4, 0, 4, streaks)
             draws += 1
@@ -9000,6 +9646,7 @@ fn Metal.run(
     self.settle() else err
         before = err.why
     self.flight = kept
+    stage_turn(self.stages)
     self.flight_first = kept_first
     self.flight_cost = gfx3d.Timings(
         gpu_ms: 0.0,
@@ -9333,6 +9980,144 @@ fn Metal.turn_buffers(mut self)
     self.spare_many = many
     self.many_for.swap(0, 1)
 
+## The passes `staged_encoder` tells apart, by number.
+STAGE_NAMES := [
+    "map",
+    "creases",
+    "main",
+    "main2",
+    "air",
+    "clouds",
+    "glow",
+    "other",
+    "after",
+    "work",
+]
+
+## The number of the pass that works out the blades of grass.
+STAGE_WORK := 9
+
+## The most passes of a frame whose stages are timed.
+STAGE_PASSES := 32
+
+## What times the stages of each pass (`AIL_3D_STAGES=1`), or 0 where the card
+## cannot: the address of a block of words. They are the counter buffer; which
+## of its two halves this frame and the frame under way have; the passes in
+## each half; the card's and the program's clock at the start; room for two
+## clocks; then the passes' names, half after half.
+fn stage_clock(device int) int
+    # MTLCounterSamplingPointAtStageBoundary is 0.
+    if (msg1(device, "supportsCounterSampling:", 0) & 255) == 0
+        io.eprint("std.gfx3d stages: this card does not time them")
+        return 0
+    sets := msg0(device, "counterSets")
+    mut stamps := 0
+    for n in 0..msg0(sets, "count")
+        one := msg1(sets, "objectAtIndex:", n)
+        if (msg1(msg0(one, "name"), "isEqualToString:", ns_string("timestamp")) & 255) != 0
+            stamps = one
+    if stamps == 0
+        io.eprint("std.gfx3d stages: this card has no time stamps")
+        return 0
+    desc := msg0(class_of("MTLCounterSampleBufferDescriptor"), "new")
+    msg1(desc, "setCounterSet:", stamps)
+    # MTLStorageModeShared is 0.
+    msg1(desc, "setStorageMode:", 0)
+    msg1(desc, "setSampleCount:", STAGE_PASSES * 8)
+    made := msg2(device, "newCounterSampleBufferWithDescriptor:error:", desc, 0)
+    msg0(desc, "release")
+    if made == 0
+        io.eprint("std.gfx3d stages: cannot make the counter buffer")
+        return 0
+    unsafe
+        at := address(mem.cast(mem.alloc(10 + STAGE_PASSES * 2, 0), 0.to_u8()))
+        for n in 0..10
+            put_word(at + n * 8, 0)
+        put_word(at, made)
+        put_word(at + 72, device)
+        msg2(device, "sampleTimestamps:gpuTimestamp:", at + 56, at + 64)
+        put_word(at + 40, objc_word(at + 64))
+        put_word(at + 48, time.mono_ns())
+        at
+
+## An encoder for `desc`, whose stages are timed when `stages` is not 0: when its
+## points and its pixels begin and end.
+fn staged_encoder(stages int, command int, desc int, name int) int
+    if stages != 0
+        half := objc_word(stages + 8)
+        n := objc_word(stages + 24 + half * 8)
+        if n < STAGE_PASSES
+            put_word(stages + 24 + half * 8, n + 1)
+            put_word(stages + 80 + (half * STAGE_PASSES + n) * 8, name)
+            place := msg1(msg0(desc, "sampleBufferAttachments"), "objectAtIndexedSubscript:", 0)
+            from := (half * STAGE_PASSES + n) * 4
+            msg1(place, "setSampleBuffer:", objc_word(stages))
+            msg1(place, "setStartOfVertexSampleIndex:", from)
+            msg1(place, "setEndOfVertexSampleIndex:", from + 1)
+            msg1(place, "setStartOfFragmentSampleIndex:", from + 2)
+            msg1(place, "setEndOfFragmentSampleIndex:", from + 3)
+    msg1(command, "renderCommandEncoderWithDescriptor:", desc)
+
+## A compute encoder, timed as `staged_encoder` times a pass: what stands for
+## its points is all of it. Its groups may run beside each other.
+fn work_encoder(stages int, command int) int
+    # MTLDispatchTypeConcurrent is 1.
+    if stages == 0
+        return msg1(command, "computeCommandEncoderWithDispatchType:", 1)
+    desc := msg0(class_of("MTLComputePassDescriptor"), "computePassDescriptor")
+    msg1(desc, "setDispatchType:", 1)
+    half := objc_word(stages + 8)
+    n := objc_word(stages + 24 + half * 8)
+    if n < STAGE_PASSES
+        put_word(stages + 24 + half * 8, n + 1)
+        put_word(stages + 80 + (half * STAGE_PASSES + n) * 8, STAGE_WORK)
+        place := msg1(msg0(desc, "sampleBufferAttachments"), "objectAtIndexedSubscript:", 0)
+        from := (half * STAGE_PASSES + n) * 4
+        msg1(place, "setSampleBuffer:", objc_word(stages))
+        msg1(place, "setStartOfEncoderSampleIndex:", from)
+        msg1(place, "setEndOfEncoderSampleIndex:", from + 1)
+    msg1(command, "computeCommandEncoderWithDescriptor:", desc)
+
+## The frame just handed over is the one under way: the next has the other half.
+fn stage_turn(stages int)
+    if stages == 0
+        return
+    half := objc_word(stages + 8)
+    put_word(stages + 16, half)
+    put_word(stages + 8, 1 - half)
+    put_word(stages + 24 + (1 - half) * 8, 0)
+
+## Tells the stages of the frame that was under way and is done: a line of
+## passes, each its name and when its points began and ended and its pixels
+## began and ended, in the card's own ticks, 0 for a stage it did not have;
+## then the nanoseconds of a tick.
+fn stage_told(stages int)
+    if stages == 0
+        return
+    half := objc_word(stages + 16)
+    count := objc_word(stages + 24 + half * 8)
+    if count == 0
+        return
+    data := msg2(objc_word(stages), "resolveCounterRange:", half * STAGE_PASSES * 4, count * 4)
+    if data == 0 or msg0(data, "length") < count * 32
+        io.eprint("std.gfx3d stages: no times of this frame")
+        return
+    at := msg0(data, "bytes")
+    mut parts := List[str]()
+    for n in 0..count
+        named := objc_word(stages + 80 + (half * STAGE_PASSES + n) * 8)
+        times := [
+            if (k < 2 or named != STAGE_WORK)
+                and objc_word(at + (n * 4 + k) * 8) > 0 then objc_word(at + (n * 4 + k) * 8) else 0
+            for k in 0..4
+        ]
+        what := STAGE_NAMES[named]
+        parts.push("{what} {times[0]} {times[1]} {times[2]} {times[3]}")
+    msg2(objc_word(stages + 72), "sampleTimestamps:gpuTimestamp:", stages + 56, stages + 64)
+    ticks := (objc_word(stages + 64) - objc_word(stages + 40)).max(1)
+    spent := time.mono_ns() - objc_word(stages + 48)
+    io.eprint("std.gfx3d stages: {parts.join("; ")}; tick {spent.to_float() / ticks.to_float():.4}")
+
 ## Waits for the frame under way, if there is one, and takes its times
 ## (std.gfx3d.29). An error when the GPU did not complete it.
 fn Metal.settle(mut self) ! MetalError
@@ -9344,6 +10129,7 @@ fn Metal.settle(mut self) ! MetalError
     self.flight_first = 0
     wait_done(command)
     status := msg0(command, "status")
+    stage_told(self.stages)
     if status == 4
         if found := self.flight_cost
             mut cost := found

@@ -189,7 +189,7 @@ fn proc_widen(s int, n int, cap int) int
     t
 
 ## Reap `pid`; its wait status. With `deadline` (milliseconds on the
-## `time.now_ms` clock) it polls and gives -1 when the time is up first.
+## monotonic clock) it polls and gives -1 when the time is up first.
 fn proc_wait(pid int, st int, deadline int) int
     store64(st, 0)
     if deadline < 0
@@ -203,7 +203,7 @@ fn proc_wait(pid int, st int, deadline int) int
         r := syscall(os_pick(61, 260, 7), pid, st, 1, 0, 0, 0)
         if r == pid or r < -4 or r == -10
             return load64(st)
-        if r == 0 and time_now_ms() >= deadline
+        if r == 0 and time_mono_ms() >= deadline
             return -1
         if r == 0
             time_sleep_ms(nap)
@@ -392,7 +392,7 @@ fn proc_run_core(cmd str, args List[int], input int, timeout int, at str, raw bo
     mut en := 0
     mut deadline := -1
     if limit >= 0
-        deadline = time_now_ms() + limit
+        deadline = time_mono_ms() + limit
     mut timed_out := false
     pfd := st + 160
     ts := st + 184
@@ -402,7 +402,7 @@ fn proc_run_core(cmd str, args List[int], input int, timeout int, at str, raw bo
         store64(pfd + 16, efd.bit_and(4294967295).bit_or(4294967296))
         mut left := -1
         if deadline >= 0
-            left = deadline - time_now_ms()
+            left = deadline - time_mono_ms()
             if left <= 0
                 timed_out = true
                 break
@@ -706,7 +706,7 @@ fn proc_kill9(id int)
 fn ps_check_deadline(ps int)
     d := load64(ps + PS_DEAD)
     if d >= 0 and load64(ps + PS_TIMED) == 0 and load64(ps + PS_DONE) == 0
-        if time_now_ms() >= d
+        if time_mono_ms() >= d
             store64(ps + PS_TIMED, 1)
             mw_job_end(ps + PS_MW)
             proc_kill9(load64(ps + PS_PID))
@@ -719,7 +719,7 @@ fn ps_poll_ms(ps int) int
     d := load64(ps + PS_DEAD)
     if d < 0 or load64(ps + PS_TIMED) != 0
         return 100
-    left := d - time_now_ms()
+    left := d - time_mono_ms()
     if left < 0
         return 0
     if left > 100
@@ -915,7 +915,7 @@ fn proc_child(cmd str, pid int, st int, limit int, opts int) int
     store64(ps + PS_RAW + 8, load64(st + 48))
     store64(ps + PS_OBUF, str_new(4096, 0))
     store64(ps + PS_EBUF, str_new(4096, 0))
-    store64(ps + PS_DEAD, if limit >= 0 then time_now_ms() + limit else -1)
+    store64(ps + PS_DEAD, if limit >= 0 then time_mono_ms() + limit else -1)
     store64(ps + PS_CMD, str_addr(cmd))
     mw_init(ps + PS_MW, opts)
     if target() == 3

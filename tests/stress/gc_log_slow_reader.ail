@@ -49,6 +49,11 @@ fn main() !
     exe := env.executable() else
         print("no executable")
         return
+    # The gate builds this program with no extension, and Windows starts only a file that has one (std.proc.1).
+    copied := not unix and not exe.to_lower().ends_with(".exe")
+    start := if copied then "{exe}.exe" else exe
+    if copied
+        fs.copy(exe, start)?
     done := "{exe}.done"
     if fs.exists(done)
         fs.remove(done)?
@@ -58,7 +63,9 @@ fn main() !
         "sh",
         ["-c", slow, exe, done],
         opts,
-    )? else proc.run_with(exe, [done], opts)?
+    )? else proc.run_with(start, [done], opts)?
+    if copied
+        fs.remove(start)?
     if fs.exists(done)
         fs.remove(done)?
     longest := r.out.trim().to_int() else 1000000

@@ -49,4 +49,4 @@ ahead (`gfx3d.prepared`, std.gfx3d.75) is written by one copy.
 
 ## Not changed
 
-A picture that is added or replaced still waits for its copy.
+A picture that is added or replaced still waits for its copy ([ADR 1890](1890-gfx3d-pictures-ride-with-the-frame.md) ends that).

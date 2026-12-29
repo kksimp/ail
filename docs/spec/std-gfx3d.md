@@ -582,7 +582,12 @@ of `tools/job3d/world.ail`); `renderer.prepare` makes them ahead
 picture, on the GPU too, and keeps its anisotropy. `renderer.remove_texture(handle)`
 frees it: instances that still name it are drawn as if they named none, for any
 of `texture`, `normals` and `roughness`. A handle is not given out again, and a
-removed one cannot be updated. *(ADR 1692)*
+removed one cannot be updated. On Vulkan a picture is copied to the GPU by the
+next frame's own commands, and neither call waits for it. `add_texture` and
+`update_texture` make the picture's smaller sizes in the call, some
+milliseconds for one of 1024 by 1024 pixels: during play make them in a task
+and use `add_prepared` or `update_prepared` (std.gfx3d.51). *(ADR 1692,
+ADR 1890)*
 
 **std.gfx3d.51** — `renderer.add_prepared(tex)` keeps a `gfx3d.Texture` and
 returns its handle, and `renderer.update_prepared(handle, tex)` replaces one, as
@@ -2694,12 +2699,25 @@ shadows. `rain_open(map, rain_slot(square), x, y, z)` is how open to the
 rain a place is: the share of the 2 by 2 texels around it, counted as
 shadows count theirs (std.gfx3d.14), in which nothing lies more than
 `RAIN_BIAS` (0.2) above it; 1 outside the square, `RAIN_EDGE` (6) texels
-from its edge. A surface's wetness and its share of a puddle (std.gfx3d.82)
+from its edge. On a GPU a picture reads the drawing of that square that the
+picture before made, with the place the square had then, so that nothing
+waits for a drawing of its own picture; what moves under or over a cover
+moves its dry place, and the snow on it, one picture later. It reads its
+own where no picture before made one, as the first with rain, where the
+square is of another size or shape, where its middle went more than
+`COVER_STRIDE` (0.125) of `size / 2` since, as after a camera's jump, and
+with `RainCover.late` false. The cover ends at the edge of its own square
+where that is no more than 3 texels from the older one's. So with nothing
+under or over a cover moving, and a camera that stands or walks, the two
+pictures are the same, up to 1 level of 255 at a pixel here and there on
+Vulkan. The
+processor's renderer follows the same rule. The two drawings take 8 MB from
+the first picture with a cover on. A surface's wetness and its share of a puddle (std.gfx3d.82)
 are multiplied by it, so that covered ground is dry, has no puddle and no
 rings (std.gfx3d.83). Veils (std.gfx3d.68) are not covered. A scene without
 `rain_cover` is drawn by shaders without this code (`EXTRA_COVER`) with the
 map it had, as before to the bit; the renderers agree as closely as on
-shadows. *(ADR 1782)*
+shadows. *(ADR 1782, ADR 1882)*
 
 ```ail rules=std.gfx3d.85
 use std.gfx3d
@@ -3243,7 +3261,10 @@ bytes, and `load(bytes)` gives the probes back, or `none`. A renderer takes a
 copy with `add_probes`, `update_probes` replaces it, and `Scene.probes` names
 it: where a box holds a place (up to half a spacing past its outer probes,
 fading out over the next), the probes' light stands in for the ambient light of
-lit items, items with a shader included. A scene without probes is drawn as
+lit items, items with a shader included. Only the light of the
+place is replaced: what an item gives off itself (`Instance.glow`) is added as
+without probes, and a mirrored sky (std.gfx3d.48) holds none of it. A scene
+without probes is drawn as
 before. A place in a cell that is not clean costs a graphics card more, so a
 game lays its grids inside its rooms where it can. *(ADR 1806)*
 
@@ -3260,6 +3281,17 @@ probes, so a frame can call it; the box may differ in size and place from the
 one the handle had. It fails with std.gfx3d.149 where `sides` or `share` have
 another length or the box does not fit, and with std.gfx3d.94 for a handle
 there is none of. *(ADR 1875)*
+
+**std.gfx3d.153** — On Metal, probes whose cells are all clean
+(std.gfx3d.94) are drawn with a mesh shader that does not hold the sum for the other
+cells, which costs a card time by being there. `probes.walled()` says whether
+a cell is not clean, or not yet traced; the renderer asks it of the probes it
+is given and picks the shader by itself, and both show the same picture for
+clean cells. Only `prepare` of a scene whose cells are all clean makes the
+pipelines without the sum, together with those that hold it, so a wall that
+goes up or comes down in play makes none, and a scene that has walls when it
+is prepared, or is drawn without `prepare`, pays nothing for them and keeps the
+sum. *(ADR 1885)*
 
 **std.gfx3d.95** — `Scene.grass` is a list of `Grass` fields, empty by
 default; a scene without one is drawn as before, to the bit and at the cost
@@ -3639,6 +3671,42 @@ false, which still means no shadow whatever `shows` says. Outside the item's
 own pixels a picture with the item for the shadow alone is the picture with
 the whole item. *(ADR 1816)*
 
+**std.gfx3d.128** — `Instance.edge_on`, 0 by default, leaves a cut-out
+(std.gfx3d.25) out of the camera's picture where it is seen almost edge-on: a
+picture on a card seen that flat smears into streaks. It is a sine, that of
+the angle between the surface and the line of sight, rounded to one of 1/32 to
+15/32 when over 0; 0.25, about 14 degrees, suits most plants. A pixel seen no steeper than that
+is left out whatever its alpha; from there to one and a half times it the
+cut-off rises from 1 down to the item's own and the pixel is covered in
+proportion (`gfx3d.edge_share`), so a card goes softly, its leaves shrinking,
+and one near the eye may go at one end only. A renderer without coverage
+leaves out what would be covered less than half. A soft edge (std.gfx3d.113)
+goes in the same proportion. The surface is that of the
+triangle as drawn, bent and swayed, and not that of its normals. Shadows,
+picking and hiding are as without it, and so is an item with no `cutoff`, a
+veil, a ground of layers and a sky. It suits cards that face all ways, as in a
+crown or a tuft: cards that all face one way are all gone from their edge.
+A scene without such an item pays nothing. One with it pays in every pixel of
+those cards: a wood with all its trees at 0.25 takes 0.80 ms more of a frame on
+an M2 at 1920x1080 (4.01 for 3.21), 0.13 ms on an RTX 3070 at 2560x1440. So
+give it to the trees that stand near, where the streaks show.
+*(ADR 1836)*
+
+```ail rules=std.gfx3d.128
+use std.gfx3d
+
+fn main()
+    leaves := gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0x4a7a32,
+        cutoff: 0.5,
+        edge_on: 0.25,
+    )
+    step := leaves.edge_step()
+    print("{step} {[gfx3d.edge_share(step, s) for s in [0.1, 0.25, 0.3125, 0.375, 1.0]]}")   # 8 [0.0, 0.0, 0.5, 1.0, 1.0]
+```
+
 **std.gfx3d.110** — `Texture.blocks` is 0 for plain pictures, four bytes a
 pixel, or `BC7` or `BC5`: then each picture's `pixels` are its blocks of 4 by 4
 pixels, 16 bytes each, row by row, its `width` and `height` still in pixels.
@@ -3704,6 +3772,10 @@ of a patch seen from 5 to 150 units is within 8 levels of 255. The share is
 taken by how much grows there, the cover's alpha between its four nearest
 pixels (`Ground.cover_share`), so a path or bare earth of the cover keeps
 its colour, and so does a pixel outside every field's square or of a veil.
+What stands on the ground rather than being ground keeps its colour too
+(`Instance.stands(bends)`): a cut-out (`cutoff` over 0, without `layers`) and
+an item drawn by its mesh's bones. Other items take the ground's colour also
+while they fade or are see-through.
 A blade's foot, the colour blades sink to and their evened mean follow the
 same sums. In a wet scene (std.gfx3d.49) that ground, by the same share
 (`gfx3d.grass_lawn` gives both), holds no film of water, no puddle and no
@@ -3718,7 +3790,7 @@ taken as the blades are drawn. `Scene.lawned()` says whether any field
 does this; then the scene is drawn by the lit shaders with the effect
 `EXTRA_LAWN`, built ahead like the others (std.gfx3d.63), and a scene
 without such a field runs none of its code and draws the picture it drew.
-With `floor` 0 a field leaves the ground as it is drawn. *(ADR 1822)*
+With `floor` 0 a field leaves the ground as it is drawn. *(ADR 1822, 1893)*
 
 ```ail rules=std.gfx3d.115
 use std.gfx3d

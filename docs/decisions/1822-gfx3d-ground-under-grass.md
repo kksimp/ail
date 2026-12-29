@@ -5,6 +5,7 @@
 - Decided by: AI (delegated, ADR 0076)
 - Spec: std.gfx3d.115
 - Amends: [ADR 1807](1807-gfx3d-grass.md)
+- Amended by: [ADR 1893](1893-gfx3d-what-stands-in-grass-keeps-its-color.md) (what stands on that ground keeps its color)
 
 ## Context
 

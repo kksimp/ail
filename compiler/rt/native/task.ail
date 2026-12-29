@@ -715,6 +715,8 @@ fn worker_main(idx int)
             # sleeps. See that another looks at the next one, which would else wait until
             # this one's task ends or waits.
             # A parallel region wakes its own runners, no more than it needs (conc.par.22).
+            # A new thread leaves the main thread its core, as a region does (#2660): while that one waits it is
+            # counted in `P_BLOCKED`, and `running` is one less than the workers at work.
             more := next != 0
                 and load64(next + T_ID) != PAR_RUNNER
                 and load64(p + P_QLEN) > atomic_load(p + P_SPIN)
@@ -722,7 +724,7 @@ fn worker_main(idx int)
             mut fresh := -1
             if kick
                 store64(p + P_SEQ, load64(p + P_SEQ) + 1)
-            elif more and running < load64(p + P_TARGET) and load64(p + P_LIVE) < MAXW
+            elif more and running < load64(p + P_TARGET) - 1 and load64(p + P_LIVE) < MAXW
                 fresh = load64(p + P_LIVE)
                 store64(p + P_LIVE, fresh + 1)
             unlock(p + P_LOCK)

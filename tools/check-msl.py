@@ -36,7 +36,7 @@ float4x4 operator*(float4x4, float4x4);
 #define vertex
 #define fragment
 #define kernel
-#define thread
+#define threadgroup
 namespace filter { constexpr int linear = 0; constexpr int nearest = 1; }
 namespace coord { constexpr int normalized = 0; }
 namespace address { constexpr int clamp_to_edge = 0; constexpr int repeat = 1; }
@@ -70,6 +70,14 @@ float floor(float); float2 floor(float2); float fract(float); float ceil(float);
 float2 floor(float2); float3 floor(float3); float2 abs(float2); float3 abs(float3);
 float2 min(float2, float2); float2 max(float2, float2); float3 min(float3, float3);
 float2 select(float2, float2, int2); float3 select(float3, float3, int3);
+// What the grass works out once a blade (ADR 1884).
+template <class T> uint as_type(float); float3 make_float3(float2, float); float3 make_float3(float, float2);
+uint pack_float_to_snorm2x16(float2); float2 unpack_snorm2x16_to_float(uint);
+uint pack_float_to_unorm2x16(float2); float2 unpack_unorm2x16_to_float(uint);
+struct atomic_uint { uint n; }; constexpr int memory_order_relaxed = 0;
+uint atomic_fetch_or_explicit(atomic_uint*, uint, int); uint atomic_load_explicit(atomic_uint*, int);
+void atomic_store_explicit(atomic_uint*, uint, int); uint popcount(uint);
+enum class mem_flags { mem_threadgroup }; void threadgroup_barrier(mem_flags);
 float3 max(float3, float3); float4 max(float4, float4); float4 min(float4, float4); float3 clamp(float3, float3, float3); float2 clamp(float2, float, float); float2 clamp(float2, float2, float2);
 """
 
@@ -90,8 +98,10 @@ def shaders(path):
 def prepared(body, line, path):
     body = body.replace("#include <metal_stdlib>", "").replace("using namespace metal;", "")
     body = re.sub(r"\b(float[234]|uint2)\(", r"make_\1(", body)
+    # The attribute, which has the name of the address space.
+    body = re.sub(r"\s*\[\[threadgroup\(\d+\)\]\]", "", body)
     # A function constant has its value from the pipeline: any value will do here.
-    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= 2146959359;", body)
+    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= int(4294443007u);", body)
     return f'#line {line} "{path}"\n{body}\n'
 
 
@@ -140,7 +150,23 @@ def named(out):
         if not re.search(rf"\b{name}\(", (out / f"gfx3d_{library}.metal").read_text()):
             print(f"std/gfx3d/metal.ail: no `{name}` in the library `{library}`")
             wrong = 1
-    return max(wrong, kept(text))
+    return max(wrong, kept(text), waits(text))
+
+
+def waits(text):
+    """Whether a vertex function reads a texture that is not known to. One that a picture draws and its main pass's points
+    read holds back all the points of the pass until it is drawn, behind the picture before (ADR 1884): on Apple's chips
+    the points then no longer run beside the pixels of the picture before. Those here read the cover over rain and
+    snow, which the picture before drew (ADR 1882)."""
+    known = {"rain_v", "splash_v"}
+    wrong = 0
+    for name, taken in re.findall(r"^    vertex \w+ (\w+)\((.*?)\) \\\{", text, re.M | re.S):
+        # A texture that is there only in the copies of `grass_v`.
+        textures = re.findall(r"\[\[texture\(\d+\)(?!, function_constant\(grass_covered\))", taken)
+        if textures and name not in known:
+            print(f"std/gfx3d/metal.ail: the points of `{name}` read a texture; see ADR 1884")
+            wrong = 1
+    return wrong
 
 
 def kept(text):
