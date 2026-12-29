@@ -45,16 +45,20 @@ fn main() !
     opts.env["AIL_GC_VERIFY"] = ""
     opts.timeout_ms = 100000
     unix := env.get("OS") != "Windows_NT"
-    done := "{env.program()}.done"
+    # Not `env.program()`: under `ail run`, as in the gate on Windows, that can name the file `ail run` was given.
+    exe := env.executable() else
+        print("no executable")
+        return
+    done := "{exe}.done"
     if fs.exists(done)
         fs.remove(done)?
     wait := "k=0; while [ $k -lt 300 ] && [ ! -e \"$1\" ]; do sleep 0.1; k=$((k+1)); done"
     slow := "(\"$0\" \"$1\" 2>&1 1>&3 | ({wait}; cat >&2)) 3>&1"
     r := if unix then proc.run_with(
         "sh",
-        ["-c", slow, env.program(), done],
+        ["-c", slow, exe, done],
         opts,
-    )? else proc.run_with(env.program(), [done], opts)?
+    )? else proc.run_with(exe, [done], opts)?
     if fs.exists(done)
         fs.remove(done)?
     longest := r.out.trim().to_int() else 1000000
