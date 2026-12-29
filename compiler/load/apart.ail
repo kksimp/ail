@@ -1,0 +1,95 @@
+## The root module's items kept apart from the other files (mod.unit.6, ADR 1842). The checker knows an item of module
+## `a.b` as `a.b.NAME` and one of the root module as `NAME`, the way it also knows the prelude's items, the built-in
+## types and the standard modules the runtime implements (`hash`, `fs`). A file of another module that says
+## `hash.crc32(..)`, `Json` or a bare variant must not reach the root's `hash` or `Json`. When one could, the
+## program is resolved a second time with a mark on those names of the root module, for the checker alone.
+use ast
+use check
+use pkg
+use syntax
+
+## What `resolve_with` reads and finds about the root module's items.
+struct Apart
+    ## The root's items to mark; none the first time.
+    marked Set[str]
+    ## Those a name outside the root module could reach, or that a part of the prelude the program reads declares.
+    clash Set[str]
+    ## The names of the prelude's items, and which of them every program has: the checker reports a root item
+    ## with one of those (mod.unit.1).
+    prelude Set[str]
+    core Set[str]
+
+## The standard modules the prelude's own code uses (`load_json` reads a file).
+PRELUDE_USES := ["fs"]
+
+struct Resolved
+    loaded Loaded
+    clash Set[str]
+
+## Resolve the loaded `prog`: report the imports' mistakes, rename every item and rewrite every reference. `core` is
+## the last line of the prelude part every program has. Returns the program and the diagnostics.
+fn resolve(prog ast.Program, diags List[syntax.Diag], packages pkg.Packages, core int) Loaded
+    mut apart := new_apart(prog, core)
+    first := resolve_with(prog, diags, packages, apart)
+    if first.clash.len() == 0
+        return first.loaded
+    apart.marked = first.clash
+    again := resolve_with(prog, diags, packages, apart)
+    mut out := first.loaded
+    out.program.apart = [again.loaded.program]
+    out
+
+fn new_apart(prog ast.Program, core int) Apart
+    mut root := Set[str]()
+    mut out := Apart(marked: Set[str](), clash: Set[str](), prelude: Set[str](), core: Set[str]())
+    mut names := List[(str, ast.Pos)]()
+    for f in prog.fns
+        if f.within == ast.Within.TopLevel and f.owner == none
+            names.push((f.name, f.pos))
+    for s in prog.structs
+        names.push((s.name, s.pos))
+    for e in prog.enums
+        names.push((e.name, e.pos))
+    for t in prog.traits
+        names.push((t.name, t.pos))
+    for c in prog.consts
+        names.push((c.name, c.pos))
+    for n in names
+        if is_prelude(n.1)
+            out.prelude.add(n.0)
+            if n.1.line <= core
+                out.core.add(n.0)
+        elif module_at(prog.files, n.1) == ""
+            root.add(n.0)
+    for n in root
+        if PRELUDE_USES.contains(n)
+            out.clash.add(n)
+        if out.prelude.contains(n) and not out.core.contains(n)
+            out.clash.add(n)
+    out
+
+## The runtime's standard module that `t` names, or "" for an import that names nothing; none for another module.
+fn std_name(t Target) str?
+    match t
+        Std(name) => name
+        Module(_) => none
+
+## The checker's name of item `name` of this module.
+fn Resolver.item_name(self, name str) str
+    if self.module != ""
+        return "{self.module}.{name}"
+    if self.apart.marked.contains(name) then "{name}{check.ROOT_MARK}" else name
+
+## A name this file uses that is none of its own, its imports or its locals: a standard module, a prelude or built-in
+## name, a variant, or a mistake. In the root module it can be the root's item only through a renamed import.
+fn Resolver.passed_by(mut self, name str)
+    if name != "main" and self.item_at.contains(
+        item_key("", name),
+    ) and not self.apart.core.contains(name) and not check.built_in_name(name)
+        self.apart.clash.add(name)
+
+## Whether `name` in generated code is the prelude's: a derive generator writes `Json`, whatever the module declares.
+fn Resolver.generated_name(self, name str) bool
+    self.apart.prelude.contains(name)
+        and self.files[self.file].path.starts_with("gen:impl:")
+        and not self.apart.core.contains(name)

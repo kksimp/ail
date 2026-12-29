@@ -367,6 +367,7 @@ fn Lower.lower_closure_lit(
     if not inferring and not want_ret.is_unit()
         body_want = want_ret
     facts.called = ""
+    held := self.body_begin()
     v := lower_expr(body, body_want)
     can_fail := self.tail_fails(body)
     mut rt := want_ret
@@ -389,9 +390,12 @@ fn Lower.lower_closure_lit(
     if not done()
         if x := v
             if rt.is_unit() or x.id < 0
+                self.body_end(held, can_fail)
                 finish(return_of(-1))
             else
-                finish(return_of(convert(Val(id: copy_if_borrowed(body, x), ty: x.ty), rt, pos)))
+                rv := convert(Val(id: copy_if_borrowed(body, x), ty: x.ty), rt, pos)
+                self.body_end(held, can_fail)
+                finish(return_of(rv))
         else
             fn_failed = true
     end_fn(name, pos)

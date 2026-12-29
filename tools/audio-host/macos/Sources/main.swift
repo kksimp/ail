@@ -93,6 +93,11 @@ func record(ms: Int, rate: Double, ch: Int) {
 }
 
 
+/// With AIL_AUDIO_FAKE=1 the output is a pretend device (the silent clock) that the
+/// requests `unplug` and `plug` take away and bring back, for a test (std.audio.14).
+let fakeMode: Bool = !nullMode && ProcessInfo.processInfo.environment["AIL_AUDIO_FAKE"] == "1"
+var fakePlugged = true
+
 /// A running output stream (spec std.audio.12): chunks queue on one player node;
 /// `played` counts frames that have been heard, `scheduled` frames queued.
 /// With `--null` (or AIL_AUDIO_NULL=1) there is no device: the clock runs in real
@@ -109,10 +114,14 @@ final class OutStream {
     let fmt: AVAudioFormat
     let ch: Int
     let lock = NSLock()
+    /// Held while the engine is started again: the notification and a write both do it.
+    let starting = NSLock()
     var scheduled = 0
     var played = 0
     var generation = 0
-    let silent = nullMode
+    let silent = nullMode || fakeMode
+    /// The pretend device went away and none has come yet.
+    var lost = false
     let rate: Double
     var paused = false
     var nplayed = 0.0
@@ -142,20 +151,44 @@ final class OutStream {
     func outputChanged() {
         node.stop()
         lock.lock(); generation += 1; scheduled = 0; played = 0; routes += 1; let wasPaused = paused; lock.unlock()
-        engine.connect(node, to: engine.mainMixerNode, format: fmt)
-        try? engine.start()
-        if !wasPaused { node.play() }
+        restart(paused: wasPaused)
     }
 
-    func write(_ data: Data, f32: Bool = false) {
-        guard let buf = makeBuffer(fmt: fmt, ch: ch, data: data, f32: f32) else { return }
+    /// Starts the engine on the present output; false when there is none. A node on
+    /// an engine that isn't running must not be told to play: that ends the process.
+    @discardableResult
+    func restart(paused wasPaused: Bool) -> Bool {
+        starting.lock(); defer { starting.unlock() }
+        engine.connect(node, to: engine.mainMixerNode, format: fmt)
+        try? engine.start()
+        guard engine.isRunning else { return false }
+        if !wasPaused { node.play() }
+        return true
+    }
+
+    /// False when there is no output device to take it (std.audio.14).
+    func write(_ data: Data, f32: Bool = false) -> Bool {
+        if fakeMode && !fakePlugged { return false }
+        if !silent && !engine.isRunning && !restart(paused: paused) { return false }
+        guard let buf = makeBuffer(fmt: fmt, ch: ch, data: data, f32: f32) else { return true }
         let frames = Int(buf.frameLength)
         lock.lock(); scheduled += frames; let gen = generation; lock.unlock()
-        if silent { return }
+        if silent { return true }
         node.scheduleBuffer(buf, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [self] _ in
             lock.lock()
             if gen == generation { played += frames }
             lock.unlock()
+        }
+        return true
+    }
+
+    /// The pretend device's `unplug` and `plug`.
+    func pretend(_ plugged: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        if !plugged {
+            generation += 1; scheduled = 0; played = 0; nplayed = 0; lost = true
+        } else if lost {
+            lost = false; routes += 1
         }
     }
 
@@ -163,7 +196,7 @@ final class OutStream {
     func flush() {
         if !silent { node.stop() }
         lock.lock(); generation += 1; scheduled = 0; played = 0; nplayed = 0; lock.unlock()
-        if !silent && !paused { node.play() }
+        if !silent && !paused && engine.isRunning { node.play() }
     }
 
     /// Advances the silent clock to now. Caller holds `lock`.
@@ -175,7 +208,7 @@ final class OutStream {
     }
 
     func pause() { lock.lock(); if silent { tick() }; paused = true; lock.unlock(); if !silent { node.pause() } }
-    func resume() { lock.lock(); if silent { tick() }; paused = false; lock.unlock(); if !silent { node.play() } }
+    func resume() { lock.lock(); if silent { tick() }; paused = false; lock.unlock(); if !silent && engine.isRunning { node.play() } }
 
     /// The frames between the engine taking a frame and it being heard (std.audio.41):
     /// the device's own delay, or the whole path below the player where that is longer.

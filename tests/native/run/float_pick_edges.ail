@@ -1,0 +1,136 @@
+# `max` and `min` of floats are a few instructions, no call (ADR 1854): for every pair of awkward values the result must
+# be the operand that `cmp` names (trait.std.2: a NaN is the greatest value, of two equal values the receiver), bit for
+# bit, with the operands in registers, in memory and constant. The expected result is worked out on the bits here.
+
+fn bits(x float) int
+    mut b := List[u8]()
+    b.push_f64_le(x)
+    bytes.from_list(b).i64_le(0)
+
+fn float_of(b int) float
+    mut o := List[u8]()
+    o.push_i64_le(b)
+    bytes.from_list(o).f64_le(0)
+
+# A NaN with a payload, a negative NaN, both zeros, both infinities, the smallest and the largest numbers.
+fn awkward() List[float]
+    [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        1.5,
+        5e-324,
+        -5e-324,
+        1.7976931348623157e308,
+        -1.7976931348623157e308,
+        float_of(9218868437227405312),
+        float_of(-4503599627370496),
+        float_of(9221120237041090560),
+        float_of(9221120237041090561),
+        float_of(-2251799813685248),
+        float_of(-2251799813685241),
+    ]
+
+fn is_nan_bits(b int) bool
+    b.bit_and(9223372036854775807) > 9218868437227405312
+
+# The order of `cmp` as a number: every NaN alike and last, both zeros alike.
+fn rank(b int) int
+    if is_nan_bits(b)
+        return 9223372036854775807
+    m := b.bit_and(9223372036854775807)
+    if b < 0 then -m else m
+
+fn want_max(a int, b int) int
+    if rank(a) < rank(b) then b else a
+
+fn want_min(a int, b int) int
+    if rank(b) < rank(a) then b else a
+
+fn same(got float, want int) int
+    if bits(got) == want then 0 else 1
+
+# Many values alive over the operations, so some operands are in memory.
+fn crowded(a float, b float, xs List[float]) int
+    s0 := xs[0] + 1.0
+    s1 := xs[2] + 2.0
+    s2 := xs[3] + 3.0
+    s3 := xs[4] + 4.0
+    s4 := xs[2] + 5.0
+    s5 := xs[3] + 6.0
+    s6 := xs[4] + 7.0
+    s7 := xs[2] + 8.0
+    s8 := xs[3] + 9.0
+    s9 := xs[4] + 10.0
+    t0 := xs[2] + 11.0
+    t1 := xs[3] + 12.0
+    t2 := xs[4] + 13.0
+    t3 := xs[2] + 14.0
+    p := a.max(b)
+    q := a.min(b)
+    r := b.max(a)
+    s := b.min(a)
+    sum := s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + t0 + t1 + t2 + t3
+    u := bits(a)
+    v := bits(b)
+    mut bad := same(
+        p,
+        want_max(u, v),
+    ) + same(q, want_min(u, v)) + same(r, want_max(v, u)) + same(s, want_min(v, u))
+    if sum != 105.0 + xs[0] + 4.0 * xs[2] + 4.0 * xs[3] + 4.0 * xs[4] + xs[2]
+        bad += 1
+    bad
+
+# The result in the register of either operand.
+fn fold_max(xs List[float]) float
+    mut m := xs[0]
+    for x in xs
+        m = m.max(x)
+    m
+
+fn fold_min(xs List[float]) float
+    mut m := xs[0]
+    for x in xs
+        m = x.min(m)
+    m
+
+fn constants(x float) int
+    b := bits(x)
+    zero := 0
+    neg := bits(-0.0)
+    one := bits(1.0)
+    mut bad := same(x.max(0.0), want_max(b, zero)) + same(x.min(0.0), want_min(b, zero))
+    bad += same(x.max(-0.0), want_max(b, neg)) + same(x.min(-0.0), want_min(b, neg))
+    bad += same(x.max(1.0), want_max(b, one)) + same(x.min(1.0), want_min(b, one))
+    bad += same((0.0).max(x), want_max(zero, b)) + same((0.0).min(x), want_min(zero, b))
+    bad += same((1.0).max(x), want_max(one, b)) + same((1.0).min(x), want_min(one, b))
+    bad += same(x.max(0.0).min(1.0), want_min(want_max(b, zero), one))
+    bad
+
+fn singles(a float, b float) int
+    x := a.to_f32()
+    y := b.to_f32()
+    u := bits(x.to_float())
+    v := bits(y.to_float())
+    same(x.max(y).to_float(), want_max(u, v)) + same(x.min(y).to_float(), want_min(u, v))
+
+fn main()
+    xs := awkward()
+    mut pairs := 0
+    mut consts := 0
+    mut folds := 0
+    mut narrow := 0
+    for a in xs
+        consts += constants(a)
+        for b in xs
+            pairs += crowded(a, b, xs)
+            narrow += singles(a, b)
+            for c in xs
+                u := bits(a)
+                v := bits(b)
+                w := bits(c)
+                folds += same(fold_max([a, b, c]), want_max(want_max(u, v), w))
+                # `x.min(m)`: the element is the receiver.
+                folds += same(fold_min([a, b, c]), want_min(w, want_min(v, want_min(u, u))))
+    print("pairs {pairs} constants {consts} folds {folds} singles {narrow}")

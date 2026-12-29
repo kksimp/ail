@@ -1,0 +1,54 @@
+# own.uniq.3: a unique value that waits for the rest of a call, a literal or a comprehension is released
+# when a later part fails, last one first.
+unique struct R
+    id int
+
+impl Drop for R
+    fn drop(mut self)
+        print("drop {self.id}")
+
+unique struct P
+    a R
+    b R
+
+error enum E
+    Bad
+
+fn mk(n int) R
+    R(id: n)
+
+fn open(n int) R ! E
+    if n < 0
+        return E.Bad
+    mk(n)
+
+fn eat(move a R, move b R) int
+    a.id + b.id
+
+fn lit() P ! E
+    P(a: mk(1), b: open(0 - 1)?)
+
+fn list() List[R] ! E
+    [mk(2), mk(3), open(0 - 1)?]
+
+fn arg() int ! E
+    eat(move mk(4), move open(0 - 1)?)
+
+fn moved(move r R) int ! E
+    eat(move r, move open(0 - 1)?)
+
+fn push(n int) int ! E
+    mut xs := [mk(6)]
+    xs.push(move open(n)?)
+    xs.len()
+
+fn comp() List[R] ! E
+    [open(8 - i)? for i in 7..10]
+
+fn main()
+    print(if p := lit() then p.a.id else 0)
+    print((list() else []).len())
+    print(arg() else 0)
+    print(moved(move mk(5)) else 0)
+    print(push(0 - 1) else 0)
+    print((comp() else []).len())

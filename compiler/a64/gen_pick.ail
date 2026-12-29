@@ -1,0 +1,31 @@
+## `fmax` and `fmin` (ADR 1854, trait.std.2, type.num.11): the greater or the smaller of two floats, where a NaN is
+## the greatest value and of two equal values the receiver `a` is the result, bit for bit. Three instructions, no
+## branch: ARM64's own `fmax` and `fmaxnm` treat NaNs and signed zeros differently.
+##
+##     max: fcmp b, a; fccmp a, a, #0, hi; fcsel d, b, a, eq
+##     min: fcmp a, b; fccmp b, b, #0, hi; fcsel d, b, a, eq
+##
+## `hi` holds when the first is greater or either is a NaN; then `eq` asks that the operand which would win as a NaN
+## is a number.
+use mir
+
+## `fcsel dd, dn, dm, cond`: `dn` when `cond` holds, else `dm`.
+fn Asm.fcsel(mut self, d int, n int, m int, cond int)
+    self.word(509611008 + m * 65536 + cond * 4096 + n * 32 + d)
+
+## `fccmp dn, dm, #0, cond`: the flags of comparing `dn` with `dm` when `cond` holds, else all clear.
+fn Asm.fccmp(mut self, n int, m int, cond int)
+    self.word(509608960 + m * 65536 + cond * 4096 + n * 32)
+
+fn Gen.float_pick(mut self, i mir.Inst)
+    xa := self.fpr(i.arg(0), X0)
+    xb := self.fpr(i.arg(1), X1)
+    d := self.out_fpr(i.dst, X0)
+    if i.op == "fmax"
+        self.a.fcmp(xb, xa)
+        self.a.fccmp(xa, xa, HI)
+    else
+        self.a.fcmp(xa, xb)
+        self.a.fccmp(xb, xb, HI)
+    self.a.fcsel(d, xb, xa, EQ)
+    self.put_fpr(i.dst, d)

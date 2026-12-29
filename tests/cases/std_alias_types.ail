@@ -1,0 +1,31 @@
+## std.use.1, ADR 1842: a standard module imported under another name, beside locals and fields with its own name. Its
+## types work in signatures, fields, values and patterns.
+use std.fs as disk
+use std.path as path_mod
+
+struct Seen
+    path str
+    kind disk.IoKind
+
+fn Seen.dir(self) str
+    path_mod.dir(self.path)
+
+@allow("expr.match.3") fn sort_of(e disk.IoError) str
+    match e.kind
+        disk.IoKind.NotFound => "missing"
+        disk.IoKind.Permission | disk.IoKind.Exists => "refused"
+        _ => "other"
+
+fn first(fs str) str ! disk.IoError
+    if fs == ""
+        return disk.IoError(path: "p", kind: disk.IoKind.Exists)
+    disk.read_text(fs)?
+
+fn main()
+    for at in ["", "no/such/file.txt"]
+        text := first(at) else e
+            print("{sort_of(e)} {e.path} {Seen(path: "a/b.c", kind: e.kind).dir()}")
+            continue
+        print(text)
+    paths := ["x/y.md"]
+    print([path_mod.stem(path) for path in paths])

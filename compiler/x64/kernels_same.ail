@@ -1,0 +1,55 @@
+## The kernels of `compiler/rt/native/memeq.ail` (ADR 1853): how much of the front of two ranges is equal.
+use codegen
+
+fn is_same_kernel(name str) bool
+    name == "rt.vec_same" or name == "rt.vec_samed" or name == "rt.vec_sames"
+
+## ymm`x` = a bit set in each lane that differs between ymm`x` and `m`. Bytes differ by `xor`; floats by predicate 4,
+## not equal or unordered, so a NaN differs from everything and `-0.0` equals `0.0`.
+fn same_differ(mut a Asm, name str, x int, m Mem)
+    if name == "rt.vec_samed"
+        a.vcmppd_rrm(x, x, m, 4)
+    elif name == "rt.vec_sames"
+        a.vex256_rm(0, 1, 194, x, x, m)
+        a.byte(4)
+    else
+        a.vpxor_m(1, x, x, m)
+
+## `rt.vec_same(p, q, n) int`: how many of the first `n` bytes (a multiple of 32) at `p` and `q` are equal, counted
+## in whole steps of 32: the step that holds the first difference is not in the count. `rt.vec_samed` compares
+## the same bytes as doubles and `rt.vec_sames` as singles. Four steps at a time while they last: a difference in
+## any of the four leaves the loop for the one that takes a step at a time. rdi = p, rsi = q, rdx = n; the count
+## returns in rax.
+fn gen_same_kernel(mut a Asm, name str)
+    ones := a.label()
+    one := a.label()
+    top := a.label()
+    fin := a.label()
+    a.mov_ri(RAX, 0)
+    a.bind(top)
+    a.lea(RCX, at(RAX, 128))
+    a.alu_rr("cmp", RCX, RDX)
+    a.jcc(CC_A, ones)
+    for k in 0..4
+        a.vmovdqu_rm(1, k, at_index(RDI, RAX, 1, 32 * k))
+        same_differ(mut a, name, k, at_index(RSI, RAX, 1, 32 * k))
+    a.vpor(1, 0, 0, 1)
+    a.vpor(1, 2, 2, 3)
+    a.vpor(1, 0, 0, 2)
+    a.vptest(1, 0, 0)
+    a.jcc(CC_NE, one)
+    a.mov_rr(RAX, RCX)
+    a.jmp(top)
+    a.bind(ones)
+    a.alu_rr("cmp", RAX, RDX)
+    a.jcc(CC_AE, fin)
+    a.bind(one)
+    a.vmovdqu_rm(1, 0, at_index(RDI, RAX, 1, 0))
+    same_differ(mut a, name, 0, at_index(RSI, RAX, 1, 0))
+    a.vptest(1, 0, 0)
+    a.jcc(CC_NE, fin)
+    a.alu_ri("add", RAX, 32)
+    a.jmp(ones)
+    a.bind(fin)
+    a.vzeroupper()
+    a.ret()

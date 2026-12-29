@@ -31,12 +31,20 @@ struct UniqState
     quiet bool
     ## Names about to be bound to a part of something that keeps it: the value in `for k, v in m`.
     lent Set[str]
+    ## The hidden variables of the values the open statements hold, and the block where the innermost of
+    ## those statements begins (lower_uniqtemp.ail).
+    temps List[str]
+    ## The hidden variables of the values that wait for the call or the literal they go into.
+    waiting List[str]
+    at int
     ## The arms' patterns that take a value apart, and which of them bound the name `FUNCTION|KEY`
     ## (lower_uniqpart.ail).
     splits List[UniqSplit]
     parts Map[str, int]
     ## A `mut` argument is being stored back into its field or element: the callee released what it replaced.
     back bool
+    ## The position of a fallback that is a new value, while `o else make()` is only read; -1 otherwise.
+    other int
 
 fn new_uniq() UniqState
     UniqState(
@@ -49,9 +57,13 @@ fn new_uniq() UniqState
         depths: [],
         quiet: false,
         lent: Set[str](),
+        temps: [],
+        waiting: [],
+        at: 0,
         splits: [],
         parts: {},
         back: false,
+        other: -1,
     )
 
 ## A unique struct is declared like any struct, plus its `Drop` impl.
@@ -173,6 +185,7 @@ fn Lower.uniq_recv(mut self, key str, recv ast.Expr?)
     if uniq.moves_self.contains(key)
         if e := recv
             self.uniq_take(e)
+            self.temp_moved(e)
 
 ## `xs[i] = v` releases the element it replaces (own.uniq.8).
 fn Lower.uniq_drop_elem(mut self, l int, i int, elem Ty, pos ast.Pos)
