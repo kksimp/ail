@@ -633,8 +633,10 @@ fn alloc_slow(n int, kind int, zero int) int
     if lr and tb_large_take()
         p = tb_large(n, kind, zero)
     if p != 0
+        due := gc_bg_share()
         atomic_store(global(ALLOC_OWNER), 0)
         unlock(global(ALLOC_LOCK))
+        gc_bg_due(due)
         return p
     if big or hs(26) != 0 or hs(H_MARKING) != 0
         if grow and not lr
@@ -644,12 +646,14 @@ fn alloc_slow(n int, kind int, zero int) int
         p = tb_alloc(n, kind, zero)
     if hs(H_MARKING) != 0
         gc_inc_black(p, zero)
+    due := gc_bg_share()
     atomic_store(global(ALLOC_OWNER), 0)
     unlock(global(ALLOC_LOCK))
     # A low-pause mark is paid for outside the lock (gc_inc.ail).
     if hs(H_MARKING) != 0
         gc_inc_pay()
     else
+        gc_bg_due(due)
         hv_pay()
     p
 
@@ -681,12 +685,14 @@ fn alloc_slow_leaf(n int) int
     ) else tb_alloc_in(n, KIND_STR, 0, LEAF)
     if hs(H_MARKING) != 0
         gc_inc_black(p, 1)
+    due := gc_bg_share()
     atomic_store(global(ALLOC_OWNER), 0)
     unlock(global(ALLOC_LOCK))
     # A low-pause mark is paid for outside the lock (gc_inc.ail).
     if hs(H_MARKING) != 0
         gc_inc_pay()
     else
+        gc_bg_due(due)
         hv_pay()
     p
 

@@ -34,7 +34,7 @@
 
 # Word of the heap state block.
 ## 0 in its low two bits, or a range a worker has in hand: bits 0-1 the state
-## (1 sweeping, 2 swept and not yet joined), bits 2-33 its first page; it
+## (1 a worker sweeping, 3 a thread that allocates sweeping, 2 swept and not yet joined), bits 2-33 its first page; it
 ## ends at `H_SWTOP`. Bits 34 up count the ranges taken, so a worker that
 ## finds its range joined by someone else never mistakes a later one for it.
 H_SWBG := 510
@@ -42,6 +42,10 @@ H_SWBG := 510
 ## is the longest a stop waits for the worker.
 BG_PAGES := 256
 BG_FROM := 17179869180
+## Pages the last pacing step left to the thread that allocated (`gc_inc_pace`), swept outside the lock.
+H_SWDUE := 526
+## 1 while an idle worker waits for the range an allocating thread has in hand (`gc_bg_wait`).
+H_SWWAIT := 527
 
 ## Whether this collection's sweep may be left to a worker: a low-pause mark is ending
 ## (`gc_inc_finish_stopped`) that had a quiet pool, or has one now (ADR 1873).
@@ -93,6 +97,11 @@ fn gc_bg_take()
 ## An idle worker (`gc_inc_help`) while pages are owed and no mark runs:
 ## sweep one range. False when there is none to take, so the worker sleeps.
 fn gc_bg_step() bool
+    gc_bg_range(BG_PAGES, 1) or gc_bg_wait()
+
+## Take the top `most` pages still owed, sweep them outside the lock and join them; `who` is the state
+## the range has meanwhile (`H_SWBG`). False when there is none to take.
+fn gc_bg_range(most int, who int) bool
     if atomic_load(global(GC_REQ)) != 0
         gc_park()
         return true
@@ -104,10 +113,10 @@ fn gc_bg_step() bool
     mut from := -1
     mut mine := 0
     if to != 0 and old.bit_and(3) == 0 and hs(H_MARKING) == 0 and hs(H_SWCUR) < to
-        from = (to - BG_PAGES).max(hs(H_SWCUR))
+        from = (to - most).max(hs(H_SWCUR))
         _ := gc_sweep_block(2)
-        mine = (old.shr(34) + 1).shl(34) + from * 4 + 1
-        atomic_store(m + 8 * H_SWBG, mine)
+        mine = (old.shr(34) + 1).shl(34) + from * 4
+        atomic_store(m + 8 * H_SWBG, mine + who)
     atomic_store(global(ALLOC_OWNER), 0)
     unlock(global(ALLOC_LOCK))
     if from < 0
@@ -118,16 +127,54 @@ fn gc_bg_step() bool
     took := hg_now() - t0
     gsc_widen(4000)
     # The release store that hands the range over: every store of the sweep is before it.
-    atomic_store(m + 8 * H_SWBG, mine + 1)
+    atomic_store(m + 8 * H_SWBG, mine + 2)
     lock(global(ALLOC_LOCK))
     atomic_store(global(ALLOC_OWNER), thread_id())
     # Not when a stop or `gc_bg_take` joined it while this thread waited for the lock.
-    if hs(H_SWBG) == mine + 1
-        gc_bg_join(mine + 1)
+    if hs(H_SWBG) == mine + 2
+        gc_bg_join(mine + 2)
     # This thread's sweeping is time spent collecting, as the stop it replaces was for every
-    # thread it held (`hg_pause`): the goal follows that share (mem.gc.5).
-    if took > 0
+    # thread it held (`hg_pause`): the goal follows that share (mem.gc.5). An allocating thread's
+    # is part of what its allocation costs, as under the lock.
+    if took > 0 and who == 1
         hset(HG_GC, hs(HG_GC) + took)
     atomic_store(global(ALLOC_OWNER), 0)
     unlock(global(ALLOC_LOCK))
     true
+
+## A worker found no range to take. While an allocating thread has one in hand, wait for it: that thread
+## takes one share and goes on, and a worker that slept here left the rest of the sweep to the threads that
+## allocate. One worker waits, the others sleep. False when the worker is to sleep.
+fn gc_bg_wait() bool
+    m := heap_state()
+    w := atomic_load(m + 8 * H_SWBG)
+    if w.bit_and(3) != 3 or atomic_cas(m + 8 * H_SWWAIT, 0, 1) != 0
+        return false
+    while atomic_load(m + 8 * H_SWBG) == w and atomic_load(global(GC_REQ)) == 0
+        yield_cpu()
+    atomic_store(m + 8 * H_SWWAIT, 0)
+    true
+
+## The pages the last pacing step left to this thread, which still holds the allocation lock: another
+## thread's share is not this one's to pay, a game's main thread's least of all.
+fn gc_bg_share() int
+    due := hs(H_SWDUE)
+    if due != 0
+        hset(H_SWDUE, 0)
+    due
+
+## After an allocation on the slow path, the lock let go: sweep the `share` of pages that the pacing step
+## left (`gc_bg_share`). Under the lock a 5.6 MB block paid with a sweep of 2 to 4 ms, and every thread
+## that needed the lock waited for it. While another thread has a range in hand there is nothing to take:
+## what is left counts again in the next step's share.
+fn gc_bg_due(share int)
+    if share == 0
+        return
+    t0 := glog_now()
+    mut due := share
+    while due > 0 and hs(H_SWTOP) != 0 and hs(H_MARKING) == 0 and gc_bg_range(
+        due.min(BG_PAGES).max(SW_BATCH),
+        3,
+    )
+        due -= BG_PAGES
+    glog_paid(GL_SWEPT, t0)

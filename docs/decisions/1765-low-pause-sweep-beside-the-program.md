@@ -1,6 +1,6 @@
 # 1765. Native low-pause: an idle worker sweeps after the stop, beside the program
 
-- **Status:** Accepted (off from batch 208 to batch 209, see "Switched off"; also after a mark that ends with idle workers: [ADR 1873](1873-low-pause-quiet-pool-with-idle-workers.md))
+- **Status:** Accepted (off from batch 208 to batch 209, see "Switched off"; also after a mark that ends with idle workers: [ADR 1873](1873-low-pause-quiet-pool-with-idle-workers.md); a big block's share is swept outside the lock: [ADR 1892](1892-sweep-share-outside-the-lock.md))
 - **Date:** 2026-12-24
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 23 — Compiler architecture

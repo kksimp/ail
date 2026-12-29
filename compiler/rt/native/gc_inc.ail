@@ -129,7 +129,14 @@ fn gc_inc_pace(a int)
     low := gc_bg_low()
     left := (goal / 5 * 4 - (a - paid)).max(paid)
     t0 := glog_now()
-    stop := hs(H_SWCUR) + (low - hs(H_SWCUR)).max(0) * paid / left + 1
+    mut stop := hs(H_SWCUR) + (low - hs(H_SWCUR)).max(0) * paid / left + 1
+    if load64(global(MULTI)) != 0 and stop > hs(H_SWCUR) + SW_BATCH and a < goal / 5 * 2
+        # Every thread that needs the lock waits for this sweep: one batch here. The thread that took a
+        # big block sweeps the rest once it let go of the lock (`gc_bg_due`, ADR 1892). Not past half of
+        # the bytes the sweep has: a thread that lost its core with a range in hand keeps the others from
+        # sweeping, and with every core busy the next mark's stop then swept the rest, up to 18 ms.
+        hset(H_SWDUE, stop - hs(H_SWCUR) - SW_BATCH)
+        stop = hs(H_SWCUR) + SW_BATCH
     while hs(H_SWTOP) != 0 and hs(H_SWCUR) < stop and hs(H_SWCUR) < low
         gc_lazy_pay_n((stop - hs(H_SWCUR)).min(SW_BATCH))
     glog_paid(GL_SWEPT, t0)

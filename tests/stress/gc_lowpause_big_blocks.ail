@@ -1,0 +1,163 @@
+# stress.gc: tasks that take big blocks sweep a share of the heap for them, outside the allocator's lock
+# (gc_bg.ail, mem.gc.11, ADR 1892), beside the idle worker that sweeps and a main thread that allocates small
+# objects. Two tasks make blocks of 0.5 to 5 MB and check the ones they keep; one grows long lists in place,
+# whose header changes after the lock is let go; the main thread keeps and checks small records. A share swept
+# twice, a range joined twice or not at all, or a stop let in while a list grows spoils one of them. The gate
+# also builds this program low-pause and runs it under `AIL_GC_VERIFY=snapshot-poison`.
+# At the end the program runs itself with `AIL_GC_LOG=1` and reads the lines: the shares must still have the
+# heap swept before the next mark starts, else its stop sweeps the rest while every thread waits.
+use std.env
+use std.proc
+use std.time
+
+struct Rec
+    id int
+    name str
+    kids List[int]
+
+fn ints(n int, seed int) List[int]
+    [i * 3 + seed for i in 0..n]
+
+fn whole(b List[int], seed int) bool
+    # Every 509th value and the last: a page holds 1,024.
+    mut i := 0
+    while i < b.len()
+        if b[i] != i * 3 + seed
+            return false
+        i += 509
+    b.len() == 0 or b[b.len() - 1] == (b.len() - 1) * 3 + seed
+
+fn rows(n int, seed int, parts List[List[int]]) List[List[int]]
+    [parts[(i + seed) % parts.len()] for i in 0..n]
+
+# Blocks without pointers and blocks full of them, four of each kept for four turns.
+fn maker(seed int, rounds int) int
+    mut bad := 0
+    parts := [[seed, i] for i in 0..5000]
+    mut held := [ints(1000, 0) for _ in 0..4]
+    mut seeds := [0 for _ in 0..4]
+    mut rowed := [rows(100, 0, parts) for _ in 0..2]
+    for k in 0..rounds
+        at := k % 4
+        if not whole(held[at], seeds[at])
+            bad += 1
+        seeds[at] = k + seed
+        held[at] = ints(60000 + (k * 7919 + seed) % 640000, k + seed)
+        if k % 8 == 0
+            r := k / 8 % 2
+            for i, p in rowed[r].enumerate()
+                if i % 97 == 0 and (p.len() != 2 or p[0] != seed)
+                    bad += 1
+            rowed[r] = rows(100000 + k * 991 % 300000, k, parts)
+    bad
+
+# Lists that grow in place past many pages, while the others' stops come and go.
+fn grower(rounds int) int
+    mut bad := 0
+    for r in 0..rounds
+        mut long := [["g{r}"]]
+        for i in 1..60000
+            long.push(["g{r + i}"])
+        for i in 0..60000
+            if long[i][0] != "g{r + i}"
+                bad += 1
+                break
+    bad
+
+fn small(rounds int) int
+    mut keep := List[Rec]()
+    mut bad := 0
+    for k in 0..rounds
+        for i in 0..2000
+            r := Rec(id: k * 2000 + i, name: "rec{k * 2000 + i}", kids: [i, k])
+            if i % 8 == 0
+                keep.push(r)
+        if keep.len() > 60000
+            for r in keep
+                if r.name != "rec{r.id}" or r.kids[1] != r.id / 2000
+                    bad += 1
+            keep = keep.take(20000)
+    bad
+
+fn load(turns int) int
+    a := spawn maker(1, 300 * turns)
+    b := spawn maker(2, 300 * turns)
+    c := spawn grower(12 * turns)
+    bad := small(400 * turns)
+    bad + (a.wait() else 1) + (b.wait() else 1) + (c.wait() else 1)
+
+fn plain(seed int) List[int]
+    [i + seed for i in 0..700000]
+
+fn filler(rounds int, seed int) int
+    mut held := [plain(seed), plain(seed + 1)]
+    mut s := 0
+    for k in 0..rounds
+        held[k % 2] = plain(k + seed)
+        s += held[k % 2][k % 700000]
+    s.min(0)
+
+fn compute(us int) int
+    until := time.mono_ns() + us * 1000
+    mut n := 0
+    while time.mono_ns() < until
+        for i in 0..1000
+            n += i % 7
+    n.min(0)
+
+## Two tasks that take big blocks as fast as they can, and two that compute for a few milliseconds at a time:
+## a mark that began with an idle worker often ends with none, so nobody but the tasks sweeps.
+fn crowded()
+    task.set_threads(4)
+    live := [["{i}{k}" for k in 0..40] for i in 0..200000]
+    a := spawn filler(1200, 1)
+    b := spawn filler(1200, 2)
+    mut n := 0
+    for k in 0..170
+        g := TaskGroup[int]()
+        for _ in 0..2
+            g.add(spawn compute(3000 + k % 7 * 1000))
+        done := g.wait_all() else [0]
+        n += done.sum()
+        time.sleep_ms(1 + k % 5)
+    n += (a.wait() else 0) + (b.wait() else 0)
+    # The strings stay in use to the end: a small heap is swept in no time.
+    for i, row in live.enumerate()
+        if row[i % 40] != "{i}{i % 40}"
+            n += 1
+    print("{live.len() + n}")
+
+## The marks of `crowded` that began (0 and 1 when it failed), and those among them whose stop swept for a millisecond or more.
+fn late() List[int]
+    mut opts := proc.options()
+    opts.env["AIL_GC_LOG"] = "1"
+    opts.env["AIL_GC_VERIFY"] = ""
+    opts.timeout_ms = 200000
+    r := proc.run_with(env.program(), ["crowded"], opts) else return [0, 1]
+    if r.out.trim() != "200000"
+        print("the program under the log ended with {r.status}")
+        return [0, 1]
+    mut out := [0, 0]
+    for line in r.err.lines()
+        if line.starts_with("gc stop: start ")
+            out[0] += 1
+            if rest := line.split(", owed sweep ").get(1)
+                if not rest.starts_with("0.")
+                    out[1] += 1
+    out
+
+fn main()
+    if env.args().len() > 0
+        crowded()
+        return
+    task.set_threads(5)
+    live := [ints(20000, i) for i in 0..1500]
+    mut bad := load(2)
+    for i, b in live.enumerate()
+        if not whole(b, i)
+            bad += 1
+    marks := late()
+    if bad == 0 and marks[1] * 4 <= marks[0]
+        print("STRESS GREEN")
+    else
+        print("{bad} values wrong; {marks[1]} of {marks[0]} marks began with a sweep to finish")
