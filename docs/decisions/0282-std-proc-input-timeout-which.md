@@ -4,6 +4,9 @@
 - **Date:** 2026-10-20
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md); the designer delegated tonight's serious decisions on 2026-10-20)
 - **Topic:** Standard modules; AI-first operation of the computer
+- **Amended:** 2026-12-29, AI (delegated, ADR 0076): the limit runs on the monotonic clock. It followed the wall clock,
+  so a step of the system's time ended a child at once or let it run on. The other waits that did (`std.net.acme`,
+  `std.net.dns`, `Term.poll`, `--timeout` on macOS) changed with it.
 - **Spec rules:** std.proc.2–3, std.env.5, std.err.1
 
 ## Context

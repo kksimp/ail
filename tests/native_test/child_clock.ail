@@ -1,0 +1,34 @@
+## A child's time limit runs on the monotonic clock (std.proc.2, std.proc.4). `test.clock` stands in for the wall
+## clock, so each test moves it as a step of the system's time would, and the limit must not follow.
+use std.proc
+use std.test
+
+## A command that runs for about `s` seconds on every host.
+fn wait_cmd(s int)(str, List[str])
+    if (env.get("OS") else "") == "Windows_NT"
+        return ("ping", ["-n", "{s + 1}", "127.0.0.1"])
+    ("sleep", ["{s}"])
+
+@needs(proc) @test fn a_clock_set_ahead_ends_no_child() !
+    test.clock(1000)
+    cmd, args := wait_cmd(1)
+    c := proc.start(cmd, args, 3600000)?
+    test.advance(3 * 3600000)
+    assert_eq(proc.wait(move c)?, 0)
+
+@needs(proc) @test fn a_clock_that_stands_still_still_ends_a_started_child() !
+    test.clock(1000)
+    cmd, args := wait_cmd(20)
+    c := proc.start(cmd, args, 300)?
+    _ := proc.wait(move c) else e
+        assert(e.kind == proc.ProcKind.TimedOut)
+        return
+    assert(false)
+
+@needs(proc) @test fn a_clock_that_stands_still_still_ends_a_run() !
+    test.clock(1000)
+    cmd, args := wait_cmd(20)
+    _ := proc.run(cmd, args, none, 300) else e
+        assert(e.kind == proc.ProcKind.TimedOut)
+        return
+    assert(false)
