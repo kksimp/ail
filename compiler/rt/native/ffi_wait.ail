@@ -5,9 +5,9 @@
 ## a thread asleep in `futex_wait` does, so a stop does not wait for the graphics card. Only the calls declared
 ## `extern c "ail:wait LIB" fn NAME_parked` go this way (lower_ffi_wait.ail).
 ##
-## What such a call must keep to: it does not call back into AIL (`ffi_cb_ok` traps if it does), and whatever memory it reads
-## or writes is C's own, or belongs to a block that an argument points into. The collector may run, mark, sweep
-## and free all the while.
+## What such a call must keep to: it does not call back into AIL (`ffi_cb_ok` traps if it does, by
+## `ffi_in_wait` of task.ail), and whatever memory it reads or writes is C's own, or belongs to a block that
+## an argument points into. The collector may run, mark, sweep and free all the while.
 
 ## The most arguments of such a call, integers or pointers.
 FFI_WAIT_ARGS := 6
@@ -43,9 +43,3 @@ fn ffi_wait_call(fr int)
         ffi_ccall_win(fr)
     else
         ffi_ccall(fr)
-
-## Whether this thread counts as parked: AIL code must not run then.
-fn ffi_in_wait() bool
-    if load64(global(MULTI)) == 0
-        return false
-    atomic_load(load64(global(TASKS)) + P_PARK + 8 * thread_slot()) != 0
