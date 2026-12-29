@@ -357,6 +357,17 @@ fn gsc_hold_giver(a int)
             return
         cpu_pause()
 
+## And for `gc.reserve` (gc_reserve.ail): a caller about to touch free pages, the lock let go, waits a while for a
+## piece on its way back. None comes while a caller is at work; if one did, it could take a page about to be touched.
+fn gsc_hold_toucher()
+    if hs(H_SNAPCHECK) != 3 or load64(global(MULTI)) == 0
+        return
+    for _ in 0..GSC_GIVE / 4
+        if atomic_load(heap_state() + 8 * HV_B) != 0
+            gsc_widen(8000)
+            return
+        cpu_pause()
+
 ## The other order: a plain write of a header `h` read while its mark was still set, in a sweep, waits for the
 ## sweep to take the mark off. No writer comes here while pages are owed (`hdr_shared`); one that did would put
 ## the mark back, and the next collection would not look into the block.

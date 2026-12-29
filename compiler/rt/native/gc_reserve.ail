@@ -11,6 +11,9 @@ RS_PAGES := 499
 ## The addresses still to touch: from `RS_AT` to `RS_END`. Read and written under the allocation lock.
 RS_AT := 501
 RS_END := 502
+## The callers at work. No page is given back while there is one (`hv_owed`): it touches pages with the lock let
+## go, and on Windows a page given back must not be touched.
+RS_BUSY := 524
 ## The bytes a caller touches between two looks at `RS_AT`, a multiple of Linux's 2 MiB huge pages.
 RS_PIECE := 4194304
 
@@ -20,15 +23,18 @@ fn gc_reserve(mb int)
     if mb < 0 or mb > 1048576
         os_usage_trap("mem.gc.13", "gc.reserve takes 0 to 1048576 megabytes")
     rs_lock()
+    hset(RS_BUSY, hs(RS_BUSY) + 1)
     rs_find((mb * 1048576 + PAGE - 1) / PAGE)
     mut at := rs_take()
     while at != 0
         end := hs(RS_AT)
         rs_unlock()
+        gsc_hold_toucher()
         rs_touch(at, end)
         # A collection that waits for this thread runs here (`lock` parks).
         rs_lock()
         at = rs_take()
+    hset(RS_BUSY, hs(RS_BUSY) - 1)
     rs_unlock()
 
 fn rs_lock()

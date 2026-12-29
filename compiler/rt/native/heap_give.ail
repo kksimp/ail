@@ -27,6 +27,23 @@ HV_MET := 517
 HV_PIECE := 32
 HV_LOOK := 2048
 
+## Windows (`hv_window`): when the running window began, the most pages a collection in it needed,
+## and how long a window is.
+HV_T0 := 518
+HV_NEED := 519
+HV_WAIT := 520
+## When pages were last planned to go back, the pages given since the counts were cleared, and those
+## of them in use again; and when the length of the window last changed.
+HV_TGIVE := 521
+HV_NGIVE := 522
+HV_NBACK := 523
+HV_TWAIT := 525
+## Windows are this long at least and at most, in nanoseconds.
+HV_WAIT_MIN := 2000000000
+HV_WAIT_MAX := 64000000000
+## Fewer pages than this (64 MB) are not worth a walk over the page table.
+HV_LEAST := 3957
+
 ## At the end of a collection (`hg_release`): the free pages from page `from` to `top_i` may go back.
 fn hv_plan(from int, top_i int)
     hset(HV_END, top_i)
@@ -34,9 +51,49 @@ fn hv_plan(from int, top_i int)
     if from < top_i
         gc_inc_wake_helpers()
 
+## On Windows, how many free pages a collection that ends now keeps, or -1 when it gives none back.
+## `keep` is what the next cycle needs, `top_i` the pages of the heap. A page given back there has to be
+## asked for again before it is used, and a program that fills and empties its heap every few seconds
+## would pay for that each time. So pages go back only at the end of a window of time, down to the most
+## that any collection in the window needed; and when much of what went back was soon in use again, the
+## windows get twice as long.
+fn hv_window(keep int, top_i int) int
+    # What an earlier window left to give may be needed by now.
+    hset(HV_END, 0)
+    now := hg_now()
+    used := hs(H_LIVE) / PAGE
+    if hs(HV_WAIT) == 0
+        hset(HV_WAIT, HV_WAIT_MIN)
+        hset(HV_T0, now)
+        hset(HV_TWAIT, now)
+    hset(HV_NEED, hs(HV_NEED).max(used + keep))
+    wait := hs(HV_WAIT)
+    if now - hs(HV_T0) < wait
+        return -1
+    need := hs(HV_NEED)
+    hset(HV_T0, now)
+    hset(HV_NEED, used + keep)
+    if hs(HV_NGIVE) > 0 and hs(HV_NBACK) * 4 > hs(HV_NGIVE)
+        hset(HV_WAIT, (wait * 2).min(HV_WAIT_MAX))
+        hset(HV_TWAIT, now)
+        hset(HV_NGIVE, 0)
+        hset(HV_NBACK, 0)
+        return -1
+    if now - hs(HV_TGIVE) > 8 * wait
+        # They stayed away.
+        hset(HV_NGIVE, 0)
+        hset(HV_NBACK, 0)
+    if now - hs(HV_TWAIT) > 16 * wait
+        hset(HV_WAIT, (wait / 2).max(HV_WAIT_MIN))
+        hset(HV_TWAIT, now)
+    if top_i - hs(HG_OUT) - need < HV_LEAST
+        return -1
+    hset(HV_TGIVE, now)
+    need - used
+
 ## Whether there are pages to give back now. Read without the lock: a stale answer costs a look.
 fn hv_owed() bool
-    hs(HV_AT) < hs(HV_END) and hs(H_MARKING) == 0 and hs(H_SWTOP) == 0
+    hs(HV_AT) < hs(HV_END) and hs(H_MARKING) == 0 and hs(H_SWTOP) == 0 and hs(RS_BUSY) == 0
 
 ## The caller is about to use the `n` bytes at `p`, the lock held: wait for a piece in hand that
 ## holds any of them.
@@ -77,6 +134,7 @@ fn hv_take() bool
     for k in 0..run
         store8(pm + first + k, HG_GIVEN)
     hset(HG_OUT, hs(HG_OUT) + run)
+    hset(HV_NGIVE, hs(HV_NGIVE) + run)
     # The system's page a piece shares with free pages given before it goes back too: else half a
     # megabyte would leave up to one behind at every piece.
     start := base + first * PAGE
