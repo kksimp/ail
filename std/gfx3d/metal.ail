@@ -74,7 +74,7 @@ SHADERS := """
     struct Lamp \{ float4 at; float4 color; float4 cone; };
     struct V \{ float4 pos [[position]]; float3 n; float3 s; float2 uv; float3 world;
                float4 mat [[flat]]; float4 color [[flat]]; float3 dir [[flat]]; float3 tint;
-               float3 ambient [[flat]]; float3 sun [[flat]]; };
+               float3 ambient [[flat]]; float glow [[flat]]; float3 sun [[flat]]; };
     // Which copy of grass_work this is: 1 for fields whose ground has a growth
     // picture (std.gfx3d.132), 2 more for snow or a cover over the grass
     // (gfx3d.Scene.grass_weathered). A copy has no code for what it is not for.
@@ -244,6 +244,7 @@ SHADERS := """
         // color.w is the ambient light and the glow, or -1 less that for an
         // item that takes no shade (std.gfx3d.112).
         o.ambient = (max(d.color.w, -1.0 - d.color.w) - d.bones.w) * rgb_of(d.bones.z) + d.bones.w;
+        o.glow = d.bones.w;
         return o;
     }
     // Where a vertex's four joints take it, each times its weight (std.gfx3d.26).
@@ -1626,10 +1627,12 @@ SHADERS := """
         // A relief's own shadow (std.gfx3d.125).
         if (carved) share *= unshaded;
         // A sky's light: less of it from below (std.gfx3d.44).
-        float3 spread = in.ambient - f.more.yzw * (0.5 - 0.5 * n.y);
+        // What a thing gives off itself is no light of its place: neither
+        // the probes nor a mirrored sky has it (std.gfx3d.94, std.gfx3d.48).
+        float3 spread = in.ambient - in.glow - f.more.yzw * (0.5 - 0.5 * n.y);
         // The probes' light where their boxes reach (std.gfx3d.94).
         if ((fx_set & 2097152) != 0) spread = probe_light(probed, probe_pic, in.world, n, spread);
-        lit = spread + in.sun * (lambert * share * cloth_kept);
+        lit = spread + in.glow + in.sun * (lambert * share * cloth_kept);
         if (wrapped) \{
             // gfx3d.skin_wrap for each channel, in place of the cosine.
             float3 round = skin_wrap(sun_facing / sun_strength, wrap) * sun_strength;
@@ -1874,7 +1877,7 @@ SHADERS := """
                 float facing_eye = dot(n, sight);
                 float grazing = 1.0 - min(abs(facing_eye), 1.0);
                 float high_up = min(max(0.5 + (2.0 * facing_eye * n.y - sight.y) * (0.5 + 0.125 * gloss), 0.0), 1.0);
-                float3 seen_sky = in.ambient - f.more.yzw * (1.0 - high_up);
+                float3 seen_sky = in.ambient - in.glow - f.more.yzw * (1.0 - high_up);
                 if (f.sky.z >= 0.0) \{
                     // Surroundings stand in for the two colors (std.gfx3d.50), at
                     // the copy gfx3d.mirror_level names, in linear light under a grade.
