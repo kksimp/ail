@@ -5081,6 +5081,11 @@ fn unworn(mask int) int
     left := mask - (mask & LIT_WORN)
     if left == 0 then mask else left
 
+## `mask` without the ground under grass (std.gfx3d.115), for what stands on
+## the ground (`gfx3d.Instance.stands`). A cut-out's shader asks its cut-off.
+fn off_lawn(mask int) int
+    mask - (mask & gfx3d.EXTRA_LAWN)
+
 ## The effects of `mask` that this device has the bindings for.
 fn Vulkan.able(self, mask int) int
     if self.fines then mask else mask - (mask & gfx3d.EXTRA_FINE)
@@ -5123,7 +5128,7 @@ fn Vulkan.set_want(self, layout int, mask int, n int) Want
         glows: self.glows and not dyed,
         layered: n == 2,
         paint: if n < 9 then [] else self.codes[(n - 9) / 4],
-        extras: self.able(mask),
+        extras: self.able(if for_bent(n) then off_lawn(mask) else mask),
         dyed: dyed,
     )
 
@@ -5423,7 +5428,7 @@ fn Vulkan.fringe_want(self, layout int, mask int, bends bool) Want
         Kind.Fringe,
         self.glows,
         bends: bends,
-        extras: self.able(mask),
+        extras: self.able(off_lawn(mask)),
     )
 
 ## Chooses the lamps' pipelines for `scene`: those with the code of just the
@@ -5536,7 +5541,7 @@ fn Vulkan.cut_want(self, layout int, kind Kind, mask int) Want
         self.render_pass,
         kind,
         self.glows,
-        extras: if kind == Kind.CutColor then self.able(mask) else 0,
+        extras: if kind == Kind.CutColor then self.able(off_lawn(mask)) else 0,
     )
 
 fn Vulkan.cut_put(mut self, kind Kind, mask int, pipe int)

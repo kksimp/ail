@@ -1282,6 +1282,8 @@ fn mesh_fragment(
     mut fin_whole := 0
     mut fade_code := 0
     mut cut_at := 0
+    # The item's cut-off without its fade, whatever the shader throws away.
+    mut cut_off := 0
     mut pond := 0
     mut foam := 0
     mut water_slot := 0
@@ -1362,6 +1364,7 @@ fn mesh_fragment(
                 [fade_code, fades.four],
             )])
             cut_at = cut_w
+        cut_off = cut_w
         holes := emit(mut m, 186, d.bool_t, [cut_w, b.zero])
         # A ground's mat.w is how often its layers repeat, and back faces of a
         # solid are not drawn.
@@ -1510,7 +1513,7 @@ fn mesh_fragment(
             )
         wet = b.zero
         if lamps.lawn
-            lawn_kept(mut m, b, d, mut lamps, glsl)
+            lawn_kept(mut m, b, d, mut lamps, glsl, cut: (if layered then 0 else cut_off))
         if takes
             # How much of the wetness the item takes (gfx3d.rain_taken):
             # OpFOrdGreaterThanEqual 190, GLSL.std.450 Floor 8. Its picture is
@@ -1627,10 +1630,12 @@ fn mesh_fragment(
             if lamps.puddles
                 mut pooled := emit(mut m, 186, d.bool_t, [level, lamps.pudc[6]])
                 if not layered and not veiled
-                    pooled = emit(mut m, 167, d.bool_t, [pooled, emit(mut m, 188, d.bool_t, [
-                        emit(mut m, 81, b.float_t, [mat, 3]),
-                        b.zero,
-                    ])])
+                    pooled = emit(mut m, 167, d.bool_t, [pooled, emit(
+                        mut m,
+                        188,
+                        d.bool_t,
+                        [cut_off, b.zero],
+                    )])
                 need = emit(mut m, 166, d.bool_t, [need, pooled])
             if soaks
                 need = emit(mut m, 166, d.bool_t, [need, emit(
@@ -1839,7 +1844,7 @@ fn mesh_fragment(
             )])
             if not layered and not veiled
                 lamps.snow = emit(mut m, 133, b.float_t, [lamps.snow, emit(mut m, 169, b.float_t, [
-                    emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero]),
+                    emit(mut m, 186, d.bool_t, [cut_off, b.zero]),
                     emit(mut m, 12, b.float_t, [
                         glsl,
                         43,
@@ -1921,10 +1926,12 @@ fn mesh_fragment(
             # Its pattern only where a puddle can lie.
             mut lay := emit(mut m, 186, d.bool_t, [level, lamps.pudc[6]])
             if not layered and not veiled
-                lay = emit(mut m, 167, d.bool_t, [lay, emit(mut m, 188, d.bool_t, [
-                    emit(mut m, 81, b.float_t, [mat, 3]),
-                    b.zero,
-                ])])
+                lay = emit(mut m, 167, d.bool_t, [lay, emit(
+                    mut m,
+                    188,
+                    d.bool_t,
+                    [cut_off, b.zero],
+                )])
             if lamps.cover
                 lay = emit(mut m, 167, d.bool_t, [lay, emit(
                     mut m,
@@ -2008,7 +2015,7 @@ fn mesh_fragment(
             if not layered and not veiled
                 # No puddle stands on a cut-out (std.gfx3d.123).
                 lamps.puddle = emit(mut m, 169, b.float_t, [
-                    emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero]),
+                    emit(mut m, 186, d.bool_t, [cut_off, b.zero]),
                     b.zero,
                     lamps.puddle,
                 ])
@@ -2115,7 +2122,7 @@ fn mesh_fragment(
                 [b.one, lamps.lawn_share],
             )])
         if not layered and not veiled
-            leaf := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
+            leaf := emit(mut m, 186, d.bool_t, [cut_off, b.zero])
             film = emit(mut m, 169, b.float_t, [
                 leaf,
                 if soaks then emit(mut m, 133, b.float_t, [wet, soak]) else b.zero,
@@ -4481,8 +4488,9 @@ fn lawn_int(b Base, l Lamps, v int) int
 
 ## What a pixel keeps of its lit color where it lies on a field's ground
 ## (std.gfx3d.115), `lawn_rgb`, and how much of the place is that ground,
-## `lawn_share`: `gfx3d.grass_lawn` of its place.
-fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
+## `lawn_share`: `gfx3d.grass_lawn` of its place. All of it where `cut`, an
+## item's cut-off (0 for none), is over 0 (`gfx3d.Instance.stands`).
+fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int, cut int = 0)
     f := b.float_t
     world := emit(mut m, 61, b.v3, [l.in_world])
     wx := emit(mut m, 81, f, [world, 0])
@@ -4526,6 +4534,14 @@ fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
         ])]),
         lawn_int(b, l, 31),
     ])
+    if cut != 0
+        # OpFOrdGreaterThan 186, OpLogicalNot 168.
+        ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 168, d.bool_t, [emit(
+            mut m,
+            186,
+            d.bool_t,
+            [cut, b.zero],
+        )])])
     ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 173, d.bool_t, [which, b.c0])])
     # Off every field's cell the pixel keeps its color and reads no more.
     m.op(62, [l.lawn_out, emit(mut m, 80, b.v3, [b.one, b.one, b.one])])

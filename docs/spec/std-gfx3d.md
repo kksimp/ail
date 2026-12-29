@@ -3658,6 +3658,10 @@ of a patch seen from 5 to 150 units is within 8 levels of 255. The share is
 taken by how much grows there, the cover's alpha between its four nearest
 pixels (`Ground.cover_share`), so a path or bare earth of the cover keeps
 its colour, and so does a pixel outside every field's square or of a veil.
+What stands on the ground rather than being ground keeps its colour too
+(`Instance.stands(bends)`): a cut-out (`cutoff` over 0, without `layers`) and
+an item drawn by its mesh's bones. Other items take the ground's colour also
+while they fade or are see-through.
 A blade's foot, the colour blades sink to and their evened mean follow the
 same sums. In a wet scene (std.gfx3d.49) that ground, by the same share
 (`gfx3d.grass_lawn` gives both), holds no film of water, no puddle and no
@@ -3672,7 +3676,7 @@ taken as the blades are drawn. `Scene.lawned()` says whether any field
 does this; then the scene is drawn by the lit shaders with the effect
 `EXTRA_LAWN`, built ahead like the others (std.gfx3d.63), and a scene
 without such a field runs none of its code and draws the picture it drew.
-With `floor` 0 a field leaves the ground as it is drawn. *(ADR 1822)*
+With `floor` 0 a field leaves the ground as it is drawn. *(ADR 1822, 1893)*
 
 ```ail rules=std.gfx3d.115
 use std.gfx3d

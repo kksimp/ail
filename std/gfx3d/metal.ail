@@ -1215,7 +1215,9 @@ SHADERS := """
         under_grass.own = float3(1.0, 1.0, 1.0);
         under_grass.laid = float3(0.0, 0.0, 0.0);
         under_grass.share = 0.0;
-        if ((fx_set & 4194304) != 0 && veil == 0) under_grass = lawn_kept(in.world, lawn, land);
+        // What stands on the ground keeps its colour (gfx3d.Instance.stands);
+        // what bends has pipelines without this.
+        if ((fx_set & 4194304) != 0 && veil == 0 && !leaf) under_grass = lawn_kept(in.world, lawn, land);
         float leafy = leaf ? 1.0 : under_grass.share;
         // How much of the wetness the item takes (gfx3d.rain_taken).
         float soak = 0.0;
@@ -4035,6 +4037,8 @@ struct LitSet
     ## and those of meshes that bend; for dyed cloth (std.gfx3d.142) the first
     ## three of those for each kind of mesh; then four for each shader: solid,
     ## see-through and the two for meshes that bend. 0 where one is not made.
+    ## Before those, for solid items that fade over the ground under grass, the
+    ## first with that ground's code, which cut-outs do without (`FADE_SLOT`).
     pipes List[int]
 
 ## What `Metal.prepare` was told of, all its scenes added together: a frame
@@ -4055,14 +4059,16 @@ fn covers(mask int, used int) bool
 ## game's shaders.
 FRINGE_SLOT := 8
 DYED_SLOT := 10
-OWN_SLOTS := 16
+FADE_SLOT := 16
+OWN_SLOTS := 17
 
 ## Where in a `LitSet` the pipeline of a cut-out's soft edge stands.
 fn fringe_slot(bends bool) int
     FRINGE_SLOT + (if bends then 1 else 0)
 
 ## Where in a `LitSet` the pipeline of `item` stands, with `shaders` known.
-fn lit_slot(item gfx3d.Instance, bends bool, shaders int) int
+## `lawned` is `Scene.lawned()`.
+fn lit_slot(item gfx3d.Instance, bends bool, shaders int, lawned bool) int
     clear := item.clear()
     side := if bends then 4 else 0
     if item.veil != none
@@ -4074,6 +4080,8 @@ fn lit_slot(item gfx3d.Instance, bends bool, shaders int) int
     kind := if clear then 2 elif item.cutoff <= 0.0 and item.fade == 0.0 then 1 else 0
     if item.dye_row != none
         return DYED_SLOT + (if bends then 3 else 0) + kind
+    if lawned and kind == 0 and not item.stands(bends)
+        return FADE_SLOT
     side + kind
 
 ## The device, the pipelines, the textures of the last size drawn and the
@@ -6919,6 +6927,11 @@ fn Metal.lit_set(mut self, mask int) int
 fn dry(mask int) int
     mask - (mask & gfx3d.EXTRA_WATER)
 
+## The same without the ground under grass (std.gfx3d.115), for what stands on
+## the ground (`gfx3d.Instance.stands`).
+fn off_lawn(mask int) int
+    dry(mask) - (mask & gfx3d.EXTRA_LAWN)
+
 ## What the pipeline at `slot` of a `LitSet` of `mask` is made of.
 fn Metal.lit_want(self, mask int, slot int) Want
     mut part := slot % 4
@@ -6927,22 +6940,25 @@ fn Metal.lit_want(self, mask int, slot int) Want
             library: if part == 1 then self.whole else self.library,
             part: [Part.Cut, Part.Whole, Part.Clear, Part.Veil][part],
             bends: slot >= 4,
-            effects: if part == 3 then mask else dry(mask),
+            effects: if part == 3 then mask elif slot == 0
+                or slot >= 4 then off_lawn(mask) else dry(mask),
         )
     if slot < DYED_SLOT
         return Want(
             library: self.fringe_lib,
             part: Part.Fringe,
             bends: slot == FRINGE_SLOT + 1,
-            effects: dry(mask),
+            effects: off_lawn(mask),
         )
-    if slot < OWN_SLOTS
+    if slot == FADE_SLOT
+        return Want(library: self.library, part: Part.Cut, bends: false, effects: dry(mask))
+    if slot < FADE_SLOT
         part = (slot - DYED_SLOT) % 3
         return Want(
             library: if part == 1 then self.whole else self.library,
             part: [Part.Cut, Part.Whole, Part.Clear][part],
             bends: slot >= DYED_SLOT + 3,
-            effects: dry(mask),
+            effects: if slot >= DYED_SLOT + 3 then off_lawn(mask) else dry(mask),
             dyed: true,
         )
     part = (slot - OWN_SLOTS) % 4
@@ -6950,7 +6966,7 @@ fn Metal.lit_want(self, mask int, slot int) Want
         library: self.paint_libs[(slot - OWN_SLOTS) / 4],
         part: if part % 2 == 1 then Part.Clear else Part.Cut,
         bends: part >= 2,
-        effects: dry(mask),
+        effects: if part >= 2 then off_lawn(mask) else dry(mask),
     )
 
 ## Whether the set `at` lacks the pipeline at `slot`.
@@ -7153,10 +7169,14 @@ fn Metal.scene_ready(mut self, mut wanted List[(int, int)], scene gfx3d.Scene) !
         self.grass_ready(scene)?
     mut slots := List[int]()
     mut worn := List[int]()
+    lawned := scene.lawned()
     for k in 0..scene.items.len()
-        slot := lit_slot(scene.items[k], scene.items[k].is_posed(), self.paint_libs.len())
+        slot := lit_slot(scene.items[k], scene.items[k].is_posed(), self.paint_libs.len(), lawned)
         if not slots.contains(slot)
             slots.push(slot)
+            # A solid item of a scene with cut-outs may fade later.
+            if lawned and slot == 0 and not slots.contains(FADE_SLOT)
+                slots.push(FADE_SLOT)
         if scene.finished(scene.items[k]) and not worn.contains(slot)
             worn.push(slot)
         edge := fringe_slot(scene.items[k].is_posed())
@@ -8749,11 +8769,13 @@ fn Metal.run(
     self.hold_records(plan.records)?
     self.hold_bones(plan.joints)?
     mut kinds := List[int]()
+    lawned := scene.lawned()
     for q in 0..plan.main.len()
         slot := lit_slot(
             scene.items[plan.main[q].item],
             plan.main[q].bends,
             self.paint_libs.len(),
+            lawned,
         ) + (if scene.finished(scene.items[plan.main[q].item]) then 0 else BARE)
         if not kinds.contains(slot)
             kinds.push(slot)
@@ -8963,6 +8985,7 @@ fn Metal.run(
                     scene.items[run.item],
                     run.bends,
                     self.paint_libs.len(),
+                    lawned,
                 ) + (if scene.finished(scene.items[run.item]) then 0 else BARE),
             )
             # A veil shows both sides (std.gfx3d.68): cull none is 0.
