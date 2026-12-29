@@ -86,8 +86,8 @@ thread that allocated waited for it. A build that promises short stops (mem.gc.1
   (`compiler/rt/native/heap_give.ail`). What is kept is computed as before. An idle worker takes a piece of 32 pages
   (half a megabyte) under the lock and marks it given, lets the lock go, and then calls the system. While every worker
   is busy, and in a program with no pool, an allocation on the slow path gives one piece, after it let the lock go.
-- **Meeting a piece.** A thread that is handed a page of the piece in hand waits for the call to end (`hg_reuse`): one
-  piece at most, about 10 microseconds. Nobody else reads or writes a free page.
+- **Meeting a piece.** Nobody can: its pages are neither free nor a block's until the call is over (amendment of
+  2026-12-29 below). Nobody else reads or writes a free page.
 - **A new collection** or an owed sweep stops the return; the next goal decides afresh.
 - **Other builds** return everything at once, as before: their collections stop the program anyway, and a program that
   allocates no more after its last collection still gets everything returned.
@@ -108,11 +108,9 @@ Rejected:
 - **Smaller calls inside the stop:** the sum is the same 51 ms.
 - **Pieces of 2 MB for idle workers, and counting the time of the calls as time spent collecting:** tried on the M2 alone
   and together, no gain.
-- **Marking the pages as taken while they go:** every walk of the page table would need to know one more kind of page.
-  Waiting for a piece costs a taker less than the page faults it then has.
 
 Test: `tests/stress/gc_lowpause_give.ail`. `AIL_GC_VERIFY=snapshot-poison` starts the return at the lowest free page and
-holds each piece until another thread wants it; without the wait in `hg_reuse`, 12 of 12 runs lose data.
+holds each piece before its call; with pages that can be handed out meanwhile, every run loses data or crashes.
 
 ## Amendment (2026-12-28): a low-pause build gives pages back on Windows too
 
@@ -149,3 +147,20 @@ Rejected:
 
 Test: `tests/stress/gc_lowpause_give.ail` also runs `gc.reserve`, whole-file reads and lists that grow in place beside the
 return. Under `AIL_GC_VERIFY` there is no window.
+
+## Amendment (2026-12-29): nobody waits for a piece
+
+The first version left the pages of the piece in hand free, and a thread that was handed one waited for the system's
+call, with the allocation lock held. The call takes 10 to 350 microseconds, but a giver that loses its processor inside it
+is away for as long as the system likes, and then every thread that allocates waits.
+
+- The pages get a tag of their own in the page table (7) and leave the free-run index before the lock is let go. After
+  the call the lock is taken again for a moment, and they are free pages marked as given (`hv_finish`, `hr_free`).
+- No walk of the page table had to change: a page with a tag it does not know was stepped over already.
+- The half megabyte cannot be handed out during the call. Two callers cannot do without it and wait: a program at its
+  memory cap, before it gives up (`run.limit.2`), and `gc.reserve`, with the lock let go.
+- `AIL_GC_VERIFY=snapshot-poison` ends the program when a thread keeps the lock for two seconds while a piece is held
+  (`gsc_hold_giver`). With the wait put back, `tests/stress/gc_lowpause_give.ail` fails in every run.
+
+Rejected: letting the lock go while waiting. The taker is in the middle of its search, and every caller of
+`heap_pages` would have to expect that others changed the heap.

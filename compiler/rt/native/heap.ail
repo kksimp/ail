@@ -132,7 +132,7 @@ TB_TAKE_MIN := 4
 # 2 first page of a large span (page count), 3 later page of one (the
 # first page's index), 4 first page of a mid-size span (bits 8-15 class,
 # 16-31 block size, 32-39 page count), 5 later page of one (the first page's
-# index).
+# index), 7 on its way back to the system (heap_give.ail).
 KIND_STR := 1
 KIND_LIST := 2
 KIND_LDATA := 3
@@ -396,6 +396,12 @@ fn heap_pages_try(np int, tried int, zero int) int
         if hs(H_SWTOP) != 0
             # The pages the sweep still owes may make room.
             gc_lazy_finish(true)
+            return heap_pages_try(np, tried, zero)
+        if hs(HV_PG) != 0
+            # So may the pages on their way back to the system. `HV_A` 0 tells `gsc_hold_giver` of this wait.
+            hset(HV_A, 0)
+            hv_wait()
+            hv_finish()
             return heap_pages_try(np, tried, zero)
         if tried.bit_and(1) == 0
             # Room is needed now: this collection sweeps at once.

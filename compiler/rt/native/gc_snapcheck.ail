@@ -341,20 +341,41 @@ fn gsc_hold_sweeper(at int, h int)
         gsc_until_changed(at, h, GSC_HOLD)
 
 ## `snapshot-poison` holds the thread that gives the pages from `a` on back to the system (heap_give.ail) before
-## its call until another thread wants one of them, at most `GSC_GIVE` hints: a taker that does not wait for the
-## call has then written to the pages when it comes, and what it wrote is gone (tests/stress/gc_lowpause_give.ail).
+## its call, `GSC_GIVE` hints long. A taker that is handed one of them all the same writes to it now, and what it
+## wrote is gone (tests/stress/gc_lowpause_give.ail). While another thread has the allocation lock the hold goes on,
+## and when that thread keeps it for two seconds without allocating, it waits for this call: that ends the program.
 GSC_GIVE := 60000
 
 fn gsc_hold_giver(a int)
     if hs(H_SNAPCHECK) != 3 or load64(global(MULTI)) == 0
         return
     at := hs(H_PAGES) + 8 * ((a - hs(H_BASE) + PAGE - 1) / PAGE)
-    for _ in 0..GSC_GIVE
-        if atomic_load(heap_state() + 8 * HV_MET) != 0
+    mut n := 0
+    mut who := 0
+    mut had := 0
+    mut since := 0
+    # A stop that waits for this thread ends the hold.
+    while atomic_load(global(GC_REQ)) == 0
+        if atomic_load(heap_state() + 8 * HV_A) == 0
+            # A program at its memory cap is the one that waits (`heap_pages_try`).
             return
-        if atomic_load(at) != 0
+        if atomic_load(at) != HV_TAG
             gsc_widen(8000)
             return
+        o := atomic_load(global(ALLOC_OWNER))
+        d := atomic_load(heap_state() + 8 * H_ALLOCD)
+        if o == 0 and n >= GSC_GIVE
+            return
+        if o != who or d != had or since == 0
+            who = o
+            had = d
+            since = hg_now()
+        elif o != 0 and n % 1024 == 0 and hg_now() - since > 2000000000
+            flush()
+            out_str("gc verify snapshot: a thread holds the allocation lock and waits for pages to go back to the system (ADR 1187)\n")
+            flush_to(2)
+            sys_exit(70)
+        n += 1
         cpu_pause()
 
 ## And for `gc.reserve` (gc_reserve.ail): a caller about to touch free pages, the lock let go, waits a while for a
@@ -363,7 +384,7 @@ fn gsc_hold_toucher()
     if hs(H_SNAPCHECK) != 3 or load64(global(MULTI)) == 0
         return
     for _ in 0..GSC_GIVE / 4
-        if atomic_load(heap_state() + 8 * HV_B) != 0
+        if atomic_load(heap_state() + 8 * HV_PG) != 0
             gsc_widen(8000)
             return
         cpu_pause()
