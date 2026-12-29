@@ -3683,6 +3683,10 @@ triangle as drawn, bent and swayed, and not that of its normals. Shadows,
 picking and hiding are as without it, and so is an item with no `cutoff`, a
 veil, a ground of layers and a sky. It suits cards that face all ways, as in a
 crown or a tuft: cards that all face one way are all gone from their edge.
+A scene without such an item pays nothing. One with it pays in every pixel of
+those cards: a wood with all its trees at 0.25 takes 0.80 ms more of a frame on
+an M2 at 1920x1080 (4.01 for 3.21), 0.13 ms on an RTX 3070 at 2560x1440. So
+give it to the trees that stand near, where the streaks show.
 *(ADR 1836)*
 
 ```ail rules=std.gfx3d.128
