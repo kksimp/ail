@@ -1,6 +1,6 @@
 # 1873. Low-pause: a mark that began with a busy pool becomes quiet once the pool is
 
-- **Status:** Accepted, without its first point (taken back 2026-12-29 before it was in a seed, see "Taken back")
+- **Status:** Accepted; its first point holds only while collections are far apart (amended 2026-12-29, see "Taken back" and "Put back, while collections are far apart")
 - **Date:** 2026-12-26
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 23 — Compiler architecture
@@ -19,8 +19,8 @@ computing tasks, four workers: longest frame 44 to 81 ms, although half of the w
 
 ## Decision
 
-1. *Taken back:* `gc_pool_quiet` says yes when at most one worker is busy, or when at least a quarter of the running
-   workers are not. It says yes when at most one is busy, as in ADR 1764.
+1. `gc_pool_quiet` says yes when at most one worker is busy, as in ADR 1764, or, *while collections are far apart*, when
+   at least a quarter of the running workers are not busy.
 2. A mark that began with a busy pool becomes a quiet one at the first slice an allocating thread is about to pay for
    while the pool is quiet (`gc_inc_pay`): `H_IQUIET` is set and the ratio drops to a quarter, never below 16. It does
    not go back: the schedule still charges the allocating threads when no worker gets a core.
@@ -43,7 +43,31 @@ the middle frame's allocations in milliseconds: 6.7 / 6.1 / 6.4 without this ADR
 
 What is lost with it: beside two or more busy tasks the sweep is in the stop again and the threads that allocate pay
 for the marking. Four tasks that take lists of lists, the same machine, slowest 1% of the frames: 27.6 / 27.8 ms, where
-point 1 gave 14.3 / 16.7. It can come back once the shares are swept outside the lock and that case is level.
+point 1 gave 14.3 / 16.7.
+
+## Put back, while collections are far apart
+
+A 3D game with 1.3 GB live and three helper tasks that are never idle made a collection every 0.7 seconds. Without point 1
+each swept in its stop: 9.3 ms on average on 24 processors, 1.2 to 1.9 ms without the helpers, and at least 12 frames of a
+50-second walk took over 16.7 ms.
+
+The harm above comes from how often a sweep is due, not from how many workers are busy: the threads that allocate pay a share under the
+lock for each big block only while pages are owed. So the runtime adds up what all threads spend sweeping (`gc_sweep_range`),
+and at a mark's start compares it with the time since the last collection (`gc_calm`). When four times the sweep
+fits in that time, collections are far apart and a quarter of idle workers makes a pool quiet. Else, and before the
+first collection, at most one worker may be busy.
+
+A frame thread that allocates 20,000 small objects a frame beside helpers that compute and then make a list of 60 KB
+to 2 MB, 1 GB live, most of it small objects; cloud x86-64, 4 shared cores; two or more runs:
+
+| Helpers, workers | Stops, mean | Longest frame | Frames over 16.7 ms |
+|---|---|---|---|
+| 2, of 4 | 26-33 ms to 0.1 ms | 38-67 ms to 4-36 ms | 4-8 of 600 to 0-3 |
+| 3, of 8 | 26-30 ms to 0.2 ms | 164-174 ms to 14-17 ms | 4 of 900 to 0-1 |
+| 5, of 8 | 26-29 ms to 0.1 ms | 256-309 ms to 22-46 ms | 5 of 900 to 2-3 |
+
+`tests/stress/gc_lowpause_crew.ail` reads the log and fails when such collections sweep in their stop: without this rule 67
+of 69 do.
 
 ## Measured
 
@@ -63,6 +87,8 @@ The host has four cores, so tasks that compute also take the frame thread's own:
 
 ## Rejected alternatives
 
+- **Point 1 always:** see "Taken back".
+- **A fixed time between collections, or a limit on the heap's size:** both depend on the machine; the sweep's own time does not.
 - **The slower schedule for every mark, busy or not:** 10% more peak memory and no better frame in programs with idle
   workers, which are quiet under this rule anyway.
 - **The sweep always beside the program:** 35% slower when every worker allocates, since the threads then sweep in small
