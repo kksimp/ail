@@ -59,8 +59,14 @@ waits for nothing either.
 - With a gate 4 units wide sliding half a unit in a picture, 1,340 of 65,536
   pixels differ for that one picture in rain, the most by 47 levels of 255, and
   1,377 in snow, the most by 181: the strip that was covered and is no longer.
-- What it saves on an M2 isn't measured yet; `AIL_LATE=0` in
-  `tools/job3d/rain.ail` draws the same scene with each picture's own cover.
+- On an M2 at 1080p, middle of seven rounds, from picture to picture: a street
+  with rain and grass 4.68 to 4.00 ms, with falling and lying snow and grass
+  4.20 to 3.58, with rain and no grass 1.19 to 1.03, a field under snow 5.45 to
+  5.04; in dry weather nothing (3.71 and 3.70). That is all there was to save
+  in rain and grass, and most of it in snow. At that size 4 to 17 of 2,073,600
+  pixels of the street are one level off while the camera walks.
+  `AIL_LATE=0` in `tools/job3d/rain.ail` draws the same scene with each
+  picture's own cover.
 
 ## Rejected alternatives
 
@@ -70,5 +76,5 @@ waits for nothing either.
   moves, which shows far more than a dry place does.
 - **Three drawings**, for a picture two behind: the one before is done by the
   time the points of the next start.
-- **Draw the cover only when something moved.** A step of its own, if one
-  drawing proves dear on the M2.
+- **Draw the cover only when something moved.** Most of what reading no cover
+  at all saves is saved without it.
