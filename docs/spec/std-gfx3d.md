@@ -4581,6 +4581,7 @@ use std.gfx3d
 fn main()
     for step in gfx3d.level_steps()
         print("{step.name} {step.drawn}")
+```
 
 **std.gfx3d.152** — Particles (std.gfx3d.40) and the soft edges of cut-outs
 (std.gfx3d.113) are drawn in their place among the see-through items
