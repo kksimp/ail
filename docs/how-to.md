@@ -833,6 +833,8 @@ fn main()
     coat.bend(cloth, mut pose)
     _, _, z := cloth.point(coat.id, 0, 0)
     print("{pose.len()} joints; the leg takes the cloth along: {z > 0.17}")
+```
+
 ## draw a 3-D frame smaller to hold the frame rate
 Words: gfx3d shrink upscale enlarge resolution fps frame rate turn slow camera
 

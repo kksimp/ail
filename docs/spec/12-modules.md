@@ -231,6 +231,8 @@ compile-time error at its position in the manifest. *(ADR 0230)*
 ```
 
 ```
+```
+
 ```ail skip=context rules=mod.pkg.1,mod.pkg.2,mod.pkg.3
 package notes caps fs
 dep geo path ../geo caps fs
@@ -273,6 +275,8 @@ imports it, it resolves its own imports and manifest (`mod.pkg.3`), and its
 ```
 
 ```
+```
+
 ```ail skip=context rules=mod.pkg.6
 package notes
 dep geo git "https://example.com/geo.git" tag v1.2 caps fs
@@ -384,6 +388,8 @@ prints the line of the package in the current directory as one JSON object, with
 ```
 
 ```
+```
+
 ```ail skip=context rules=mod.pkg.13
 package allium gc low-pause
 ```

@@ -678,6 +678,8 @@ fn main()
     start.screen_h = 982.0
     start.scale = 2.0
     print(app.step(mut p, start))
+```
+
 ```ail rules=std.app.30
 ## A view that follows the system theme: `appearance` picks the background.
 struct Themed
@@ -802,6 +804,7 @@ fn main()
     u.x = 50.0
     s.update(u)
     print((s.from, s.to, s.held))
+```
 
 ```ail rules=std.app.28
 use std.app
@@ -1134,6 +1137,8 @@ fn main()
         app.Op.Line(points: [0.0, 0.0, 5.0, 5.0, 10.0, 0.0], color: 0, width: 2.0),
     ]
     print(app.outline(app.canvas("c", 20.0, 20.0, ops)))
+```
+
 ```ail rules=std.app.3
 use std.app
 
