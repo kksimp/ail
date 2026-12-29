@@ -7,6 +7,7 @@
 - **Topic:** Native backend: start-up
 - **Spec rules:** none (no language behaviour changes; [native-abi.md §12](../design/native-abi.md))
 - **Extends:** [ADR 1191](1191-start-up-image-for-constants.md) (macOS)
+- **Extended by:** [ADR 1866](1866-start-up-image-on-windows.md) (Windows)
 
 ## Context
 
