@@ -328,9 +328,11 @@ struct Block
 
 ## A mesh's buffer in the GPU's memory: its place in `Vulkan.rooms`, which is
 ## the block, the start and the bytes, or, of a large one, `memory` of its own.
-## An empty mesh has none of them.
+## An empty mesh has none of them. Or where a picture lies (`set` is
+## `PICTURES`), which has no buffer.
 struct Home
     buffer int = 0
+    set int = 0
     room(int, int, int) = (-1, 0, 0)
     memory int = 0
 
@@ -376,14 +378,17 @@ struct Leaving
     ## reversed.
     home Home
     chunk int = -1
-    ## A picture: its image, memory, view and descriptor pool.
+    ## A picture, whose memory is `home`'s: its image, view and descriptor pool.
     image int = 0
-    memory int = 0
     view int = 0
     pool int = 0
 
-## Meshes larger than this have memory of their own: in a block they would
-## leave holes no other mesh fills.
+## Which blocks of memory a `Home` is in: those of `Vulkan.rooms`.
+MESHES := 0
+PICTURES := 1
+
+## Meshes and pictures larger than this have memory of their own: in a block they would
+## leave holes no other one fills.
 OWN_BYTES := 8 * 1024 * 1024
 
 ## Memory of the computer's that new meshes are written to; the GPU copies them
@@ -1109,11 +1114,13 @@ pub struct Vulkan
     ## copy regions of the next one with how many bytes it holds.
     backs List[BackChunk] = []
     ## The places of the meshes' buffers in blocks of the GPU's memory, that
-    ## memory, a block each, and the memory type they all have. A driver allows
-    ## some 4,096 allocations, and a call that makes or frees one is slow.
-    rooms gfx3d.Rooms
-    room_memory List[int] = []
-    room_kind int = -1
+    ## memory, a block each, and the memory type they all have; and behind them
+    ## the same of the pictures (`PICTURES`), as a card may want buffers and
+    ## images far apart. A driver allows some 4,096 allocations, and a call that
+    ## makes or frees one is slow.
+    rooms List[gfx3d.Rooms]
+    room_memory List[List[int]]
+    room_kind List[int]
     ## What waits until no frame reads it (`let_go`).
     leaving List[Leaving] = []
     ## What new meshes wait in for the next commands, and their copies.
@@ -3079,7 +3086,9 @@ pub fn open() Vulkan ! VulkanError
         shade: none,
         target: none,
         loaded: [],
-        rooms: gfx3d.rooms(),
+        rooms: [gfx3d.rooms(), gfx3d.rooms()],
+        room_memory: [[], []],
+        room_kind: [-1, -1],
         word: [],
         samplers: make_samplers(device, aniso)?,
         texture_layout: texture_layout,
@@ -3806,10 +3815,16 @@ fn Vulkan.upload(
     requirements := rec(24)
     unsafe
         vkGetImageMemoryRequirements(self.device, handle, requirements)
-    memory := allocate(self.device, self.physical, requirements, 1)?
+    # One that is drawn on, a live environment, has memory of its own.
+    home := if tex.live then Home(
+        set: PICTURES,
+        memory: allocate(self.device, self.physical, requirements, 1)?,
+    ) else self.room_for(PICTURES, requirements)?
     release(requirements)
+    memory := self.memory_at(home)
+    from := if home.memory != 0 then 0 else home.room.1
     unsafe
-        check(vkBindImageMemory(self.device, handle, memory, 0), "vkBindImageMemory")?
+        check(vkBindImageMemory(self.device, handle, memory, from), "vkBindImageMemory")?
     self.fill(handle, tex, 0, spare: spare)?
     view_info := info(15, 80)
     i64_at(view_info, 24, handle)
@@ -3867,7 +3882,13 @@ fn Vulkan.upload(
     for r in [pool_size, pool_info, layouts, alloc, image_info, write]
         release(r)
     cube := if tex.cube then 1 else 0
-    (set, [handle, memory, view, pool, w, h, count, tex.anisotropy, slices, cube, (tex.last_copy() * 4.0).to_int(), tex.blocks])
+    (set, [handle, home.memory, view, pool, w, h, count, tex.anisotropy, slices, cube, (tex.last_copy() * 4.0).to_int(), tex.blocks, home.room.0, home.room.1, home.room.2])
+
+## Where the picture lies whose numbers, as `upload` returns them, are `held`.
+fn home_of(held List[int]) Home
+    if held.len() < 15
+        return Home(memory: held[1])
+    Home(set: PICTURES, memory: held[1], room: (held[12], held[13], held[14]))
 
 fn white_pixel() image.Image
     image.Image(width: 1, height: 1, pixels: bytes.from_list([255.to_u8() for _ in 0..4]))
@@ -3971,7 +3992,7 @@ pub fn Vulkan.remove_texture(mut self, handle int, blank gfx3d.Texture) ! Vulkan
 fn Vulkan.leave_picture(mut self, old List[int])
     if old[0] == self.held[0][0]
         return
-    self.leave(Leaving(home: Home(), image: old[0], memory: old[1], view: old[2], pool: old[3]))
+    self.leave(Leaving(home: home_of(old), image: old[0], view: old[2], pool: old[3]))
 
 ## Before the picture `old` changes: the frame's set, and that of the sides,
 ## bind anew what they read of it.
@@ -4059,54 +4080,65 @@ fn Vulkan.mesh_buffer(mut self, size int) Home ! VulkanError
     unsafe
         vkGetBufferMemoryRequirements(self.device, buffer, requirements)
     mut why := ""
-    mut home := Home()
-    for turn in 0..2
-        why = ""
-        home = self.mesh_room(requirements) else err
-            why = err.why
-            Home()
-        if why == "" or turn == 1 or self.leaving.len() == 0
-            break
-        self.idle()?
-        self.let_go(all: true)
+    mut home := self.room_for(MESHES, requirements) else err
+        why = err.why
+        Home()
     release(requirements)
     home.buffer = buffer
     if why == ""
-        memory := if home.memory != 0 then home.memory else self.room_memory[home.room.0]
         unsafe
             check(
-                vkBindBufferMemory(self.device, buffer, memory, home.room.1),
+                vkBindBufferMemory(self.device, buffer, self.memory_at(home), home.room.1),
                 "vkBindBufferMemory",
             ) else err
                 why = err.why
     if why != ""
         self.give_home(home)
-        return VulkanError(why: "{why}: no room for a mesh of {size} bytes, with {self.rooms.used()} bytes of meshes in {self.rooms.count()} blocks of memory")
+        return VulkanError(why: "{why}: no room for a mesh of {size} bytes, with {self.rooms[MESHES].used()} bytes of meshes in {self.rooms[MESHES].count()} blocks of memory")
     home
 
-## Room for what `requirements` asks: a place in a block, a new block's when
-## none has one, or else memory of its own.
-fn Vulkan.mesh_room(mut self, requirements int) Home ! VulkanError
+## The memory `home` lies in, its block's or its own.
+fn Vulkan.memory_at(self, home Home) int
+    if home.memory != 0 then home.memory else self.room_memory[home.set][home.room.0]
+
+## Room for what `requirements` asks in the blocks `set`, or memory of its own.
+## When the driver refuses, what waits to be let go may be room enough.
+fn Vulkan.room_for(mut self, set int, requirements int) Home ! VulkanError
+    mut full := false
+    home := self.room_in(set, requirements) else err
+        if self.leaving.len() == 0
+            return err
+        full = true
+        Home()
+    if not full
+        return home
+    self.idle()?
+    self.let_go(all: true)
+    self.room_in(set, requirements)?
+
+## Room for what `requirements` asks: a place in a block of `set`, a new block's
+## when none has one, or else memory of its own.
+fn Vulkan.room_in(mut self, set int, requirements int) Home ! VulkanError
     size := read_i64(requirements, 0)
     align := read_i64(requirements, 8)
     allowed := read_u32(requirements, 16)
     # DEVICE_LOCAL is 1.
-    if self.room_kind < 0
-        self.room_kind = memory_type(self.physical, allowed, 1)?
-    if size <= OWN_BYTES and (allowed & (1 << self.room_kind)) != 0
-        if found := self.rooms.take(size, align)
-            return Home(room: found)
-        room := self.rooms.next_block(size)
-        # A card almost full may still have what this mesh needs.
-        memory := memory_of(self.device, room, self.room_kind) else 0
+    if self.room_kind[set] < 0
+        self.room_kind[set] = memory_type(self.physical, allowed, 1)?
+    if size <= OWN_BYTES and (allowed & (1 << self.room_kind[set])) != 0
+        if found := self.rooms[set].take(size, align)
+            return Home(set: set, room: found)
+        room := self.rooms[set].next_block(size)
+        # A card almost full may still have what this one needs.
+        memory := memory_of(self.device, room, self.room_kind[set]) else 0
         if memory != 0
-            k := self.rooms.add(room)
-            while self.room_memory.len() <= k
-                self.room_memory.push(0)
-            self.room_memory[k] = memory
-            if found := self.rooms.take(size, align)
-                return Home(room: found)
-    Home(memory: allocate(self.device, self.physical, requirements, 1)?)
+            k := self.rooms[set].add(room)
+            while self.room_memory[set].len() <= k
+                self.room_memory[set].push(0)
+            self.room_memory[set][k] = memory
+            if found := self.rooms[set].take(size, align)
+                return Home(set: set, room: found)
+    Home(set: set, memory: allocate(self.device, self.physical, requirements, 1)?)
 
 ## Frees a mesh's buffer and gives its place back. Nothing may read it any more.
 fn Vulkan.give_home(mut self, home Home)
@@ -4116,7 +4148,7 @@ fn Vulkan.give_home(mut self, home Home)
         if home.memory != 0
             vkFreeMemory(self.device, home.memory, 0)
     if home.room.0 >= 0
-        self.rooms.give(home.room)
+        self.rooms[home.set].give(home.room)
 
 ## Notes that `one` is let go of. What names it from now on is drawn by no frame,
 ## but the one under way may still read it.
@@ -4142,7 +4174,7 @@ fn Vulkan.done(self, fence int) bool
 ## at a time so that no frame waits long for it; `all` of it when the caller
 ## has waited for the frames. Called before commands are recorded.
 fn Vulkan.let_go(mut self, all bool = false)
-    if self.leaving.len() == 0 and self.rooms.spare() < 0
+    if self.leaving.len() == 0 and self.rooms.all(|r| r.spare() < 0)
         return
     mut frame := true
     if win := self.window
@@ -4161,25 +4193,25 @@ fn Vulkan.let_go(mut self, all bool = false)
             self.leaving[stay] = one
             stay += 1
             continue
-        left -= if one.memory + one.home.memory != 0 then 8 else 1
+        left -= if one.home.memory != 0 then 8 else 1
         unsafe
             if one.image != 0
                 vkDestroyDescriptorPool(self.device, one.pool, 0)
                 vkDestroyImageView(self.device, one.view, 0)
                 vkDestroyImage(self.device, one.image, 0)
-                vkFreeMemory(self.device, one.memory, 0)
         self.give_home(one.home)
         if one.chunk >= 0
             self.leave_chunk(one.chunk)
     while self.leaving.len() > stay
         _ := self.leaving.pop()
-    # One empty block is kept for the next meshes.
-    empty := self.rooms.spare()
-    if empty >= 0
-        unsafe
-            vkFreeMemory(self.device, self.room_memory[empty], 0)
-        self.room_memory[empty] = 0
-        self.rooms.remove(empty)
+    # One empty block of each kind is kept for the next ones.
+    for set in 0..self.rooms.len()
+        empty := self.rooms[set].spare()
+        if empty >= 0
+            unsafe
+                vkFreeMemory(self.device, self.room_memory[set][empty], 0)
+            self.room_memory[set][empty] = 0
+            self.rooms[set].remove(empty)
 
 ## One mesh fewer has its reversed triangles in the chunk `k`.
 fn Vulkan.leave_chunk(mut self, k int)
@@ -5442,7 +5474,7 @@ fn Vulkan.redye(mut self, at int, tex gfx3d.Texture) ! VulkanError
                 if one[0] != 0
                     vkDestroyImageView(self.device, one[2], 0)
                     vkDestroyImage(self.device, one[0], 0)
-                    vkFreeMemory(self.device, one[1], 0)
+                    self.give_home(home_of(one))
     dyes := tex.dyes else return
     self.dyes_ready()?
     size := tex.levels[0]

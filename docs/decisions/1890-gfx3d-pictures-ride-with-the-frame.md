@@ -38,7 +38,7 @@ A new one costs 0.7 ms more than one replaced: its image and memory are made. No
 
 - **Pictures in shared blocks of memory, as meshes.** A picture has one allocation, made in the frame it arrives. Images and
   buffers in one block need room between them on some cards (`bufferImageGranularity`), so it would be a second set of
-  blocks. Worth it only if the allocation shows in a frame's time.
+  blocks. Left to [ADR 1891](1891-gfx3d-pictures-share-card-memory.md).
 - **Making the smaller sizes on the card.** Those of a cut-out keep its share of holes (std.gfx3d.25), which a blit does
   not, and the picture would differ from the CPU's.
 
