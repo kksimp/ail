@@ -1,0 +1,133 @@
+## What is drawn between see-through items (std.gfx3d.152): particles and the
+## soft edges of cut-outs take their place among them by distance.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn red(c int) int
+    (c >> 24) & 255
+
+fn green(c int) int
+    (c >> 16) & 255
+
+fn dot(z float) gfx3d.Particle
+    gfx3d.Particle(at: gfx3d.v3(0.0, 0.0, z), size: 1.0, color: 0xff0000)
+
+fn told(cuts List[gfx3d.Cut]) str
+    mut out := List[str]()
+    for cut in cuts
+        parts := [
+            if part.item
+                >= 0 then "edge of {part.item}" else "group {part.group} from {part.first}, {part.count}"
+            for part in cut.parts
+        ]
+        out.push("before {cut.before}: {parts.join("; ")}")
+    out.join(" | ")
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    card := r.add_mesh(gfx3d.Mesh(
+        positions: [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0],
+        normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        indices: [0, 1, 2, 0, 2, 3],
+        uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+    ))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    pane := gfx3d.Instance(mesh: card, at: origin, color: 0x00ff00, veil: 0, alpha: 0.75)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), origin, 45.0, 1.0)
+    mut scene := gfx3d.scene(cam, [pane], 0x000000)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    scene.veils = [gfx3d.Veil()]
+    # One particle behind the pane, one in front of it, one at its distance.
+    for z in [-1.0, 1.0, 0.0]
+        scene.particles = [gfx3d.Particles(points: [dot(z)])]
+        c := (r.render(scene, 64, 64)?).pixel(32, 32)
+        print("a particle at {z}: red {red(c)}, green {green(c)}")
+
+    # Two panes cut a group in three; a group of its own order stays whole.
+    mut swarm := gfx3d.Swarm()
+    scene.items = [pane, pane]
+    scene.items[0].at = gfx3d.v3(0.0, 0.0, -2.0)
+    points := [dot(1.0), dot(-1.0), dot(-3.0), dot(-1.5), dot(2.0), dot(-9.0)]
+    scene.particles = [
+        gfx3d.Particles(points: points),
+        gfx3d.Particles(points: [dot(-1.0)], add: true),
+    ]
+    scene.swarm_into(mut swarm)
+    print("depths {swarm.depths}, groups from {[group.first for group in swarm.groups]}")
+    cuts := scene.cuts([0, 1], swarm, 64.0)
+    print(told(cuts))
+    print("farther than 6: {swarm.farther(0, 6.0, 6)} of the first group, {swarm.farther(0, 6.0, 2)} of its first two")
+    # The panes would share a draw: what goes between them parts them.
+    print("batches {[batch.items for batch in scene.batches([0, 1])]} {[batch.items for batch in scene.batches([0, 1], apart: [1])]}")
+
+    # Forty panes, a particle behind each: sixteen places, the nearest kept.
+    mut row := gfx3d.scene(cam, [], 0x000000)
+    mut many := List[gfx3d.Particle]()
+    for k in 0..40
+        z := k.to_float() * 0.1 - 4.0
+        row.items.push(pane)
+        row.items[k].at = gfx3d.v3(0.0, 0.0, z)
+        many.push(dot(z - 0.05))
+    row.particles = [gfx3d.Particles(points: many)]
+    row.swarm_into(mut swarm)
+    capped := row.cuts([k for k in 0..40], swarm, 64.0)
+    print("{capped.len()} places of {gfx3d.CUTS_MOST}: {told([capped[0], capped[1], capped[capped.len() - 1]])}")
+
+    # Hair behind the pane, in front of it, and at its place.
+    mut px := List[u8]()
+    for _ in 0..64
+        px.extend([255.to_u8(), 0.to_u8(), 0.to_u8(), 100.to_u8()])
+    thin := image.image(8, 8, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+    strands := r.add_texture(thin)
+    scene.particles = []
+    scene.finishes = [gfx3d.Finish(fringe: 1.0, near: 1.0)]
+    for z in [-1.0, 1.0, 0.0]
+        hair := gfx3d.Instance(
+            mesh: card,
+            at: gfx3d.v3(0.0, 0.0, z),
+            color: 0xffffff,
+            texture: strands,
+            cutoff: 0.5,
+            rough: 1.0,
+            finish: 0,
+        )
+        scene.items = [hair, pane]
+        scene.swarm_into(mut swarm)
+        c := (r.render(scene, 64, 64)?).pixel(32, 32)
+        print("hair at {z}: red {red(c)}, green {green(c)}, {told(scene.cuts([0, 1], swarm, 64.0))}")
+    # Smoke behind the hair and before it.
+    scene.items.pop()
+    scene.particles = [gfx3d.Particles(points: [dot(-1.0), dot(1.0)])]
+    scene.swarm_into(mut swarm)
+    print("smoke and hair: {told(scene.cuts([0], swarm, 64.0))}")
+    # Nothing of either: nothing to do. Particles alone: one stretch at the end.
+    scene.finishes = []
+    print("particles alone: {told(scene.cuts([0], swarm, 64.0))}")
+    scene.particles = []
+    scene.swarm_into(mut swarm)
+    print("neither: {scene.cuts([0], swarm, 64.0).len()}")
+
+    # Ground with layers wears a roughness picture (std.gfx3d.34): its smooth
+    # half shines, its matte half does not.
+    mut halves := List[u8]()
+    for n in 0..64
+        v := if n % 8 < 4 then 0 else 255
+        halves.extend([v.to_u8(), v.to_u8(), v.to_u8(), 255.to_u8()])
+    half := image.image(8, 8, bytes.from_list(halves)) else err
+        return render.RenderError(why: err.why)
+    soil := image.solid(8, 8, 0x606060ff) else err
+        return render.RenderError(why: err.why)
+    mut ground := gfx3d.Instance(mesh: card, at: origin, color: 0xffffff, shine: 0.9, gloss: 4.0)
+    ground.layers = r.add_layers([soil, soil])
+    ground.roughness = r.add_weights(half)
+    scene.items = [ground]
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.3, diffuse: 0.3)
+    shone := r.render(scene, 64, 64)?
+    scene.items[0].roughness = none
+    plain := r.render(scene, 64, 64)?
+    smooth := red(shone.pixel(26, 32)) - red(plain.pixel(26, 32))
+    matte := red(shone.pixel(38, 32)) - red(plain.pixel(38, 32))
+    print("layers with roughness: the halves differ {smooth != matte}")

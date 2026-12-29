@@ -1,0 +1,84 @@
+## A see-through item drawn when the program says (std.gfx3d.154).
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn part_of(c int) str
+    "red {(c >> 24) & 255}, green {(c >> 16) & 255}, blue {(c >> 8) & 255}"
+
+fn told(cuts List[gfx3d.Cut]) str
+    mut out := List[str]()
+    for cut in cuts
+        parts := [
+            if part.item >= 0 then "edge of {part.item}" else "{part.count} particles"
+            for part in cut.parts
+        ]
+        out.push("before {cut.before}: {parts.join("; ")}")
+    out.join(" | ")
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    card := r.add_mesh(gfx3d.Mesh(
+        positions: [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0],
+        normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        indices: [0, 1, 2, 0, 2, 3],
+        uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+    ))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    near := gfx3d.Instance(mesh: card, at: origin, color: 0x00ff00, alpha: 0.75)
+    far := gfx3d.Instance(mesh: card, at: gfx3d.v3(0.0, 0.0, -1.0), color: 0x0000ff, alpha: 0.75)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), origin, 45.0, 1.0)
+    mut scene := gfx3d.scene(cam, [near, far], 0x000000)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    print("by distance {scene.draw_order()}: {part_of((r.render(scene, 64, 64)?).pixel(32, 32))}")
+    scene.items[0].order = -1
+    print("the near one first {scene.draw_order()}: {part_of((r.render(scene, 64, 64)?).pixel(32, 32))}")
+
+    # Of one number by distance, the numbers from the lowest up.
+    mut row := scene
+    row.items = []
+    for n in 0..6
+        row.items.push(near)
+        row.items[n].at = gfx3d.v3(0.0, 0.0, 0.0 - n.to_float())
+        row.items[n].order = [0, 2, 0, -3, 2, -3][n]
+    mut picked := [0, 1, 2, 3, 4]
+    row.sort_clear(mut picked)
+    print("{row.draw_order()} {picked}")
+
+    # Particles count as 0, whatever the distance.
+    mut swarm := gfx3d.Swarm()
+    dots := [
+        gfx3d.Particle(at: gfx3d.v3(0.0, 0.0, z), size: 1.0, color: 0xff0000)
+        for z in [-2.0, 1.0]
+    ]
+    scene.items = [near]
+    scene.particles = [gfx3d.Particles(points: dots)]
+    scene.swarm_into(mut swarm)
+    for order in [-1, 0, 1]
+        scene.items[0].order = order
+        color := part_of((r.render(scene, 64, 64)?).pixel(32, 32))
+        print("order {order}: {told(scene.cuts([0], swarm, 64.0))}: {color}")
+
+    # A soft edge takes its item's number.
+    mut px := List[u8]()
+    for _ in 0..64
+        px.extend([255.to_u8(), 0.to_u8(), 0.to_u8(), 100.to_u8()])
+    thin := image.image(8, 8, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+    hair := gfx3d.Instance(
+        mesh: card,
+        at: gfx3d.v3(0.0, 0.0, -1.0),
+        color: 0xffffff,
+        texture: r.add_texture(thin),
+        cutoff: 0.5,
+        rough: 1.0,
+        finish: 0,
+    )
+    scene.finishes = [gfx3d.Finish(fringe: 1.0, near: 1.0)]
+    scene.items = [hair, near]
+    scene.particles = []
+    scene.swarm_into(mut swarm)
+    for order in [0, 1]
+        scene.items[0].order = order
+        print("hair at {order}: {told(scene.cuts([0, 1], swarm, 64.0))}")

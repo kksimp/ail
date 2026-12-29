@@ -4004,6 +4004,7 @@ pub struct Metal
     ## The splashes' (std.gfx3d.121), made with it.
     ringer int
     flakes int
+    swarm gfx3d.Swarm
     flake_bytes int
     ## The joint matrices of a frame's bent items, and the buffer's size.
     bones int
@@ -4547,13 +4548,14 @@ pub fn whole_source() str
 ## The same part with the shader of the soft edge of a cut-out
 ## (std.gfx3d.113): the pixels its cutoff leaves out, each as see-through as
 ## its alpha is under the cutoff, and the pixels of its edge, of whose samples
-## the first draw left some. A pixel all inside is thrown away, and not lit.
+## the first draw left some. A pixel all inside or wholly see-through is thrown
+## away, and not lit.
 ## Compiled for the first frame that draws one.
 pub fn fringe_source() str
     library_source()
         .replace(
             "bool hole = solid ? (cut > 0.0 && inside <= 0.0) : (sampled.a < cut);",
-            "bool hole = cut <= 0.0 || inside >= 1.0;",
+            "bool hole = cut <= 0.0 || inside >= 1.0 || sampled.a <= 0.0;",
         )
         .replace(
             "if (hole) discard_fragment();",
@@ -5135,20 +5137,21 @@ fn Metal.sparks_ready(mut self) ! MetalError
         self.flake_add = particle_pipeline(self.device, self.passes, true)?
 
 ## Copies the frame's particle records to a buffer the GPU reads.
-fn Metal.hold_sparks(mut self, records List[u8]) ! MetalError
-    if records.len() == 0
+fn Metal.hold_sparks(mut self) ! MetalError
+    size := self.swarm.records.len()
+    if size == 0
         return
     self.sparks_ready()?
-    if records.len() > self.flake_bytes
+    if size > self.flake_bytes
         if self.flakes != 0
             msg0(self.flakes, "release")
-        self.flake_bytes = records.len() * 2
+        self.flake_bytes = size * 2
         # MTLResourceStorageModeShared is 0.
         self.flakes = msg2(self.device, "newBufferWithLength:options:", self.flake_bytes, 0)
         if self.flakes == 0
             self.flake_bytes = 0
             return MetalError(why: "std.gfx3d.8: cannot make the particle buffer")
-    copy_bytes(msg0(self.flakes, "contents"), records)
+    copy_bytes(msg0(self.flakes, "contents"), self.swarm.records)
 
 ## The pipeline that writes only depth, of one sample, for the shadow map.
 fn depth_pipeline(
@@ -5241,6 +5244,7 @@ pub fn open() Metal ! MetalError
         flake_over: 0,
         flake_add: 0,
         flakes: 0,
+        swarm: gfx3d.Swarm(),
         shower: 0,
         ringer: 0,
         flake_bytes: 0,
@@ -7896,6 +7900,104 @@ fn Metal.resume_main(
         self.start_main(enc, scene)
     enc
 
+## Draws soft edges (std.gfx3d.113) and stretches of particles (std.gfx3d.40)
+## in the order given, with the encoder at hand (std.gfx3d.152): how many
+## draws, and their indices. `f` is room for a frame's block, `blocks` that of
+## the soft edges and then that of the particles. The caller binds its own of
+## everything again.
+fn Metal.encode_parts(
+    mut self,
+    enc int,
+    scene gfx3d.Scene,
+    parts List[gfx3d.Part],
+    f *u8,
+    around int,
+    blocks List[float],
+)(int, int)
+    mut draws := 0
+    mut indices := 0
+    # What the part before was: 1 a soft edge, 2 particles.
+    mut kind := 0
+    mut bound := unbound()
+    unsafe
+        ptr := address(f)
+        # Where nothing nearer is, and no depth written; both sides.
+        msg1(enc, "setDepthStencilState:", self.clear_depth)
+        msg1(enc, "setCullMode:", 0)
+        for part in parts
+            if part.item < 0
+                if kind != 2
+                    kind = 2
+                    right, up := scene.camera.axes()
+                    facing := pool_take(self.spare, 32)
+                    put_floats(facing, [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0])
+                    put_floats(f, blocks[FRAME_FLOATS..])
+                    msg3(enc, "setVertexBytes:length:atIndex:", address(facing), 32, 1)
+                    msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
+                    msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
+                    pool_give(self.spare, facing, 32)
+                group := self.swarm.groups[part.group]
+                msg1(
+                    enc,
+                    "setRenderPipelineState:",
+                    if group.add then self.flake_add else self.flake_over,
+                )
+                self.bind_texture(enc, group.texture, 1)
+                msg3(
+                    enc,
+                    "setVertexBuffer:offset:atIndex:",
+                    self.flakes,
+                    part.first * gfx3d.PARTICLE_BYTES,
+                    0,
+                )
+                # MTLPrimitiveTypeTriangle is 3.
+                msg4(
+                    enc,
+                    "drawPrimitives:vertexStart:vertexCount:instanceCount:",
+                    3,
+                    0,
+                    6,
+                    part.count,
+                )
+                draws += 1
+                indices += 6 * part.count
+                continue
+            if part.first < 0
+                continue
+            if kind != 1
+                kind = 1
+                bound = unbound()
+                put_floats(f, blocks[..FRAME_FLOATS])
+                msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
+                msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
+            on := scene.items[part.item].mesh
+            send1(enc, self.hot.pipeline, self.lit_pipe(fringe_slot(part.bends)))
+            if part.bends and bound.skin != on
+                bound.skin = on
+                send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
+                send3(enc, self.hot.buffer, self.bones, 0, 7)
+            white := self.textures[0]
+            self.pictured(enc, mut bound, 1, self.place_of(scene.items[part.item].texture))
+            self.pictured(enc, mut bound, 2, self.place_of(scene.items[part.item].normals))
+            self.pictured(enc, mut bound, 3, self.place_of(scene.items[part.item].roughness))
+            self.pictured(enc, mut bound, 4, self.place_of(scene.items[part.item].emissive))
+            self.pictured(enc, mut bound, 5, self.place_of(scene.items[part.item].fine))
+            self.plain(enc, mut bound, 6, white)
+            self.plain(enc, mut bound, 7, white)
+            self.plain(enc, mut bound, 8, around)
+            if bound.mesh != on
+                bound.mesh = on
+                send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
+                send3(enc, self.hot.buffer, self.loaded[on].normals, 0, 1)
+                send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
+                send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
+                send3(enc, self.hot.buffer, self.loaded[on].colors, 0, 8)
+            self.recorded(enc, mut bound)
+            send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, part.count, part.first)
+            draws += 1
+            indices += self.loaded[on].count * part.count
+    (draws, indices)
+
 ## The light of the air and the lamps' halos added to the frame, already
 ## worked out (`resume_main`), and the main pass's state set again. Apart from
 ## `resume_main` it follows the items drawn once more because they take no
@@ -8103,7 +8205,7 @@ fn Metal.fill_order(mut self, scene gfx3d.Scene)
             self.order[q] = laid[w]
         q += 1
     if clear.len() > 0
-        clear.sort(by: |i| 0.0 - scene.camera.depth_of(scene.items[i].at))
+        scene.sort_clear(mut clear)
         for w in 0..clear.len()
             if q >= had
                 self.order.push(clear[w])
@@ -8345,6 +8447,10 @@ fn Metal.run(
         placed: self.places[0],
         spans: self.places[0].reach,
     ) else scene.shadow_squares(lm, meshes, boxes: self.boxes, placed: self.places[0])
+    # The particles, and where they and the soft edges go among the
+    # see-through items (std.gfx3d.152).
+    scene.swarm_into(mut self.swarm)
+    self.hold_sparks()?
     plan := scene.plan_kept(
         mut self.places[0],
         self.order,
@@ -8354,6 +8460,7 @@ fn Metal.run(
         ordered: self.lamps_now,
         lamps_held: lamps_held,
         rects: if self.culls_squares then scene.square_rects(lm, squares) else List[float](),
+        cuts: scene.cuts(self.seen, self.swarm, h.to_float()),
     )
     c2 := time.mono_ns()
     self.hold_records(plan.records)?
@@ -8373,8 +8480,6 @@ fn Metal.run(
             if run.item >= 0 and not kinds.contains(edge) and scene.fringe_of(run.item) > 0.0
                 kinds.push(edge)
     self.choose_lit(scene, kinds)?
-    records, groups := scene.sparks()
-    self.hold_sparks(records)?
     if scene.fallen() > 0 and self.shower == 0
         self.shower = rain_pipeline(self.device, self.passes)?
         self.ringer = blended_pipeline(self.device, self.passes, "splash_v", "splash_f", false)?
@@ -8471,6 +8576,34 @@ fn Metal.run(
         for again in plain_ones
             steps.push(again)
         mut redrawing := false
+        # The frame's block for soft edges and for particles, one after the
+        # other, made only for a frame that has some.
+        mut parts_frame := List[float]()
+        if plan.cuts.len() > 0
+            parts_frame = frame_values(
+                scene,
+                lm,
+                swap,
+                2.0,
+                slots,
+                last: last_copy,
+                vp: shaken,
+                eye: self.eye_used,
+                tall: h.to_float(),
+                glass: mirror,
+            )
+            parts_frame.extend(frame_values(
+                scene,
+                lm,
+                swap,
+                1.0,
+                slots,
+                vp: shaken,
+                eye: self.eye_used,
+                tall: h.to_float(),
+            ))
+        # What goes between the see-through runs, and how much of it is drawn.
+        mut cut_next := 0
         for step in steps
             q := step % runs
             run := plan.main[q]
@@ -8563,6 +8696,23 @@ fn Metal.run(
                     bound = unbound()
                 msg1(enc, "setDepthStencilState:", self.clear_depth)
                 # Front faces only: cull back 2.
+                msg1(enc, "setCullMode:", 2)
+            if blending and cut_next < plan.cuts.len() and plan.cuts[cut_next].before == run.item
+                drew, points := self.encode_parts(
+                    enc,
+                    scene,
+                    plan.cuts[cut_next].parts,
+                    f,
+                    around,
+                    parts_frame,
+                )
+                draws += drew
+                indices += points
+                cut_next += 1
+                current = 0
+                written = -1.0
+                bound = unbound()
+                unculled = false
                 msg1(enc, "setCullMode:", 2)
             if run.bends and bound.skin != on
                 bound.skin = on
@@ -8686,76 +8836,19 @@ fn Metal.run(
             enc = self.resume_main(command, pass_desc, resolve, scene, ptr, swap, bare: bare)
             written = -1.0
             bound = unbound()
-        # The soft edges of cut-outs (std.gfx3d.113): those items once more,
-        # after everything else, the furthest first.
-        if scene.fringes()
-            mut edges := List[int]()
-            mut depths := List[float]()
-            for k in 0..plan.main.len()
-                named := plan.main[k].item
-                if named < 0 or scene.fringe_of(named) <= 0.0
-                    continue
-                # One item alone that is too far for any of it.
-                if plan.main[k].count == 1 and scene.fringe_gone(named, h.to_float())
-                    continue
-                far := scene.camera.depth_of(scene.items[named].at)
-                mut to := edges.len()
-                edges.push(k)
-                depths.push(far)
-                while to > 0 and depths[to - 1] < far
-                    edges[to] = edges[to - 1]
-                    depths[to] = depths[to - 1]
-                    to -= 1
-                edges[to] = k
-                depths[to] = far
-            if edges.len() > 0
-                # Where nothing nearer is, and no depth written; both sides.
-                msg1(enc, "setDepthStencilState:", self.clear_depth)
-                msg1(enc, "setCullMode:", 0)
-                if written != 2.0
-                    written = 2.0
-                    put_floats(f, frame_values(
-                        scene,
-                        lm,
-                        swap,
-                        2.0,
-                        slots,
-                        last: last_copy,
-                        vp: shaken,
-                        eye: self.eye_used,
-                        tall: h.to_float(),
-                        glass: mirror,
-                    ))
-                    msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
-                    msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
-            for k in edges
-                run := plan.main[k]
-                on := scene.items[run.item].mesh
-                send1(enc, self.hot.pipeline, self.lit_pipe(fringe_slot(run.bends)))
-                if run.bends and bound.skin != on
-                    bound.skin = on
-                    send3(enc, self.hot.buffer, self.loaded[on].skin, 0, 6)
-                    send3(enc, self.hot.buffer, self.bones, 0, 7)
-                white := self.textures[0]
-                self.pictured(enc, mut bound, 1, self.place_of(scene.items[run.item].texture))
-                self.pictured(enc, mut bound, 2, self.place_of(scene.items[run.item].normals))
-                self.pictured(enc, mut bound, 3, self.place_of(scene.items[run.item].roughness))
-                self.pictured(enc, mut bound, 4, self.place_of(scene.items[run.item].emissive))
-                self.pictured(enc, mut bound, 5, self.place_of(scene.items[run.item].fine))
-                self.plain(enc, mut bound, 6, white)
-                self.plain(enc, mut bound, 7, white)
-                self.plain(enc, mut bound, 8, around)
-                if bound.mesh != on
-                    bound.mesh = on
-                    send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
-                    send3(enc, self.hot.buffer, self.loaded[on].normals, 0, 1)
-                    send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
-                    send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
-                    send3(enc, self.hot.buffer, self.loaded[on].colors, 0, 8)
-                self.recorded(enc, mut bound)
-                send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, run.count, run.first)
-                draws += 1
-                indices += self.loaded[on].count * run.count
+        # The soft edges of cut-outs with no see-through item before them.
+        if cut_next < plan.cuts.len() and plan.cuts[cut_next].before == gfx3d.AT_END
+            drew, points := self.encode_parts(
+                enc,
+                scene,
+                plan.cuts[cut_next].parts,
+                f,
+                around,
+                parts_frame,
+            )
+            draws += drew
+            indices += points
+            cut_next += 1
         streaks := scene.fallen()
         if streaks > 0
             mut seen := scene.rain_block(shaken, self.w, self.h, flip: true)
@@ -8778,52 +8871,17 @@ fn Metal.run(
                 msg4(enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:", 4, 0, 24, rings)
                 draws += 1
                 indices += 8 * rings
-        if groups.len() > 0
-            right, up := scene.camera.axes()
-            facing := pool_take(self.spare, 32)
-            put_floats(facing, [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0])
-            put_floats(f, frame_values(
+        if cut_next < plan.cuts.len()
+            drew, points := self.encode_parts(
+                enc,
                 scene,
-                lm,
-                swap,
-                1.0,
-                slots,
-                vp: shaken,
-                eye: self.eye_used,
-                tall: h.to_float(),
-            ))
-            msg1(enc, "setDepthStencilState:", self.clear_depth)
-            msg1(enc, "setCullMode:", 0)
-            msg3(enc, "setVertexBytes:length:atIndex:", address(facing), 32, 1)
-            msg3(enc, "setVertexBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 3)
-            msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
-            mut first_spark := 0
-            for group in groups
-                msg1(
-                    enc,
-                    "setRenderPipelineState:",
-                    if group.add then self.flake_add else self.flake_over,
-                )
-                self.bind_texture(enc, group.texture, 1)
-                msg3(
-                    enc,
-                    "setVertexBuffer:offset:atIndex:",
-                    self.flakes,
-                    first_spark * gfx3d.PARTICLE_BYTES,
-                    0,
-                )
-                msg4(
-                    enc,
-                    "drawPrimitives:vertexStart:vertexCount:instanceCount:",
-                    3,
-                    0,
-                    6,
-                    group.count,
-                )
-                first_spark += group.count
-                draws += 1
-                indices += 6 * group.count
-            pool_give(self.spare, facing, 32)
+                plan.cuts[cut_next].parts,
+                f,
+                around,
+                parts_frame,
+            )
+            draws += drew
+            indices += points
         pool_give(self.spare, mem.cast(trio, 0.to_u8()), 3 * 8)
         pool_give(self.spare, mem.cast(zeros, 0.to_u8()), 3 * 8)
         pool_give(self.spare, f, FRAME_FLOATS * 4)
