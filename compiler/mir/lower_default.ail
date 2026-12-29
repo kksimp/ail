@@ -1,0 +1,120 @@
+## The default methods a type gets from a trait declared in another file (trait.decl.2). They are lowered as methods of
+## the type, but in the trait's file: a default method means what its own file says (mod.unit.6), whatever the file of
+## the `impl` declares under the same names.
+use ast
+
+## A default method a type gets: method `m` of trait `t` in source `home`, for `target`, an `impl` target whose name
+## is `=KEY`.
+struct Given
+    home int
+    m int
+    t str
+    target ast.Owner
+
+## The sources, each with the methods its traits give to types of other files, as `impl` blocks of its own. Their trait
+## and target are written `=KEY`, a name that means the same in every file.
+fn share_trait_defaults(srcs List[Source]) List[Source]
+    mut given := List[Given]()
+    for k in 0..srcs.len()
+        for im in srcs[k].prog.impls
+            home := trait_home(srcs, k, im.trait_name) else continue
+            if home.0 == k
+                continue
+            p := srcs[home.0].prog
+            t := p.traits[home.1]
+            mut own := Set[str]()
+            for m in im.methods
+                own.add(srcs[k].prog.fns[m].name)
+            for n in generated_methods(srcs, srcs[k].module, "gen:impl:{im.target.name}.{t.name}")
+                own.add(n)
+            for m in t.methods
+                if p.fns[m].body == none or own.contains(p.fns[m].name)
+                    continue
+                mut target := im.target
+                target.name = target_key(srcs, k, im.target.name)
+                given.push(Given(
+                    home: home.0,
+                    m: m,
+                    t: "={source_prefix(srcs[home.0])}{t.name}",
+                    target: target,
+                ))
+    if given.len() == 0
+        return srcs
+    mut out := List[Source]()
+    for k in 0..srcs.len()
+        mine := [g for g in given if g.home == k]
+        out.push(if mine.len() == 0 then srcs[k] else with_given(srcs[k], mine))
+    out
+
+fn with_given(src Source, given List[Given]) Source
+    mut out := src
+    mut fns := src.prog.fns
+    mut impls := src.prog.impls
+    for g in given
+        mut f := fns[g.m]
+        f.within = ast.Within.InImpl(impls.len())
+        fns.push(f)
+        impls.push(ast.ImplDecl(
+            trait_name: g.t,
+            trait_pos: f.pos,
+            target: g.target,
+            pos: f.pos,
+            methods: [fns.len() - 1],
+            uses: [],
+        ))
+    out.prog.fns = fns
+    out.prog.impls = impls
+    out
+
+fn source_prefix(src Source) str
+    if src.module == "" then "" else "{src.module}."
+
+## The source that declares the trait source `k` calls `name`, and the trait's index there.
+fn trait_home(srcs List[Source], k int, name str)(int, int)?
+    parts := name.split(".")
+    last := parts[parts.len() - 1]
+    if parts.len() == 1
+        if at := find_trait(srcs, false, srcs[k].module, last)
+            return at
+        return find_trait(srcs, true, "", last)
+    module := aliases_of(srcs[k].prog).get(parts[0]) else parts[0]
+    find_trait(srcs, false, module, last)
+
+## The trait `name` among the prelude's sources, or among the others, of `module`: its source and its index there.
+fn find_trait(srcs List[Source], prelude bool, module str, name str)(int, int)?
+    for j in 0..srcs.len()
+        if srcs[j].module != module or srcs[j].is_prelude() != prelude
+            continue
+        for x in 0..srcs[j].prog.traits.len()
+            if srcs[j].prog.traits[x].name == name
+                return (j, x)
+    none
+
+## The methods a derive generator wrote in the source labelled `label` of `module`: they replace the trait's defaults
+## (attach.observe.4).
+fn generated_methods(srcs List[Source], module str, label str) List[str]
+    for s in srcs
+        if s.module == module and s.path == label
+            return [f.name for f in s.prog.fns]
+    []
+
+## The name of `impl` target `name` of source `k` that means the same type in every file: `=KEY`, or `name` itself for
+## a built-in type or one of the prelude's.
+fn target_key(srcs List[Source], k int, name str) str
+    parts := name.split(".")
+    if parts.len() > 1
+        m := aliases_of(srcs[k].prog).get(parts[0]) else return name
+        return "={m}.{parts[1..].join(".")}"
+    for s in srcs
+        if s.module == srcs[k].module and declares_type(s.prog, name)
+            return "={source_prefix(s)}{name}"
+    name
+
+fn declares_type(p ast.Program, name str) bool
+    for s in p.structs
+        if s.name == name
+            return true
+    for e in p.enums
+        if e.name == name
+            return true
+    false

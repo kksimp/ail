@@ -12,7 +12,8 @@ use ast
 fn Lower.lower_match(mut self, scrutinee ast.Expr, arms List[ast.Arm], pos ast.Pos, want Ty?) Val?
     if n := union_scrutinee(scrutinee)
         return lower_union_match(n, arms, pos, want)
-    s := self.matched_apart(scrutinee, lower_value(scrutinee, none)?)
+    s := self.matched_apart(scrutinee, self.lower_subject(scrutinee)?)
+    temp := hold_temp(scrutinee, s)
     mut en := ""
     match s.ty
         Int | Sized(_) | Bool | Str | Char | Tuple | Struct => en = ""
@@ -52,12 +53,12 @@ fn Lower.lower_match(mut self, scrutinee ast.Expr, arms List[ast.Arm], pos ast.P
         if noted
             self.note_scope_from(from, inside)
         if g := arm.guard
-            c := lower_value(g, Ty.Bool)?
+            c := lower_test(g)?
             pass := new_block()
             branch(c.id, pass, [], next, [])
             seal(pass)
             cur = pass
-        split_parts(arm.pat, s, scrutinee, "")
+        split_parts(arm.pat, s, scrutinee, temp)
         before := problems.len()
         v := self.lower_arm(arm.body, value, rty)
         if value and v == none and problems.len() > before

@@ -688,9 +688,10 @@ Used by `task.ail` (`pthread_attr_init`, `pthread_attr_setstack`,
 
 ## 12. The start-up image of constants (ADR 1191)
 
-`ail build` for the host (macOS for now) computes the program's constants at build time and keeps the finished
+`ail build` for the host (macOS or Linux) computes the program's constants at build time and keeps the finished
 objects in the executable ([ADR 1191](../decisions/1191-start-up-image-for-constants.md);
-`compiler/mir/lower_image.ail`, `compiler/rt/native/image.ail`, `compiler/obj/macho.ail`).
+[ADR 1861](../decisions/1861-start-up-image-on-linux.md); `compiler/mir/lower_image.ail`,
+`compiler/rt/native/image.ail`, `compiler/obj/macho.ail`, `compiler/obj/elf.ail`).
 
 **Which constants.** A computed constant (ADR 0604) whose type is built from `int`, `float`, `bool`, `char`,
 sized integers, `str`, `bytes`, lists, optionals, tuples, structs and enums. Any other (`Map`, `Set`, `ref`,
@@ -730,10 +731,10 @@ from the object's start). Heap objects are copied with their headers; a string l
 (§2) are copied as objects of kind 1 and 11. An object reached twice is copied once. In an element block that
 holds pointers, the room past the list's length is zero.
 
-**In the executable.** The image is the file-backed start of `__DATA`, padded at its front to whole pages, so it
-ends where the globals (`__bss`) begin: the trailer is the 40 bytes before global slot 0. Its last word is
+**In the executable.** The image is the file-backed start of `__DATA` on macOS and of the read-write segment on Linux,
+padded at its front to whole pages, so it ends where the globals (`__bss`) begin: the trailer is the 40 bytes before global slot 0. Its last word is
 `AILIMG01`; the asking mark is 16 bytes in the image's place that end `AILIMG00`; an executable with neither has
-code there. `rt.image_load(n)` returns 0 without the magic, checks the root count (exit 70 on a mismatch), adds
+code there on macOS and 16 zero bytes on Linux, where nothing would be mapped otherwise. `rt.image_load(n)` returns 0 without the magic, checks the root count (exit 70 on a mismatch), adds
 the image's address to every word the relocs name, and returns the roots' address. The image is outside the
 heap, so the collector ignores it (§5); the program never writes to it, since a constant is copied before it is
 changed.

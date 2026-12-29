@@ -3239,6 +3239,20 @@ lit items, items with a shader included. A scene without probes is drawn as
 before. A place in a cell that is not clean costs a graphics card more, so a
 game lays its grids inside its rooms where it can. *(ADR 1806)*
 
+**std.gfx3d.149** — `probes.in_the_open(grid, sides, share)` is the probes of
+one box with nothing between them, for a program that works their light out
+itself: `sides` holds 18 numbers for each probe, red, green and blue from +x,
+-x, +y, -y, +z and -z, and `share`, over 0 and up to 1, how much of the ambient
+light they replace. None waits to be traced and every cell is clean, where the
+box fits a graphics card's picture (`grid.fits_card()`: at most 341 probes
+along x and 2048 along y and z). `renderer.update_open_probes(handle, grid,
+sides, share)` draws as `update_probes(handle, in_the_open(grid, sides,
+share))` does, at the cost of one look at each number and without making the
+probes, so a frame can call it; the box may differ in size and place from the
+one the handle had. It fails with std.gfx3d.149 where `sides` or `share` have
+another length or the box does not fit, and with std.gfx3d.94 for a handle
+there is none of. *(ADR 1875)*
+
 **std.gfx3d.95** — `Scene.grass` is a list of `Grass` fields, empty by
 default; a scene without one is drawn as before, to the bit and at the cost
 it had. A field grows on a `Ground`, kept by `renderer.add_ground(ground)`
@@ -4470,6 +4484,63 @@ fn main() ! render.RenderError
     r.prepare_all(scenes, 320, 180)?
     level := levels[r.level_for(scenes, 320, 180, 16.7)?]
     print("{level.name} on {r.card()}")
+```
+
+**std.gfx3d.148** — The budget of std.gfx3d.107 also turns the size drawn when
+`d.set_sizes(factors)` names more than one factor of `prepare_shrinks`
+(std.gfx3d.133), 1 for the full size among them. It starts at the least factor,
+the largest picture. The program writes `d.shrink()` to `Scene.shrink` each
+frame; without `set_sizes` it is 1.
+
+At a judgement with frames too long, one thing is turned:
+
+- a quality over 1 goes down first, to 1 at once when frames are over 1.25 of
+  the wanted time;
+- then the next smaller size;
+- at the smallest, or while sizes are left alone, the quality, as in
+  std.gfx3d.107.
+
+A smaller size after which frames are still too long and less than a tenth
+shorter is given back, and sizes are left alone for 30 seconds, doubled each
+time up to 300, unless frames get a quarter longer. This is judged after each
+size with `work_ms` over the wanted time, else at the smallest.
+
+Up goes in reverse: the quality to 1, then the next larger size after room for
+10 seconds, then the quality over 1. With `work_ms` a larger size waits until
+the work, times what the size saved when it was turned to, is under 0.95 of the
+wanted time. A larger size that is followed by frames too long is taken back and
+not tried again for 30 seconds, doubled each time up to 300.
+
+`d.at_least()` is true when the last judgement found frames too long and
+nothing was left to turn down, or nothing that helps. `d.hold` holds the size
+too. *(ADR 1867)*
+
+```ail rules=std.gfx3d.148
+use std.gfx3d.detail
+
+fn main()
+    mut d := detail.detail()
+    d.pace(16.7)
+    d.set_sizes([1.0, 1.25, 1.5])
+    for _ in 0..300
+        work := 5.0 + 15.0 / (d.shrink() * d.shrink())
+        d.spent(work, work_ms: work)
+    print("{d.shrink()} {d.quality()} {d.at_least()}")   # 1.25 1.0 false
+```
+
+**std.gfx3d.150** — `gfx3d.level_steps()` gives the levels to try on a computer
+the game does not know, the best first: `ultra`, `high`, `high` with a `drawn`
+of 1.25, `medium`, `medium` with 1.25 and with 1.5, and `low`. But for `drawn`
+each is the level of its `name`. They are for `level_for` (std.gfx3d.147) in
+place of the four of `levels()`; 1.25 and 1.5 are named to `prepare_shrinks`
+first. A game saves `name` and `drawn`. *(ADR 1878)*
+
+```ail rules=std.gfx3d.150
+use std.gfx3d
+
+fn main()
+    for step in gfx3d.level_steps()
+        print("{step.name} {step.drawn}")
 ```
 
 **std.gfx3d.152** — Particles (std.gfx3d.40) and the soft edges of cut-outs

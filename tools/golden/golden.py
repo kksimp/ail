@@ -79,6 +79,8 @@ def run(binary, args, cwd=None, tmp=None, stdin=None, stderr=True):
     # The native `api --ast` ends with `"asks":[]` (the `uhwhatnow?` positions, ADR 0872), which the Rust
     # tree has no field for; an empty list says nothing, so it is dropped before comparing.
     out = out.replace(',"asks":[]', "")
+    # The same for `"apart":null`, the checker's copy of a program with a name of the prelude's (ADR 1842).
+    out = out.replace(',"apart":null', "")
     # The Rust diagnostics for generated code print the line with the second file's base added
     # (`f.ail:1048580:44`, `T:1048580:44` once the scratch path is normalised); the native ones print the line (`4:44`), which is right.
     out = re.sub(r":(\d{7,10}):(\d+)", lambda m: ":%d:%s" % (int(m.group(1)) - 1048576, m.group(2)) if 1048576 <= int(m.group(1)) < 1073741824 else m.group(0), out)

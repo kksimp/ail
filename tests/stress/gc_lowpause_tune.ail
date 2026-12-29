@@ -1,0 +1,33 @@
+# stress.gc: `gc.tune` called again and again by a program of one thread, at every phase of the low-pause collector
+# (mem.gc.9, mem.gc.11). The goal it sets must not change how blocks made during a mark are treated. Every record's
+# list is checked against its id at the end, so a block freed while in use fails.
+
+use std.gc
+use std.io
+
+struct Rec
+    id int
+    kids List[int]
+
+fn round(every int) int
+    mut keep := List[Rec]()
+    for i in 0..300_000
+        if i % every == 0
+            gc.tune(1 + i / every % 2, 0)
+        keep.push(Rec(id: i, kids: [i, i + 1, i + 2]))
+        if i % 3 == 0 and keep.len() > 10
+            keep[i % keep.len()] = Rec(id: i, kids: [i, i + 1, i + 2])
+    mut bad := 0
+    for r in keep
+        if r.kids.len() != 3 or r.kids[0] != r.id or r.kids[2] != r.id + 2
+            bad += 1
+    bad
+
+fn main()
+    mut bad := 0
+    for every in [97, 1000, 7000, 30011]
+        bad += round(every)
+    if bad > 0
+        print("STRESS RED {bad} values wrong")
+        io.exit(1)
+    print("STRESS GREEN")

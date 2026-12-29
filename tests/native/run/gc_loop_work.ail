@@ -1,0 +1,115 @@
+# mem.gc.2 (ADR 1876): short loops whose turns are long still stop for a collection. Each task below runs for a few
+# hundred milliseconds in loops of at most 4,096 turns; the main thread collects meanwhile. With no stop point on the
+# way the collection waits until the task has set `done`, on every try.
+use std.gc
+use std.time
+
+fn step(s int, j int, m int) int
+    ((((s * 31 + j) % m) * 17 + j) % (m - 1) * 13 + j) % (m - 2)
+
+## Four steps: `row` and `row_to` are then too long to go inline, so their callers hold a call.
+fn steps(s int, j int, m int) int
+    step(step(step(step(s, j, m), j + 1, m), j + 2, m), j + 3, m)
+
+fn row(s0 int, m int) int
+    mut s := s0
+    for j in 0..1000
+        s = steps(s, j, m)
+    s
+
+fn row_to(s0 int, n int, m int) int
+    mut s := s0
+    for j in 0..n
+        s = steps(s, j, m)
+    s
+
+fn down(d int, m int) int
+    if d < 2
+        return d
+    (down(d - 1, m) + down(d - 2, m)) % m
+
+fn nest(m int) int
+    mut s := 1
+    for _ in 0..4000
+        for j in 0..4000
+            s = step(s, j, m)
+    s
+
+fn nest_to(n int, m int) int
+    mut s := 1
+    for _ in 0..4000
+        for j in 0..n
+            s = step(s, j, m)
+    s
+
+fn calls(m int) int
+    mut s := 1
+    for _ in 0..4000
+        s = row(s, m)
+    s
+
+fn calls_to(n int, m int) int
+    mut s := 1
+    for _ in 0..n
+        s = row(s, m)
+    s
+
+fn value(m int, f fn(int, int) int) int
+    mut s := 1
+    for _ in 0..4000
+        s = f(s, m)
+    s
+
+fn chain(m int) int
+    mut s := 1
+    mut c := 0
+    while s >= 0 and c < 4000
+        s = row_to(s, 1000 - c % 2, m)
+        c += 1
+    s
+
+fn recur(m int) int
+    mut s := 1
+    for i in 0..100
+        s = (s + down(28 + i % 2, m)) % m
+    s
+
+fn work(k int, n int, m int, begun Atomic[int], done Atomic[int]) int
+    fs := [row, |s int, q int| row_to(s, n / 4, q)]
+    begun.store(1)
+    r := match k
+        0 => nest(m)
+        1 => nest_to(n, m)
+        2 => calls(m)
+        3 => calls_to(n, m)
+        4 => value(m, fs[n % 2])
+        5 => chain(m)
+        _ => recur(m)
+    done.store(1)
+    r
+
+## Whether a collection ended while the task was still at work.
+fn meets(k int, n int) bool
+    begun := Atomic(0)
+    done := Atomic(0)
+    t := spawn work(k, n, 1_000_003 + n, begun, done)
+    mut old := [[i, i] for i in 0..5_000]
+    while begun.load() == 0
+        time.sleep_ms(1)
+    # A hint collects once enough is allocated since the last collection.
+    while not gc.hint()
+        old = [[i, i + 1] for i in 0..5_000]
+    hit := done.load() == 0
+    r := t.wait() else -1
+    hit and r >= 0 and old.len() > 0
+
+fn main()
+    n := 4000 + env.args().len()
+    names := ["nest", "nest to n", "calls", "calls to n", "function value", "chain", "recursion"]
+    for k in 0..names.len()
+        # A busy machine may keep this thread from running for that long: a few tries.
+        mut ok := false
+        for _ in 0..8
+            if not ok
+                ok = meets(k, n)
+        print("{names[k]}: {if ok then "met" else "waited"}")

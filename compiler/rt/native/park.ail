@@ -372,7 +372,11 @@ fn park_timed_here(w int, a int, v int, ms int, count bool)
         left := (due - time_mono_ns() + 999999) / 1000000
         if left <= 0
             return
-        keep := park_keep_ms(w)
+        mut keep := park_keep_ms(w)
+        # With tasks queued, give the worker back as `park_futex` does: a task that waits in a
+        # loop would hold it for good once the pool has no more threads to start (conc.task.12).
+        if count and keep != 0 and atomic_load(load64(global(TASKS)) + P_HEAD) != 0
+            keep = 0
         if keep < 0 or keep >= left
             park_keep(a, v, left, count)
             return

@@ -1,0 +1,94 @@
+## Probes in the open (std.gfx3d.149): a graphics card given only what each probe
+## holds shows what it shows when given the whole probes, and near what the
+## software renderer shows. Then what handing over 8,192 probes costs. Nothing
+## opens on the screen; every true or false should say true.
+##
+##     ./ail run tools/job3d/openprobes.ail
+
+use std.gfx3d
+use std.gfx3d.probes
+use std.gfx3d.render
+use std.time
+
+## Light that differs from probe to probe and from side to side.
+fn light(g probes.Grid, turn int)(List[float], List[float])
+    sides := [((i * 7 + turn * 31) % 23).to_float() / 23.0 for i in 0..g.len() * 18]
+    share := [((i * 5 + turn) % 9 + 1).to_float() / 9.0 for i in 0..g.len()]
+    (sides, share)
+
+fn street(mut r render.Renderer) gfx3d.Scene
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xc0c0b0),
+        gfx3d.Instance(mesh: cube, at: gfx3d.v3(-1.0, 0.5, 0.0), color: 0xc08060),
+        gfx3d.Instance(mesh: cube, at: gfx3d.v3(1.5, 0.5, -1.0), color: 0x8090c0),
+    ]
+    camera := gfx3d.camera(gfx3d.v3(0.0, 3.0, 6.0), gfx3d.v3(0.0, 0.5, 0.0), 55.0, 16.0 / 9.0)
+    mut scene := gfx3d.scene(camera, items, 0x88aadd)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.7, -0.62, -0.1),
+        ambient: 0.35,
+        diffuse: 0.9,
+        shadows: true,
+    )
+    scene
+
+## The mean difference of two pictures a channel.
+fn apart(a bytes, b bytes) float
+    mut sum := 0
+    for i in 0..a.len()
+        sum += (a[i].to_int() - b[i].to_int()).abs()
+    sum.to_float() / a.len().to_float()
+
+fn grid_at(x float) probes.Grid
+    probes.grid(gfx3d.v3(x, 0.25, -4.6), gfx3d.v3(1.02, 0.9, 1.02), 10, 5, 10)
+
+fn main() ! render.RenderError
+    mut card := render.open()
+    if card.backend() == "software"
+        print("open probes: no graphics card")
+        return
+    mut whole := render.open()
+    mut cpu := render.software()
+    mut scene := street(mut card)
+    _ := street(mut whole)
+    _ := street(mut cpu)
+    none_ := probes.probes([grid_at(-4.6)])
+    a := card.add_probes(none_)
+    b := whole.add_probes(none_)
+    c := cpu.add_probes(none_)
+    bare := card.render(scene, 320, 180)?
+    # Twice with other light and another place, as a game that walks on does.
+    for turn in 0..3
+        g := grid_at(-4.6 + 0.7 * turn.to_float())
+        sides, share := light(g, turn)
+        card.update_open_probes(a, g, sides, share)?
+        whole.update_probes(b, probes.in_the_open(g, sides, share))?
+        cpu.update_open_probes(c, g, sides, share)?
+        scene.probes = a
+        x := card.render(scene, 320, 180)?
+        scene.probes = b
+        y := whole.render(scene, 320, 180)?
+        scene.probes = c
+        z := cpu.render(scene, 320, 180)?
+        print("open probes, update {turn} on {card.backend()}: {apart(x.pixels, bare.pixels)} from none {apart(x.pixels, bare.pixels) > 1.0}, {apart(x.pixels, y.pixels)} from the whole probes {x.pixels == y.pixels}, {apart(x.pixels, z.pixels)} from the software renderer {apart(x.pixels, z.pixels) < 2.0}")
+
+    big := probes.grid(gfx3d.v3(-32.0, 0.0, -32.0), gfx3d.v3(2.0, 2.0, 2.0), 32, 8, 32)
+    sides, share := light(big, 1)
+    scene.probes = a
+    for turn in 0..3
+        t0 := time.mono_ns()
+        card.update_open_probes(a, big, sides, share)?
+        t1 := time.mono_ns()
+        _ := card.render(scene, 320, 180)?
+        t2 := time.mono_ns()
+        print("8,192 open probes, update {turn}: handed over in {(t1 - t0) / 1000} us, the frame after took {(t2 - t1) / 1000} us")
+    t0 := time.mono_ns()
+    _ := card.render(scene, 320, 180)?
+    print("a frame with no update took {(time.mono_ns() - t0) / 1000} us")
+    made := probes.in_the_open(big, sides, share)
+    for turn in 0..2
+        t1 := time.mono_ns()
+        whole.update_probes(b, made)?
+        print("8,192 whole probes with update_probes, {turn}: {(time.mono_ns() - t1) / 1000} us")

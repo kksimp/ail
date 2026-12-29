@@ -22,6 +22,8 @@ pub struct Late
     specs Map[str, Func]
     fuse bool
     polls bool
+    ## What a call of each function weighs for the stop points (gcpoll_nest.ail).
+    weights Weights
     barriers bool
     ## `AIL_GC_BARRIERS=always`.
     always bool
@@ -42,6 +44,7 @@ pub fn no_late() Late
         specs: Map[str, Func](),
         fuse: false,
         polls: false,
+        weights: no_weights(),
         barriers: false,
         always: false,
         rec: no_recursion(),
@@ -64,6 +67,8 @@ fn plan_late(m Module) Late
     late.leaves = alloc_leaves(m)
     late.fuse = not opt_off("fuse")
     late.polls = gc_polls_on(m)
+    if late.polls
+        late.weights = poll_weights(m)
     late.barriers = gc_barriers_on(m)
     late.always = (env.get("AIL_GC_BARRIERS") else "") == "always"
     late
@@ -108,8 +113,9 @@ pub fn Late.finish(mut self, mut m Module, k int)
             fuse_loops(mut m.funcs[k])
         # Last, after every loop pass (mem.gc.2).
         if self.polls
-            gc_poll_loops(mut m.funcs[k])
-        vec_exits(mut m.funcs[k], self.polls)
+            gc_poll_loops(mut m.funcs[k], self.weights)
+        taken := vec_exits(mut m.funcs[k], self.polls)
+        vec_skips(mut m.funcs[k], self.polls, taken)
         if self.barriers
             wb_func(mut m.funcs[k], self.always)
         self.rec.mark(mut m.funcs[k], mut m.sites)

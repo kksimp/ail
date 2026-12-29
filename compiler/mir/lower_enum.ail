@@ -66,7 +66,7 @@ fn Lower.enum_key(self, name str) str?
         key := "{m}.{parts[1..].join(".")}"
         return if enums.contains(key) then key else none
     key := "{prefix}{name}"
-    if enums.contains(key)
+    if enums.contains(key) and not self.prelude_first(name)
         return key
     if k := prelude_key(name)
         if enums.contains(k)
@@ -272,6 +272,7 @@ fn Lower.new_variant(mut self, v VariantRef, args List[ast.Arg]?, pos ast.Pos) V
     mut vs := [-1 for _ in c.fields]
     mut parts := [List[int]() for _ in c.fields]
     ats := arg_fields([f.name for f in c.fields], a)
+    waiting := self.parts_begin()
     for k in 0..a.len()
         at := ats[k]
         if at < 0
@@ -288,6 +289,8 @@ fn Lower.new_variant(mut self, v VariantRef, args List[ast.Arg]?, pos ast.Pos) V
             parts[at] = self.read_slots(vs[at], ft)
         else
             vs[at] = own_as(a[k].value, x, ft, expr_pos(a[k].value))
+        self.hold_part(x.ty, vs[at])
+    self.parts_end(waiting)
     self.fill_variant(v, vs, parts)
 
 ## The slots of the struct `x` of type `t`.
@@ -801,6 +804,9 @@ fn Lower.field_eq(mut self, t Ty, x int, y int) int
         return call("rt.tensor_eq", [x, y], Ty.Bool)
     if t.opt_inner() != none
         return opt_compare(false, Val(id: x, ty: t), Val(id: y, ty: t), ast.Pos(line: 1, col: 1)).id
+    if e := t.elem()
+        if eq_kind(e) >= 0
+            return self.list_same(e, x, y)
     if t.elem() != none or struct_name(t) != none or tuple_elems(t) != none or is_map_like(t)
         return call(self.eq_fn(t), [x, y], Ty.Bool)
     if t.is_coll() or t.opt_inner() != none

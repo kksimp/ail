@@ -10,10 +10,10 @@
 ## The loop must have one block before it that only jumps to its header, no loop inside it, and one block it
 ## leaves to. That block takes, as parameters, the values the loop defines and the code after it reads: they come
 ## from the loop or from its copies; when the block has other predecessors, the code after it may read none.
-## `AIL_OPT_OFF=pollcopy` turns it off.
+## A loop whose turns make heavy calls gets no copy (gcpoll_nest.ail). `AIL_OPT_OFF=pollcopy` turns it off.
 
 ## The headers of the copies made, which get no stop points.
-pub fn short_copies(mut f Func) Set[int]
+pub fn short_copies(mut f Func, w Weights) Set[int]
     mut made := Set[int]()
     if opt_off("pollcopy")
         return made
@@ -36,7 +36,7 @@ pub fn short_copies(mut f Func) Set[int]
                 continue
             defs := defs_of(f)
             c := counted_multi(f, defs, lp) else continue
-            if fuse_most(f, defs, c.bound) != none
+            if fuse_most(f, defs, c.bound) != none or w.calls_heavy(f, lp)
                 continue
             if copy_short(mut f, lp, c, mut made)
                 # The blocks changed: find the loops again.

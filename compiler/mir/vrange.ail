@@ -647,6 +647,9 @@ fn vr_apply(mut g Func, dom Doms, late bool)
     user := not g.name.starts_with("rt.") and not late
     stable := if opt_off("vrbounds") then Set[int]() else vr_stable_lists(g)
     lens := vr_lens(g, stable)
+    # Late, a loop that counts records proves more (vrecord.ail).
+    records := late and not opt_off("vrecord")
+    ctx := VcCtx(where: where, at: at, stable: stable)
     # Blocks with a `bounds` check the ranges rule out: it goes.
     mut drop := [false for _ in 0..n]
     for b in order
@@ -663,7 +666,15 @@ fn vr_apply(mut g Func, dom Doms, late bool)
                     g.blocks[b].insts[k].site = -1
                     continue
             if i.site >= 0
-                if vr_safe(s, i, b)
+                if vr_safe(s, i, b) or records and i.op == "bounds" and vc_inside(
+                    s,
+                    g,
+                    ctx,
+                    i.arg(0),
+                    1,
+                    i.arg(1),
+                    b,
+                )
                     g.blocks[b].insts[k].site = -1
                     if i.op == "bounds"
                         drop[b] = true
@@ -701,8 +712,9 @@ fn vr_apply(mut g Func, dom Doms, late bool)
             if t.targets.len() != 2 or not vr_fails(g, t.targets[1])
                 continue
             s.inst_at = at[t.cond]
-            c := vr_decide(s, g, g.blocks[b].insts[at[t.cond]], b) else continue
-            if c == 1
+            test := g.blocks[b].insts[at[t.cond]]
+            c := vr_decide(s, g, test, b) else 0
+            if c == 1 or records and vc_test(s, g, ctx, test, b)
                 g.blocks[b].term = jump_to(t.targets[0], t.args[0])
     for b in 0..n
         if drop[b]

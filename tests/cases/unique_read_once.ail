@@ -1,0 +1,200 @@
+# Values that an expression makes and only reads are released once (own.uniq.3, own.uniq.7): after the
+# statement, or before the body of the `if` or `while` whose condition reads them; and what is read from a
+# value of its own does not change with its `drop` (own.val.1).
+unique struct R
+    id int
+    xs List[int]
+
+impl Drop for R
+    fn drop(mut self)
+        print("drop {self.id}")
+        self.xs.clear()
+        self.xs.push(99)
+
+fn R.size(self) int
+    self.xs.len()
+
+fn R.finish(move self) int
+    print("finish {self.id}")
+    self.id * 10
+
+fn R.get(self, k int) int ! E
+    if k > 1
+        return E.Bad
+    self.xs[k]
+
+fn R.bad(self) int ! E
+    return E.Bad
+
+error enum E
+    Bad
+
+unique enum U
+    A(r R)
+    P(a R, b R)
+    N
+
+fn mk(n int) R
+    R(id: n, xs: [n, n + 1])
+
+fn find(n int) R?
+    if n > 0
+        return mk(n)
+    none
+
+fn open(n int) R ! E
+    if n < 0
+        return E.Bad
+    mk(n)
+
+fn all(n int) List[R]
+    [mk(n), mk(n + 1)]
+
+fn peek(r R) int
+    print("peek {r.id}")
+    r.id
+
+fn two(a R, b R) int
+    a.id + b.id
+
+fn wrap(n int) U
+    U.A(mk(n))
+
+fn tail() List[int]
+    mk(1).xs
+
+fn tail_n() int
+    mk(2).size()
+
+fn early(c bool) List[int]
+    if c
+        return mk(3).xs
+    []
+
+fn q(n int) int ! E
+    a := open(n)?.size()
+    print("a {a}")
+    b := open(n + 1)?.bad()?
+    a + b
+
+fn half(n int) int ! E
+    two(mk(n), open(0 - 1)?)
+
+unique struct H
+    r R
+    n int
+
+fn hold(n int) H
+    H(r: mk(n), n: n)
+
+fn own_tail() List[int]
+    a := mk(1)
+    a.xs
+
+fn own_early(c bool) List[int]
+    a := mk(2)
+    if c
+        return a.xs
+    [0]
+
+fn own_arm(c bool) List[int]
+    if c
+        a := mk(3)
+        a.xs
+    else
+        [7]
+
+fn part_two()
+    x := all(1)[1].xs
+    print(x)
+    y := hold(3).r.xs
+    print(y)
+    f := |n int| open(n)?.get(n)?
+    print(f(1) else 99)
+    print(f(2) else 99)
+    print(f(0 - 1) else 99)
+    g := |n int| mk(n).xs
+    print(g(5))
+    h := |r R| r.id
+    print(h(mk(6)))
+    k := |n int| mk(n)
+    m := k(7)
+    print(m.id)
+    defer print("deferred {mk(8).id}")
+    total := [9, 10].map(|n| mk(n).id)
+    print(total)
+    ys := [11, 12].sorted(by: |n| 0 - mk(n).id)
+    print(ys)
+    print("end")
+
+fn main()
+    print("-- member")
+    print(mk(10).id)
+    x := mk(11).xs
+    print(x)
+    print("{mk(12).id} {mk(13).size()}")
+    print("-- tail")
+    print(tail())
+    print(tail_n())
+    print(early(true))
+    print("-- args")
+    print(peek(mk(20)))
+    print(two(mk(21), mk(22)))
+    print("-- move self")
+    print(mk(30).finish())
+    print("-- optional")
+    print(find(40) == none)
+    print(find(0) == none)
+    print((find(41)?).id else 0)
+    print("-- lists")
+    for r in all(50)
+        print(r.id)
+    for r in all(60)
+        if r.id == 60
+            break
+    print(all(70).len())
+    print(all(80)[1].id)
+    print("-- loops")
+    mut i := 0
+    while mk(90 + i).id < 92
+        i += 1
+    print(i)
+    for j in 0..2
+        k := peek(mk(100 + j))
+        print("k {k}")
+    print([mk(110 + t).id for t in 0..2])
+    print("-- one way")
+    c := i > 1
+    print(c and mk(120).id > 0)
+    print(not c and mk(121).id > 0)
+    y := if c then mk(122).id else mk(123).id
+    print(y)
+    print("-- match")
+    match wrap(130)
+        A(r) => print("see {r.id}")
+        P(a, b) => print("{a.id} {b.id}")
+        N => print("n")
+    z := match wrap(131)
+        A(r) => r
+        P(_, _) => mk(132)
+        N => mk(132)
+    print("z {z.id}")
+    match U.P(a: mk(133), b: mk(134))
+        A(r) => print("see {r.id}")
+        P(a, _) => print("p {a.id}")
+        N => print("n")
+    print("-- fails")
+    print(q(140) else 0)
+    print(q(0 - 1) else 0)
+    print(half(150) else 7)
+    print("-- closure")
+    f := |n int| mk(n).id + 1
+    print(f(160))
+    g := |r R| r.id
+    print(g(mk(161)))
+    print("-- owned")
+    print(own_tail())
+    print(own_early(true))
+    print(own_arm(true))
+    print("-- parts")
+    part_two()
