@@ -1,0 +1,24 @@
+# std.env.4: a program started by one that `ail run` started has its own path. AIL_RUN_FILE stands in for `ail run`,
+# which names the source file that way on Windows; there it reached every program below.
+use std.env
+use std.path
+use std.proc
+
+fn main() !
+    exe := env.executable() else return
+    args := env.args()
+    if args.len() > 0 and args[0] == "last"
+        print("the program it starts: {path.stem(env.program()) == path.stem(exe)}, variable {env.get("AIL_RUN_FILE") else "unset"}")
+        return
+    if args.len() > 0
+        given := (env.get("OS") else "") != "Windows_NT" or env.program() == "some/other.ail"
+        print("the program `ail run` starts: the path it was given {given}")
+        out := proc.run(exe, ["last"])?
+        print(out.out.trim())
+        return
+    windows := (env.get("OS") else "") == "Windows_NT"
+    mut opts := proc.options()
+    if windows
+        opts.env["AIL_RUN_FILE"] = "some/other.ail"
+    out := proc.run_with(exe, ["go"], opts)?
+    print(out.out.trim())

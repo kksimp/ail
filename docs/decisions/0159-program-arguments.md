@@ -4,6 +4,8 @@
 - **Date:** 2026-10-20
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md); the designer delegated tonight's serious decisions on 2026-10-20)
 - **Topic:** 12 — Modules and programs; tooling
+- **Amended:** 2026-12-29, AI (delegated, ADR 0076): on Windows the path `ail run` was given reaches that program only,
+  not the programs it starts
 - **Spec rules:** [std.env.1, std.env.4](../spec/17-std.md)
 
 ## Context
