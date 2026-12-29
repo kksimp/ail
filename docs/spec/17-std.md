@@ -1741,7 +1741,9 @@ may be left off from the end (ADR 0284): `input str?` and
 standard input, which is then closed; `none` gives an empty input. With
 `timeout_ms`, a process still running after that many milliseconds is
 killed and `run` fails with `ProcError` of kind `timed_out`; its output is
-discarded. A negative `timeout_ms` traps. Standard output already printed
+discarded. The limit, like the one of `start` (`std.proc.4`), runs on the
+monotonic clock (`std.time.3`): a change of the system's time never shortens or
+lengthens it. A negative `timeout_ms` traps. Standard output already printed
 is written before the process starts. *(ADR 0282)*
 
 **std.proc.3** — `which(name str) str?` returns the path of the program
