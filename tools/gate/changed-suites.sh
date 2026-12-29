@@ -47,14 +47,14 @@ while IFS= read -r f; do
       add 'nativex|native_misc|native_matrix|cases|spec|std|examples|golden|stress|asm|limits|globals|ffi_abi|pe|sched|net|crypto|checkfuzz|counts|modelfuzz'
       extra=selfhost1 ;;
     compiler/check/* | compiler/parse/* | compiler/load/* | compiler/syntax/*)
-      add 'cases|spec|checkbench|check_tests|mistakes|golden|examples|explain|fix|checkfuzz|modelfuzz|contracts'; extra=selfhost1 ;;
+      add 'cases|spec|checkbench|check_tests|mistakes|golden|examples|explain|fix|checkfuzz|modelfuzz|samecheck|contracts'; extra=selfhost1 ;;
     compiler/fmt/*) add 'golden|cases'; extra=selfhost1 ;;
     compiler/explain/*) add 'explain|golden'; extra=selfhost1 ;;
-    compiler/*) add 'cases|spec|golden|examples|cli|misc|agent_tools|api_queries|edit|diff|try|modelfuzz'; extra=selfhost1 ;;
+    compiler/*) add 'cases|spec|golden|examples|cli|misc|agent_tools|api_queries|edit|diff|try|modelfuzz|samecheck'; extra=selfhost1 ;;
     tools/gpu/* | tools/perfbench/* | tools/bench/* | tools/tokbench/* | tools/native/*) add 'misc' ;;
     tools/native-tls/*) add 'crypto|net|cert' ;;
     tools/corpus/*) add 'corpus|corpus_sets' ;;
-    tools/fuzz/*) add 'toolfuzz|checkfuzz|modelfuzz' ;;
+    tools/fuzz/*) add 'toolfuzz|checkfuzz|modelfuzz|samecheck' ;;
     tools/*) add 'misc|docs' ;;
     *) echo FULL; exit 0 ;;
   esac

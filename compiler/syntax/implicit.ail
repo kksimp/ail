@@ -94,6 +94,7 @@ pub fn rewrite_self(prog ast.Program) SelfDone
         m := members_of(prog, i, mut cache)
         if m.fields.len() == 0 and m.methods.len() == 0
             continue
+        # Its own lists: with the ones so far, each method of a large program copied them all.
         mut cx := SelfCx(
             owner: m.owner,
             fields: m.fields,
@@ -101,8 +102,8 @@ pub fn rewrite_self(prog ast.Program) SelfDone
             free: free,
             generics: generics_of(prog, f),
             scope: [],
-            diags: diags,
-            sites: sites,
+            diags: [],
+            sites: [],
         )
         for p in f.params
             cx.declare(p.name, cx.type_holds(p.ty))
@@ -120,8 +121,8 @@ pub fn rewrite_self(prog ast.Program) SelfDone
         if body := f.body
             fixed.body = cx.block(body)
         out.fns[i] = fixed
-        diags = cx.diags
-        sites = cx.sites
+        diags.extend(cx.diags)
+        sites.extend(cx.sites)
     # contract.inv.1: an invariant sees the struct's fields and methods.
     for k in 0..prog.structs.len()
         s := prog.structs[k]
@@ -134,8 +135,8 @@ pub fn rewrite_self(prog ast.Program) SelfDone
             methods: m.methods,
             free: free,
             scope: [],
-            diags: diags,
-            sites: sites,
+            diags: [],
+            sites: [],
         )
         mut invariants := List[ast.Contract]()
         for c in s.invariants
@@ -143,8 +144,8 @@ pub fn rewrite_self(prog ast.Program) SelfDone
             nc.cond = cx.expr(c.cond)
             invariants.push(nc)
         out.structs[k].invariants = invariants
-        diags = cx.diags
-        sites = cx.sites
+        diags.extend(cx.diags)
+        sites.extend(cx.sites)
     SelfDone(program: out, diags: diags, sites: sites)
 
 ## The type parameters a method sees: its own and its type's.
