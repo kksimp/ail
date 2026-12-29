@@ -52,6 +52,9 @@ pub struct Renderer
     before_w int = 0
     ## How many frames smoothing over frames has drawn since a cut.
     before_count int = 0
+    ## The rain's square as the last frame drew it, and what is known of it.
+    roof soft.Roof? = none
+    cover_keep gfx3d.CoverKeep
     before_vp gfx3d.Mat4? = none
     ## The camera matrix of the last frame drawn with motion blur
     ## (std.gfx3d.80).
@@ -137,7 +140,15 @@ pub fn open() Renderer
 
 ## The CPU rasteriser.
 pub fn software() Renderer
-    Renderer(meshes: [], textures: [], gone: Map[int, bool](), gpu: none, vk: none, last: none)
+    Renderer(
+        meshes: [],
+        textures: [],
+        gone: Map[int, bool](),
+        gpu: none,
+        vk: none,
+        last: none,
+        cover_keep: gfx3d.CoverKeep(),
+    )
 
 ## Why `open` gave the CPU though a GPU was asked for: what Metal or Vulkan
 ## said. Empty when the renderer is the GPU's, or the CPU's by choice
@@ -160,6 +171,7 @@ pub fn open_gpu() Renderer ! RenderError
             gpu: made,
             vk: none,
             last: none,
+            cover_keep: gfx3d.CoverKeep(),
             late_warn: late,
         )
     other := vulkan.open() else err
@@ -171,6 +183,7 @@ pub fn open_gpu() Renderer ! RenderError
         gpu: none,
         vk: other,
         last: none,
+        cover_keep: gfx3d.CoverKeep(),
         late_warn: late,
     )
 
@@ -1837,6 +1850,13 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     streak := scene.motion_block(self.moved_vp, w, h)
     if scene.motion != none
         self.moved_vp = scene.camera.view_proj
+    # What keeps the rain off as the frame before had it (std.gfx3d.85), and
+    # this frame's own for the next.
+    mut roof := none
+    if square := scene.turn_cover(mut self.cover_keep)
+        now := soft.roofed(self.meshes, scene, textures: self.textures)
+        roof = if self.cover_keep.read == self.cover_keep.turn then now else self.roof
+        self.roof = now
     # Whether the next frame follows lines through this one (std.gfx3d.84, .90).
     keeps := scene.mirror_frame != none or scene.light.contact_walk() > 0.0
     if not keeps and self.glass.len() > 0
@@ -1856,6 +1876,7 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             eye: eye,
             probed: probed,
             grounds: self.grounds,
+            roof: roof,
         )
     else
         if how := scene.smoothing
@@ -1878,6 +1899,7 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             glass_depth: self.glass_depth,
             probed: probed,
             grounds: self.grounds,
+            roof: roof,
         )
         if keeps
             self.glass = now

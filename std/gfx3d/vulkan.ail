@@ -474,8 +474,12 @@ struct Shade
     map_pipeline int
     ## The one for cut-outs, whose fragment shader leaves their holes out.
     map_cut_pipeline int
-    ## The map as floats, where the fragment shader reads it.
+    ## The map as floats, where the fragment shader reads it, its memory and
+    ## its bytes: once there is rain, room for two drawings of its cover after
+    ## the map's rows (`Vulkan.turn_roof`).
     texels int
+    texel_memory int
+    texel_bytes int
     pipeline int
     clear_pipeline int
     layout int
@@ -938,6 +942,10 @@ pub struct Vulkan
     ## What draws the farther squares of the shadow map in turns
     ## (std.gfx3d.104), and the casters of the frame for it.
     square_keep gfx3d.SquareKeep
+    ## What is known of the two drawings of the rain's square, and the one this
+    ## picture reads (std.gfx3d.85).
+    cover_keep gfx3d.CoverKeep
+    roof gfx3d.ShadowStep? = none
     cast_now List[int] = []
     ## For finding one long frame in a window (`AIL_3D_SLOW_MS=N`): each frame
     ## that took over N ms from the end of the one before to its own end prints
@@ -1391,7 +1399,7 @@ fn own_block(device int, physical int, size int, usage int)(int, int) ! VulkanEr
     (buffer, memory)
 
 ## A buffer of `size` bytes for `usage` that only the device reads and writes.
-fn device_block(device int, physical int, size int, usage int) int ! VulkanError
+fn device_block(device int, physical int, size int, usage int)(int, int) ! VulkanError
     a := info(12, 56)
     i64_at(a, 24, size)
     u32_at(a, 32, usage)
@@ -1408,7 +1416,7 @@ fn device_block(device int, physical int, size int, usage int) int ! VulkanError
     release(requirements)
     unsafe
         check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory")?
-    buffer
+    (buffer, memory)
 
 ## Pipelines made by this program so far and the nanoseconds they took, for
 ## `pipelines_made`.
@@ -2204,12 +2212,12 @@ fn Vulkan.hold_rain(mut self, scene gfx3d.Scene, w int, h int) ! VulkanError
     if scene.light.shadows
         if shade := self.shade
             texels = shade.texels
-            held = gfx3d.SHADOW_SIZE * gfx3d.SHADOW_SIZE * 4
+            held = shade.texel_bytes
     if texels != made.shaded
         self.bind_storage(made.set, 1, texels, held)
         made.shaded = texels
     seen := scene.shaken(self.smooth_count, w, h)
-    for i, value in scene.rain_block(seen, w, h).enumerate()
+    for i, value in scene.rain_block(seen, w, h, roof: self.roof).enumerate()
         f32_at(made.frame.map, i * 4, value)
     self.shower = made
 
@@ -2520,7 +2528,7 @@ fn Vulkan.hold_grass(
         if shade := self.shade
             shadows = true
             texels = shade.texels
-            texel_bytes = gfx3d.SHADOW_SIZE * gfx3d.SHADOW_SIZE * 4
+            texel_bytes = shade.texel_bytes
     if not shadows
         if land := lawn.land
             texels = land.buffer
@@ -2535,7 +2543,7 @@ fn Vulkan.hold_grass(
         eye: self.eye_used,
         lm: if shadows then lm else none,
         slots: if shadows then gfx3d.shadow_slots(squares) else [],
-        rain: if shadows then gfx3d.rain_slot(scene.rain_square()) else [],
+        rain: if shadows then gfx3d.rain_slot(self.roof) else [],
     )
     mut packed := List[u8]()
     packed.reserve(floats.len() * 4)
@@ -3114,6 +3122,7 @@ pub fn open() Vulkan ! VulkanError
         clocks: (env.get("AIL_3D_CLOCKS") else "") == "1",
         culls_squares: (env.get("AIL_3D_SQUARE_CULL") else "") != "0",
         square_keep: gfx3d.SquareKeep(),
+        cover_keep: gfx3d.CoverKeep(),
         slow_ms: (env.get("AIL_3D_SLOW_MS") else "").to_int() else 0,
         cut_first: (env.get("AIL_3D_CUT_DEPTH") else "").to_int() else -1,
         cut_exact: (env.get("AIL_3D_CUT_EXACT") else "").to_int() else -1,
@@ -5125,7 +5134,7 @@ fn Vulkan.frame_set(self, set_layout int, texels int, blank Block)(int, Block) !
 ## A shadow map for `pass`: its image and framebuffer, and the buffer that the
 ## shaders read it from. The sides of live environments have one of their own,
 ## since the game's keeps squares from frame to frame (std.gfx3d.104).
-fn Vulkan.make_map(self, pass int)(int, int, int) ! VulkanError
+fn Vulkan.make_map(self, pass int)(int, int, int, int) ! VulkanError
     size := gfx3d.SHADOW_SIZE
     # Usage: transfer source 1, depth attachment 0x20.
     image, _, view := self.image(size, size, 126, 1, 0x21, 2)?
@@ -5145,15 +5154,38 @@ fn Vulkan.make_map(self, pass int)(int, int, int) ! VulkanError
     release(views)
     framebuffer := take(cell)
     # STORAGE_BUFFER 0x20 and TRANSFER_DST 2.
-    texels := device_block(self.device, self.physical, size * size * 4, 0x22)?
-    (image, framebuffer, texels)
+    texels, memory := device_block(self.device, self.physical, size * size * 4, 0x22)?
+    (image, framebuffer, texels, memory)
+
+## Which drawing of the rain's square this picture reads and which it draws
+## (std.gfx3d.85). The square is drawn into the map's last quarter and copied
+## from there, by turns, to one of two places after the map's own rows.
+fn Vulkan.turn_roof(mut self, scene gfx3d.Scene) ! VulkanError
+    self.roof = none
+    square := scene.turn_cover(mut self.cover_keep) else return
+    size := gfx3d.SHADOW_SIZE
+    room := size * (size + size / 2) * 4
+    mut shade := self.shading()?
+    if shade.texel_bytes < room
+        # The frame under way may still read the old one (std.gfx3d.64).
+        self.idle()?
+        unsafe
+            vkDestroyBuffer(self.device, shade.texels, 0)
+            vkFreeMemory(self.device, shade.texel_memory, 0)
+        texels, memory := device_block(self.device, self.physical, room, 0x22)?
+        shade.texels = texels
+        shade.texel_memory = memory
+        shade.texel_bytes = room
+        self.bind_storage(shade.set, 1, texels, room)
+        self.shade = shade
+    self.roof = square.laid_at(self.cover_keep.read * size / 2, size)
 
 ## Makes what shadows and lamps need, and unless `prepare` said which effects
 ## there will be, the set with every one.
 fn Vulkan.make_shade(mut self) Shade ! VulkanError
     size := gfx3d.SHADOW_SIZE
     pass := make_map_pass(self.device)?
-    image, framebuffer, texels := self.make_map(pass)?
+    image, framebuffer, texels, texel_memory := self.make_map(pass)?
     # Storage buffers (type 7): bindings 1 and 3 for the fragment stage (0x10),
     # 4, the joint matrices, for the vertex stage (1). Binding 5 is the
     # surroundings, a sampled image (type 1), for the fragment stage.
@@ -5320,6 +5352,8 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
         map_pipeline: pipes[0],
         map_cut_pipeline: pipes[1],
         texels: texels,
+        texel_memory: texel_memory,
+        texel_bytes: size * size * 4,
         pipeline: pipes[2],
         clear_pipeline: pipes[3],
         layout: layout,
@@ -6534,7 +6568,7 @@ fn Vulkan.set_lamps(
         self.many_cells = cells
         self.many_most = most
     # Where the rain's square of the map lies (std.gfx3d.85); zeros without.
-    for k, value in gfx3d.rain_slot(scene.rain_square()).enumerate()
+    for k, value in gfx3d.rain_slot(self.roof).enumerate()
         self.put_f32(at, 1776 + k * 4, value)
     # Only a frame of the size being drawn is mirrored, or of one it is a
     # smaller one of (std.gfx3d.133).
@@ -6839,6 +6873,18 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
                 vkCmdDrawIndexed(cb, self.loaded[item_mesh].count, many, 0, 0, run.first)
         vkCmdEndRenderPass(cb)
         vkCmdCopyImageToBuffer(cb, made.image, 6, made.texels, 1, region)
+        if self.roof != none
+            if q := scene.rain_square()
+                # The rain's square once more, for the next picture: where in
+                # the buffer, the texels of a row there, the square's first
+                # texel and its size.
+                i64_at(region, 0, (size * size + self.cover_keep.turn * size / 2) * 4)
+                u32_at(region, 8, size)
+                u32_at(region, 32, q.x)
+                u32_at(region, 36, q.y)
+                u32_at(region, 44, q.side)
+                u32_at(region, 48, q.side)
+                vkCmdCopyImageToBuffer(cb, made.image, 6, made.texels, 1, region)
         # Stages: transfer 0x1000, fragment shader 0x80.
         # Grass reads the map in its vertex shader (0x8, std.gfx3d.95).
         vkCmdPipelineBarrier(cb, 0x1000, 0x88, 0, 1, barrier, 0, 0, 0, 0)
@@ -7760,6 +7806,7 @@ pub fn Vulkan.draw(
         self.cast_now,
         self.loaded.len() * 65536 + self.textures.len(),
     )
+    self.turn_roof(scene)?
     # After the turns: the grass reads the squares as they are drawn.
     self.hold_grass(scene, squares, lm)?
     c3 := time.mono_ns()
@@ -9334,11 +9381,13 @@ fn Vulkan.side_lane(mut self) ! VulkanError
     # The pipelines are the game's; the shadow map, the set and the lamps'
     # block are not.
     mut shade := self.shading()?
-    image, framebuffer, texels := self.make_map(shade.pass)?
+    image, framebuffer, texels, texel_memory := self.make_map(shade.pass)?
     set, lamps := self.frame_set(shade.set_layout, texels, shade.blank)?
     shade.image = image
     shade.framebuffer = framebuffer
     shade.texels = texels
+    shade.texel_memory = texel_memory
+    shade.texel_bytes = gfx3d.SHADOW_SIZE * gfx3d.SHADOW_SIZE * 4
     shade.set = set
     shade.lamps = lamps
     pool_info := info(39, 24)
@@ -11203,6 +11252,7 @@ pub fn Vulkan.present(
         self.cast_now,
         self.loaded.len() * 65536 + self.textures.len(),
     )
+    self.turn_roof(scene)?
     # After the turns: the grass reads the squares as they are drawn.
     self.hold_grass(scene, squares, lm)?
     self.mark()
