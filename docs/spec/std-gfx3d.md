@@ -3234,8 +3234,11 @@ there is none of. *(ADR 1875)*
 cells, which costs a card time by being there. `probes.walled()` says whether
 a cell is not clean, or not yet traced; the renderer asks it of the probes it
 is given and picks the shader by itself, and both show the same picture for
-clean cells. `prepare` of a scene with probes makes the pipelines of both, so
-a wall that goes up or comes down in play makes none. *(ADR 1885)*
+clean cells. Only `prepare` of a scene whose cells are all clean makes the
+pipelines without the sum, together with those that hold it, so a wall that
+goes up or comes down in play makes none, and a scene that has walls when it
+is prepared, or is drawn without `prepare`, pays nothing for them and keeps the
+sum. *(ADR 1885)*
 
 **std.gfx3d.95** — `Scene.grass` is a list of `Grass` fields, empty by
 default; a scene without one is drawn as before, to the bit and at the cost

@@ -3971,6 +3971,8 @@ pub struct Metal
     probes_in int
     ## By handle, whether the probes need the slow sum (`Probes.walled`).
     walls List[bool]
+    ## Whether `prepare` made pipelines without the slow sum.
+    open_made bool
     ## Each handle's probes as a picture (`Probes.sampled`), its size, and the
     ## texture that holds the one in `probes_in`, with that texture's size.
     pics List[bytes]
@@ -5178,6 +5180,7 @@ pub fn open() Metal ! MetalError
         probes: 0,
         probes_in: -1,
         walls: [],
+        open_made: false,
         pics: [],
         pic_sizes: [],
         pic: 0,
@@ -6474,7 +6477,12 @@ fn Metal.stand_ins(mut self, mut wanted List[(int, int)])
 ## effects. Without a `prepare` the set with every effect is made first.
 fn Metal.choose_lit(mut self, scene gfx3d.Scene, slots List[int]) ! MetalError
     self.shaders_ready()?
-    mask := (scene.lit_extras() & FX_TOLD) + self.walls_of(scene)
+    mut walls := self.walls_of(scene)
+    # Only `prepare` makes the pipelines without the slow sum, with those that
+    # have it: a wall that goes up then finds them (std.gfx3d.153).
+    if scene.probes != none and not self.open_made
+        walls = gfx3d.EXTRA_WALLS
+    mask := (scene.lit_extras() & FX_TOLD) + walls
     at := self.set_of(mask)
     self.lit_now = at
     bare_mask := mask - (mask & FX_WORN)
@@ -6635,12 +6643,13 @@ fn Metal.scene_ready(mut self, mut wanted List[(int, int)], scene gfx3d.Scene) !
     if scene.probes == none
         self.sets_ready(mut wanted, scene, mask, slots, worn)
         return
-    # Both with and without the slow sum of the probes, so that a wall that
-    # goes up or comes down in play makes no pipeline (std.gfx3d.153). What
-    # the scene has now is asked for last.
-    walls := self.walls_of(scene)
-    self.sets_ready(mut wanted, scene, mask + gfx3d.EXTRA_WALLS - walls, slots, worn)
-    self.sets_ready(mut wanted, scene, mask + walls, slots, worn)
+    # A scene with walls has the pipelines with the slow sum of the probes
+    # only. A scene without has both, so that a wall that goes up in play makes
+    # no pipeline (std.gfx3d.153).
+    self.sets_ready(mut wanted, scene, mask + gfx3d.EXTRA_WALLS, slots, worn)
+    if self.walls_of(scene) == 0
+        self.open_made = true
+        self.sets_ready(mut wanted, scene, mask, slots, worn)
 
 ## The part of `scene_ready` for the set of effects `mask`, with the kinds of
 ## item of the scene in `slots` and those that wear a finish in `worn`.
