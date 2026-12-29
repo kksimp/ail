@@ -3266,6 +3266,17 @@ one the handle had. It fails with std.gfx3d.149 where `sides` or `share` have
 another length or the box does not fit, and with std.gfx3d.94 for a handle
 there is none of. *(ADR 1875)*
 
+**std.gfx3d.153** — On Metal, probes whose cells are all clean
+(std.gfx3d.94) are drawn with a mesh shader that does not hold the sum for the other
+cells, which costs a card time by being there. `probes.walled()` says whether
+a cell is not clean, or not yet traced; the renderer asks it of the probes it
+is given and picks the shader by itself, and both show the same picture for
+clean cells. Only `prepare` of a scene whose cells are all clean makes the
+pipelines without the sum, together with those that hold it, so a wall that
+goes up or comes down in play makes none, and a scene that has walls when it
+is prepared, or is drawn without `prepare`, pays nothing for them and keeps the
+sum. *(ADR 1885)*
+
 **std.gfx3d.95** — `Scene.grass` is a list of `Grass` fields, empty by
 default; a scene without one is drawn as before, to the bit and at the cost
 it had. A field grows on a `Ground`, kept by `renderer.add_ground(ground)`
