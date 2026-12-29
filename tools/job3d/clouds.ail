@@ -1,12 +1,15 @@
 ## A sky's clouds, redrawn while the card is at work (std.gfx3d.20): two large
 ## meshes are replaced every 30 frames, with a side of a live environment still
 ## being drawn, and at the end all 300 of the land in one frame. Replacing must not wait for the card, so the longest time it
-## takes is far under that of a frame. No window opens.
+## takes is far under that of a frame. Then a picture of 1024 by 1024 pixels with
+## its smaller sizes made ahead, 5.6 MB, arrives every 10 frames (std.gfx3d.51),
+## a new one and one in the place of another in turn. No window opens.
 ##
 ##     ./ail run tools/job3d/clouds.ail [WIDTH HEIGHT SECONDS]
 use std.env
 use std.gfx3d
 use std.gfx3d.render
+use std.image
 use std.time
 
 ## The meshes of the land.
@@ -117,6 +120,38 @@ fn main() ! render.RenderError
         elif frame > 3
             without.push(spent)
         frame += 1
+    mut looks := List[gfx3d.Texture]()
+    for k in 0..4
+        looks.push(gfx3d.texture(image.Image(width: 1024, height: 1024, pixels: bytes.from_list([
+            ((n / 4 + n / 4096 * k) % 251).to_u8()
+            for n in 0..4194304
+        ]))))
+    mut added := List[int]()
+    mut placed := List[int]()
+    mut plain := List[int]()
+    mut worn := -1
+    for f in 0..(seconds * 20).max(40)
+        _ := r.refresh_environment(street, scene, middle, reach: 80.0)?
+        start := time.mono_ns()
+        turn := f % 20
+        if turn == 9
+            if worn >= 0
+                r.remove_texture(worn)?
+            worn = r.add_prepared(looks[f / 20 % 4])?
+            scene.items[0].texture = worn
+        elif turn == 19
+            r.update_prepared(worn, looks[(f / 20 + 1) % 4])?
+        _ := r.render(scene, w, h)?
+        spent := time.mono_ns() - start
+        if turn == 9
+            added.push(spent)
+        elif turn == 19
+            placed.push(spent)
+        elif f > 3
+            plain.push(spent)
+    tell("frames with a new picture of 5.6 MB", added)
+    tell("frames with one replaced", placed)
+    tell("frames with none", plain)
     tell("two clouds replaced, the call itself", changes)
     tell("frames with that", changed)
     tell("frames without", without)
