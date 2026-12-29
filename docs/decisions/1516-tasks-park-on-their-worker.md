@@ -386,5 +386,12 @@ an idle worker, or a new thread while the pool is below its target. That worker 
 wake at a time. The check is a few loads under the lock the worker already holds. It leaves out the runners of a
 parallel region, which wakes as many workers as it needs and no more (conc.par.22).
 
+**The main thread keeps its core (2026-12-29).** The new thread is started only while fewer than the target less one run,
+since the main thread is one of the target's threads, as for a region (#2660). Up to the target it was one more than the
+cores while the main thread was awake. Beside ten tasks that take big blocks of `int` on 4 cores, a loop of 60 frames a
+second then had its middle frame at 24-26 ms and the slowest 1% at 48-53, against 4-9 and 12-29 without this amendment;
+now 7 and 11-13. While the main thread waits it is counted as blocked, so all cores are used. A spawn that finds no idle
+worker still starts one up to the target, as before.
+
 Rejected: **waking `qlen` workers from every spawn**, a wake too many for each task of a burst that one worker clears
 at once; **counting the hand-offs on their way**, a second count to keep right that covers only the first hole.
