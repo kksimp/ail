@@ -2715,13 +2715,15 @@ fn gc_held_threads() int
 ## in hand (its `P_CUR` word, read without the pool's lock: a wrong answer only
 ## picks the other pace). The others sleep, and mark once a low-pause mark
 ## starts (`gc_inc_help`), so the mark may be given more time (gc_inc.ail, ADR 1764).
+## While collections are far apart (`gc_calm`) a quarter of the workers without work is enough (ADR 1873).
 fn gc_pool_quiet() bool
     p := load64(global(TASKS))
+    live := load64(p + P_LIVE)
     mut busy := 0
-    for k in 0..load64(p + P_LIVE)
+    for k in 0..live
         if atomic_load(p + P_CUR + SLOT_SZ * k) != 0
             busy += 1
-    busy <= 1
+    busy <= 1 or (live - busy) * 4 >= live and hs(H_CALM) != 0
 
 ## Ask every other thread to park and wait until each has. A thread that
 ## computes without reaching the runtime delays the collection, nothing else.

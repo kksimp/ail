@@ -462,7 +462,16 @@ fn gc_sweep_from(k int, top_i int) int
 ## Sweep pages `from` to `to` into results block `r`. A range may start inside a
 ## large block or a span (tag 3 or 5): those pages are skipped, and the range
 ## that holds the block's first page sweeps it whole, past its own end.
+## With threads in a low-pause build its time is added up (`gc_calm`).
 fn gc_sweep_range(r int, from int, to int)
+    if hs(H_GCMODE) != 1 or load64(global(MULTI)) == 0
+        gc_sweep_pages(r, from, to)
+        return
+    t0 := hg_now()
+    gc_sweep_pages(r, from, to)
+    _ := atomic_add(heap_state() + 8 * H_SWNS, (hg_now() - t0).max(0))
+
+fn gc_sweep_pages(r int, from int, to int)
     if hs(H_SNAPCHECK) == 3
         gsc_poison(from, to)
     base := hs(H_BASE)
