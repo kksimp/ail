@@ -751,49 +751,54 @@ SHADERS := """
     // gfx3d.Scene.grass_block, land the grounds' words. w is how much of the
     // place is the field's ground (gfx3d.grass_lawn).
     struct Lawn \{ float3 own; float3 laid; float share; };
-    static Lawn lawn_kept(float3 p, constant float* g, device const uint* land) \{
+    static Lawn lawn_kept(float3 p, constant float4* g, device const uint* land) \{
         Lawn ones;
         ones.own = float3(1.0, 1.0, 1.0);
         ones.laid = float3(0.0, 0.0, 0.0);
         ones.share = 0.0;
-        float cell = g[52];
+        float cell = g[13].x;
+        float2 from = g[12].zw;
         if (cell <= 0.0) return ones;
-        float gx = floor((p.x - g[50]) / cell);
-        float gz = floor((p.z - g[51]) / cell);
+        float gx = floor((p.x - from.x) / cell);
+        float gz = floor((p.z - from.y) / cell);
         if (gx < 0.0 || gz < 0.0 || gx > 7.0 || gz > 7.0) return ones;
         int n = int(gz) * 8 + int(gx);
-        int field = ((int(g[160 + (n >> 2)]) >> (5 * (n & 3))) & 31) - 1;
+        int field = ((int(g[40 + (n >> 4)][(n >> 2) & 3]) >> (5 * (n & 3))) & 31) - 1;
         if (field < 0) return ones;
-        int o = 176 + field * 56;
-        float x = p.x - g[o];
-        float z = p.z - g[o + 2];
-        float size = g[o + 3];
+        // The field's 56 floats (gfx3d.Scene.grass_block), four at a time.
+        constant float4* o = g + 44 + field * 14;
+        float4 place = o[0];
+        float4 grid = o[1];
+        float x = p.x - place.x;
+        float z = p.z - place.z;
+        float size = place.w;
         if (x < 0.0 || z < 0.0 || x >= size || z >= size) return ones;
-        int across = int(g[o + 4]);
+        int across = int(grid.x);
         float last = float(across - 1);
-        float hx = min(max(x * g[o + 5], 0.0), max(last, 0.0));
-        float hz = min(max(z * g[o + 5], 0.0), max(last, 0.0));
+        float hx = min(max(x * grid.y, 0.0), max(last, 0.0));
+        float hz = min(max(z * grid.y, 0.0), max(last, 0.0));
         int most = across > 2 ? across - 2 : 0;
         int ix = int(floor(hx)) < most ? int(floor(hx)) : most;
         int iz = int(floor(hz)) < most ? int(floor(hz)) : most;
         float tx = hx - float(ix);
         float tz = hz - float(iz);
-        int at = int(g[o + 6]) + iz * across + ix;
-        float h00 = as_type<float>(land[at]);
-        float h10 = as_type<float>(land[at + 1]);
-        float h01 = as_type<float>(land[at + across]);
-        float h11 = as_type<float>(land[at + across + 1]);
-        float near_h = h00 + (h10 - h00) * tx;
-        float far_h = h01 + (h11 - h01) * tx;
+        int at = int(grid.z) + iz * across + ix;
+        float2 near_two = *(device const packed_float2*)(land + at);
+        float2 far_two = *(device const packed_float2*)(land + at + across);
+        float near_h = near_two.x + (near_two.y - near_two.x) * tx;
+        float far_h = far_two.x + (far_two.y - far_two.x) * tx;
         float level = near_h + (far_h - near_h) * tz;
-        float away = g[o + 24];
+        float4 shade = o[6];
+        float4 dead = o[7];
+        float reach = o[5].w;
+        float away = shade.x;
         float sunk = 0.0;
-        if (g[23] < 0.5) \{
-            float3 e = p - float3(g[16], g[17], g[18]);
+        if (g[5].w < 0.5) \{
+            float3 e = p - g[4].xyz;
             away = length(e);
-            sunk = g[o + 31] * (e.x * e.x + e.z * e.z);
+            sunk = dead.w * (e.x * e.x + e.z * e.z);
         }
-        float over = min(max((p.y + sunk - g[o + 1] - level) / 0.3, 0.0), 1.0);
+        float over = min(max((p.y + sunk - place.y - level) / 0.3, 0.0), 1.0);
         float share = 1.0 - over * over * (3.0 - 2.0 * over);
         if (share <= 0.0) return ones;
         float dry = 0.0;
@@ -801,22 +806,28 @@ SHADERS := """
         float shades = 1.0;
         // With a growth the ground's state in the cover's place
         // (gfx3d.Ground.under_at), four words as well.
-        bool grown = g[o + 40] >= 0.0;
-        if (grown || g[o + 7] >= 0.0) \{
-            float cw = grown ? g[o + 43] : g[o + 8];
-            float ch = grown ? g[o + 44] : g[o + 9];
+        float4 kind = o[10];
+        float4 parched = o[11];
+        bool grown = kind.x >= 0.0;
+        if (grown || grid.w >= 0.0) \{
+            float2 wide = grown ? float2(kind.w, parched.x) : o[2].xy;
+            float cw = wide.x;
+            float ch = wide.y;
             float fx = min(max(x / max(size, 1.0e-6) * cw - 0.5, 0.0), max(cw - 1.0, 0.0));
             float fz = min(max(z / max(size, 1.0e-6) * ch - 0.5, 0.0), max(ch - 1.0, 0.0));
-            int x0 = int(floor(fx));
+            // Two texels are read at once, the last pair in place of the last
+            // texel with the one after it.
+            int x0 = min(int(floor(fx)), max(int(cw) - 2, 0));
             int z0 = int(floor(fz));
-            int x1 = float(x0 + 1) < cw ? x0 + 1 : x0;
             int z1 = float(z0 + 1) < ch ? z0 + 1 : z0;
-            int base = grown ? int(g[o + 40]) + int(g[o + 41]) * int(g[o + 42]) : int(g[o + 7]);
+            int base = grown ? int(kind.x) + int(kind.y) * int(kind.z) : int(grid.w);
             int w = int(cw);
-            uint w00 = land[base + z0 * w + x0];
-            uint w10 = land[base + z0 * w + x1];
-            uint w01 = land[base + z1 * w + x0];
-            uint w11 = land[base + z1 * w + x1];
+            uint2 near_w = *(device const packed_uint2*)(land + base + z0 * w + x0);
+            uint2 far_w = *(device const packed_uint2*)(land + base + z1 * w + x0);
+            uint w00 = near_w.x;
+            uint w10 = near_w.y;
+            uint w01 = far_w.x;
+            uint w11 = far_w.y;
             float a = float((w00 >> 24) & 255u);
             float b = float((w10 >> 24) & 255u);
             float c = float((w01 >> 24) & 255u);
@@ -834,19 +845,19 @@ SHADERS := """
             share *= hides;
         }
         // gfx3d.grass_ground.
-        float close = min(max(1.0 - away / max(g[o + 23] * 0.5, 0.001), 0.0), 1.0);
+        float close = min(max(1.0 - away / max(reach * 0.5, 0.001), 0.0), 1.0);
         float near = close * close * (3.0 - 2.0 * close);
-        float floor_dark = 1.0 - g[o + 27] * shades;
+        float floor_dark = 1.0 - shade.w * shades;
         // Grass far off, green or dry, lies over the ground's own color.
         float3 beyond = float3(0.0, 0.0, 0.0);
-        float3 laid = float3(g[o + 37], g[o + 38], g[o + 39]);
-        laid += (float3(g[o + 45], g[o + 46], g[o + 47]) - laid) * dry;
+        float3 laid = o[9].yzw;
+        laid += (parched.yzw - laid) * dry;
         // gfx3d.grass_litter.
         float3 soil = float3(1.0, 1.0, 1.0) * ((1.0 - dry) * floor_dark);
-        float3 straw = float3(g[o + 28], g[o + 29], g[o + 30]) * (0.8 * dry * floor_dark);
+        float3 straw = dead.xyz * (0.8 * dry * floor_dark);
         // Past the blades the ground's own color comes back with distance.
-        float past = min(max(away / max(g[o + 23], 0.001) - 1.0, 0.0), 1.0);
-        float blend = g[o + 49] + (1.0 - g[o + 49]) * dry;
+        float past = min(max(away / max(reach, 0.001) - 1.0, 0.0), 1.0);
+        float blend = o[12].y + (1.0 - o[12].y) * dry;
         float stays = 1.0 - (1.0 - blend) * past;
         beyond = ones.own + (beyond - ones.own) * stays;
         laid = laid * stays;
@@ -857,7 +868,7 @@ SHADERS := """
         laid += (straw - laid) * near;
         Lawn made;
         made.own = ones.own + (beyond - ones.own) * share;
-        made.laid = laid * share * float3(g[o + 52], g[o + 53], g[o + 54]);
+        made.laid = laid * share * o[13].xyz;
         made.share = share;
         return made;
     }
@@ -1026,7 +1037,7 @@ SHADERS := """
                            constant Lamp* lamps [[buffer(1)]],
                            constant float4* many [[buffer(2)]],
                            constant float4* probed [[buffer(3)]],
-                           constant float* lawn [[buffer(4)]],
+                           constant float4* lawn [[buffer(4)]],
                            device const uint* land [[buffer(5)]],
                            texture2d<float> bumps [[texture(2)]],
                            texture2d<float> rough [[texture(3)]],
@@ -5189,7 +5200,8 @@ fn Metal.hold_land(mut self) ! MetalError
         if self.land != 0
             # A frame under way holds on to the old one until it is done.
             msg0(self.land, "release")
-        self.land = room_buffer(self.device, self.land_places.room * 4)
+        # One word more: the shaders read texels in pairs.
+        self.land = room_buffer(self.device, self.land_places.room * 4 + 4)
         if self.land == 0
             return MetalError(why: "std.gfx3d.8: cannot make the buffer of the grounds")
         self.land_changed = [n for n in 0..self.grounds.len()]

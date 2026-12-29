@@ -19,6 +19,7 @@ typedef unsigned int uint;
 VECTOR(float, 2); VECTOR(float, 3); VECTOR(float, 4);
 VECTOR(uint, 2); VECTOR(uint, 4); VECTOR(int, 2); VECTOR(int, 3); VECTOR(int, 4);
 struct packed_float2 { float v[2]; operator float2() const; };
+struct packed_uint2 { uint v[2]; operator uint2() const; };
 struct packed_float3 { float v[3]; operator float3() const; };
 struct float4x4 { float4 c[4]; float4x4(); float4x4(float4, float4, float4, float4); float4 operator[](int) const; };
 // C++ has no `float3(x, y, z)` for a vector type: `shaders` renames such calls to these.
