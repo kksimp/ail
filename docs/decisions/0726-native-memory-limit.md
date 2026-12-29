@@ -36,7 +36,7 @@ moves to its chunk request.
 
 With several threads, a thread takes a run of up to 64 pages (1 MB) at a time for its larger blocks (#2640). Where no
 free run was that long, the program ended with `run.limit.2`, although the block itself, 8 pages say, had room. Four
-tasks with 80 MB in use, in blocks of 128 KB, ended in every run at limits up to 105 MB and in 17 of 24 at 120 MB; now
+tasks with 80 MB in use, in blocks of 128 KB, ended in every run at limits up to 105 MB and in about half at 120 MB; now
 in none, down to 86 MB (`tests/limits/limit_memory_tasks.ail`).
 
 - When a run would pass the limit, the thread takes a free run of 16 pages or more, else just the block's pages
