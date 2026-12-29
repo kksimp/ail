@@ -1,7 +1,7 @@
 # 1187. The heap sizes itself and gives memory back
 
 - **Status:** Accepted
-- **Date:** 2026-11-26
+- **Date:** 2026-11-26 (amended 2026-12-28)
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); asked for by the designer as edge idea 1. No syntax and no new setting
 - **Topic:** Native heap and collector
 - **Spec rules:** [mem.gc.5](../spec/06-memory.md)
@@ -74,3 +74,41 @@ Decided by: AI (delegated, ADR 0076). `hg_now` read the counter's frequency and 
 all threads share. Threads that mark at once in a low-pause build could take one for the other and get a time that is
 days off, which counted as time spent collecting and let the goal widen. The two now have a word each. Rejected: words
 per thread, which the helper threads of a one-thread program do not have.
+
+## Amendment (2026-12-28): a low-pause build gives pages back in pieces
+
+The return was one call for each free run, made inside the collection: in its stop, or under the allocation lock when a
+lazy sweep ended. After a program had let go of 1.9 GB, one `madvise` of 1,395 MB took 51 ms on Linux x86-64, and every
+thread that allocated waited for it. A build that promises short stops (mem.gc.11) cannot do that.
+
+- **Low-pause builds** now only note, when the goal is set, from which page on the free ones may go
+  (`compiler/rt/native/heap_give.ail`). What is kept is computed as before. An idle worker takes a piece of 32 pages
+  (half a megabyte) under the lock and marks it given, lets the lock go, and then calls the system. While every worker
+  is busy, and in a program with no pool, an allocation on the slow path gives one piece, after it let the lock go.
+- **Meeting a piece.** A thread that is handed a page of the piece in hand waits for the call to end (`hg_reuse`): one
+  piece at most, about 10 microseconds. Nobody else reads or writes a free page.
+- **A new collection** or an owed sweep stops the return; the next goal decides afresh.
+- **Other builds** return everything at once, as before: their collections stop the program anyway, and a program that
+  allocates no more after its last collection still gets everything returned.
+- Cost: a low-pause program with no pool that stops allocating keeps what was not yet returned.
+
+Linux x86-64, 4 cores, slowest single allocation of a 1.6 MB list after 1.9 GB were let go: 46 to 62 ms before, 1.3 to
+3.8 ms after (6 runs each). Four threads that allocate, 9 peaks each: 3 to 81 ms before, 1.9 to 18.5 ms after. A
+program that peaks six times in five seconds: 5.5 to 5.7 s before, 5.0 to 5.1 s after. The memory it settles at is the
+same.
+
+Apple M2, a third of the data: slowest allocation 3.0 to 3.2 ms before, 0.2 to 0.3 ms after (8 runs each). Four threads:
+up to 9.2 ms before, at most 1.3 ms after. The six-peak program took 2.28 to 2.32 s before and 2.40 to 2.41 s after in a
+first round of three runs, and 2.29 to 2.51 s before and 2.23 to 2.34 s after in a second one of six, with as many
+collections: no difference that lasts. The footprint it settles at is 714 MB in both (once 765 MB after, in seven runs).
+
+Rejected:
+
+- **Smaller calls inside the stop:** the sum is the same 51 ms.
+- **Pieces of 2 MB for idle workers, and counting the time of the calls as time spent collecting:** tried on the M2 alone
+  and together, no gain.
+- **Marking the pages as taken while they go:** every walk of the page table would need to know one more kind of page.
+  Waiting for a piece costs a taker less than the page faults it then has.
+
+Test: `tests/stress/gc_lowpause_give.ail`. `AIL_GC_VERIFY=snapshot-poison` starts the return at the lowest free page and
+holds each piece until another thread wants it; without the wait in `hg_reuse`, 12 of 12 runs lose data.

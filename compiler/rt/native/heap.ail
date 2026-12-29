@@ -604,6 +604,7 @@ fn alloc_slow(n int, kind int, zero int) int
         # An object made while a low-pause mark runs is born marked (gc_inc.ail).
         if hs(H_MARKING) != 0
             gc_inc_black(p, zero)
+        hv_pay()
         return p
     # A block of a larger class (a list of 64 floats, a task record) comes from the
     # thread's own cache too, with no lock, once a refill has put some there (conc.par.24, ADR 1348).
@@ -648,6 +649,8 @@ fn alloc_slow(n int, kind int, zero int) int
     # A low-pause mark is paid for outside the lock (gc_inc.ail).
     if hs(H_MARKING) != 0
         gc_inc_pay()
+    else
+        hv_pay()
     p
 
 ## `alloc_slow` for a string of 232 bytes or fewer (`alloc_str`): from the leaf
@@ -661,6 +664,7 @@ fn alloc_slow_leaf(n int) int
         p := alloc_locked_in(n, KIND_STR, 0, LEAF)
         if hs(H_MARKING) != 0
             gc_inc_black(p, 1)
+        hv_pay()
         return p
     if hs(H_MARKING) != 0
         b := gc_inc_alloc(n, KIND_STR, 0, LEAF)
@@ -682,6 +686,8 @@ fn alloc_slow_leaf(n int) int
     # A low-pause mark is paid for outside the lock (gc_inc.ail).
     if hs(H_MARKING) != 0
         gc_inc_pay()
+    else
+        hv_pay()
     p
 
 ## A string object of `n` payload bytes (kind `KIND_STR`, contents unspecified, as

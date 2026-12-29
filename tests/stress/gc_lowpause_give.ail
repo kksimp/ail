@@ -1,0 +1,81 @@
+# Free pages go back to the system a piece at a time, by an idle worker or by the threads that
+# allocate, while others take free pages (heap_give.ail, ADR 1187, mem.gc.5). Each round fills
+# about 100 MB, lets go of it, and then takes pages again from two tasks at once; what a block
+# holds must still be there after the next pieces went back. A page taken without waiting for the
+# system's call loses what was just written to it.
+# The lowest free pages are kept, and small needs are met from them. So a part of the heap is left
+# full of short holes, and the takers ask for blocks that fit only above it, where the pieces go.
+use std.time
+
+fn block(n int, seed int) List[int]
+    [i * 3 + seed for i in 0..n]
+
+fn whole(b List[int], seed int) bool
+    for i, x in b.enumerate()
+        if x != i * 3 + seed
+            return false
+    true
+
+# The short blocks of this list stay, the longer ones between them go: holes of six pages.
+fn holes(n int) List[List[int]]
+    mut stay := [block(2050, 0)]
+    mut go := [block(12000, 0)]
+    for i in 1..n
+        stay.push(block(2050, i))
+        go.push(block(12000, i))
+    if go.len() == n then stay else go
+
+fn peak(mb int) int
+    mut keep := [block(131072, 0)]
+    for i in 1..mb
+        keep.push(block(131072, i))
+    mut good := 0
+    for i, b in keep.enumerate()
+        if whole(b, i)
+            good += 1
+    good
+
+# Blocks of many sizes, each kept for sixteen turns.
+fn taker(seed int, rounds int) int
+    mut held := [block(9000, seed) for _ in 0..16]
+    mut seeds := [seed for _ in 0..16]
+    mut bad := 0
+    for k in 0..rounds
+        at := (k * 7 + seed) % 16
+        if not whole(held[at], seeds[at])
+            bad += 1
+        seeds[at] = k
+        held[at] = block(
+            if k % 3 == 0 then 3000 + k * 977 % 60000 else 100000 + k * 7919 % 200000,
+            k,
+        )
+        if k % 64 == 0
+            time.sleep_ms(1)
+    for i, b in held.enumerate()
+        if not whole(b, seeds[i])
+            bad += 1
+    bad
+
+fn main()
+    task.set_threads(4)
+    mut lost := 0
+    for r in 0..6
+        low := holes(1000)
+        n := peak(100)
+        busy := r % 2 == 1
+        a := spawn taker(r, 200)
+        mut more := 0
+        if busy
+            # No worker is idle: the threads that allocate give the pages back.
+            b := spawn taker(r + 1, 200)
+            c := spawn taker(r + 2, 200)
+            more = (b.wait() else -1) + (c.wait() else -1)
+        bad := taker(r + 3, 200) + (a.wait() else -1) + more
+        mut low_bad := 0
+        for i, b in low.enumerate()
+            if not whole(b, i)
+                low_bad += 1
+        spoiled := 100 - n + bad + low_bad
+        print("round {r}: {spoiled} spoiled")
+        lost += spoiled
+    print(if lost == 0 then "STRESS GREEN" else "STRESS RED: {lost} blocks spoiled")
