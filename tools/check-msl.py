@@ -101,7 +101,7 @@ def prepared(body, line, path):
     # The attribute, which has the name of the address space.
     body = re.sub(r"\s*\[\[threadgroup\(\d+\)\]\]", "", body)
     # A function constant has its value from the pipeline: any value will do here.
-    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= 2146959359;", body)
+    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= int(4294443007u);", body)
     return f'#line {line} "{path}"\n{body}\n'
 
 

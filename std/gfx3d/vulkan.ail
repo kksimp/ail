@@ -1097,14 +1097,12 @@ pub struct Vulkan
     ## The set for the items that wear a finish: both others are without
     ## `LIT_WORN`. The same as `lit_now` when nothing wears one.
     lit_worn int = -1
-    ## The cut-outs' depth pass (std.gfx3d.25): its pipeline, the pipeline that
-    ## colors after it and the effects that one was made for,
-    ## 0 and -1 before a frame needed them. `cut_first` is -1 to choose by the
+    ## The cut-outs' depth pass (std.gfx3d.25): its pipeline, and that of the
+    ## same pass without the push, drawn after their colors, which leaves the
+    ## depth a single pass leaves; then the two for a frame that leaves out
+    ## what is seen edge-on (`cut_pair`). 0 before a frame needed one. `cut_first` is -1 to choose by the
     ## frame, 0 never and 1 always (`AIL_3D_CUT_DEPTH`).
-    cut_depth int = 0
-    ## The same pass without the push, drawn after their colors: it leaves the
-    ## depth a single pass leaves.
-    cut_after int = 0
+    cut_firsts List[int] = [0, 0, 0, 0]
     ## For the frame being drawn, when its cut-outs' depth goes first: the
     ## runs of `Plan.main` that are such cut-outs, and for each the first of
     ## its records written last to first (`cut_ready`).
@@ -1133,6 +1131,8 @@ pub struct Vulkan
     pictures_in int = 0
     back_regions int = 0
     back_regions_bytes int = 0
+    ## The pipeline that colors after it, and the effects it was made for: 0
+    ## and -1 before a frame needed one.
     cut_color int = 0
     cut_color_mask int = -1
     ## The same for the cut-outs that wear a finish (`lit_worn`).
@@ -1740,7 +1740,7 @@ fn make_pipeline(
     if kind == Kind.CutMap
         fs_words = spirv.cut_fragment_words()
     if (kind == Kind.CutDepth or kind == Kind.CutAfter)
-        fs_words = spirv.cut_fragment_words(covered: true)
+        fs_words = spirv.cut_fragment_words(covered: true, edged: (extras & gfx3d.EXTRA_EDGE) != 0)
     vs := shader(device, vs_words)?
     fs_module := shader(device, fs_words)?
     name := c_text("main")
@@ -5611,6 +5611,7 @@ LIT_FULL := gfx3d.EXTRA_LAWN
     + gfx3d.EXTRA_RELIEF
     + gfx3d.EXTRA_BEADS
     + gfx3d.EXTRA_SNOW
+    + gfx3d.EXTRA_EDGE
     + gfx3d.EXTRA_FINE
 
 ## The effects only an item with a finish of its own shows (std.gfx3d.117,
@@ -5621,6 +5622,21 @@ LIT_WORN := gfx3d.EXTRA_FINISH + gfx3d.EXTRA_STRAND + gfx3d.EXTRA_FINE + gfx3d.E
 fn unworn(mask int) int
     left := mask - (mask & LIT_WORN)
     if left == 0 then mask else left
+
+## The effects `mask` without those of cut-outs alone, for the items that have
+## no cut-off.
+fn holeless(mask int) int
+    mask - (mask & (gfx3d.EXTRA_CUTOUTS + gfx3d.EXTRA_EDGE))
+
+## Which two of `Vulkan.cut_firsts` draw the depth of a frame with the effects
+## `mask`: 0 for the first two, 2 for those that leave out what is seen
+## edge-on (std.gfx3d.128), which reads more in every pixel.
+fn cut_pair(mask int) int
+    if (mask & gfx3d.EXTRA_EDGE) != 0 then 2 else 0
+
+## The same of the frame being drawn, once `lit_now` is known.
+fn Vulkan.cut_pair_now(self) int
+    cut_pair(self.lit_sets[self.lit_now].mask)
 
 ## The effects of `mask` that this device has the bindings for.
 fn Vulkan.able(self, mask int) int
@@ -5793,12 +5809,10 @@ CUT_FIRST_FROM := 16
 ## their colors then only where that depth is. `AIL_3D_CUT_DEPTH` 0 or 1 says
 ## never or always.
 fn Vulkan.cut_ahead(self, scene gfx3d.Scene, lamps bool) bool
-    if self.cut_first == 0
-        or not lamps
-        or self.cut_depth == 0
-        or self.cut_after == 0
-        or self.lit_now < 0
-        or self.lit_bare < 0
+    if self.cut_first == 0 or not lamps or self.lit_now < 0 or self.lit_bare < 0
+        return false
+    first := self.cut_pair_now()
+    if self.cut_firsts[first] == 0 or self.cut_firsts[first + 1] == 0
         return false
     kinds := self.cut_many(scene)
     if kinds == 0
@@ -6002,7 +6016,7 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
     at := self.lit_set(mask)
     _ := self.lit_lacks(at)
     # The same without the cut-outs' code, for the items that have no cut-off.
-    bare_mask := mask - (mask & gfx3d.EXTRA_CUTOUTS)
+    bare_mask := holeless(mask)
     mut bare := if bare_mask == mask then at else -1
     if bare_mask != mask and bare_mask != 0
         bare = self.lit_set(bare_mask)
@@ -6047,7 +6061,7 @@ fn Vulkan.cut_find(mut self, mask int) int ! VulkanError
     if from >= 0 and covers(
         self.told.mask,
         self.cut_kept[from].mask,
-    ) and self.cut_depth != 0 and self.cut_after != 0
+    ) and self.cut_firsts[cut_pair(mask)] != 0 and self.cut_firsts[cut_pair(mask) + 1] != 0
         return self.cut_kept[from].pipes[0]
     made := self.shading()?
     lacks := self.cut_lacks(mask)
@@ -6063,9 +6077,9 @@ fn Vulkan.cut_find(mut self, mask int) int ! VulkanError
 ## Which of the pipelines the cut-outs of the set `mask` need are still to be made.
 fn Vulkan.cut_lacks(self, mask int) List[Kind]
     mut lacks := List[Kind]()
-    if self.cut_depth == 0
+    if self.cut_firsts[cut_pair(mask)] == 0
         lacks.push(Kind.CutDepth)
-    if self.cut_after == 0
+    if self.cut_firsts[cut_pair(mask) + 1] == 0
         lacks.push(Kind.CutAfter)
     if not self.cut_kept.any(|kept| kept.mask == mask)
         lacks.push(Kind.CutColor)
@@ -6077,15 +6091,15 @@ fn Vulkan.cut_want(self, layout int, kind Kind, mask int) Want
         self.render_pass,
         kind,
         self.glows,
-        extras: if kind == Kind.CutColor then self.able(mask) else 0,
+        extras: if kind == Kind.CutColor then self.able(mask) else mask & gfx3d.EXTRA_EDGE,
     )
 
 fn Vulkan.cut_put(mut self, kind Kind, mask int, pipe int)
     self.slow_pipes += 1
     if kind == Kind.CutDepth
-        self.cut_depth = pipe
+        self.cut_firsts[cut_pair(mask)] = pipe
     elif kind == Kind.CutAfter
-        self.cut_after = pipe
+        self.cut_firsts[cut_pair(mask) + 1] = pipe
     else
         self.cut_kept.push(LitSet(mask: mask, pipes: [pipe]))
 
@@ -6097,7 +6111,7 @@ fn Vulkan.set_wanted(mut self, mut lacks Lacks, scene gfx3d.Scene, worn_mask int
     worn := if worn_mask == mask then -1 else self.lit_set(worn_mask)
     if worn >= 0
         _ := self.lit_lacks(worn)
-    bare_mask := mask - (mask & gfx3d.EXTRA_CUTOUTS)
+    bare_mask := holeless(mask)
     at := self.lit_set(mask)
     _ := self.lit_lacks(at)
     mut bare := at
@@ -6142,7 +6156,7 @@ fn Vulkan.set_wanted(mut self, mut lacks Lacks, scene gfx3d.Scene, worn_mask int
 
 fn Vulkan.cuts_wanted(self, mut lacks Lacks, mask int)
     for kind in self.cut_lacks(mask)
-        one := (kind, if kind == Kind.CutColor then mask else 0)
+        one := (kind, if kind == Kind.CutColor then mask else mask & gfx3d.EXTRA_EDGE)
         if not lacks.cuts.contains(one)
             lacks.cuts.push(one)
 
@@ -6174,7 +6188,7 @@ fn Vulkan.tell(mut self, scene gfx3d.Scene, used int)
 ## that hold no other effect. With one scene it is that scene's own.
 fn Vulkan.stand_ins(mut self, mut lacks Lacks)
     dry := self.told.mask - (self.told.mask & gfx3d.EXTRA_WATER)
-    bare := dry - (dry & gfx3d.EXTRA_CUTOUTS)
+    bare := holeless(dry)
     if bare != 0
         for slot in self.told.whole
             self.stand_in(mut lacks, bare, slot)
@@ -7038,7 +7052,7 @@ fn Vulkan.record(
                 # only reads the picture's alpha: their colors are then worked
                 # out for the pixels in sight alone.
                 deepened = true
-                vkCmdBindPipeline(cb, 0, self.cut_depth)
+                vkCmdBindPipeline(cb, 0, self.cut_firsts[self.cut_pair_now()])
                 for at in self.cut_runs
                     ahead := self.planned[0].main[at]
                     other_mesh := scene.items[ahead.item].mesh
@@ -7078,7 +7092,7 @@ fn Vulkan.record(
                 # Their colors are drawn: now their exact depth, for what is
                 # drawn after them and for what reads the frame's depth.
                 settled = true
-                vkCmdBindPipeline(cb, 0, self.cut_after)
+                vkCmdBindPipeline(cb, 0, self.cut_firsts[self.cut_pair_now() + 1])
                 for at in self.cut_runs
                     ahead := self.planned[0].main[at]
                     other_mesh := scene.items[ahead.item].mesh
@@ -7364,7 +7378,7 @@ fn Vulkan.record(
             indices += self.loaded[item_mesh].count * run.count
         if deepened and not settled and exact
             settled = true
-            vkCmdBindPipeline(cb, 0, self.cut_after)
+            vkCmdBindPipeline(cb, 0, self.cut_firsts[self.cut_pair_now() + 1])
             for at in self.cut_runs
                 ahead := self.planned[0].main[at]
                 other_mesh := scene.items[ahead.item].mesh
