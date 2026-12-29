@@ -53,7 +53,7 @@ each swept in its stop: 9.3 ms on average on 24 processors, 1.2 to 1.9 ms withou
 
 The harm above comes from how often a sweep is due, not from how many workers are busy: the threads that allocate pay a share under the
 lock for each big block only while pages are owed. So the runtime adds up what all threads spend sweeping (`gc_sweep_range`),
-and at a mark's start compares it with the time since the last collection (`gc_calm`). When four times the sweep
+and at a mark's start compares it with the time since the last collection (`gc_calm`). When twice the sweep
 fits in that time, collections are far apart and a quarter of idle workers makes a pool quiet. Else, and before the
 first collection, at most one worker may be busy.
 
@@ -65,6 +65,12 @@ to 2 MB, 1 GB live, most of it small objects; cloud x86-64, 4 shared cores; two 
 | 2, of 4 | 26-33 ms to 0.1 ms | 38-67 ms to 4-36 ms | 4-8 of 600 to 0-3 |
 | 3, of 8 | 26-30 ms to 0.2 ms | 164-174 ms to 14-17 ms | 4 of 900 to 0-1 |
 | 5, of 8 | 26-29 ms to 0.1 ms | 256-309 ms to 22-46 ms | 5 of 900 to 2-3 |
+
+Twice, and not more: the time is a sum over threads, and a sweep in the stop, by all threads at once, sums to more than one
+beside the program (in the game 60-80 ms after 10-20). So one such sweep makes the next collection look near as well. With
+four times, 3 to 7 collections of a drive of the game, in pairs 50 to 270 ms apart, still swept 4.5 to 12 ms in their
+stop: the first of each pair had 3.2 to 3.9 times its sweep. Ten tasks that take big blocks on the same machine: 0.1 to
+0.3 times (`int`, bytes), four that take lists of lists 0.3 to 1.1.
 
 `tests/stress/gc_lowpause_crew.ail` reads the log and fails when such collections sweep in their stop: without this rule 67
 of 69 do.

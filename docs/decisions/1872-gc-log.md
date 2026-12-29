@@ -29,8 +29,8 @@ gc stop: end at 8123501.700 took 5.420 ms: wait 0.018, caches 0.006, mark 0.110,
 - The phases: `wait` until every thread is parked, `caches` handed back, `owed sweep` of the collection before,
   `roots`, `mark`, `check` (`AIL_GC_VERIFY`, `AIL_GC_STATS`), `sweep`, and `resume`. A phase under a microsecond is left out.
 - What a stop does not show and a frame still pays: the time threads that allocate spent marking and sweeping between the stops.
-- `by all A in B`: what all threads together swept for the last collection, and the time since it. In a program with threads, `A` below a
-  quarter of `B` means collections are far apart (ADR 1873).
+- `by all A in B`: what all threads together swept for the last collection, and the time since it. In a program with threads, `A` below
+  half of `B` means collections are far apart (ADR 1873).
 - `at its limit` means the allocation reached the mark's hard limit, so the stop marked what was left.
 
 **Who writes.** In a program with threads the thread that stopped the others still holds the allocation lock when it
