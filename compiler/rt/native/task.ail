@@ -747,6 +747,11 @@ fn worker_main(idx int)
                 store64(p + P_EIDLE, load64(p + P_EIDLE) - 1)
                 unlock(p + P_LOCK)
                 continue
+            # An idle worker writes the lines of the collector's log (gc_log.ail).
+            if rec == 0 and glog_waits()
+                unlock(p + P_LOCK)
+                glog_flush()
+                continue
             # While a low-pause mark runs, an idle worker marks (gc_inc.ail). Not a worker the
             # cap holds back from a queued task: it goes on to sleep counted idle, or the
             # workers would all spin here counted running and none take the task (a parked
@@ -2611,17 +2616,18 @@ fn gc_held_threads() int
     n := load64(load64(global(TASKS)) + P_TARGET)
     if n < 1 then 1 else n
 
-## Whether at most one of the pool's workers has a task or a chunk of a region
-## in hand (its `P_CUR` word, read without the pool's lock: a wrong answer only
-## picks the other pace). The others sleep, and mark once a low-pause mark
-## starts (`gc_inc_help`), so the mark may be given more time (gc_inc.ail, ADR 1764).
+## Whether at most one of the pool's workers has a task or a chunk of a region in hand, or at
+## least a quarter of them have none (ADR 1873): their `P_CUR` words, read without the pool's
+## lock, since a wrong answer only picks the other pace. The others sleep, and mark once a
+## low-pause mark starts (`gc_inc_help`), so the mark may be given more time (gc_inc.ail, ADR 1764).
 fn gc_pool_quiet() bool
     p := load64(global(TASKS))
     mut busy := 0
-    for k in 0..load64(p + P_LIVE)
+    live := load64(p + P_LIVE)
+    for k in 0..live
         if atomic_load(p + P_CUR + SLOT_SZ * k) != 0
             busy += 1
-    busy <= 1
+    busy <= 1 or (live - busy) * 4 >= live
 
 ## Ask every other thread to park and wait until each has. A thread that
 ## computes without reaching the runtime delays the collection, nothing else.

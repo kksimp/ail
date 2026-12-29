@@ -1,0 +1,240 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `AIL_GC_LOG=1` (mem.tune.1, ADR 1872): after each stop of the collector one
+## line on standard error, with the time each phase of the stop took. A line is
+## made once the threads run again, so the stop it describes is not longer
+## for it, and with threads an idle worker writes it (`glog_flush`): the thread that
+## stopped the others still holds the allocation lock, and a write that waits for the
+## disk would hold up every thread that allocates. Off, each phase costs one load and one branch per stop. Names here
+## start with `glog_`.
+
+# Word of the heap state block: the log's own block, 0 when the log is off.
+H_GLOG := 512
+
+# Words of that block: when the current phase began, the stop's phases in
+# nanoseconds from `GL_PH`, and what the line says besides.
+GL_LAST := 0
+GL_PH := 1
+GL_T0 := 10
+## When the last mark began, after its stop; 0 outside a low-pause mark.
+GL_MARK := 11
+## Nanoseconds threads that allocate have marked and swept since the last line of a start or an end.
+GL_PAID := 12
+GL_SWEPT := 13
+## Bytes in the line, which starts at byte `GL_TEXT`; allocated bytes at the mark's end.
+GL_LEN := 14
+GL_BYTES := 15
+GL_HARD := 16
+## Lines that wait to be written, in a ring of `GL_ROOM` bytes from byte `GL_RING`: `GL_IN` and `GL_OUT` count
+## the bytes put in and written, and `GL_WRITER` is 1 while a thread writes.
+GL_IN := 17
+GL_OUT := 18
+GL_WRITER := 19
+GL_TEXT := 256
+GL_RING := 4096
+GL_ROOM := 262144
+
+## The phases, in the order of a line.
+GP_WAIT := 0
+GP_CACHES := 1
+GP_OWED := 2
+GP_ROOTS := 3
+GP_MARK := 4
+GP_CHECK := 5
+GP_SWEEP := 6
+GP_RESUME := 7
+
+## The kinds of stop: the start and the end of a low-pause mark, a stop that found more to mark
+## than one slice, one that handed marking work to idle threads, a collection in one stop.
+GK_START := 0
+GK_END := 1
+GK_LOOK := 2
+GK_SHARE := 3
+GK_WHOLE := 4
+
+## `AIL_GC_LOG` is set: map the block (`limits_init`).
+fn glog_init()
+    b := sys_mmap(GL_RING + GL_ROOM)
+    if b > 0
+        hset(H_GLOG, b)
+
+## A stop begins at `t0`, before the wait for the other threads.
+fn glog_open(t0 int)
+    b := hs(H_GLOG)
+    if b == 0
+        return
+    for k in 0..GP_RESUME + 1
+        store64(b + 8 * (GL_PH + k), 0)
+    store64(b + 8 * GL_T0, t0)
+    store64(b + 8 * GL_LAST, t0)
+    store64(b + 8 * GL_HARD, 0)
+
+## Phase `k` ends now: what passed since the last call is its.
+fn glog_phase(k int)
+    b := hs(H_GLOG)
+    if b == 0
+        return
+    now := hg_now()
+    w := b + 8 * (GL_PH + k)
+    store64(w, load64(w) + (now - load64(b + 8 * GL_LAST)).max(0))
+    store64(b + 8 * GL_LAST, now)
+
+## A mark ends (`gc_inc_finish_stopped`): `bytes` were allocated while it ran; `hard` when the
+## stop itself had to mark, because the allocation reached the mark's limit.
+fn glog_ends(bytes int, hard bool)
+    b := hs(H_GLOG)
+    if b != 0
+        store64(b + 8 * GL_BYTES, bytes)
+        store64(b + 8 * GL_HARD, if hard then 1 else 0)
+
+## The clock when the log is on, else 0: the start of work `glog_paid` counts.
+fn glog_now() int
+    if hs(H_GLOG) == 0 then 0 else hg_now()
+
+## A thread that allocates marked (`GL_PAID`) or swept (`GL_SWEPT`) since `t0`. Two threads may
+## read the clock's words at once, so a time that cannot be right is left out.
+fn glog_paid(word int, t0 int)
+    if t0 == 0
+        return
+    took := hg_now() - t0
+    if took > 0 and took < 500000000
+        _ := atomic_add(hs(H_GLOG) + 8 * word, took)
+
+fn glog_str(b int, s str)
+    p := str_addr(s)
+    n := load64(p)
+    at := load64(b + 8 * GL_LEN)
+    copy_bytes(b + GL_TEXT + at, p + 16, n)
+    store64(b + 8 * GL_LEN, at + n)
+
+fn glog_int(b int, v int)
+    at := load64(b + 8 * GL_LEN)
+    store64(b + 8 * GL_LEN, at + write_int(b + GL_TEXT + at, v))
+
+## `ns` as milliseconds with three decimals.
+fn glog_ms(b int, ns int)
+    us := ns / 1000
+    glog_int(b, us / 1000)
+    glog_str(b, ".")
+    r := us % 1000
+    if r < 100
+        glog_str(b, "0")
+    if r < 10
+        glog_str(b, "0")
+    glog_int(b, r)
+
+fn glog_part(b int, k int, name str)
+    ns := load64(b + 8 * (GL_PH + k))
+    if ns < 1000 and k != GP_WAIT
+        return
+    glog_str(b, name)
+    glog_ms(b, ns)
+
+## The threads run again (the allocation lock still held): make the line of this stop, of kind `kind`.
+fn glog_close(kind int)
+    b := hs(H_GLOG)
+    if b == 0
+        return
+    glog_phase(GP_RESUME)
+    now := load64(b + 8 * GL_LAST)
+    store64(b + 8 * GL_LEN, 0)
+    glog_str(b, "gc stop: ")
+    glog_str(
+        b,
+        if kind
+            == GK_START then "start" elif kind
+            == GK_END then "end" elif kind
+            == GK_LOOK then "look" elif kind
+            == GK_SHARE then "share" else "whole",
+    )
+    glog_str(b, " at ")
+    glog_ms(b, load64(b + 8 * GL_T0))
+    glog_str(b, " took ")
+    glog_ms(b, (now - load64(b + 8 * GL_T0)).max(0))
+    glog_part(b, GP_WAIT, " ms: wait ")
+    glog_part(b, GP_CACHES, ", caches ")
+    glog_part(b, GP_OWED, ", owed sweep ")
+    glog_part(b, GP_ROOTS, ", roots ")
+    glog_part(b, GP_MARK, ", mark ")
+    glog_part(b, GP_CHECK, ", check ")
+    glog_part(b, GP_SWEEP, ", sweep ")
+    glog_part(b, GP_RESUME, ", resume ")
+    if kind == GK_START
+        glog_str(b, "; swept by allocating threads since the last end ")
+        glog_ms(b, atomic_xchg(b + 8 * GL_SWEPT, 0))
+        store64(b + 8 * GL_MARK, now)
+    if kind == GK_END
+        glog_str(b, "; mark ran ")
+        glog_ms(b, (load64(b + 8 * GL_T0) - load64(b + 8 * GL_MARK)).max(0))
+        glog_str(b, ", by allocating threads ")
+        glog_ms(b, atomic_xchg(b + 8 * GL_PAID, 0))
+        glog_str(b, ", MB allocated meanwhile ")
+        glog_int(b, load64(b + 8 * GL_BYTES) / 1048576)
+        if load64(b + 8 * GL_HARD) != 0
+            glog_str(b, ", at its limit")
+    if kind == GK_END or kind == GK_WHOLE
+        glog_str(b, "; live MB ")
+        glog_int(b, hs(H_LIVE) / 1048576)
+    glog_str(b, "\n")
+    if load64(global(MULTI)) == 0
+        sys_write(2, b + GL_TEXT, load64(b + 8 * GL_LEN))
+        return
+    glog_queue(b, load64(b + 8 * GL_LEN))
+    # The start of a mark wakes the idle workers itself (gc_inc.ail).
+    if kind != GK_START
+        gc_inc_wake_helpers()
+
+## Put the line of `n` bytes behind those that wait. The caller holds the allocation lock, so lines go in one at a
+## time. When no worker has been idle for so long that the ring is full, this thread writes.
+fn glog_queue(b int, n int)
+    at := load64(b + 8 * GL_IN)
+    while at + n - atomic_load(b + 8 * GL_OUT) > GL_ROOM
+        glog_write(b)
+        yield_cpu()
+    first := n.min(GL_ROOM - at % GL_ROOM)
+    copy_bytes(b + GL_RING + at % GL_ROOM, b + GL_TEXT, first)
+    copy_bytes(b + GL_RING, b + GL_TEXT + first, n - first)
+    # The release store that hands the line over.
+    atomic_store(b + 8 * GL_IN, at + n)
+
+## Whether lines wait and no thread writes them.
+fn glog_waits() bool
+    b := hs(H_GLOG)
+    b != 0
+        and atomic_load(b + 8 * GL_WRITER) == 0
+        and atomic_load(b + 8 * GL_IN) != atomic_load(b + 8 * GL_OUT)
+
+## Write the lines that wait, unless a thread does so already.
+fn glog_write(b int)
+    if atomic_cas(b + 8 * GL_WRITER, 0, 1) != 0
+        return
+    mut at := load64(b + 8 * GL_OUT)
+    mut to := atomic_load(b + 8 * GL_IN)
+    while at < to
+        n := (to - at).min(GL_ROOM - at % GL_ROOM)
+        sys_write(2, b + GL_RING + at % GL_ROOM, n)
+        at += n
+        atomic_store(b + 8 * GL_OUT, at)
+        to = atomic_load(b + 8 * GL_IN)
+    atomic_store(b + 8 * GL_WRITER, 0)
+
+## An idle worker (`worker_main`), which holds no lock: write the lines that wait. It counts as parked meanwhile, so
+## a slow write holds no stop up.
+fn glog_flush()
+    s := blocked_enter()
+    glog_write(hs(H_GLOG))
+    blocked_leave(s)
+
+## The program ends (`sys_exit`): write what waits, after the lines a worker is writing. At most a second, since that
+## worker may be stuck. This may run inside a stop (a failed check of the collector), so it does not park.
+fn glog_end()
+    if load64(global(HEAP)) == 0
+        return
+    b := hs(H_GLOG)
+    if b == 0
+        return
+    t0 := hg_now()
+    while atomic_load(b + 8 * GL_IN) != atomic_load(b + 8 * GL_OUT) and hg_now() - t0 < 1000000000
+        glog_write(b)
+        yield_cpu()
