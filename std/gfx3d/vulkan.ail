@@ -3689,8 +3689,8 @@ fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int, spare int = 0)
             total += level.pixels.len()
     # A copy starts at a multiple of 16: a block of a packed picture has as many
     # bytes, and a mesh's streams end at one.
-    bytes := (total + 15) / 16 * 16
-    k := self.stage_for(bytes)?
+    room := (total + 15) / 16 * 16
+    k := self.stage_for(room)?
     start := self.stages[k].used
     mut to := self.stages[k].from.map + start
     for levels in pictures
@@ -3700,7 +3700,7 @@ fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int, spare int = 0)
                 # handed over during play.
                 _ := memmove(to, gpu_vec_addr(level.pixels), level.pixels.len())
             to += level.pixels.len()
-    self.stages[k].used = start + bytes
+    self.stages[k].used = start + room
     # One that still waits for its copy is written over: the image is as that
     # copy would have found it.
     mut layout := from
@@ -3711,7 +3711,7 @@ fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int, spare int = 0)
     self.picture_copies.push(PictureCopy(
         stage: k,
         from: start,
-        bytes: bytes,
+        bytes: room,
         image: handle,
         layout: layout,
         sizes: [(level.width, level.height, level.pixels.len()) for level in tex.levels],
@@ -3755,7 +3755,7 @@ fn Vulkan.copy_pictures(mut self)
         for slice in 0..copy.slices
             u32_at(region, 24, slice)
             for i, size in copy.sizes.enumerate()
-                w, h, bytes := size
+                w, h, length := size
                 i64_at(region, 0, offset)
                 u32_at(region, 20, i)
                 u32_at(region, 44, w)
@@ -3769,7 +3769,7 @@ fn Vulkan.copy_pictures(mut self)
                         1,
                         region,
                     )
-                offset += bytes
+                offset += length
         self.transition(copy.image, 7, 5, 0x1000, 0x20, 0x1000, 0x88, levels: count, layers: all)
     release(region)
     self.pictures_in = self.picture_copies.len()
