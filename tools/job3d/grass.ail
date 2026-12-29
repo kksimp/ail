@@ -13,6 +13,8 @@
 ## `feetN` (the share of low blades at the feet), `kinds` (a `growth` picture that
 ## says what the field says: the same blades, read from it), `mixed` (one that is dry in spots).
 ## `snowN` (0 to 1) lays snow. `lush` is the tall green meadow of growth.ail's `green lush`.
+## `motion` (24 frames of slow walking, 1 cm each, or with `rest` of nothing moving at all: prints what changes from one
+## to the next, and the pixels that jump and jump back, which are seen as flicker).
 ## Prints the blades and points sent and the frame's times.
 use std.env
 use std.fs
@@ -55,6 +57,48 @@ fn number(word str, name str) float?
         return none
     word.slice(name.len(), word.len()).to_float()
 
+## The largest difference of a channel between two pixels.
+fn apart(p int, q int) int
+    mut most := 0
+    if p != q
+        for k in 1..4
+            most = most.max((((p >> (k * 8)) & 255) - ((q >> (k * 8)) & 255)).abs())
+    most
+
+## Prints how 24 pictures of a slow walk change, or of a view at rest.
+fn moved(mut r render.Renderer, mut scene gfx3d.Scene, w int, h int, view float, rest bool) !
+    mid := SIDE / 2.0
+    r.prepare(scene, w, h)?
+    mut last := List[image.Image]()
+    mut changed := 0
+    mut much := 0
+    mut back := 0
+    for f in 0..24
+        step := if rest then 0.0 else f.to_float() * 0.01
+        eye_z := mid - view - step
+        scene.camera = gfx3d.camera(
+            gfx3d.v3(mid - step, hill(mid, mid - view) + 1.7, eye_z),
+            gfx3d.v3(mid, hill(mid, mid) + 0.3, mid),
+            60.0,
+            w.to_float() / h.to_float(),
+        )
+        scene.time = if rest then 1.0 else f.to_float() / 60.0
+        now := r.render(scene, w, h)?
+        if last.len() == 2
+            for y in 0..h
+                for x in 0..w
+                    d := apart(now.pixel(x, y), last[1].pixel(x, y))
+                    if d == 0
+                        continue
+                    changed += 1
+                    if d > 16
+                        much += 1
+                        if apart(now.pixel(x, y), last[0].pixel(x, y)) <= 4
+                            back += 1
+            last.remove_at(0)
+        last.push(now)
+    print("grass: {if rest then "at rest" else "walking"}, a picture: {changed / 22} pixels change, {much / 22} by more than 16 of 255, {back / 22} of them jump back")
+
 fn main() !
     args := env.args()
     w := args[0].to_int()?
@@ -84,6 +128,8 @@ fn main() !
     )
     mut grassy := true
     mut walk := false
+    mut motion := false
+    mut rest := false
     mut save := false
     mut long := false
     mut ahead := false
@@ -103,6 +149,10 @@ fn main() !
             scene.grade = gfx3d.Grade()
         elif word == "walk"
             walk = true
+        elif word == "motion"
+            motion = true
+        elif word == "rest"
+            rest = true
         elif word == "save"
             save = true
         elif word == "long"
@@ -224,6 +274,9 @@ fn main() !
         if own.len() > 0
             print("grass: program {own[own.len() / 2]:.3} ms of it")
         print("grass: {sent.0} blades, {sent.1} points sent")
+        return
+    if motion
+        moved(mut r, mut scene, w, h, view, rest)?
         return
     # As a game does before its first frame: the pipelines of the scene's
     # effects are made now, not one a frame while frames are timed.
