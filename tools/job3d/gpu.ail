@@ -4172,6 +4172,81 @@ fn blocks_off(a image.Image, b image.Image, bare image.Image)(int, int, int)
                 off += 1
     (off, worst, changed)
 
+## What stands on the ground under grass keeps its color (std.gfx3d.115): a
+## solid box that lies there takes the ground's, also while it fades, a cut-out
+## and a bent one do not, the GPU's against the CPU's.
+fn standing(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(64.0, 0.2, 64.0))
+    _ := cpu.add_mesh(gfx3d.box(64.0, 0.2, 64.0))
+    mut low := gfx3d.box(1.6, 0.3, 1.6)
+    for _ in 0..low.vertex_count()
+        low.joints.extend([0, 0, 0, 0])
+        low.weights.extend([1.0, 0.0, 0.0, 0.0])
+    box := gpu.add_mesh(low)
+    _ := cpu.add_mesh(low)
+    whole := image.Image(width: 1, height: 1, pixels: bytes.from_list([200, 90, 60, 255]))
+    leaf := gpu.add_texture(whole)
+    _ := cpu.add_texture(whole)
+    land := gpu.add_ground(gfx3d.ground([0.1 for _ in 0..81], 9, 64.0))
+    _ := cpu.add_ground(gfx3d.ground([0.1 for _ in 0..81], 9, 64.0))
+    mut items := [gfx3d.Instance(mesh: floor, at: gfx3d.v3(32.0, 0.0, 32.0), color: 0x806040)]
+    for k in 0..8
+        side := if k < 4 then 0.0 else 2.4
+        mut item := gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(28.4 + (k % 4).to_float() * 2.4, 0.25, 31.0 + side),
+            color: 0xc06040,
+        )
+        if k % 4 == 1
+            item.fade = 0.4
+        elif k % 4 == 2
+            item.texture = leaf
+            item.cutoff = 0.5
+        elif k % 4 == 3
+            item.pose = [gfx3d.identity()]
+        # The second row is see-through.
+        if k >= 4
+            item.alpha = 0.7
+        items.push(item)
+    cam := gfx3d.camera(gfx3d.v3(32.0, 7.0, 22.0), gfx3d.v3(32.0, 0.0, 32.4), 40.0, 1.0)
+    mut scene := gfx3d.Scene(
+        camera: cam,
+        items: items,
+        light: gfx3d.default_light(),
+        background: 0x203040,
+    )
+    # The blades end a step from the eye; the ground keeps their color.
+    scene.grass = [gfx3d.Grass(ground: land, at: gfx3d.v3(0.0, 0.0, 0.0), reach: 1.0)]
+    for shadows in [false, true]
+        scene.light.shadows = shadows
+        scene.grass[0].floor = 0.0
+        plain := gpu.render(scene, 256, 256)?
+        scene.grass[0].floor = 0.9
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+        # The front row's front sides, low down.
+        mut shares := List[str]()
+        for k in 0..4
+            at := items[1 + k].at
+            m := cam.view_proj.m
+            y := at.y - 0.06
+            z := at.z - 0.8
+            by_w := m[3] * at.x + m[7] * y + m[11] * z + m[15]
+            sx := ((m[0] * at.x + m[4] * y + m[8] * z + m[12]) / by_w + 1.0) * 128.0
+            sy := (1.0 - (m[1] * at.x + m[5] * y + m[9] * z + m[13]) / by_w) * 128.0
+            mut moved := 0
+            for dx in 0..9
+                px := sx.to_int() + dx - 4
+                if plain.pixel(px, sy.to_int()) != a.pixel(px, sy.to_int())
+                    moved += 1
+            shares.push(if k < 2 then "{moved > 4}" else "{moved == 0}")
+        say("on the grass's ground (shadows {shadows}): {off} of 65536 pixels differ {off < 1500}, a box takes its color {shares[0]}, fading {shares[1]}, leaves do not {shares[2]}, a bent one {shares[3]}")
+
 ## Grass (std.gfx3d.95): blades are thinner than a pixel, so the pictures
 ## are compared by the mean colour of each 16 by 16 block.
 fn grassy(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -6456,6 +6531,7 @@ fn main() ! render.RenderError
     painted(mut gpu, mut cpu)?
     probed(mut gpu, mut cpu)?
     windy(mut gpu, mut cpu)?
+    standing(mut gpu, mut cpu)?
     grassy(mut gpu, mut cpu)?
     swayed_stems(mut gpu, mut cpu)?
     flutter_leaves(mut gpu, mut cpu)?
