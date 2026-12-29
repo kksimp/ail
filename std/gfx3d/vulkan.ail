@@ -408,6 +408,20 @@ struct MeshCopy
     at int
     bytes int
 
+## A picture's bytes in the stage `stage` from `from`: of each of its `slices` all
+## `sizes`, each a width, a height and its bytes, one behind the other.
+struct PictureCopy
+    stage int
+    from int
+    bytes int
+    image int
+    ## The layout the image is in before: undefined 0 for a new one, shader read 5.
+    layout int
+    sizes List[(int, int, int)]
+    slices int
+    ## Layers behind them that get no bytes yet (std.gfx3d.142).
+    spare int
+
 ## The least bytes of a stage, and the most that wait in all of them: with more,
 ## as while a world loads, what waits is copied at once and waited for.
 STAGE_LEAST := 512 * 1024
@@ -849,9 +863,6 @@ pub struct Vulkan
     dye_layout int = 0
     dyed_layout int = 0
     dyed_pipes List[int] = [0, 0, 0, 0]
-    ## The buffer pictures go to the GPU through, and its size.
-    staging Block?
-    staging_bytes int
     ## Most nanoseconds of a frame spent on handing meshes over, 0 for no limit
     ## (std.gfx3d.73), and the meshes that are on their way.
     load_ns int = 0
@@ -1102,6 +1113,9 @@ pub struct Vulkan
     mesh_copies List[MeshCopy] = []
     ## How many of those the commands being recorded hold.
     copies_in int = 0
+    ## The same of pictures.
+    picture_copies List[PictureCopy] = []
+    pictures_in int = 0
     back_regions int = 0
     back_regions_bytes int = 0
     cut_color int = 0
@@ -3053,8 +3067,6 @@ pub fn open() Vulkan ! VulkanError
         texture_layout: texture_layout,
         textures: [],
         held: [],
-        staging: none,
-        staging_bytes: 0,
         instance: instance,
         family: family,
         windows: windows,
@@ -3637,69 +3649,103 @@ fn Vulkan.sized(mut self, w int, h int) Target ! VulkanError
     self.target = t
     t
 
-## The buffer that pictures and meshes pass through on their way to the GPU's
-## own memory, with `room` bytes. One is kept and grown: a new one for every
-## picture or mesh costs more than the copy.
-fn Vulkan.staged(mut self, room int) Block ! VulkanError
-    if room <= self.staging_bytes
-        if held := self.staging
-            return held
-    if old := self.staging
-        unsafe
-            vkDestroyBuffer(self.device, old.buffer, 0)
-            vkFreeMemory(self.device, old.memory, 0)
-    self.staging = none
-    self.staging_bytes = 0
-    # TRANSFER_SRC is 1.
-    made := block(self.device, self.physical, room, 1)?
-    self.staging = made
-    self.staging_bytes = room
-    made
-
-## Writes the pictures of `tex` and all their sizes into the image `handle`,
-## which has that shape. `from` is the layout it is in: undefined 0 for a new one,
-## shader read 5.
+## Writes the pictures of `tex` and all their sizes to a stage, for the next
+## commands to copy into the image `handle`, which has that shape. `from` is the
+## layout it is in: undefined 0 for a new one, shader read 5. Nothing is waited
+## for.
 fn Vulkan.fill(mut self, handle int, tex gfx3d.Texture, from int, spare int = 0) ! VulkanError
-    count := tex.levels.len()
     mut pictures := [tex.levels]
     pictures.extend(tex.more)
-    slices := pictures.len()
     mut total := 0
     for levels in pictures
         for level in levels
             total += level.pixels.len()
-    staging := self.staged(total)?
+    # A copy starts at a multiple of 16: a block of a packed picture has as many
+    # bytes, and a mesh's streams end at one.
+    bytes := (total + 15) / 16 * 16
+    k := self.stage_for(bytes)?
+    start := self.stages[k].used
+    mut to := self.stages[k].from.map + start
+    for levels in pictures
+        for level in levels
+            unsafe
+                # In one call: byte by byte is most of the cost of a picture
+                # handed over during play.
+                _ := memmove(to, gpu_vec_addr(level.pixels), level.pixels.len())
+            to += level.pixels.len()
+    self.stages[k].used = start + bytes
+    # One that still waits for its copy is written over: the image is as that
+    # copy would have found it.
+    mut layout := from
+    for copy in self.picture_copies
+        if copy.image == handle
+            layout = copy.layout
+    self.drop_picture_copy(handle)
+    self.picture_copies.push(PictureCopy(
+        stage: k,
+        from: start,
+        bytes: bytes,
+        image: handle,
+        layout: layout,
+        sizes: [(level.width, level.height, level.pixels.len()) for level in tex.levels],
+        slices: pictures.len(),
+        spare: spare,
+    ))
+
+## Takes the copy into `image` off the list, if it was not sent yet.
+fn Vulkan.drop_picture_copy(mut self, image int)
+    if self.picture_copies.any(|c| c.image == image)
+        self.picture_copies = [c for c in self.picture_copies if c.image != image]
+
+## Has the commands just begun copy the pictures that wait.
+fn Vulkan.copy_pictures(mut self)
     region := rec(56)
     u32_at(region, 16, 1)
     u32_at(region, 28, 1)
     u32_at(region, 52, 1)
-    self.begin()?
-    # Layouts: undefined 0, transfer destination 7, shader read 5. Transfer
-    # write is 0x1000, shader read 0x20; transfer stage 0x1000, fragment 0x80.
-    if from == 0
-        self.transition(handle, 0, 7, 0, 0x1000, 0x1, 0x1000, levels: count, layers: slices + spare)
-    else
-        self.transition(handle, from, 7, 0x20, 0x1000, 0x80, 0x1000, levels: count, layers: slices)
-    mut offset := 0
-    for slice, levels in pictures.enumerate()
-        u32_at(region, 24, slice)
-        for i, level in levels.enumerate()
-            unsafe
-                # In one call: byte by byte is most of the cost of a picture
-                # handed over during play.
-                _ := memmove(staging.map + offset, gpu_vec_addr(level.pixels), level.pixels.len())
-            i64_at(region, 0, offset)
-            u32_at(region, 20, i)
-            u32_at(region, 44, level.width)
-            u32_at(region, 48, level.height)
-            unsafe
-                vkCmdCopyBufferToImage(self.command, staging.buffer, handle, 7, 1, region)
-            offset += level.pixels.len()
-    self.transition(handle, 7, 5, 0x1000, 0x20, 0x1000, 0x80, levels: count, layers: slices + spare)
-    unsafe
-        check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
-    self.submit()?
+    for copy in self.picture_copies
+        # Layouts: undefined 0, transfer destination 7, shader read 5. Transfer
+        # write is 0x1000, shader read 0x20; transfer stage 0x1000, vertex and
+        # fragment shaders 0x88. An image that was read before may still be by
+        # the frame under way.
+        count := copy.sizes.len()
+        all := copy.slices + copy.spare
+        if copy.layout == 0
+            self.transition(copy.image, 0, 7, 0, 0x1000, 0x1, 0x1000, levels: count, layers: all)
+        else
+            self.transition(
+                copy.image,
+                copy.layout,
+                7,
+                0x20,
+                0x1000,
+                0x88,
+                0x1000,
+                levels: count,
+                layers: all,
+            )
+        mut offset := copy.from
+        for slice in 0..copy.slices
+            u32_at(region, 24, slice)
+            for i, size in copy.sizes.enumerate()
+                w, h, bytes := size
+                i64_at(region, 0, offset)
+                u32_at(region, 20, i)
+                u32_at(region, 44, w)
+                u32_at(region, 48, h)
+                unsafe
+                    vkCmdCopyBufferToImage(
+                        self.command,
+                        self.stages[copy.stage].from.buffer,
+                        copy.image,
+                        7,
+                        1,
+                        region,
+                    )
+                offset += bytes
+        self.transition(copy.image, 7, 5, 0x1000, 0x20, 0x1000, 0x88, levels: count, layers: all)
     release(region)
+    self.pictures_in = self.picture_copies.len()
 
 ## Copies `tex` and all its sizes to an image on the GPU and returns the
 ## descriptor set that names it. `bytes_only` is for a byte a pixel, and
@@ -3828,8 +3874,12 @@ fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
     # (std.gfx3d.74).
     start := time.mono_ns()
     mut some := false
+    # What the GPU will take to copy them, at the start of the frame.
+    mut copy := 0
     while self.textures.len() <= textures.len()
-        if some and self.load_ns > 0 and self.load_spent + time.mono_ns() - start >= self.load_ns
+        if some
+            and self.load_ns > 0
+            and self.load_spent + time.mono_ns() - start + copy >= self.load_ns
             break
         next := self.textures.len() - 1
         set, held := self.upload(textures[next])?
@@ -3837,6 +3887,9 @@ fn Vulkan.load_textures(mut self, textures List[gfx3d.Texture]) ! VulkanError
         self.held.push(held)
         if textures[next].dyes != none
             self.redye(next + 1, textures[next])?
+        if self.load_ns > 0
+            for level in textures[next].levels
+                copy += level.pixels.len() * (1 + textures[next].more.len()) / 1024 * COPY_NS
         some = true
     self.pictures_late = self.textures.len() <= textures.len()
 
@@ -3864,7 +3917,7 @@ pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanE
     old := self.held[at]
     size := tex.levels[0]
     # A picture of the same size is written into the image there is (std.gfx3d.30),
-    # once no frame is under way (`begin`).
+    # by the next commands, after the frame under way has read the old one.
     # The white one stands for every picture let go of, so it is not written.
     if old[0] != self.held[0][0]
         and old[4] == size.width
@@ -3967,8 +4020,8 @@ fn write_mesh(mesh gfx3d.Mesh, form gfx3d.MeshShape, at int) Loaded
     assert(off == form.bytes)
     loaded_of(mesh, form, cur)
 
-## Most bytes of meshes that go to the GPU in one copy command, and the most
-## the staging buffer keeps between uploads.
+## Most bytes of meshes handed over at once, and the largest stage that is kept
+## between uploads.
 LOAD_BYTES := 8 * 1024 * 1024
 
 ## A buffer of `size` bytes in the GPU's own memory for a mesh, in `rooms` or, a
@@ -4057,6 +4110,8 @@ fn Vulkan.leave(mut self, one Leaving)
     # Replaced before the GPU ever got it.
     if one.home.buffer != 0 and self.mesh_copies.any(|c| c.to == one.home.buffer)
         self.mesh_copies = [c for c in self.mesh_copies if c.to != one.home.buffer]
+    if one.image != 0
+        self.drop_picture_copy(one.image)
 
 fn Vulkan.done(self, fence int) bool
     if fence == 0
@@ -4170,7 +4225,9 @@ fn Vulkan.stage_for(mut self, size int) int ! VulkanError
     mut waiting := size
     for copy in self.mesh_copies
         waiting += copy.bytes
-    if waiting > STAGE_MOST and self.mesh_copies.len() > 0
+    for copy in self.picture_copies
+        waiting += copy.bytes
+    if waiting > STAGE_MOST and waiting > size
         self.begin()?
         unsafe
             check(vkEndCommandBuffer(self.command), "vkEndCommandBuffer")?
@@ -4253,11 +4310,15 @@ fn Vulkan.sent(mut self, waited bool)
     else
         self.mesh_copies = self.mesh_copies[self.copies_in..]
     self.copies_in = 0
+    # Nothing adds a picture while commands are being recorded.
+    if self.pictures_in > 0
+        self.picture_copies.clear()
+    self.pictures_in = 0
     for k in 0..self.stages.len()
         one := self.stages[k]
         if one.used == 0 or one.writing or one.frame or one.side
             continue
-        if self.mesh_copies.any(|c| c.stage == k)
+        if self.mesh_copies.any(|c| c.stage == k) or self.picture_copies.any(|c| c.stage == k)
             continue
         if waited
             self.stages[k].used = 0
@@ -5353,6 +5414,7 @@ fn Vulkan.redye(mut self, at int, tex gfx3d.Texture) ! VulkanError
         unsafe
             check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
             for one in old
+                self.drop_picture_copy(one[0])
                 vkDestroyDescriptorPool(self.device, one[3], 0)
                 if one[0] != 0
                     vkDestroyImageView(self.device, one[2], 0)
@@ -7524,6 +7586,9 @@ fn Vulkan.begin(mut self) ! VulkanError
     release(begin)
     if self.mesh_copies.len() > 0
         self.copy_meshes()
+    self.pictures_in = 0
+    if self.picture_copies.len() > 0
+        self.copy_pictures()
     if self.row_waits.len() > 0 or self.row_blocks.len() > 0
         self.copy_rows()
 

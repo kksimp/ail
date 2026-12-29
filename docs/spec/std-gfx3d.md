@@ -579,7 +579,12 @@ of `tools/job3d/world.ail`); `renderer.prepare` makes them ahead
 picture, on the GPU too, and keeps its anisotropy. `renderer.remove_texture(handle)`
 frees it: instances that still name it are drawn as if they named none, for any
 of `texture`, `normals` and `roughness`. A handle is not given out again, and a
-removed one cannot be updated. *(ADR 1692)*
+removed one cannot be updated. On Vulkan a picture is copied to the GPU by the
+next frame's own commands, and neither call waits for it. `add_texture` and
+`update_texture` make the picture's smaller sizes in the call, some
+milliseconds for one of 1024 by 1024 pixels: during play make them in a task
+and use `add_prepared` or `update_prepared` (std.gfx3d.51). *(ADR 1692,
+ADR 1890)*
 
 **std.gfx3d.51** — `renderer.add_prepared(tex)` keeps a `gfx3d.Texture` and
 returns its handle, and `renderer.update_prepared(handle, tex)` replaces one, as
