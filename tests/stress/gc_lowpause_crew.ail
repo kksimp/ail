@@ -5,6 +5,7 @@
 # Then the program runs itself with `AIL_GC_LOG=1` and reads the lines: if every low-pause collection still
 # sweeps in its stop, the helpers' work has cost the main thread the whole sweep again.
 use std.env
+use std.fs
 use std.io
 use std.proc
 use std.task
@@ -80,7 +81,15 @@ fn log_bad() int
     opts.env["AIL_GC_LOG"] = "1"
     opts.env["AIL_GC_VERIFY"] = ""
     opts.timeout_ms = 100000
-    r := proc.run_with(env.program(), ["child"], opts) else return 1
+    exe := env.executable() else return 1
+    # The gate builds this program with no extension, and Windows starts only a file that has one (std.proc.1).
+    copied := env.get("OS") == "Windows_NT" and not exe.to_lower().ends_with(".exe")
+    start := if copied then "{exe}.exe" else exe
+    if copied
+        fs.copy(exe, start) else return 1
+    r := proc.run_with(start, ["child"], opts) else return 1
+    if copied
+        fs.remove(start) else return 1
     if r.out.trim() != "0"
         print("under the log: {r.out.trim()} values wrong, status {r.status}")
         return 1
