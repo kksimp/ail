@@ -1251,12 +1251,11 @@ SHADERS := """
         // How much of the wetness the item takes (gfx3d.rain_taken).
         float soak = 0.0;
         float snow = 0.0;
-        float take_code = 1.0;
-        float take_alpha = 1.0;
+        float soaks = 1.0;
         if ((fx_set & 512) != 0 && veil == 0) \{
             int code = int((in.color.w - floor(in.color.w)) * 64.0 + 0.5);
-            take_code = float(31 - (code & 31)) / 31.0;
-            if (code >= 32) take_alpha = saturate(sampled.a * 2.0 - 1.0);
+            soaks = code >= 32 ? saturate(sampled.a * 2.0 - 1.0) : 1.0;
+            soaks *= float(31 - (code & 31)) / 31.0;
             // What it drinks here (gfx3d.soak_at).
             float red = (maps & 2) != 0 ? rough_held.r : 0.0;
             int drinks = int(floor(in.color.w));
@@ -1308,7 +1307,7 @@ SHADERS := """
             || ((fx_set & 537002496) == 537002496 && in.mat.x >= 16.0)
             || ((fx_set & 1073741824) != 0 && f.shaft[2].w > 0.0 && lies > 0.35);
         if ((fx_set & 16896) == 16896 && veil == 0 && f.rain[2].w > 0.0
-            && take_code * take_alpha > 0.0 && (n.y > 0.0 || pooled)) \{
+            && soaks > 0.0 && (n.y > 0.0 || pooled)) \{
             float rx = in.world.x * f.rain[0].x + f.rain[0].z;
             float rz = in.world.z * f.rain[0].y + f.rain[0].w;
             if (rx >= f.rain[1].x + 6.0 && rx <= f.rain[1].z - 5.0
@@ -1342,8 +1341,7 @@ SHADERS := """
                 open = clear * 0.25;
             }
         }
-        open *= take_code;
-        open *= take_alpha;
+        open *= soaks;
         // Lying snow (std.gfx3d.130, gfx3d.snow_share): shaft[2].w is
         // Scene.snow_cover. Where it lies it wins over water, soak and shine.
         if ((fx_set & 1073741824) != 0 && veil == 0 && f.shaft[2].w > 0.0) \{
@@ -1367,18 +1365,20 @@ SHADERS := """
             under_grass.own += (1.0 - under_grass.own) * snow;
             under_grass.laid *= 1.0 - snow;
         }
-        if ((fx_set & 2560) == 2560 && veil == 0) \{
+        // With puddles, water stands only in them.
+        if ((fx_set & 2560) == 2560 && veil == 0 && f.extra.y > 0.0) pool = 0.0;
+        if ((fx_set & 2560) == 2560 && veil == 0 && !leaf && lies > 0.95 && open > 0.0 && leafy < 1.0) \{
             float2 spot = in.world.xz * f.extra.z;
-            float wave = 0.0;
-            if (!leaf && lies > 0.95 && open > 0.0 && leafy < 1.0)
-                wave = 0.65 * puddle_wave(spot) + 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
             // gfx3d.puddle_from.
             float rest = 1.0 - saturate(f.extra.y);
             float rest4 = rest * rest * rest * rest;
             float from = 0.165 + 0.52 * rest + 0.315 * rest4 * rest4 * rest4 * rest4;
-            puddle = leaf ? 0.0 : smoothstep(from, from + 0.15, wave) * smoothstep(0.95, 0.99, lies) * open * (1.0 - leafy);
+            // The finer half adds 0.35 at most: where that can't fill a
+            // puddle it is not worked out.
+            float wave = 0.65 * puddle_wave(spot);
+            if (wave + 0.35 > from) wave += 0.35 * puddle_wave(spot * 2.03 + float2(17.3, 5.1));
+            puddle = smoothstep(from, from + 0.15, wave) * smoothstep(0.95, 0.99, lies) * open * (1.0 - leafy);
             n = normalize(mix(n, float3(0.0, 1.0, 0.0), puddle));
-            // With puddles, water stands only in them.
             if (f.extra.y > 0.0) pool = puddle;
         }
         // Drops of rain on an item (std.gfx3d.127, gfx3d.beads_in): the
@@ -1433,8 +1433,11 @@ SHADERS := """
                     float facing_eye = max(abs(dot(n, to_eye / away)), 0.001);
                     keeps = 1.0 - smoothstep(0.5, 1.0, away * f.veils[8].x / (90.0 * facing_eye));
                 }
-                float2 drops = ring_slope(in.world.xz, f.veils[0].z, f.veils[8].x);
-                n = normalize(n - float3(drops.x, 0.0, drops.y) * (f.veils[0].w * ringed * keeps));
+                // Too far off for a ring to show, none is worked out.
+                if (keeps > 0.0) \{
+                    float2 drops = ring_slope(in.world.xz, f.veils[0].z, f.veils[8].x);
+                    n = normalize(n - float3(drops.x, 0.0, drops.y) * (f.veils[0].w * ringed * keeps));
+                }
             }
         }
         float3 lit = float3(0.0);
