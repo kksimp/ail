@@ -402,4 +402,17 @@ A worker that goes idle with tasks parked on descriptors is counted where it is 
 (`PK_IOIDLE`), and a queued task is left only to the other idle workers. The hand-over wakes a sleeper on the queue's
 word and no readiness set. Test: `task_park_net` under `strace` with 24 workers (suite `misc`).
 
+## Amendment 2026-12-30 (Windows): a write to a child's input takes what fits
+
+A write to the pipe of a child's input waited in `WriteFile` while the pipe was full, keeping the thread, also with
+`AIL_PARK=1`: with one thread, a server task the child was waiting for never ran. The parent's end of the pipe is now
+in no-wait mode (`PIPE_NOWAIT`), so a full pipe takes nothing, and the writer reads the child's output and parks for 1
+to 16 ms before it looks again, as it does after `EAGAIN` elsewhere. `proc.run` writes its
+input the same way, beside its reads, so a child that answers before it has read more than 16 MiB of input no longer
+stops both, and the time limit holds while the input waits. Tests: `tests/native/run/proc_stdin_unread` and
+`proc_run_big_input`.
+
+Rejected: **named pipes with overlapped writes**, the better answer for latency, and a larger change to `win_launch`
+(ADR 1516, 2026-12-21).
+
 Decided by: AI (delegated, ADR 0076).

@@ -78,3 +78,11 @@ as `drop` ignores refusals elsewhere; the view stays mapped and a later read fau
 
 Rejected: `DiscardVirtualMemory` and `OfferVirtualMemory`. Both are for private committed memory and may lose its
 contents; a file view must keep them.
+
+## Amendment 2026-12-30: `fs.lock` on Windows
+
+`fs.lock` and `fs.unlock` call `VirtualLock` and `VirtualUnlock` over the same whole pages, and an empty range does
+nothing there too (std.fs.43). Until now both failed with `other` on every call, also for an empty range. Windows
+allows a process only a small amount of locked memory by default, so a large `lock` is refused with `other`.
+
+Decided by: AI (delegated, ADR 0076).

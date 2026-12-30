@@ -170,8 +170,8 @@ fn win_dir_slot(h int) int
             return s
     0
 
-## Remember directory `h`, opened from the wide path in `w`.
-fn win_dir_add(h int, w int) bool
+## Remember directory `h`, opened from the wide path in `w`: 0, or a negative `errno`.
+fn win_dir_add(h int, w int) int
     base := os_scratch(OS_WIN_DIRS)
     for i in 0..WIN_DIR_SLOTS
         s := base + WIN_DIR_SIZE * i
@@ -182,6 +182,10 @@ fn win_dir_add(h int, w int) bool
             mut n := 0
             while win_unit(w, n) != 0 and n < 400
                 n += 1
+            # A longer path does not fit in the slot: no listing at all, rather than one of a path cut short.
+            if win_unit(w, n) != 0
+                store64(s, 0)
+                return -36
             copy_bytes(s + 24, w, 2 * n)
             mut o := n
             if n > 0 and win_unit(w, n - 1) != 92
@@ -189,8 +193,8 @@ fn win_dir_add(h int, w int) bool
                 o += 1
             win_put16(s + 24, o, 42)
             win_put16(s + 24, o + 1, 0)
-            return true
-    false
+            return 0
+    -24
 
 fn win_dir_drop(s int)
     f := load64(s + 8)
@@ -231,9 +235,10 @@ fn win_open(path int, flags int, mode int) int
         if not dir
             import_call("CloseHandle", h, 0, 0, 0)
             return -20
-        if not win_dir_add(h, w)
+        added := win_dir_add(h, w)
+        if added < 0
             import_call("CloseHandle", h, 0, 0, 0)
-            return -24
+            return added
     elif flags.bit_and(1024) != 0
         import_call("SetFilePointerEx", h, 0, 0, 2)
     h
@@ -374,10 +379,13 @@ fn win_getdents(fd int, buf int, n int) int
             f := import_call("FindFirstFileW", s + 24, data, 0, 0)
             if f == -1
                 code := import_call("GetLastError", 0, 0, 0, 0)
+                e := win_err()
                 store64(s + 16, 2)
-                if code == 2 or code == 18
+                # Only the root of an empty drive has no entry at all (`C:\*`): any other directory holds `.`. For one of
+                # those "file not found" means that its path is too long, and saying "empty" would lose its files.
+                if code == 18 or code == 2 and win_unit(s + 24, 4) == 0
                     break
-                return win_err()
+                return if code == 2 then -36 else e
             store64(s + 8, f)
             store64(s + 16, 1)
         elif st == 3
@@ -397,7 +405,12 @@ fn win_getdents(fd int, buf int, n int) int
         store64(ent + 8, 0)
         store8(ent + 16, reclen % 256)
         store8(ent + 17, reclen / 256)
-        store8(ent + 18, if win_u32(data).bit_and(16) != 0 then 4 else 8)
+        # A link or junction to a directory is a reparse point: 10, a link, not 4, a directory.
+        attrs := win_u32(data)
+        store8(
+            ent + 18,
+            if attrs.bit_and(16) == 0 then 8 else if attrs.bit_and(1024) != 0 then 10 else 4,
+        )
         copy_bytes(ent + 19, name, nlen + 1)
         at += reclen
         store64(s + 16, 3)
@@ -1142,20 +1155,14 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
     mut ifd := load64(st + 32)
     mut ofd := load64(st + 40)
     mut efd := load64(st + 48)
+    # The input goes in beside the reads below, never waiting for room: a child that writes a lot before it has read
+    # all of it, or never reads it, holds up neither the reads nor the time limit.
+    mut sent := 0
     if ilen > 0
-        # Larger inputs go in pieces of 1 MiB.
-        mut sent := 0
-        while sent < ilen
-            mut piece := ilen - sent
-            if piece > 1048576
-                piece = 1048576
-            tw := win_tmp() + 32
-            store64(tw, 0)
-            if import_call("WriteFile", ifd, input + 16 + sent, piece, tw, 0) == 0
-                break
-            sent += win_u32(tw)
-    win_close_h(ifd)
-    ifd = 0
+        win_pipe_nowait(ifd)
+    else
+        win_close_h(ifd)
+        ifd = 0
     mut ob := str_new(PROC_CHUNK, 0)
     mut oc := PROC_CHUNK
     mut on := 0
@@ -1167,11 +1174,32 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
         deadline = time_mono_ms() + limit
     mut timed_out := false
     mut gone := false
-    while ofd != 0 or efd != 0
+    while ofd != 0 or efd != 0 or ifd != 0
         if deadline >= 0 and time_mono_ms() >= deadline
             timed_out = true
             break
         mut moved := false
+        while ifd != 0
+            tw := win_tmp() + 32
+            store64(tw, 0)
+            ok := import_call(
+                "WriteFile",
+                ifd,
+                input + 16 + sent,
+                (ilen - sent).min(32768),
+                tw,
+                0,
+            ) != 0
+            n := win_u32(tw)
+            sent += n
+            if n > 0
+                moved = true
+            # All of it is in, the child's end is closed, or the child has ended with it unread.
+            if not ok or sent == ilen or n == 0 and gone
+                win_close_h(ifd)
+                ifd = 0
+            elif n == 0
+                break
         if ofd != 0
             if on == oc
                 ob = proc_widen(ob, on, oc)
@@ -1200,6 +1228,8 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
                 win_nap(2)
             gone = true
         mw_check(mw, proc)
+    if ifd != 0
+        win_close_h(ifd)
     win_close_h(ofd)
     win_close_h(efd)
     # std.proc.22: a child over its memory limit is watched until it exits.
@@ -1236,6 +1266,12 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
     r
 
 # ---- a started child (std.proc.4-7) ----
+
+## Make writes to the pipe `h` take what fits and return (`PIPE_NOWAIT`), not wait for room.
+fn win_pipe_nowait(h int)
+    t := win_tmp()
+    store64(t, 1)
+    import_call("SetNamedPipeHandleState", h, t, 0, 0)
 
 ## Whether pipe `h` has something to read, or has ended (a read then reports it).
 fn win_pipe_ready(h int) bool

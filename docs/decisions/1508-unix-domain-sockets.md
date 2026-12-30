@@ -41,3 +41,12 @@ only, so Allium refused `unix:` backends and listeners.
 - **`fs.IoError` as the failure type** (the issue's sketch). Every other `std.net` call fails with `NetError`, and
   the kinds (`refused`, `timed_out`, `bind`) are network kinds.
 - **Linux abstract names** (a leading NUL). Not portable and not asked for; a NUL in the path is `bad_url`.
+
+## Amendment 2026-12-30: a stale socket file on Windows
+
+`listen_unix` replaces a socket file nobody listens on there too, so a server that ended starts again without
+removing the file itself. A socket file is a reparse point with the tag `IO_REPARSE_TAG_AF_UNIX`; anything else is
+left alone. Three refused connects over 100 ms count as nobody listening, not one: Winsock may refuse a connect to a
+listener whose queue is full. `tests/native/run/net_unix.ail` had not run on Windows before.
+
+Decided by: AI (delegated, ADR 0076).

@@ -397,10 +397,10 @@ fn main() !
 **std.fs.43** — `drop(view bytes, at int, n int)` lets the system take the pages of the range out of memory
 (`madvise` with `MADV_DONTNEED`; on Windows `VirtualUnlock`, which takes the pages out of the working set): the
 mapping is private and read-only, so a page touched again is read from the file again with the same contents. `lock(view bytes, at int, n int) ! IoError` pins the pages of the range in
-memory (`mlock`) so that the system does not page them out, and `unlock(view, at, n) ! IoError` releases the pin
+memory (`mlock`; on Windows `VirtualLock`) so that the system does not page them out, and `unlock(view, at, n) ! IoError` releases the pin
 (`munlock`). The range is clipped to the view and widened to whole pages as in `std.fs.42`, and an empty range
 does nothing, and on bytes that are not a view `drop` does nothing. A `lock` the system refuses (the limit on locked memory, no permission) fails with the kind of its
-error; on Windows `lock` and `unlock` fail with kind `other`. None changes what a view
+error; on Windows that kind is `other`. None changes what a view
 holds. They need `fs` like the other `fs` functions and are experimental in 0.3. *(ADR 1331)*
 
 ```ail norun rules=std.fs.43
@@ -3301,7 +3301,7 @@ fn main() !
 
 **std.net.109** — `connect_unix(path str) Conn ! NetError` and `connect_unix_within(path str, ms int) Conn ! NetError` connect to the Unix-domain stream socket at `path` (Linux, macOS, Windows 10 and later), giving up after `ms` or the default connect time. The `Conn` is the TCP one: reads, writes, `set_timeout` and `close` behave as std.net.12 says. Its `peer()` is `unix:PATH`; A path that is empty, holds a NUL byte, or is longer than the system's limit (107 bytes, 103 on macOS) fails with kind `bad_url`; no socket at the path is `not_found`, a socket nobody listens on `refused`. The call needs write access to `path` under the program's `fs` policy and has the `net`, `io` and `fs` effects. *(ADR 1508)*
 
-**std.net.110** — `listen_unix(path str) Listener ! NetError` creates a Unix-domain stream socket file at `path` and listens on it; `accept` gives `Conn`s as a TCP listener does, and `l.addr()` is `unix:PATH`. An accepted connection's `peer()` is `unix:` (the client has no name). The socket file stays after `close`; a later `listen_unix` replaces a socket file that nobody listens on (Linux and macOS), but never another kind of file or a live socket (kind `bind`). File permissions follow the umask. Path rules, policy and effects are those of std.net.109. *(ADR 1508)*
+**std.net.110** — `listen_unix(path str) Listener ! NetError` creates a Unix-domain stream socket file at `path` and listens on it; `accept` gives `Conn`s as a TCP listener does, and `l.addr()` is `unix:PATH`. An accepted connection's `peer()` is `unix:` (the client has no name). The socket file stays after `close`; a later `listen_unix` replaces a socket file that nobody listens on, but never another kind of file or a live socket (kind `bind`). File permissions follow the umask. Path rules, policy and effects are those of std.net.109. *(ADR 1508)*
 
 ```ail rules=std.net.109,std.net.110
 use std.fs

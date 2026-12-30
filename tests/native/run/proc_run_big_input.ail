@@ -1,0 +1,37 @@
+# std.proc.1: `proc.run` with more input than a pipe holds. A child that answers as it reads gets all of it, one that
+# never reads it is ended by the time limit, and one that ends early leaves the rest unread.
+use std.env
+use std.io
+use std.proc
+use std.time
+
+SIZE := 20000000
+
+fn child(how str)
+    if how == "answer"
+        # More output than a pipe holds, before the first read.
+        print("y".repeat(3000000))
+        print(io.read_all().len())
+    elif how == "sleep"
+        time.sleep_ms(20000)
+    else
+        print("done")
+
+fn ask(how str) str
+    mut opts := proc.options()
+    opts.input = "x".repeat(SIZE)
+    opts.timeout_ms = if how == "sleep" then 1000 else 60000
+    began := time.mono_ns()
+    out := proc.run_with(env.program(), [how], opts) else err
+        return "{err.kind} soon {time.since_ms(began) < 15000}"
+    lines := out.out.trim().lines()
+    "{out.status} {lines.len()} {lines[0].len()} {lines.last() else ""}"
+
+fn main()
+    args := env.args()
+    if args.len() == 1
+        child(args[0])
+        return
+    print("answer: {ask("answer").split(" ").last() else ""}")
+    print("sleep: {ask("sleep")}")
+    print("early: {ask("early")}")
