@@ -409,6 +409,7 @@ fn Run.executables(mut self, target str, runner str)
         chunks[i % jobs].push(cases[i])
     mut kids := List[proc.Child]()
     mut given := List[List[str]]()
+    mut errs := List[str]()
     mut k := 0
     for chunk in chunks
         if chunk.len() > 0
@@ -423,16 +424,18 @@ fn Run.executables(mut self, target str, runner str)
             # Through `sh`: Windows can't start the script `ail` itself.
             c := proc.start("sh", [
                 "-c",
-                "exec {BIN} run tools/gate/nativex.ail --chunk {list}",
+                "exec {BIN} run tools/gate/nativex.ail --chunk {list} 2> {list}.err",
             ]) else err
                 self.red("native executables", "can't start a chunk: {err}")
                 continue
             kids.push(move c)
             given.push(chunk)
+            errs.push("{list}.err")
         k += 1
     while kids.len() > 0
         kid := kids.pop() else break
         asked := given.pop() else break
+        err_file := errs.pop() else break
         mut ran := Set[str]()
         mut why := List[str]()
         for line in kid.out
@@ -453,7 +456,7 @@ fn Run.executables(mut self, target str, runner str)
         if status != 0 or not missing.is_empty()
             self.red(
                 "native executables",
-                "a chunk ended with exit {status}; {missing.len()} of its {asked.len()} programs did not run: {missing.take(5).join(" ")}",
+                "a chunk ended with exit {status}; {missing.len()} of its {asked.len()} programs did not run: {missing.take(5).join(" ")}{stderr_head(slurp(err_file))}",
             )
 
 ## Each tests/native/stack/NAME.ail against NAME.out and the first line of NAME.err (err.trap.1, ADR 0535).
