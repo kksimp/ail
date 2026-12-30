@@ -186,6 +186,10 @@ fn mesh_vertex(shadows bool, lit bool, bends bool, drinks bool = false) List[int
     out_tint := m.id()
     in_rest := m.id()
     out_ambient := m.id()
+    # What the item gives off, beside it: neither the light probes nor a
+    # mirrored sky has it (std.gfx3d.94, std.gfx3d.48).
+    out_glow := m.id()
+    out_f_t := m.id()
     out_sun := m.id()
     sixteen := m.id()
     eight := m.id()
@@ -229,6 +233,7 @@ fn mesh_vertex(shadows bool, lit bool, bends bool, drinks bool = false) List[int
         seen.push(out_s)
     if lit
         seen.push(out_world)
+        seen.push(out_glow)
     if bends
         seen.extend([in_joints, in_weights])
     # OpCapability Shader; OpMemoryModel Logical GLSL450; OpEntryPoint Vertex.
@@ -258,6 +263,11 @@ fn mesh_vertex(shadows bool, lit bool, bends bool, drinks bool = false) List[int
     m.op(71, [out_tint, 30, 7])
     m.op(71, [in_rest, 30, 12])
     m.op(71, [out_ambient, 30, 8])
+    if lit
+        # The fourth part of the same place: Component is 31.
+        m.op(71, [out_glow, 30, 8])
+        m.op(71, [out_glow, 31, 3])
+        m.op(71, [out_glow, 14])
     m.op(71, [out_sun, 30, 9])
     for flat in [out_mat, out_color, out_dir, out_ambient, out_sun]
         m.op(71, [flat, 14])
@@ -312,6 +322,9 @@ fn mesh_vertex(shadows bool, lit bool, bends bool, drinks bool = false) List[int
     m.op(59, [in_v3, in_tint, 1])
     m.op(59, [out_v3_t, out_tint, 3])
     m.op(59, [out_v3_t, out_ambient, 3])
+    if lit
+        m.op(32, [out_f_t, 3, b.float_t])
+        m.op(59, [out_f_t, out_glow, 3])
     m.op(59, [out_v3_t, out_sun, 3])
     m.op(43, [b.int_t, sixteen, 16])
     m.op(43, [b.int_t, eight, 8])
@@ -549,6 +562,8 @@ fn mesh_vertex(shadows bool, lit bool, bends bool, drinks bool = false) List[int
         emit(mut m, 142, b.v3, [colors[1], plain]),
         all,
     ])])
+    if lit
+        m.op(62, [out_glow, glow])
     m.op(62, [out_mat, given[8]])
     m.op(62, [out_uv, emit(mut m, 61, v2, [in_uv])])
     if shadows
@@ -953,10 +968,14 @@ fn mesh_fragment(
     in_dir := m.id()
     in_tint := m.id()
     in_ambient := m.id()
+    in_glow := m.id()
+    in_f_t := m.id()
     in_sun := m.id()
     flat_v4 := m.id()
     mut entry_args := [4, entry, MAIN_A, 0, in_n, out_c, in_uv, in_color, in_dir, in_tint]
     entry_args.extend([in_ambient, in_sun])
+    if lit
+        entry_args.push(in_glow)
     if shadows
         entry_args.push(in_s)
     if lit
@@ -989,6 +1008,9 @@ fn mesh_fragment(
         over: m.id(),
         all: m.id(),
         half: m.id(),
+        codes: m.id(),
+        per_code: m.id(),
+        least: m.id(),
     )
     # Where nothing else declares the pixel's place, dithering does.
     grained := lamps.grainc.len() > 0 and not lamps.framed and not cutting
@@ -1008,6 +1030,10 @@ fn mesh_fragment(
     m.op(71, [in_ambient, 30, 8])
     m.op(71, [in_sun, 30, 9])
     m.op(71, [in_ambient, 14])
+    if lit
+        m.op(71, [in_glow, 30, 8])
+        m.op(71, [in_glow, 31, 3])
+        m.op(71, [in_glow, 14])
     m.op(71, [in_sun, 14])
     # A ground of layers reads an array of pictures at set 0 instead.
     if layered
@@ -1196,6 +1222,9 @@ fn mesh_fragment(
     m.op(59, [in_v3, in_dir, 1])
     m.op(59, [in_v3, in_tint, 1])
     m.op(59, [in_v3, in_ambient, 1])
+    if lit
+        m.op(32, [in_f_t, 1, b.float_t])
+        m.op(59, [in_f_t, in_glow, 1])
     m.op(59, [in_v3, in_sun, 1])
     m.op(59, [out_v4_t, out_c, 3])
     if cutting
@@ -1282,6 +1311,9 @@ fn mesh_fragment(
     mut fin_whole := 0
     mut fade_code := 0
     mut cut_at := 0
+    mut edge_share := 0
+    # The item's cut-off without its fade, whatever the shader throws away.
+    mut cut_off := 0
     mut pond := 0
     mut foam := 0
     mut water_slot := 0
@@ -1362,6 +1394,21 @@ fn mesh_fragment(
                 [fade_code, fades.four],
             )])
             cut_at = cut_w
+            # Only with its effect bit: a cut-out seen edge-on (std.gfx3d.128).
+            if (extras & gfx3d.EXTRA_EDGE) != 0
+                edge_step, plain := edge_of(mut m, b, glsl, fades, fade_code)
+                fade_code = plain
+                edge_share = edge_keep(
+                    mut m,
+                    b,
+                    d.bool_t,
+                    glsl,
+                    fades,
+                    edge_step,
+                    emit(mut m, 61, b.v3, [lamps.in_world]),
+                    emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c0])]),
+                )
+        cut_off = cut_w
         holes := emit(mut m, 186, d.bool_t, [cut_w, b.zero])
         # A ground's mat.w is how often its layers repeat, and back faces of a
         # solid are not drawn.
@@ -1510,7 +1557,7 @@ fn mesh_fragment(
             )
         wet = b.zero
         if lamps.lawn
-            lawn_kept(mut m, b, d, mut lamps, glsl)
+            lawn_kept(mut m, b, d, mut lamps, glsl, cut: (if layered then 0 else cut_off))
         if takes
             # How much of the wetness the item takes (gfx3d.rain_taken):
             # OpFOrdGreaterThanEqual 190, GLSL.std.450 Floor 8. Its picture is
@@ -1627,10 +1674,12 @@ fn mesh_fragment(
             if lamps.puddles
                 mut pooled := emit(mut m, 186, d.bool_t, [level, lamps.pudc[6]])
                 if not layered and not veiled
-                    pooled = emit(mut m, 167, d.bool_t, [pooled, emit(mut m, 188, d.bool_t, [
-                        emit(mut m, 81, b.float_t, [mat, 3]),
-                        b.zero,
-                    ])])
+                    pooled = emit(mut m, 167, d.bool_t, [pooled, emit(
+                        mut m,
+                        188,
+                        d.bool_t,
+                        [cut_off, b.zero],
+                    )])
                 need = emit(mut m, 166, d.bool_t, [need, pooled])
             if soaks
                 need = emit(mut m, 166, d.bool_t, [need, emit(
@@ -1839,7 +1888,7 @@ fn mesh_fragment(
             )])
             if not layered and not veiled
                 lamps.snow = emit(mut m, 133, b.float_t, [lamps.snow, emit(mut m, 169, b.float_t, [
-                    emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero]),
+                    emit(mut m, 186, d.bool_t, [cut_off, b.zero]),
                     emit(mut m, 12, b.float_t, [
                         glsl,
                         43,
@@ -1921,10 +1970,12 @@ fn mesh_fragment(
             # Its pattern only where a puddle can lie.
             mut lay := emit(mut m, 186, d.bool_t, [level, lamps.pudc[6]])
             if not layered and not veiled
-                lay = emit(mut m, 167, d.bool_t, [lay, emit(mut m, 188, d.bool_t, [
-                    emit(mut m, 81, b.float_t, [mat, 3]),
-                    b.zero,
-                ])])
+                lay = emit(mut m, 167, d.bool_t, [lay, emit(
+                    mut m,
+                    188,
+                    d.bool_t,
+                    [cut_off, b.zero],
+                )])
             if lamps.cover
                 lay = emit(mut m, 167, d.bool_t, [lay, emit(
                     mut m,
@@ -2008,7 +2059,7 @@ fn mesh_fragment(
             if not layered and not veiled
                 # No puddle stands on a cut-out (std.gfx3d.123).
                 lamps.puddle = emit(mut m, 169, b.float_t, [
-                    emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero]),
+                    emit(mut m, 186, d.bool_t, [cut_off, b.zero]),
                     b.zero,
                     lamps.puddle,
                 ])
@@ -2115,7 +2166,7 @@ fn mesh_fragment(
                 [b.one, lamps.lawn_share],
             )])
         if not layered and not veiled
-            leaf := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero])
+            leaf := emit(mut m, 186, d.bool_t, [cut_off, b.zero])
             film = emit(mut m, 169, b.float_t, [
                 leaf,
                 if soaks then emit(mut m, 133, b.float_t, [wet, soak]) else b.zero,
@@ -2649,7 +2700,12 @@ fn mesh_fragment(
             )
     sun := emit(mut m, 61, b.v3, [in_sun])
     mut ambient := emit(mut m, 61, b.v3, [in_ambient])
+    mut own_glow := 0
     if lit
+        # What a thing gives off itself is no light of its place.
+        gives := emit(mut m, 61, b.float_t, [in_glow])
+        own_glow = emit(mut m, 80, b.v3, [gives, gives, gives])
+        ambient = emit(mut m, 131, b.v3, [ambient, own_glow])
         # A sky's light: less of it from below, by the block's sixth vector
         # (std.gfx3d.44). ambient - under * (0.5 - 0.5 * n.y).
         more := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, lamps.nth[6]])])
@@ -2662,6 +2718,11 @@ fn mesh_fragment(
         # OpFunctionCall is 57.
         world_at := emit(mut m, 61, b.v3, [lamps.in_world])
         ambient = emit(mut m, 57, b.v3, [probed.light, world_at, unit, ambient])
+    # What a mirrored sky is made of: the light of the sky alone.
+    mut plain_sky := emit(mut m, 61, b.v3, [in_ambient])
+    if lit
+        plain_sky = emit(mut m, 131, b.v3, [plain_sky, own_glow])
+        ambient = emit(mut m, 129, b.v3, [ambient, own_glow])
     mut total := emit(mut m, 129, b.v3, [ambient, emit(mut m, 142, b.v3, [sun, added])])
     if lit and lamps.finishes
         # Skin (std.gfx3d.92): the sun's light begins past the edge of its
@@ -2914,7 +2975,7 @@ fn mesh_fragment(
             shine,
             gloss,
             sun,
-            emit(mut m, 61, b.v3, [in_ambient]),
+            plain_sky,
             facing,
             through,
             backdrop,
@@ -3085,7 +3146,10 @@ fn mesh_fragment(
         # After every sample, so that a discarded pixel takes no part in
         # derivatives. OpSelectionMerge 247, OpKill 252; OpFOrdLessThan 184.
         alpha := emit(mut m, 81, b.float_t, [texel, 3])
-        cutoff := cut_at
+        # Edge-on it rises to 1 (std.gfx3d.128). GLSL.std.450 FMix 46.
+        mut cutoff := cut_at
+        if edge_share != 0
+            cutoff = emit(mut m, 12, b.float_t, [glsl, 46, b.one, cut_at, edge_share])
         mut hole := emit(mut m, 184, d.bool_t, [alpha, cutoff])
         if covered
             # A cut-out's edge (std.gfx3d.47): the alpha written says how much
@@ -3099,7 +3163,7 @@ fn mesh_fragment(
                 emit(mut m, 209, b.float_t, [alpha]),
                 lamps.tiny,
             ])
-            inside := emit(mut m, 12, b.float_t, [
+            within := emit(mut m, 12, b.float_t, [
                 glsl,
                 43,
                 emit(mut m, 129, b.float_t, [
@@ -3112,6 +3176,12 @@ fn mesh_fragment(
                 b.zero,
                 b.one,
             ])
+            inside := if edge_share != 0 then emit(
+                mut m,
+                133,
+                b.float_t,
+                [within, edge_share],
+            ) else within
             cut := emit(mut m, 186, d.bool_t, [cutoff, b.zero])
             hole = emit(mut m, 167, d.bool_t, [cut, emit(mut m, 188, d.bool_t, [inside, b.zero])])
             out = emit(mut m, 80, b.v4, [r, g, bl, emit(
@@ -3120,6 +3190,13 @@ fn mesh_fragment(
                 b.float_t,
                 [cut, inside, b.one],
             )])
+        elif edge_share != 0
+            hole = emit(mut m, 166, d.bool_t, [hole, emit(
+                mut m,
+                184,
+                d.bool_t,
+                [edge_share, lamps.half],
+            )])
         if fringed and lamps.finishes
             # The soft edge of a cut-out (std.gfx3d.113): the pixels its
             # cutoff leaves out, each as see-through as its alpha is under
@@ -3127,7 +3204,7 @@ fn mesh_fragment(
             # first draw left some (std.gfx3d.47). OpLogicalOr 166,
             # OpFOrdLessThanEqual 188, OpFOrdGreaterThanEqual 190, OpFwidth
             # 209; GLSL.std.450 FMin 37, FMax 40.
-            edge_share := emit(mut m, 133, b.float_t, [
+            soft_share := emit(mut m, 133, b.float_t, [
                 emit(mut m, 12, b.float_t, [
                     glsl,
                     37,
@@ -3139,7 +3216,12 @@ fn mesh_fragment(
                     ])]),
                     b.one,
                 ]),
-                lamps.fringe,
+                if edge_share != 0 then emit(
+                    mut m,
+                    133,
+                    b.float_t,
+                    [lamps.fringe, edge_share],
+                ) else lamps.fringe,
             ])
             edge_wide := emit(mut m, 12, b.float_t, [
                 glsl,
@@ -3156,9 +3238,9 @@ fn mesh_fragment(
             ])
             hole = emit(mut m, 166, d.bool_t, [
                 emit(mut m, 190, d.bool_t, [within, b.one]),
-                emit(mut m, 188, d.bool_t, [edge_share, b.zero]),
+                emit(mut m, 188, d.bool_t, [soft_share, b.zero]),
             ])
-            out = emit(mut m, 80, b.v4, [r, g, bl, edge_share])
+            out = emit(mut m, 80, b.v4, [r, g, bl, soft_share])
         # OpLogicalOr 166.
         hole = emit(mut m, 166, d.bool_t, [hole, fade_gone(
             mut m,
@@ -3254,7 +3336,8 @@ fn mesh_fragment(
         probed_function(mut m, b, d, probed, glsl)
     finish(m)
 
-## The numbers the code of a fade needs: 2, 4, a quarter, 16.5, 32 and 0.5.
+## The numbers the code of a fade needs: 2, 4, a quarter, 16.5, 32 and 0.5;
+## and those of `edge_on` (std.gfx3d.128): 64, 1/64 and 1e-20.
 struct Fades
     two int
     four int
@@ -3262,6 +3345,9 @@ struct Fades
     over int
     all int
     half int
+    codes int
+    per_code int
+    least int
 
 fn declare_fades(mut m Module, b Base, f Fades)
     m.op(43, [b.float_t, f.two, 0x40000000])
@@ -3270,6 +3356,60 @@ fn declare_fades(mut m Module, b Base, f Fades)
     m.op(43, [b.float_t, f.over, 0x41840000])
     m.op(43, [b.float_t, f.all, 0x42000000])
     m.op(43, [b.float_t, f.half, 0x3F000000])
+    m.op(43, [b.float_t, f.codes, 0x42800000])
+    m.op(43, [b.float_t, f.per_code, 0x3C800000])
+    m.op(43, [b.float_t, f.least, 0x1E3CE508])
+
+## The step of `Instance.edge_on` in what `fade_of` found (`gfx3d.EDGE_STEP`),
+## and the fade's own code without it.
+fn edge_of(mut m Module, b Base, glsl int, f Fades, code int)(int, int)
+    step := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 133, b.float_t, [code, f.per_code])])
+    (step, emit(mut m, 131, b.float_t, [code, emit(mut m, 133, b.float_t, [step, f.codes])]))
+
+## `gfx3d.edge_share` of a pixel at `world`, by the plane of its own triangle,
+## which the places of its neighbours tell: 1 for step 0, for one test. OpDPdx
+## 207, OpDPdy 208; OpPhi 245, OpBranch 249; GLSL.std.450 Cross 68, Normalize
+## 69, Length 66.
+fn edge_keep(mut m Module, b Base, bool_t int, glsl int, f Fades, step int, world int, eye int) int
+    # Asked before the test: a derivative has to be the same for all four
+    # pixels of a square.
+    px := emit(mut m, 207, b.v3, [world])
+    py := emit(mut m, 208, b.v3, [world])
+    before := m.id()
+    m.op(249, [before])
+    m.op(248, [before])
+    on := emit(mut m, 186, bool_t, [step, b.zero])
+    some := m.id()
+    after := m.id()
+    m.op(247, [after, 0])
+    m.op(250, [on, some, after])
+    m.op(248, [some])
+    plane := emit(mut m, 12, b.v3, [glsl, 68, px, py])
+    # normalize(eye - world * w): with w = 0 the eye is already the direction.
+    sight := emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 131, b.v3, [
+        emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2]),
+        emit(mut m, 142, b.v3, [world, emit(mut m, 81, b.float_t, [eye, 3])]),
+    ])])
+    facing := emit(mut m, 136, b.float_t, [
+        emit(mut m, 12, b.float_t, [glsl, 4, emit(mut m, 148, b.float_t, [plane, sight])]),
+        emit(mut m, 12, b.float_t, [
+            glsl,
+            40,
+            emit(mut m, 12, b.float_t, [glsl, 66, plane]),
+            f.least,
+        ]),
+    ])
+    over := emit(mut m, 136, b.float_t, [emit(mut m, 133, b.float_t, [facing, f.all]), step])
+    share := emit(mut m, 12, b.float_t, [
+        glsl,
+        43,
+        emit(mut m, 133, b.float_t, [emit(mut m, 131, b.float_t, [over, b.one]), f.two]),
+        b.zero,
+        b.one,
+    ])
+    m.op(249, [after])
+    m.op(248, [after])
+    emit(mut m, 245, b.float_t, [b.one, before, share, some])
 
 ## The fade code in the number `held` a record has for the cut-off
 ## (`gfx3d.FADE_STEP`): 0 for a sky, whose number is under 0. GLSL.std.450
@@ -3948,7 +4088,7 @@ fn has_map(mut m Module, b Base, d Depth, l Lamps, mat int, bit int) int
 ## writes no color, only the alpha of a lit cut-out's shader (std.gfx3d.47),
 ## the share of the pixel that is inside, which the pipeline turns into the
 ## samples whose depth is written.
-pub fn cut_fragment_words(covered bool = false) List[int]
+pub fn cut_fragment_words(covered bool = false, edged bool = false) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     in_uv := m.id()
@@ -3967,11 +4107,19 @@ pub fn cut_fragment_words(covered bool = false) List[int]
     out_v4_t := m.id()
     half := m.id()
     tiny := m.id()
+    in_world := m.id()
+    in_v3 := m.id()
+    frame := m.id()
+    frame_t := m.id()
+    frame_ptr := m.id()
+    u_v4 := m.id()
     m.op(17, [1])
     # OpExtInstImport "GLSL.std.450".
     m.op(11, [glsl, 0x4C534C47, 0x6474732E, 0x3035342E, 0])
     m.op(14, [0, 1])
-    if covered
+    if edged
+        m.op(15, [4, entry, MAIN_A, 0, in_uv, in_mat, out_c, in_world])
+    elif covered
         m.op(15, [4, entry, MAIN_A, 0, in_uv, in_mat, out_c])
     else
         m.op(15, [4, entry, MAIN_A, 0, in_uv, in_mat])
@@ -3983,6 +4131,14 @@ pub fn cut_fragment_words(covered bool = false) List[int]
     m.op(71, [picture, 33, 0])
     if covered
         m.op(71, [out_c, 30, 0])
+    if edged
+        # Where the pixel is, and the eye: the first vector of the frame's
+        # block, at set 1, binding 3.
+        m.op(71, [in_world, 30, 3])
+        m.op(71, [frame_t, 3])
+        m.op(72, [frame_t, 0, 35, 0])
+        m.op(71, [frame, 34, 1])
+        m.op(71, [frame, 33, 3])
     decorate_block(mut m, b)
     declare_types(mut m, b)
     m.op(20, [bool_t])
@@ -4001,6 +4157,14 @@ pub fn cut_fragment_words(covered bool = false) List[int]
         # 0.5 and 1e-6, as the lit shader has them.
         m.op(43, [b.float_t, half, 0x3F000000])
         m.op(43, [b.float_t, tiny, 0x358637BD])
+    if edged
+        m.op(32, [in_v3, 1, b.v3])
+        m.op(59, [in_v3, in_world, 1])
+        # OpTypeStruct 30; the block's storage class, Uniform, is 2.
+        m.op(30, [frame_t, b.v4])
+        m.op(32, [frame_ptr, 2, frame_t])
+        m.op(59, [frame_ptr, frame, 2])
+        m.op(32, [u_v4, 2, b.v4])
     fades := Fades(
         two: m.id(),
         four: m.id(),
@@ -4008,6 +4172,9 @@ pub fn cut_fragment_words(covered bool = false) List[int]
         over: m.id(),
         all: m.id(),
         half: m.id(),
+        codes: m.id(),
+        per_code: m.id(),
+        least: m.id(),
     )
     declare_fades(mut m, b, fades)
     m.op(54, [b.void_t, entry, 0, b.fn_t])
@@ -4018,13 +4185,31 @@ pub fn cut_fragment_words(covered bool = false) List[int]
     mat := emit(mut m, 61, b.v4, [in_mat])
     # Without the code of a fade (std.gfx3d.108), which leaves shadows alone.
     held := emit(mut m, 81, b.float_t, [mat, 3])
-    cutoff := emit(mut m, 131, b.float_t, [held, emit(mut m, 133, b.float_t, [
-        fade_of(mut m, b, glsl, fades, held),
-        fades.four,
-    ])])
+    code := fade_of(mut m, b, glsl, fades, held)
+    mut cutoff := emit(mut m, 131, b.float_t, [held, emit(
+        mut m,
+        133,
+        b.float_t,
+        [code, fades.four],
+    )])
     mut hole := emit(mut m, 184, bool_t, [alpha, cutoff])
     mut inside := b.one
     if covered
+        mut share := 0
+        if edged
+            # What is seen edge-on is left out here too (std.gfx3d.128).
+            step, _ := edge_of(mut m, b, glsl, fades, code)
+            share = edge_keep(
+                mut m,
+                b,
+                bool_t,
+                glsl,
+                fades,
+                step,
+                emit(mut m, 61, b.v3, [in_world]),
+                emit(mut m, 61, b.v4, [emit(mut m, 65, u_v4, [frame, b.c0])]),
+            )
+            cutoff = emit(mut m, 12, b.float_t, [glsl, 46, b.one, cutoff, share])
         # The same sum as the lit shader's, so that the same samples are
         # written. OpFwidth 209, OpFOrdLessThanEqual 188.
         wide := emit(mut m, 12, b.float_t, [glsl, 40, emit(mut m, 209, b.float_t, [alpha]), tiny])
@@ -4038,6 +4223,8 @@ pub fn cut_fragment_words(covered bool = false) List[int]
             b.zero,
             b.one,
         ])
+        if edged
+            inside = emit(mut m, 133, b.float_t, [inside, share])
         hole = emit(mut m, 188, bool_t, [inside, b.zero])
     gone := m.id()
     kept := m.id()
@@ -4481,8 +4668,9 @@ fn lawn_int(b Base, l Lamps, v int) int
 
 ## What a pixel keeps of its lit color where it lies on a field's ground
 ## (std.gfx3d.115), `lawn_rgb`, and how much of the place is that ground,
-## `lawn_share`: `gfx3d.grass_lawn` of its place.
-fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
+## `lawn_share`: `gfx3d.grass_lawn` of its place. All of it where `cut`, an
+## item's cut-off (0 for none), is over 0 (`gfx3d.Instance.stands`).
+fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int, cut int = 0)
     f := b.float_t
     world := emit(mut m, 61, b.v3, [l.in_world])
     wx := emit(mut m, 81, f, [world, 0])
@@ -4526,6 +4714,14 @@ fn lawn_kept(mut m Module, b Base, d Depth, mut l Lamps, glsl int)
         ])]),
         lawn_int(b, l, 31),
     ])
+    if cut != 0
+        # OpFOrdGreaterThan 186, OpLogicalNot 168.
+        ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 168, d.bool_t, [emit(
+            mut m,
+            186,
+            d.bool_t,
+            [cut, b.zero],
+        )])])
     ok = emit(mut m, 167, d.bool_t, [ok, emit(mut m, 173, d.bool_t, [which, b.c0])])
     # Off every field's cell the pixel keeps its color and reads no more.
     m.op(62, [l.lawn_out, emit(mut m, 80, b.v3, [b.one, b.one, b.one])])
@@ -14501,8 +14697,15 @@ pub fn heap_fragment_words() List[int]
     pattern := (s.e(61, flat_t, [pattern_at]), v2)
     noise := s.e(61, deep_t, [noise_at])
     spot := s.e(61, s.v4, [coord])
-    sx := s.part(spot, 0)
-    sy := s.part(spot, 1)
+    # Which texel of the picture: gfx3d.HeapTurn. OpBitwiseAnd is 199 and
+    # OpShiftRightArithmetic 195.
+    code := s.to_i(s.add(p[31], s.f(0.5)))
+    side := s.to_f(s.e(199, s.int_t, [code, s.i(7)]))
+    column := s.to_f(s.e(199, s.int_t, [s.e(195, s.int_t, [code, s.i(3)]), s.i(7)]))
+    row := s.to_f(s.e(195, s.int_t, [code, s.i(6)]))
+    half := s.f(0.5)
+    sx := s.add(s.add(s.mul(s.floor(s.part(spot, 0)), side), column), half)
+    sy := s.add(s.add(s.mul(s.floor(s.part(spot, 1)), side), row), half)
     way := s.unit(s.vadd(
         s.vadd(s.vec3(p[0], p[1], p[2]), s.scaled(s.vec3(p[4], p[5], p[6]), sx)),
         s.scaled(s.vec3(p[8], p[9], p[10]), sy),
@@ -14652,6 +14855,96 @@ pub fn heap_fragment_words() List[int]
         s.part(light, 2),
         s.mul(hides, shown),
     ])])
+    s.b(253, [])
+    s.b(56, [])
+    s.words(lead)
+
+## The fragment shader that fills the clouds' small picture from the quarter of
+## it that a frame worked out, at set 0, and from the picture before, at set 2
+## (std.gfx3d.151). The push constants are `gfx3d.HeapTurn.fill`. The clouds
+## are taken to be 0.15 of the way through their layer.
+pub fn heap_fill_fragment_words() List[int]
+    mut s := Sh(marks: [], head: [], body: [], next: 1)
+    lead, coord, out_color, push := s.heap_start(6)
+    small_t, held_t, part_at := s.heap_picture(0, 1)
+    before_at := s.id()
+    s.mark(71, [before_at, 34, 2])
+    s.mark(71, [before_at, 33, 0])
+    before_ptr := s.id()
+    s.h(32, [before_ptr, 0, held_t])
+    s.h(59, [before_ptr, before_at, 0])
+    v2 := s.id()
+    s.h(23, [v2, s.float_t, 2])
+    iv2 := s.id()
+    s.h(23, [iv2, s.int_t, 2])
+    zero := s.f(0.0)
+    one := s.f(1.0)
+    half := s.f(0.5)
+    tiny := s.f(0.0001)
+    p := s.heap_push(push, 6)
+    part := s.e(61, held_t, [part_at])
+    before := s.e(61, held_t, [before_at])
+    spot := s.e(61, s.v4, [coord])
+    at := [s.part(spot, 0), s.part(spot, 1)]
+    # The guess at how far away the clouds are.
+    up := s.add(p[12], s.add(s.mul(p[13], at[0]), s.mul(p[14], at[1])))
+    rise := s.pick(s.less(s.ext(4, s.float_t, [up]), tiny), tiny, up)
+    begin := s.div(p[15], rise)
+    end := s.div(s.add(p[15], p[16]), rise)
+    first := s.most(s.least(begin, end), zero)
+    last := s.least(s.most(begin, end), s.add(first, s.mul(p[16], s.f(6.0))))
+    meets := s.less(first, last)
+    t := s.add(first, s.mul(s.sub(last, first), s.f(0.15)))
+    # Where that was in the picture before.
+    mut lines := List[int]()
+    for k in 0..3
+        o := k * 4
+        sum := s.add(p[o], s.add(s.mul(p[o + 1], at[0]), s.mul(p[o + 2], at[1])))
+        lines.push(s.add(s.mul(sum, t), p[o + 3]))
+    deep := s.most(lines[0], s.f(0.000001))
+    mut seen := s.less(zero, lines[0])
+    mut mine := seen
+    mut still := seen
+    mut exact := List[int]()
+    mut cells := List[int]()
+    mut was := List[int]()
+    mut near := List[int]()
+    for axis, value in at.enumerate()
+        whole := s.floor(value)
+        cell := s.floor(s.div(whole, p[17]))
+        inner := s.sub(whole, s.mul(cell, p[17]))
+        # OpFOrdEqual is 180, OpFOrdLessThanEqual 188 and OpLogicalAnd 167.
+        same := s.e(180, s.bool_t, [inner, p[18 + axis]])
+        mine = if axis == 0 then same else s.e(167, s.bool_t, [mine, same])
+        cells.push(s.to_i(cell))
+        size := p[20 + axis]
+        old := s.div(lines[1 + axis], deep)
+        inside := s.e(167, s.bool_t, [
+            s.e(188, s.bool_t, [zero, old]),
+            s.e(188, s.bool_t, [old, size]),
+        ])
+        seen = s.e(167, s.bool_t, [seen, inside])
+        # What stood still is read as it was, not nearly so.
+        off := s.ext(4, s.float_t, [s.sub(old, s.add(s.floor(old), half))])
+        near_by := s.less(off, s.f(0.02))
+        still = if axis == 0 then near_by else s.e(167, s.bool_t, [still, near_by])
+        exact.push(s.to_i(s.ext(43, s.float_t, [old, half, s.sub(size, half)])))
+        was.push(s.div(s.ext(43, s.float_t, [old, half, s.sub(size, half)]), size))
+        # New in view: from the texels worked out around it.
+        next := s.add(s.div(s.sub(s.sub(value, p[18 + axis]), half), p[17]), half)
+        most := s.sub(p[22 + axis], half)
+        near.push(s.div(s.ext(43, s.float_t, [next, half, most]), p[22 + axis]))
+    # OpImageFetch is 95, OpImage 100 and OpImageSampleExplicitLod 88.
+    share := s.e(95, s.v4, [s.e(100, small_t, [part]), s.e(80, iv2, cells), 2, s.i(0)])
+    old := s.e(88, s.v4, [before, s.e(80, v2, was), 2, zero])
+    same := s.e(95, s.v4, [s.e(100, small_t, [before]), s.e(80, iv2, exact), 2, s.i(0)])
+    new := s.e(88, s.v4, [part, s.e(80, v2, near), 2, zero])
+    mut out := List[int]()
+    for c in 0..4
+        kept := s.pick(still, s.part(same, c), s.part(old, c))
+        moved := s.pick(meets, s.pick(seen, kept, s.part(new, c)), zero)
+        out.push(s.pick(mine, s.part(share, c), moved))
+    s.b(62, [out_color, s.e(80, s.v4, out)])
     s.b(253, [])
     s.b(56, [])
     s.words(lead)

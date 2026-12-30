@@ -308,11 +308,12 @@ fn main()
 low byte, an `f32` widened), the function runs, and its result goes back as
 `ffi.map.1` says for an argument. The entry MAY run only on a thread AIL
 started (the main thread or a task's), since the collector finds values only
-on those stacks; on any other thread it traps with `ffi.cb.4`. A value that
+on those stacks; on any other thread it traps with `ffi.cb.4`, and so does a
+call from inside one of `std`'s waits for the graphics card (`mem.gc.2`). A value that
 only C memory holds is not seen by the collector, so a callback reaches AIL
 data through what the program keeps alive itself. A trap inside a callback
 ends the program as anywhere else; nothing unwinds through the C frames.
-*(ADR 1074)*
+*(ADR 1074, ADR 1877)*
 
 ```ail tool=run,FILE expect=3 rules=ffi.cb.1,ffi.cb.2,ffi.cb.3,ffi.cb.4
 use std.mem

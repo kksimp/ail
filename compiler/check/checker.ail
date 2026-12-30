@@ -1264,9 +1264,11 @@ fn Checker.check_needs_caps(mut self, f ast.FnDecl)
         _ => ""
 
 ## A top-level function of the program, by name.
-fn Checker.top_fn(self, name str) ast.FnDecl?
+fn Checker.top_fn(self, name str, at ast.Pos) ast.FnDecl?
+    m := module_at(self.prog, at)
+    key := if m == "" then name else "{m}.{name}"
     for g in self.prog.fns
-        if g.name == name and g.owner == none and g.within == ast.Within.TopLevel
+        if g.name == key and g.owner == none and g.within == ast.Within.TopLevel
             return g
     none
 
@@ -1293,7 +1295,7 @@ fn Checker.check_fixture(mut self, f ast.FnDecl, a ast.Attr)
         return
     end := a.arg else return
     v := fixture_value(f) else return
-    g := self.top_fn(end) else
+    g := self.top_fn(end, a.pos) else
         self.err_help(
             "test.fixture.2",
             a.pos,
@@ -1334,7 +1336,7 @@ fn Checker.check_with(mut self, f ast.FnDecl)
             )
             continue
         seen.push(name)
-        fx := self.top_fn(name) else
+        fx := self.top_fn(name, a.pos) else
             if SANDBOX_NEEDS.contains(name)
                 self.err_help(
                     "test.sandbox.2",

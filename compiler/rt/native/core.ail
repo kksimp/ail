@@ -76,6 +76,7 @@ fn sys_exit(status int)
     proc_end_children()
     leak_exit(status)
     instr_dump()
+    glog_end()
     code := race_exit(status)
     t := target()
     if t == 3
@@ -369,7 +370,9 @@ fn init(argc int, argv int)
 ## Windows (target 3) hands the program no `argv` or `envp`: build them from
 ## `GetCommandLineW` (UTF-16, by the rules of `CommandLineToArgvW`, with `""` in a quoted part a literal quote, program
 ## name first) and `GetEnvironmentStringsW`. They live in pages that are
-## never freed.
+## never freed. Windows has no `exec -a`: `ail run` puts the path it was given into AIL_RUN_FILE (std.env.4), which
+## becomes this program's `argv[0]`. It is taken out of the environment, or every program started from here would take
+## that path for its own.
 fn win_args_init()
     p := import_call("GetCommandLineW", 0, 0, 0, 0)
     if p == 0
@@ -385,7 +388,7 @@ fn win_args_init()
             m += 1
     # Words for `argv` (at most one argument per two units) and then `envp`;
     # then 3 UTF-8 bytes per unit plus a NUL for each string.
-    vec := sys_mmap(8 * (n + 4) + 8 * (m / 2 + 4) + 4 * (n + m) + 64)
+    vec := sys_mmap(8 * (n + 4) + 8 * (m / 2 + 4) + 4 * (n + m) + 128)
     mut out := vec + 8 * (n + 4) + 8 * (m / 2 + 4)
     mut argc := 0
     mut i := 0
@@ -465,7 +468,19 @@ fn win_args_init()
         store8(out, 0)
         out += 1
         q += 1
-        if first == 61
+        named := win_run_file(start)
+        if named != 0
+            # An empty one names nothing.
+            if load8(named) != 0
+                store64(vec, named)
+            wide := out + out % 2
+            for i in 0..RUN_FILE_LEN
+                store8(wide + 2 * i, load8(start + i))
+                store8(wide + 2 * i + 1, 0)
+            store8(wide + 2 * RUN_FILE_LEN, 0)
+            store8(wide + 2 * RUN_FILE_LEN + 1, 0)
+            import_call("SetEnvironmentVariableW", wide, 0, 0, 0)
+        elif first == 61
             out = start
         else
             store64(vec + 8 * (argc + 1) + 8 * ne, start)
@@ -473,6 +488,17 @@ fn win_args_init()
     store64(vec + 8 * (argc + 1) + 8 * ne, 0)
     store64(global(ARGC), argc)
     store64(global(ARGV), vec)
+
+# The bytes of `AIL_RUN_FILE`.
+RUN_FILE_LEN := 12
+
+## The value of the environment entry at `c` when it is AIL_RUN_FILE's, else 0.
+fn win_run_file(c int) int
+    name := str_addr("AIL_RUN_FILE=") + 16
+    for i in 0..=RUN_FILE_LEN
+        if load8(c + i) != load8(name + i)
+            return 0
+    c + RUN_FILE_LEN + 1
 
 ## The UTF-16 unit `i` of the NUL-terminated string at `p`.
 fn win_unit(p int, i int) int

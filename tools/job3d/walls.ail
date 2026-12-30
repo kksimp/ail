@@ -1,0 +1,105 @@
+## Probes with and without something between them (std.gfx3d.153): a renderer
+## that `prepare` told of them switches from one to the other in play with no
+## pipeline to make, and shows what a renderer shows that started that way.
+## Nothing opens on the screen; every true or false should say true. With
+## AIL_3D_LATE_WARN=1 no line may say that a frame waited for a pipeline.
+##
+##     AIL_3D_LATE_WARN=1 ./ail run tools/job3d/walls.ail [FOLDER]
+
+use std.fs
+use std.gfx3d
+use std.gfx3d.probes
+use std.gfx3d.render
+use std.time
+
+fn street(mut r render.Renderer) gfx3d.Scene
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    floor := r.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    items := [
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xc0c0b0),
+        gfx3d.Instance(mesh: cube, at: gfx3d.v3(-1.0, 0.5, 0.0), color: 0xc08060),
+        gfx3d.Instance(mesh: cube, at: gfx3d.v3(1.5, 0.5, -1.0), color: 0x8090c0),
+    ]
+    camera := gfx3d.camera(gfx3d.v3(0.0, 3.0, 6.0), gfx3d.v3(0.0, 0.5, 0.0), 55.0, 16.0 / 9.0)
+    mut scene := gfx3d.scene(camera, items, 0x88aadd)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(-0.7, -0.62, -0.1),
+        ambient: 0.35,
+        diffuse: 0.9,
+        shadows: true,
+    )
+    scene
+
+## Probes traced among `meshes`, stood as the scene's items are.
+fn traced(meshes List[gfx3d.Mesh], scene gfx3d.Scene) probes.Probes
+    grid := probes.grid(gfx3d.v3(-4.0, 0.3, -4.0), gfx3d.v3(1.3, 0.9, 1.3), 7, 3, 7)
+    world := probes.world(meshes, scene)
+    mut held := probes.probes([grid])
+    while held.fill(world, scene, 64) > 0
+        _ := 0
+    held
+
+fn shown(mut r render.Renderer, scene gfx3d.Scene) bytes ! render.RenderError
+    r.render(scene, 320, 180)?.pixels
+
+## A renderer that only ever had `made`.
+fn fresh(made probes.Probes) bytes ! render.RenderError
+    mut r := render.open()
+    mut scene := street(mut r)
+    scene.probes = r.add_probes(made)
+    shown(mut r, scene)
+
+fn main() ! render.RenderError
+    args := env.args()
+    mut card := render.open()
+    if card.backend() == "software"
+        print("walls: no graphics card")
+        return
+    mut scene := street(mut card)
+    empty := gfx3d.scene(scene.camera, [], 0x88aadd)
+    meshes := [gfx3d.box(12.0, 0.2, 12.0), gfx3d.box(1.0, 1.0, 1.0), gfx3d.box(1.0, 1.0, 1.0)]
+    walled := traced(meshes, scene)
+    mut bare := empty
+    bare.light = scene.light
+    open_ := traced(meshes, bare)
+    print("the two sets are what they are said to be {walled.walled() and not open_.walled()}")
+    handle := card.add_probes(walled)
+    scene.probes = handle
+    began := time.mono_ns()
+    card.prepare(scene, 320, 180)?
+    print("on {card.backend()}: prepare took {(time.mono_ns() - began) / 1000000} ms")
+    want_walled := fresh(walled)?
+    want_open := fresh(open_)?
+    states := [walled, open_, walled, open_]
+    switches(mut card, mut scene, handle, states, [want_walled, want_open], "walls", args)?
+    # A renderer prepared with nothing between the probes, then a wall goes up.
+    mut other := render.open()
+    mut clear := street(mut other)
+    again := other.add_probes(open_)
+    clear.probes = again
+    other.prepare(clear, 320, 180)?
+    back := [open_, walled, open_, walled]
+    switches(mut other, mut clear, again, back, [want_walled, want_open], "clear", args)?
+
+## Draws each of `states` in turn with `card`, and compares each picture with
+## `wants`, with walls and without.
+fn switches(
+    mut card render.Renderer,
+    mut scene gfx3d.Scene,
+    handle int,
+    states List[probes.Probes],
+    wants List[bytes],
+    name str,
+    args List[str],
+) ! render.RenderError
+    for turn, made in states.enumerate()
+        card.update_probes(handle, made)?
+        t := time.mono_ns()
+        got := shown(mut card, scene)?
+        took := (time.mono_ns() - t) / 1000
+        kind := if made.walled() then "with walls" else "all clean"
+        want := if made.walled() then wants[0] else wants[1]
+        print("{name} {turn}, {kind}: as a fresh start {got == want}, the frame took {took} us")
+        if args.len() > 0
+            fs.write_bytes("{args[0]}/{name}-{turn}.rgba", got) else _
+                print("could not write to {args[0]}")

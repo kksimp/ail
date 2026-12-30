@@ -651,7 +651,11 @@ fn gvk_commit_wait(st int, cmd int) int
         store64(si + 40, 1)
         store64(si + 48, cbs)
         queue := load64(vk + 8 * GVK_QUEUE)
-        ok = gvk_ok(vk, 32, queue, 1, si, 0, 0, 0) and gvk_ok(vk, 33, queue, 0, 0, 0, 0, 0)
+        ok = gvk_ok(vk, 32, queue, 1, si, 0, 0, 0)
+        if ok
+            # The thread counts as parked for the collector while it waits (ADR 1877).
+            r := ffi_wait(load64(vk + 8 * (GVK_FN + 2 * 33)), queue, 0, 0, 0, 0, 0)
+            ok = r.bit_and(4294967295) == 0
         mem_drop(si)
     gvk_call(vk, 10, dev, load64(vk + 8 * GVK_POOL), 1, cbs, 0, 0, 0, 0, 0, 0)
     mem_drop(hbar)
@@ -675,5 +679,5 @@ fn gpu_commit_wait(st int, cmd int) int
     if target() != 2
         return if gcu_on(st) then gcu_commit_wait(st, cmd) else gvk_commit_wait(st, cmd)
     gpu_msg(st, cmd, "commit", 0, 0, 0, 0)
-    gpu_msg(st, cmd, "waitUntilCompleted", 0, 0, 0, 0)
+    ffi_wait(load64(st + 8 * GS_MSG), cmd, gpu_selector(st, "waitUntilCompleted"), 0, 0, 0, 0)
     if gpu_msg(st, cmd, "status", 0, 0, 0, 0) == 4 then 1 else 0

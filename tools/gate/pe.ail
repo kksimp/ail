@@ -82,6 +82,25 @@ fn headers(mut r Run, b bytes)
     )
     r.same("KERNEL32: three entries and a null; WS2_32: one and a null", u32_at(b, dirs + 100), 48)
 
+## The sample with a start-up image (ADR 1866): `.data` is an ordinary writable data section whose file bytes are the
+## image padded at its front to whole pages, and the globals follow in its zero-filled rest.
+fn start_image(mut r Run, b bytes)
+    at := 0x80 + 24 + 240 + 3 * 40
+    r.checks += 1
+    if b[at..at + 6] != b".data\x00"
+        r.red("the fourth section is .data")
+    r.same("still four sections", u16_at(b, 0x80 + 6), 4)
+    r.same(".data in memory: two pages of image and eight globals", u32_at(b, at + 8), 0x2040)
+    r.same(".data follows .idata", u32_at(b, at + 12), 0x4000)
+    r.same(".data in the file: the two pages", u32_at(b, at + 16), 0x2000)
+    raw := u32_at(b, at + 20)
+    r.same("the file ends with the image", raw + 0x2000, b.len())
+    r.same(".data is initialised, read and write", u32_at(b, at + 36), 0xc0000040)
+    r.same("the image's memory holds the globals' page", u32_at(b, 0x80 + 24 + 56), 0x7000)
+    r.checks += 1
+    if not b.ends_with(b"hello from AIL on Windows\n")
+        r.red("the image ends where the globals begin")
+
 fn imports(mut r Run, b bytes)
     idata := b[0x800..0xa00]
     r.checks += 1
@@ -131,6 +150,16 @@ fn wine_checks(mut r Run, b bytes, tmp str)
     r.checks += 1
     if w.status != 0 or w.out != line
         r.red("sample under wine: exit {w.status}, printed `{w.out}`")
+    imaged := image("pe-image-sample x") else
+        r.red("pe-image-sample failed")
+        return
+    fs.write_bytes(sample, imaged) else
+        r.red("could not write {sample}")
+        return
+    v := wine(sample, tmp)
+    r.checks += 1
+    if v.status != 0 or v.out != line
+        r.red("the sample with a start-up image under wine: exit {v.status}, printed `{v.out}`")
     m := image("pe-mir-sample x") else
         r.red("pe-mir-sample failed")
         return
@@ -164,6 +193,11 @@ fn main()
         io.exit(1)
     headers(mut r, b)
     imports(mut r, b)
+    imaged := image("pe-image-sample sample") else
+        print("RED pe-image-sample failed (details above)")
+        print("PE RED (1 failures)")
+        io.exit(1)
+    start_image(mut r, imaged)
     objdump(mut r, b, tmp)
     if has_wine()
         wine_checks(mut r, b, tmp)

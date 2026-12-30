@@ -14,15 +14,18 @@ pub fn obj.bytes_of(xs List[int]) List[u8]  ## The bytes of a list of byte value
 pub fn obj.hex(bytes List[u8]) str  ## Bytes as lines of hexadecimal text, for the driver to write out until
 pub fn obj.macho(img codegen.Image, ident str) List[u8]  ## The executable, signed with `ident` as its identifier.
 pub fn obj.macho_with(img codegen.Image, ident str, image List[u8]) List[u8]  ## `macho` with the start-up image `image` (empty: none) before the globals.
+pub obj.PE_MACHINE := 34404
 pub obj.PE_ARM64 := 43620  ## IMAGE_FILE_MACHINE_ARM64 (aarch64-windows, ADR 0968).
 pub struct obj.PeDll  ## One DLL and the functions the program imports from it.
     pub name str
     pub funcs List[str]
-pub fn obj.pe(img codegen.Image, dlls List[obj.PeDll], machine int) List[u8]  ## A PE32+ executable for `img` that imports `dlls`. The entry point is
+pub fn obj.pe(img codegen.Image, dlls List[obj.PeDll], machine int, start List[u8]) List[u8]  ## A PE32+ executable for `img` that imports `dlls`. The entry point is
 pub fn obj.pe_image(img codegen.Image) List[u8]  ## A PE32+ executable for `img`, with its imports taken from the `imp:NAME`
 pub fn obj.pe_image_for(img codegen.Image, machine int) List[u8]  ## `pe_image` for `machine`: `PE_ARM64` for the ARM64 backend, whose
+pub fn obj.pe_with(img codegen.Image, machine int, start List[u8]) List[u8]  ## `pe_image_for` with the start-up image `start` of the program's constants, empty when it has none (`pe`).
 pub fn obj.pe_sample() List[u8]  ## A sample program for the writer's test (`ail run compiler pe-sample`):
+pub fn obj.pe_image_sample() List[u8]  ## The same program with its line in a start-up image of two pages (ADR 1866): it reads the line from the bytes that
 pub fn obj.sha256(bytes List[u8], from int, to int) List[u8]  ## The digest of `bytes[from..to]`, as 32 bytes.
 ```
 
-trimmed to fit 2000 tokens (~733); dropped: private items
+trimmed to fit 2000 tokens (~857); dropped: private items

@@ -40,6 +40,15 @@ fn main()
     print("cut-outs do: {count(spirv.lit_fragment_words(covered: true, extras: gfx3d.EXTRA_CUTOUTS), 252) == 1}")
     # The cut-outs' depth pass reads the picture's alpha and nothing else.
     print("cut-outs' depth: {costs(spirv.cut_fragment_words(covered: true))}")
+    # Leaving out what is seen edge-on (std.gfx3d.128) asks in every pixel how
+    # the place changes to the next (OpDPdx, 207): only with its bit.
+    edge := gfx3d.EXTRA_CUTOUTS + gfx3d.EXTRA_EDGE
+    print("edge-on: {count(spirv.cut_fragment_words(covered: true), 207)} in the depth, {count(spirv.cut_fragment_words(covered: true, edged: true), 207)} with it; in the colors {count(spirv.lit_fragment_words(covered: true, extras: gfx3d.EXTRA_CUTOUTS), 207)} and {count(spirv.lit_fragment_words(covered: true, extras: edge), 207)}")
+    mut card := gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0, cutoff: 0.5)
+    seen := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 45.0, 1.0)
+    off := gfx3d.scene(seen, [card], 0).lit_extras()
+    card.edge_on = 0.25
+    print("edge-on is asked for by {off == gfx3d.EXTRA_CUTOUTS} {gfx3d.scene(seen, [card], 0).lit_extras() == edge}")
     # Metal's source for the solid items has no such call.
     msl := metal.library_source()
     whole := metal.whole_source()
@@ -49,9 +58,10 @@ fn main()
     passes := metal.passes_source()
     print("metal: the meshes' part: {msl.count("fragment float4 mesh_f(") == 1 and msl.count("vertex V mesh_v(") == 1 and not msl.contains("air_f(")}")
     print("metal: the passes' part: {passes.count("fragment float4 air_f(") == 1 and passes.count("struct Spark") == 1 and not passes.contains("mesh_f(")}")
-    # The soft edge of a cut-out (std.gfx3d.113) leaves out what is all inside.
+    # The soft edge of a cut-out (std.gfx3d.113) leaves out what is all inside
+    # or wholly see-through.
     fringe := metal.fringe_source()
-    print("metal: the soft edges' part: {fringe.contains("bool hole = cut <= 0.0 || inside >= 1.0;") and fringe.contains("return float4(done, edge_share);") and fringe.count("float edge_share") == 1}")
+    print("metal: the soft edges' part: {fringe.contains("bool hole = cut <= 0.0 || inside >= 1.0 || sampled.a <= 0.0;") and fringe.contains("return float4(done, edge_share);") and fringe.count("float edge_share") == 1}")
     # Each effect's code is in the shader only with its bit.
     names := ["lamp shadows", "patches", "sky", "bounce", "grade", "fog", "steps", "mirror"]
     for k, name in names.enumerate()

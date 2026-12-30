@@ -1,0 +1,64 @@
+## The ground under grass (std.gfx3d.115) leaves the color of what stands on it
+## alone: a cut-out, and what bends. A solid box that lies there takes it, also
+## while it fades.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+SIDE := 64.0
+W := 48
+
+## Of the pixels of a low box in the middle of the picture, how many another
+## `floor` of the field changes.
+fn changed(like gfx3d.Instance) int ! render.RenderError
+    mut r := render.software()
+    ground := r.add_mesh(gfx3d.Mesh(
+        positions: [0.0, 0.0, 0.0, SIDE, 0.0, 0.0, SIDE, 0.0, SIDE, 0.0, 0.0, SIDE],
+        normals: [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+        indices: [0, 2, 1, 0, 3, 2],
+    ))
+    mut low := gfx3d.box(2.0, 0.2, 2.0)
+    for _ in 0..low.vertex_count()
+        low.joints.extend([0, 0, 0, 0])
+        low.weights.extend([1.0, 0.0, 0.0, 0.0])
+    box := r.add_mesh(low)
+    _ := r.add_texture(image.Image(
+        width: 1,
+        height: 1,
+        pixels: bytes.from_list([200, 90, 60, 255]),
+    ))
+    land := r.add_ground(gfx3d.ground([0.0 for _ in 0..81], 9, SIDE))
+    camera := gfx3d.camera(gfx3d.v3(32.0, 2.0, 22.0), gfx3d.v3(32.0, 0.1, 31.0), 1.0, 1.0)
+    mut item := like
+    item.mesh = box
+    mut scene := gfx3d.scene(
+        camera,
+        [gfx3d.Instance(mesh: ground, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x806040), item],
+        0x8090a0,
+    )
+    scene.light.shadows = false
+    # Its blades end a step from the eye; past them the ground keeps their color.
+    scene.grass = [gfx3d.Grass(ground: land, at: gfx3d.v3(0.0, 0.0, 0.0), reach: 1.0, floor: 0.0)]
+    without := r.render(scene, W, W)?
+    scene.grass[0].floor = 0.9
+    using := r.render(scene, W, W)?
+    mut off := 0
+    for y in 20..28
+        for x in 8..40
+            if without.pixel(x, y) != using.pixel(x, y)
+                off += 1
+    off
+
+fn main() ! render.RenderError
+    at := gfx3d.v3(32.0, 0.1, 32.0)
+    solid := gfx3d.Instance(mesh: 0, at: at, color: 0xc06040)
+    mut fading := solid
+    fading.fade = 0.2
+    mut leaves := solid
+    leaves.texture = 0
+    leaves.cutoff = 0.5
+    mut body := solid
+    body.pose = [gfx3d.identity()]
+    print("stands: {solid.stands(false)} {leaves.stands(false)} {body.stands(true)}")
+    print("a solid box takes the ground's color: {changed(solid)? > 200}, fading: {changed(fading)? > 100}")
+    print("leaves keep theirs: {changed(leaves)? == 0}, a body: {changed(body)? == 0}")

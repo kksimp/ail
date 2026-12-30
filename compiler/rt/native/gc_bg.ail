@@ -42,11 +42,33 @@ H_SWBG := 510
 ## is the longest a stop waits for the worker.
 BG_PAGES := 256
 BG_FROM := 17179869180
+## Nanoseconds all threads together have swept since the last mark began (threads and low-pause only).
+H_SWNS := 528
+## When the last collection's stop ended or began to be swept beside the program; 0 before the first.
+H_SWEND := 529
+## 1 while collections are far apart (`gc_calm`).
+H_CALM := 530
+## Collections are far apart when `CALM` times the last sweep's work fits between two of them.
+CALM := 2
 
-## Whether this collection's sweep may be left to a worker: a low-pause mark
-## that began with a quiet pool is ending (`gc_inc_finish_stopped`).
+## A low-pause mark starts at `t0`, in its stop, with the last sweep finished: are collections far apart? Then a
+## pool with some idle workers counts as quiet too (`gc_pool_quiet`, ADR 1873). A sweep beside the program costs the
+## threads that allocate a share under the allocation lock for each big block they take. That is lost in a second in
+## which one sweep is due, and is most of the time when helpers fill the heap as fast as one worker can sweep it.
+fn gc_calm(t0 int)
+    spent := atomic_xchg(heap_state() + 8 * H_SWNS, 0)
+    end := hs(H_SWEND)
+    since := if end != 0 then t0 - end else 0
+    hset(H_CALM, if end != 0 and since >= spent * CALM then 1 else 0)
+    b := hs(H_GLOG)
+    if b != 0
+        store64(b + 8 * GL_SWALL, spent)
+        store64(b + 8 * GL_SINCE, since)
+
+## Whether this collection's sweep may be left to a worker: a low-pause mark is ending
+## (`gc_inc_finish_stopped`) that had a quiet pool, or has one now (ADR 1873).
 fn gc_bg_may() bool
-    hs(H_GCMODE) == 1 and hs(H_IQUIET) != 0
+    hs(H_GCMODE) == 1 and (hs(H_IQUIET) != 0 or gc_pool_quiet())
 
 ## The end of the pages the allocating threads' batches may sweep: the first
 ## page of the range in hand, else `H_SWTOP`.

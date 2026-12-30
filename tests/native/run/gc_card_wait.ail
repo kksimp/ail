@@ -1,0 +1,84 @@
+# mem.gc.2 (ADR 1877): a thread asleep in a C call declared `ail:wait` counts as parked, so a collection does not wait
+# for it, and it stops on its way back while one runs. The sleeps of the C library stand in for a wait for the card.
+use std.gc
+use std.time
+
+extern c "ail:wait libc.so.6|/usr/lib/libSystem.B.dylib" fn usleep_parked(us u32) i32
+extern c "ail:wait msvcrt.dll" fn _sleep_parked(ms u32)
+extern c "ail:wait libc.so.6|/usr/lib/libSystem.B.dylib" fn poll_parked(fds int, n int, ms i32) i32
+extern c "ail:rt" fn gpu_vec_addr(b bytes) int
+
+fn windows() bool
+    (env.get("OS") else "") == "Windows_NT"
+
+fn nap(us int)
+    unsafe
+        if windows()
+            _sleep_parked((us / 1000).max(1).to_u32())
+        else
+            _ := usleep_parked(us.to_u32())
+
+fn sleeper(begun Atomic[int], done Atomic[int]) int
+    begun.store(1)
+    nap(400_000)
+    done.store(1)
+    1
+
+## A block that nothing points to but the argument of the call.
+fn block(n int) int
+    unsafe
+        gpu_vec_addr(bytes.from_list([255.to_u8() for _ in 0..8 * n]))
+
+## `poll` writes into the block when it wakes: an entry with a negative number is skipped, and its last two bytes are
+## set to 0.
+fn writer(n int, begun Atomic[int]) int
+    begun.store(1)
+    if windows()
+        nap(400_000)
+        return 0
+    unsafe
+        poll_parked(block(n), n, 400.to_i32()).to_int()
+
+fn garbage(k int) int
+    mut old := [[i, i] for i in 0..5_000]
+    old = [[i, i + k] for i in 0..5_000]
+    old.len()
+
+fn wait_for(a Atomic[int])
+    while a.load() == 0
+        time.sleep_ms(1)
+
+fn main()
+    mut met := false
+    for k in 0..8
+        if met
+            continue
+        begun := Atomic(0)
+        done := Atomic(0)
+        t := spawn sleeper(begun, done)
+        wait_for(begun)
+        while not gc.hint()
+            _ := garbage(k)
+        met = done.load() == 0
+        _ := t.wait() else 0
+    print("the collection {if met then "met" else "waited for"} the sleeper")
+    # A block that only the call's argument points to is not freed meanwhile.
+    n := 300
+    mut bad := 0
+    for k in 0..3
+        begun := Atomic(0)
+        t := spawn writer(n, begun)
+        wait_for(begun)
+        time.sleep_ms(50)
+        for _ in 0..3
+            while not gc.hint()
+                _ := garbage(k)
+        mine := [bytes.from_list([255.to_u8() for _ in 0..8 * n]) for _ in 0..400]
+        r := t.wait() else -1
+        if r != 0
+            bad += 1
+        for b in mine
+            for i in 0..b.len()
+                if b[i].to_int() != 255
+                    bad += 1
+    print("blocks written over: {bad}")

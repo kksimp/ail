@@ -186,13 +186,23 @@ fn hr_use(a int, b int)
     if after == 0
         store64(r + 16 * k + 8, before)
         return
-    # The entries behind move one on, up to the first empty one.
+    if not hr_open(k)
+        return
+    store64(r + 16 * k + 8, before)
+    store64(r + 16 * (k + 1), e)
+    store64(r + 16 * (k + 1) + 8, after)
+
+## Move the entries behind entry `k` one on, up to the first empty one, so that entry `k + 1` is free to write.
+## False when the index is full: it is built anew then.
+fn hr_open(k int) bool
+    r := hs(HR_PTR)
+    n := hs(HR_N)
     mut j := k + 1
     while j < n and load64(r + 16 * j + 8) != 0
         j += 1
     if j == HR_CAP
         hset(HR_OK, 0)
-        return
+        return false
     if j == n
         hset(HR_N, n + 1)
     last := j / HR_BLK
@@ -200,11 +210,75 @@ fn hr_use(a int, b int)
         store64(r + 16 * j, load64(r + 16 * (j - 1)))
         store64(r + 16 * j + 8, load64(r + 16 * (j - 1) + 8))
         j -= 1
-    store64(r + 16 * k + 8, before)
-    store64(r + 16 * (k + 1), e)
-    store64(r + 16 * (k + 1) + 8, after)
     # Any run may now be in these blocks: the next search bounds them anew.
-    mut m := k / HR_BLK
+    mut m := k.max(0) / HR_BLK
     while m <= last
         store64(hr_max(m), hs(H_LIMIT))
         m += 1
+    true
+
+## Pages `a` to `b - 1`, which the index does not list, are free again (heap_give.ail): they join the runs that
+## end at `a` and start at `b`, or are a run of their own.
+fn hr_free(a int, b int)
+    if hs(HR_OK) != 1
+        return
+    r := hs(HR_PTR)
+    n := hs(HR_N)
+    # The last entry with pages that starts below `a`, or -1.
+    mut lo := 0
+    mut hi := n
+    while lo < hi
+        mid := (lo + hi) / 2
+        if load64(r + 16 * mid) <= a
+            lo = mid + 1
+        else
+            hi = mid
+    mut k := lo - 1
+    while k >= 0 and load64(r + 16 * k + 8) == 0
+        k -= 1
+    # The next entry with pages.
+    mut j := k + 1
+    while j < n and load64(r + 16 * j + 8) == 0
+        j += 1
+    after := j < n and load64(r + 16 * j) == b
+    if k >= 0 and load64(r + 16 * k) + load64(r + 16 * k + 8) == a
+        mut len := load64(r + 16 * k + 8) + b - a
+        if after
+            more := load64(r + 16 * j + 8)
+            len += more
+            store64(r + 16 * j, b + more)
+            store64(r + 16 * j + 8, 0)
+        store64(r + 16 * k + 8, len)
+        hr_bound(k, len)
+        hr_starts(k + 1, j, 0, load64(r + 16 * k) + len)
+        return
+    hr_starts(k + 1, j, a, a)
+    if after
+        len := load64(r + 16 * j + 8) + b - a
+        store64(r + 16 * j, a)
+        store64(r + 16 * j + 8, len)
+        hr_bound(j, len)
+        return
+    # An empty entry just before the next one, or a place made for one.
+    mut at := j - 1
+    if at == k
+        if not hr_open(k)
+            return
+        at = k + 1
+    store64(r + 16 * at, a)
+    store64(r + 16 * at + 8, b - a)
+    hr_bound(at, b - a)
+
+## The empty entries `i` to `j - 1` that start behind `past` start at `to`: the starts stay in order, which the
+## searches by address need.
+fn hr_starts(i int, j int, past int, to int)
+    r := hs(HR_PTR)
+    for k in i..j
+        if load64(r + 16 * k) > past
+            store64(r + 16 * k, to)
+
+## Entry `k` has `len` pages now: no less may be its block's bound.
+fn hr_bound(k int, len int)
+    m := hr_max(k / HR_BLK)
+    if load64(m) < len
+        store64(m, len)

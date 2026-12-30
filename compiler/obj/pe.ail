@@ -3,12 +3,13 @@
 ## so the loader maps it at its preferred address. Sections: `.text` (code),
 ## `.rdata` (read-only data), `.idata` (the import directory and the address
 ## table, which the loader fills in) and `.bss` (the runtime's globals,
-## zero-filled, with no file bytes). A call to an import is
+## zero-filled, with no file bytes; with a start-up image it is `.data`, whose
+## file bytes are the image: ADR 1191). A call to an import is
 ## `call qword ptr [rip + slot]`: the codegen emits FF 15 with a `rel32`
 ## relocation to the symbol `imp:NAME`.
 use codegen
 
-PE_MACHINE := 34404
+pub PE_MACHINE := 34404
 ## IMAGE_FILE_MACHINE_ARM64 (aarch64-windows, ADR 0968).
 pub PE_ARM64 := 43620
 PE_BASE := 5368709120
@@ -34,13 +35,18 @@ struct PeImports
     slots Map[str, int]
 
 ## A PE32+ executable for `img` that imports `dlls`. The entry point is
-## `img.entry` in the code. Every relocation resolves here.
-pub fn pe(img codegen.Image, dlls List[PeDll], machine int) List[u8]
+## `img.entry` in the code. Every relocation resolves here. `start` is the
+## start-up image of the program's constants, or empty (ADR 1191, ADR 1866): it is
+## the front of the writable section, padded at its own front to whole pages,
+## so that it ends where the globals begin.
+pub fn pe(img codegen.Image, dlls List[PeDll], machine int, start List[u8]) List[u8]
     code_rva := PE_SECTION_ALIGN
     rdata := align_up(code_rva + img.code.len(), PE_SECTION_ALIGN)
     idata := align_up(rdata + img.data.len(), PE_SECTION_ALIGN)
     idata_len := pe_imports(dlls, 0).bytes.len()
-    bss := align_up(idata + idata_len, PE_SECTION_ALIGN)
+    rw := align_up(idata + idata_len, PE_SECTION_ALIGN)
+    start_size := align_up(start.len(), PE_SECTION_ALIGN)
+    bss := rw + start_size
     bss_size := 8 * img.globals
     table := pe_imports(dlls, idata)
     image := align_up(bss + bss_size, PE_SECTION_ALIGN)
@@ -68,7 +74,7 @@ pub fn pe(img codegen.Image, dlls List[PeDll], machine int) List[u8]
     out.push(1.to_u8())
     out.push(0.to_u8())
     put(mut out, text_raw, 4)
-    put(mut out, rdata_raw + idata_raw, 4)
+    put(mut out, rdata_raw + idata_raw + start_size, 4)
     put(mut out, bss_size, 4)
     put(mut out, code_rva + img.entry, 4)
     put(mut out, code_rva, 4)
@@ -124,14 +130,20 @@ pub fn pe(img codegen.Image, dlls List[PeDll], machine int) List[u8]
         PE_HEADERS + text_raw + rdata_raw,
         3221225536,
     )
-    pe_section(mut out, ".bss", bss_size, bss, 0, 0, 3221225600)
+    if start_size == 0
+        pe_section(mut out, ".bss", bss_size, bss, 0, 0, 3221225600)
+    else
+        # Initialised data, read and write: the ordinary `.data`. What is past its file bytes is zero.
+        start_at := PE_HEADERS + text_raw + rdata_raw + idata_raw
+        pe_section(mut out, ".data", start_size + bss_size, rw, start_size, start_at, 3221225536)
     pe_pad(mut out, PE_HEADERS)
     out.extend(pe_resolve(img, table.slots, code_rva, rdata, bss))
     pe_pad(mut out, PE_HEADERS + text_raw)
     out.extend(img.data)
     pe_pad(mut out, PE_HEADERS + text_raw + rdata_raw)
     out.extend(table.bytes)
-    pe_pad(mut out, PE_HEADERS + text_raw + rdata_raw + idata_raw)
+    pe_pad(mut out, PE_HEADERS + text_raw + rdata_raw + idata_raw + start_size - start.len())
+    out.extend(start)
     out
 
 ## One 40-byte section header: the name padded to 8 bytes, the virtual
@@ -221,6 +233,10 @@ pub fn pe_image(img codegen.Image) List[u8]
 ## `pe_image` for `machine`: `PE_ARM64` for the ARM64 backend, whose
 ## relocations are `b26`, `adrp` and `add12` (ADR 0968).
 pub fn pe_image_for(img codegen.Image, machine int) List[u8]
+    pe_with(img, machine, [])
+
+## `pe_image_for` with the start-up image `start` of the program's constants, empty when it has none (`pe`).
+pub fn pe_with(img codegen.Image, machine int, start List[u8]) List[u8]
     mut names := List[str]()
     for r in img.relocs
         if r.sym.starts_with("imp:")
@@ -235,7 +251,7 @@ pub fn pe_image_for(img codegen.Image, machine int) List[u8]
                 funcs.push(name)
         if funcs.len() > 0
             dlls.push(PeDll(name: dll, funcs: funcs))
-    pe(img, dlls, machine)
+    pe(img, dlls, machine, start)
 
 ## The DLL that exports `name`. kernel32 is the default; the socket and random
 ## calls are named here (ADR 0598).
@@ -317,14 +333,27 @@ fn pe_pad(mut out List[u8], n int)
 ## arguments, 32 bytes of shadow space, and the fifth argument at
 ## `[rsp + 32]`. `sub rsp, 56` leaves the stack 16-byte aligned at each call.
 pub fn pe_sample() List[u8]
+    sample(false)
+
+## The same program with its line in a start-up image of two pages (ADR 1866): it reads the line from the bytes that
+## end where the globals begin, as the runtime finds an image (`ail run compiler pe-image-sample`).
+pub fn pe_image_sample() List[u8]
+    sample(true)
+
+fn sample(in_image bool) List[u8]
     mut img := codegen.new_image()
     img.code.extend(bytes_of([72, 131, 236, 56]))
     img.code.extend(bytes_of([185, 245, 255, 255, 255]))
     pe_call_import(mut img, "GetStdHandle")
     img.code.extend(bytes_of([72, 137, 193]))
     img.code.extend(bytes_of([72, 141, 21, 0, 0, 0, 0]))
-    img.relocs.push(codegen.Reloc(at: img.code.len() - 4, kind: "rel32", sym: "d:msg", tail: 0))
+    text := if in_image then "globals" else "d:msg"
+    img.relocs.push(codegen.Reloc(at: img.code.len() - 4, kind: "rel32", sym: text, tail: 0))
     msg := codegen.utf8("hello from AIL on Windows\n")
+    if in_image
+        # sub rdx, the line's length
+        img.code.extend(bytes_of([72, 131, 234, msg.len()]))
+        img.globals = 8
     img.code.extend(bytes_of([65, 184]))
     put(mut img.code, msg.len(), 4)
     img.code.extend(bytes_of([76, 141, 76, 36, 40]))
@@ -336,6 +365,11 @@ pub fn pe_sample() List[u8]
     pe_call_import(mut img, "closesocket")
     img.data_syms["d:msg"] = img.data.len()
     img.data.extend(msg)
+    if in_image
+        mut start := List[u8]()
+        pe_pad(mut start, PE_SECTION_ALIGN + 32 - msg.len())
+        start.extend(msg)
+        return pe_with(img, PE_MACHINE, start)
     pe_image(img)
 
 ## `call qword ptr [rip + slot]` through the import `name`: FF 15 and a rel32.

@@ -1,0 +1,100 @@
+# stress.gc: marks that a hint starts, and sweeps beside several threads that allocate (mem.gc.8, mem.gc.11, ADR 1873,
+# ADR 1874). Low-pause, `gc.hint()` starts a mark that goes on beside the program, and when at most one worker is busy the
+# sweep after it is left to an idle one while the others allocate. All three call `gc.hint()` at varying
+# moments, so hints meet each other, a mark that runs and a sweep that still owes pages. Each thread moves values between
+# `ref` cells, lists and maps while marks run, and checks every kept value, so a block freed while in use or a lost
+# mark fails. The gate runs this program low-pause under `AIL_GC_VERIFY=snapshot-poison` as well.
+
+use std.gc
+use std.io
+use std.time
+
+struct Item
+    id int
+    name str
+    kids List[int]
+
+struct Cell
+    item Item
+    next List[Item]
+
+fn item(i int) Item
+    Item(id: i, name: "item{i}", kids: [i, i + 1, i + 2])
+
+fn good(it Item) bool
+    it.name == "item{it.id}" and it.kids.len() == 3 and it.kids[2] == it.id + 2
+
+fn audit(cells List[ref Cell], names Map[int, str]) int
+    mut bad := 0
+    for c in cells
+        if not good(c.item)
+            bad += 1
+        for it in c.next
+            if not good(it)
+                bad += 1
+    for k, v in names
+        if v != "name{k}"
+            bad += 1
+    bad
+
+## Rounds of: new items hung into old cells, items moved from one cell to another, a map filled and dropped, a hint.
+fn churn(base int, rounds int, cells_n int) int
+    mut cells := List[ref Cell]()
+    for i in 0..cells_n
+        cells.push(ref Cell(item: item(base + i), next: []))
+    mut names := Map[int, str]()
+    mut at := base + cells_n
+    mut bad := 0
+    for rd in 0..rounds
+        for i in 0..600
+            k := (at * 7919 + i) % cells_n
+            j := (at * 104729 + i * 31) % cells_n
+            # The only path to the old item leaves one cell and enters another, which a mark may have scanned already.
+            moved := cells[k].item
+            cells[k].item = item(at)
+            cells[j].next.push(moved)
+            if cells[j].next.len() > 6
+                cells[j].next = List[Item]()
+            names[at] = "name{at}"
+            at += 1
+        if names.len() > 20000
+            names = Map[int, str]()
+        if (at * 31 + rd) % 5 < 3
+            _ := gc.hint()
+        if rd % 37 == 36
+            time.sleep_ms(1)
+        # Ends a sweep at once, whoever has a range in hand.
+        if rd % 101 == 100 and (gc.stats().get("collections") else 0) < 0
+            bad += 1
+        if rd % 50 == 49
+            bad += audit(cells, names)
+    bad + audit(cells, names)
+
+fn side(base int, rounds int, out Channel[int])
+    out.send(churn(base, rounds, 20000))
+
+fn idle()
+    return
+
+fn main() !
+    # Workers that sleep: they mark and sweep beside the threads that allocate.
+    g := TaskGroup()
+    for _ in 0..6
+        g.add(spawn idle())
+    g.wait_all()?
+    mut bad := 0
+    for k in 0..3
+        out := Channel[int](2)
+        t := TaskGroup()
+        for s in 1..3
+            t.add(spawn side(k * 100000000 + s * 10000000, 1200, out))
+        bad += churn(k * 100000000, 1200, 30000)
+        t.wait_all()?
+        for _ in 0..2
+            bad += out.recv() else 1
+    # And one thread beside a pool that has nothing to do.
+    bad += churn(900000000, 600, 30000)
+    if bad > 0
+        print("STRESS RED {bad} values wrong")
+        io.exit(1)
+    print("STRESS GREEN")

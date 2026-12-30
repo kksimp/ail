@@ -19,7 +19,8 @@
 ##   another's object in place (`borrowed`); a trap stops the program;
 ## - the store-back is a statement of the same block, and nothing after it reads the binding.
 ##
-## The same holds for the content of an optional field taken through `if found := place` (`note_back_opt`).
+## The same holds for the content of an optional field taken through `if found := place` (`note_back_opt`):
+## `found` is then the place's own object too, with no copy to keep it apart from the change.
 
 use ast
 
@@ -200,7 +201,14 @@ fn Lower.note_back_opt(mut self, found str, place ast.Expr, body List[ast.Stmt])
             if self.back_window(body, 0, binder, steps, inner)
                 p := expr_pos(value)
                 facts.backs.add("{fname}|{p.line}:{p.col}")
+                facts.backs.add(self.back_found(place))
         _ => return
+
+## The key in `facts.backs` of the optional `place` whose content `if found := place` hands on to a binding
+## that takes it: `found` needs no copy of its own then (`bound_apart`), for nothing else reads it.
+fn Lower.back_found(self, place ast.Expr) str
+    p := expr_pos(place)
+    "{fname}|?{p.line}:{p.col}"
 
 ## Whether the statements after `at`, which binds `binder` to the place with the steps `steps`, change it
 ## and store it back with nothing able to tell (see the top of the file). Notes the store-back.
@@ -259,10 +267,24 @@ fn back_store(s ast.Stmt, binder str, steps List[str]) bool
                 _ => false
         _ => false
 
-fn Lower.back_calm_block(mut self, body List[ast.Stmt], steps List[str], mut known Set[str]) bool
+## Whether every statement of a block in between is calm. `local`, unless "", is bound in front of it. What
+## the block declares ends with it: behind it the same name is the field of `self` again (trait.method.7).
+## Only "=" (the binding was given a new value) stays.
+fn Lower.back_calm_block(
+    mut self,
+    body List[ast.Stmt],
+    local str,
+    steps List[str],
+    mut known Set[str],
+) bool
+    mut inner := known
+    if local != ""
+        inner.add(local)
     for s in body
-        if not self.back_calm_stmt(s, steps, mut known)
+        if not self.back_calm_stmt(s, steps, mut inner)
             return false
+    if inner.contains("=")
+        known.add("=")
     true
 
 ## Whether `s` can't leave its block and reads the root of `steps` only through fields apart from that
@@ -279,10 +301,10 @@ fn Lower.back_calm_stmt(mut self, s ast.Stmt, steps List[str], mut known Set[str
                             if not self.back_calm(x, steps, known)
                                 return false
                         Bind => return false
-                    if not self.back_calm_block(b.body, steps, mut known)
+                    if not self.back_calm_block(b.body, "", steps, mut known)
                         return false
                 rest := els else return true
-                self.back_calm_block(rest, steps, mut known)
+                self.back_calm_block(rest, "", steps, mut known)
             OrElse(value, otherwise, _) => self.back_calm_else(value, otherwise, steps, mut known)
             _ => self.back_calm(e, steps, known)
         Let(name, _, _, value, other) =>
@@ -300,6 +322,7 @@ fn Lower.back_calm_stmt(mut self, s ast.Stmt, steps List[str], mut known Set[str
             self.back_calm(target, steps, known) and self.back_calm(value, steps, known)
         While(cond, body, _) => self.back_calm(cond, steps, known) and self.back_calm_block(
             body,
+            "",
             steps,
             mut known,
         )
@@ -307,8 +330,7 @@ fn Lower.back_calm_stmt(mut self, s ast.Stmt, steps List[str], mut known Set[str
         For(is_par, var, _, _, iter, body, _) =>
             if is_par or not self.back_calm(iter, steps, known)
                 return false
-            known.add(var)
-            self.back_calm_block(body, steps, mut known)
+            self.back_calm_block(body, var, steps, mut known)
         _ => false
 
 ## Whether `n` is a local that can't be reading the place in place: one a statement in between declares,
@@ -349,9 +371,8 @@ fn Lower.back_calm_else(
         return false
     match otherwise
         Handler(err, handler, _) =>
-            if id := err
-                known.add(id.name)
-            self.back_calm_block(handler, steps, mut known)
+            name := if id := err then id.name else ""
+            self.back_calm_block(handler, name, steps, mut known)
         Fallback(x) => self.back_calm(x, steps, known)
         Leave => false
 

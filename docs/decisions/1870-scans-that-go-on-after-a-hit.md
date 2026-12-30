@@ -77,6 +77,16 @@ The CSV fields of a 580-byte text of 1 to 3-byte fields went from 0.49 to 0.50 n
 machine ran at a third of that speed, gave 9% on the 580-byte text (1.77 to 1.92), 9% for `line_bounds` on the line of 12
 bytes (4.07 to 4.42) and 71% for `head_end_at` on it (1.01 to 1.74); the gains above had the same proportions.
 
+On the M2 (ARM64), least of 6 runs, the results right with the pass on and off: lines of a browser's head 1.34 to 0.36 ns a
+byte, its end 0.84 to 0.21, CSV with fields of about 10 bytes 1.24 to 0.91, long CSV with fields of 1 to 3 bytes 1.44 to
+1.42. One line of 12 bytes is slower: lines 2.76 to 3.01, CSV 1.69 to 1.82, `head_end_at` 0.84 to 1.29 (5.4 ns a call).
+
+**Where a short text loses.** A call on a text with no room for a pass (under about 36 bytes) pays two more tests a turn.
+`head_end_at` over 4,096 texts of changing length on x86-64, ns a call: 4 to 12 bytes 4.3 to 4.7, 8 to 20 bytes 5.4 to 6.9,
+12 to 35 bytes 7.8 to 9.0, 36 to 60 bytes 11.5 to 7.0, 60 to 200 bytes 24.7 to 9.5. With one length only the loss is up to
+4 ns, since the processor no longer foresees the loop's end. The compiler has about 100 such loops and is not slower
+with them: checking `compiler/fmt` takes the same number of instructions, checking itself no more time.
+
 `tests/native/run/vskip_scans.ail` compares seven scans (bytes, `List[u8]`, `List[i32]`, `List[int]`, a struct field that
 changes at a hit, a list that grows and shrinks at a hit, two buffers) with the same loops at a step the compiler does
 not know: 12,429 buffers each, 0 to 131 elements, with hits at every place. 80 more scans go over texts of 9,000 elements in which stretches with a hit every few elements
@@ -89,6 +99,8 @@ and quiet stretches take turns, so that the credit runs out and comes back. The 
 
 ## Rejected alternatives
 
+- **One test in place of two on a text with no room for a pass** (a credit that never comes back to 0, chosen in front of
+  the loop). It won back 0.1 ns a call under 36 bytes and cost 0.3 to 0.7 ns above.
 - **No single turns in front of the first pass.** Fields of one to three characters then cost twice the plain loop.
 - **Single turns alone, with no credit.** With 1, 2, 3, 4 or 6 of them, fields of one byte still cost 20 to 35% more
   than in the plain loop: the hit is tested twice.

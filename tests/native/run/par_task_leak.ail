@@ -19,15 +19,29 @@ fn make(id int, i int) Session
         vals.push(id * 16 + j + i)
     Session(name: "user-{id}-{i}", tags: tags, vals: vals)
 
-## Live bytes after a collection: churn until the hint collects. The churn is a
-## list, not a lone string: a string that is dead at once is freed on the spot
-## and counts nothing toward the next collection (native.scopefree.1).
-fn settle() int
+fn collections() int
+    gc.stats().get("collections") else 0
+
+## `n` lists that are dead at once. A list, not a lone string: a string that is dead at once is freed on
+## the spot and counts nothing toward the next collection (native.scopefree.1).
+fn churn(n int) int
     mut junk := 0
-    while not gc.hint()
+    for _ in 0..n
         t := ["junk {junk}"]
         junk += t[0].len() % 2 + 1
-    gc.stats().get("live_bytes") else 0
+    junk
+
+## Live bytes after a collection: churn until the hint collects, and in a low-pause
+## build, where the hint only starts the collection (mem.gc.8), until that has ended.
+fn settle() int
+    mut done := collections()
+    mut junk := 0
+    while not gc.hint()
+        junk += churn(10)
+        done = collections()
+    while collections() == done
+        junk += churn(1000)
+    (gc.stats().get("live_bytes") else 0) + junk.min(0)
 
 ## The live bytes once the rounds are done, with the sessions still held.
 fn serve(k int, n int) int

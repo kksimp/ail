@@ -1,0 +1,33 @@
+# mem.gc.1: a thread that ran chunks of a `par for` keeps nothing of it once the loop is over. Each worker
+# kept its last loop alive, with all the loop's body read, until it ran a chunk of another: here 48 MB of lists.
+use std.gc
+use std.task
+
+fn deep(d List[List[int]], i int, k int) int
+    if k == 0
+        return d[i].len()
+    deep(d, i, k - 1) + d[i][k]
+
+fn town(n int) int
+    d := [[i + k for k in 0..60] for i in 0..n]
+    mut a := [0 for _ in 0..n]
+    par for i in 0..n
+        a[i] = deep(d, i, 6)
+    a.sum()
+
+## The live bytes a collection leaves: churn until three more have run.
+fn settle() int
+    first := gc.stats().get("collections") else 0
+    mut n := 0
+    while (gc.stats().get("collections") else 0) < first + 3
+        for i in 0..1000
+            n += [i, i + 1, n].len()
+    gc.stats().get("live_bytes") else 0
+
+fn main()
+    task.set_threads(4)
+    print(town(100_000))
+    task.hold(true)
+    print(town(100_000))
+    task.hold(false)
+    print(settle() < 6_000_000)

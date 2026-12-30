@@ -1,0 +1,26 @@
+# ffi.cb.4 (ADR 1877): a C function that counts as a wait must not call back into AIL: the collector may be at work.
+use std.mem
+
+extern c "ail:wait libc.so.6|/usr/lib/libSystem.B.dylib|msvcrt.dll" fn qsort_parked(
+    base *int,
+    n int,
+    size int,
+    cmp *u8,
+)
+
+fn compare(a *int, b *int) i32
+    unsafe
+        (a.read() - b.read()).to_i32()
+
+fn idle() int
+    1
+
+fn main()
+    t := spawn idle()
+    print(t.wait() else 0)
+    unsafe
+        xs := mem.alloc(3, 0)
+        for i in 0..3
+            xs.offset(i).write(3 - i)
+        qsort_parked(xs, 3, 8, mem.c_fn(compare))
+        print("sorted: {xs.read()}")
