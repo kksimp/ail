@@ -205,6 +205,7 @@ final class CanvasView: NSView {
     /// A canvas that joins a window reports again: its first size came before it had one.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if let w = window { Backdrop.apply(w) }
         if window != nil && reported != .zero { reportSize() }
     }
 
@@ -260,7 +261,7 @@ final class CanvasView: NSView {
             gpu?.ops.needsDisplay = true
             return
         }
-        NSColor.textBackgroundColor.setFill()
+        (Backdrop.color ?? NSColor.textBackgroundColor).setFill()
         bounds.fill()
         // std.gfx.8: the shared frame lies under the canvas's ops.
         Surfaces.draw(canvasId, in: g, bounds: bounds)

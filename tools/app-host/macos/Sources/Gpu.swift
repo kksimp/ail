@@ -21,6 +21,7 @@ final class GpuView: NSView {
         wantsLayer = true
         layer?.contentsGravity = .resize
         layer?.isOpaque = true
+        layer?.backgroundColor = Backdrop.color?.cgColor // std.app.57: until the first picture
     }
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }

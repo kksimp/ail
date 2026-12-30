@@ -293,6 +293,17 @@ covers its whole screen, with no title bar. A host acts when the value changes,
 so a player who leaves full screen by the system's own means stays out until
 the app asks again. The app binds its own keys for it. *(ADR 1735)*
 
+**std.app.57** — `trait App` has `background(self) int?` (default `none`), a
+color `0xRRGGBB`. When it is `some(c)`, `view` lines carry `"background":c`
+(its low 24 bits), and `c` is what the window shows wherever nothing is drawn:
+before the first picture, in the room it gains while it grows or goes in or out
+of full screen, under a canvas with no `Fill`, around the controls, and in a 3-D
+view that has no picture yet. The host's controls and labels take their light or
+dark form to be read on it. A canvas's first `Fill` still covers that canvas.
+With `none` the host decides, as if the method were not there. It may change at
+any time; a host may build its controls anew then, so it is not for fading.
+*(ADR 1894)*
+
 **std.app.36** — `Op.StrSpaced(x, y, text, font, size, fg, bold, italic,
 underline, spacing)` is `Str` with `spacing` (float, points, may be negative)
 added after each grapheme (CSS `letter-spacing`). The host lays the run out as

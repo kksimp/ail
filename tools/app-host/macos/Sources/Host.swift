@@ -147,6 +147,7 @@ func openFallbackWindow() {
     let hosting = NSHostingView(rootView: Root(model: Model.shared))
     hosting.autoresizingMask = [.width, .height]
     win.contentView = WindowSize.contained(hosting)
+    Backdrop.apply(win)
     win.center()
     Edge.own = win
     win.makeKeyAndOrderFront(nil)
