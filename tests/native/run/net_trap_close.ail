@@ -1,6 +1,6 @@
 # A handler that traps on a connection's own task must not leave the socket open: the client
 # sees the connection end (or a 500 on HTTP/1.1) and the server holds no descriptor for it
-# (std.net.http2.1, std.net.http2.15, std.sse.14, http.route.4).
+# (std.net.http2.1, std.net.http2.15, std.net.http2.19, std.sse.14, http.route.4).
 use std.fs
 use std.net
 use std.net.http
@@ -68,24 +68,31 @@ fn request_handler(req net.Request) net.Response
     print(boom())
     http.text(200, "never")
 
-fn h2_one(l net.Listener, streams bool)
+fn ask_boom(fields List[http2.Field]) http2.Answer?
+    print(boom() + fields.len())
+    none
+
+fn h2_one(l net.Listener, kind int)
     conn := l.accept() else return
-    if streams
+    if kind == 0
         http2.serve_streams(conn, stream_handler) else return
-    else
+    elif kind == 1
         http2.serve_conn(conn, request_handler) else return
+    else
+        opts := http2.ServeOpts(parallel: true, at_once: http2.AtOnce(ask: ask_boom))
+        http2.serve_streams_with(conn, opts, stream_handler) else return
 
 fn report(name str, told int, before int, after int)
     held := if before < 0 or after <= before then "none held" else "{after - before} held"
     print("{name}: {told} of {ROUNDS} clients saw the end, sockets: {held}")
 
-fn h2_case(name str, streams bool) !
+fn h2_case(name str, kind int) !
     l := net.listen("127.0.0.1:0")?
     port := l.addr().split(":")[1].to_int() else 0
     before := open_count()
     mut told := 0
     for _ in 0..ROUNDS
-        server := spawn h2_one(l, streams)
+        server := spawn h2_one(l, kind)
         conn := net.connect("127.0.0.1", port)?
         conn.write_bytes(h2_request())?
         if _ := until_end(conn)
@@ -150,7 +157,8 @@ fn sse_case() !
     server.wait()?
 
 fn main() !
-    h2_case("HTTP/2 streams", true)?
-    h2_case("HTTP/2 requests", false)?
+    h2_case("HTTP/2 streams", 0)?
+    h2_case("HTTP/2 requests", 1)?
+    h2_case("HTTP/2 at once", 2)?
     http1_case()?
     sse_case()?

@@ -299,7 +299,7 @@ With `ServeOpts.at_once` (an `AtOnce?`, default `none`; parallel mode only)
 `at_once.ask(fields)` is called with the fields of each request that ended with
 its HEADERS. An `Answer` is sent as `reply` would send it, with no handler and
 no task; `none` starts the handler as usual. `ask` runs on the connection's
-task, so it must not wait, and a trap in it ends the connection.
+task, so it must not wait, and a trap in it ends the connection, which is closed.
 `answer_of(status int, fields List[Field], data bytes) Answer ! H2Error` checks
 and encodes an answer by the rules of `reply` (kind `Usage` for a bad status or
 header); one `Answer` may be sent any number of times, on any connection.
