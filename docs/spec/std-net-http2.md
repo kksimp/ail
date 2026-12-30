@@ -37,7 +37,8 @@ frames interleaved, one frame per stream in turn, written together before the
 server next waits to read. While every stream with body left
 has a shut window, it reads and handles the client's frames, so requests that
 arrive then are answered in the next round. A handler that traps traps the
-connection's task (`err.trap.1`), which `run` passes on as `Trapped`. *(ADR 1285)*
+connection's task (`err.trap.1`), which `run` passes on as `Trapped`; the
+connection is closed, so the client sees it end. *(ADR 1285)*
 
 **std.net.http2.3** — A request whose fields break RFC 9113 8.2-8.3 is
 refused with RST_STREAM `PROTOCOL_ERROR` and never reaches the handler: a
@@ -219,7 +220,7 @@ was reset or finished. *(ADR 1285; ADR 1551, amendment 2026-12-23)*
 **std.net.http2.14** — When `handler` returns, a stream it responded on and
 did not finish is finished with no trailers, and one it never responded on is
 answered `500` with a plain-text body. A handler that traps traps the
-connection's task (in parallel mode, only its stream: `std.net.http2.19`). A gRPC method is a handler that reads messages with `read`,
+connection's task and the connection is closed (in parallel mode, only its stream: `std.net.http2.19`). A gRPC method is a handler that reads messages with `read`,
 answers with `respond(200, {"content-type": "application/grpc"})`, `write` and
 `finish({"grpc-status": "0"})`. *(ADR 1285)*
 

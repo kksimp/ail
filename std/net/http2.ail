@@ -1449,6 +1449,8 @@ fn Session.answer(mut self, handler fn(net.Request) net.Response) ! H2Error
 ## call fails with kind `Protocol`; one that does not begin with the preface
 ## fails with kind `NotHttp2` (a plain HTTP/1.1 request is answered `505`).
 pub fn serve_conn(conn net.Conn, handler fn(net.Request) net.Response) ! H2Error
+    # A trap in the handler must not leave the socket open (std.net.http2.13).
+    defer conn.close()
     mut s := new_session(conn)
     s.run_loop(handler) else err
         conn.close()
@@ -2067,6 +2069,8 @@ fn Session.upgrade(mut self, fields List[Field], body bytes, settings bytes) ! H
     self.opened.push(1)
 
 fn stream_loop(conn net.Conn, sess ref Session, handler fn(Stream)) ! H2Error
+    # A trap in the handler must not leave the socket open (std.net.http2.14).
+    defer conn.close()
     if e := sess.err
         conn.close()
         return e
