@@ -1,0 +1,164 @@
+# A handler that traps on a connection's own task must not leave the socket open: the client
+# sees the connection end (or a 500 on HTTP/1.1) and the server holds no descriptor for it
+# (std.net.http2.1, std.net.http2.15, std.net.http2.19, std.sse.14, http.route.4).
+use std.fs
+use std.net
+use std.net.http
+use std.net.http2
+use std.net.sse
+
+ROUNDS := 20
+PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+fn frame(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h) + payload
+
+fn h2_request() bytes
+    block := http2.encode([
+        http2.Field(name: ":method", value: "GET"),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":path", value: "/x"),
+        http2.Field(name: ":authority", value: "x"),
+    ])
+    PREFACE + frame(4, 0, 0, b"") + frame(1, 5, 1, block)
+
+## Open sockets of this process, -1 where the system does not say (only Linux does; what the
+## client sees is checked everywhere).
+fn open_count() int
+    names := fs.list_dir("/proc/self/fd") else return -1
+    mut n := 0
+    for name in names
+        to := fs.read_link("/proc/self/fd/{name}") else continue
+        if to.starts_with("socket:")
+            n += 1
+    n
+
+## What the client reads until the server ends the connection: the bytes, or `none` when the
+## server was still holding it open after 3 s.
+fn until_end(conn net.Conn) bytes?
+    conn.set_timeout(3000)
+    mut all := b""
+    while true
+        piece := conn.read_bytes(4096) else err
+            if err.kind == net.NetKind.TimedOut
+                return none
+            break
+        if piece.len() == 0
+            break
+        all = all + piece
+    all
+
+fn boom() int
+    empty := List[int]()
+    empty[3]
+
+fn stream_handler(s http2.Stream)
+    print(boom())
+    s.reply(200, [], b"never") else return
+
+fn request_handler(req net.Request) net.Response
+    print(boom())
+    http.text(200, "never")
+
+fn ask_boom(fields List[http2.Field]) http2.Answer?
+    print(boom() + fields.len())
+    none
+
+fn h2_one(l net.Listener, kind int)
+    conn := l.accept() else return
+    if kind == 0
+        http2.serve_streams(conn, stream_handler) else return
+    elif kind == 1
+        http2.serve_conn(conn, request_handler) else return
+    else
+        opts := http2.ServeOpts(parallel: true, at_once: http2.AtOnce(ask: ask_boom))
+        http2.serve_streams_with(conn, opts, stream_handler) else return
+
+fn report(name str, told int, before int, after int)
+    held := if before < 0 or after <= before then "none held" else "{after - before} held"
+    print("{name}: {told} of {ROUNDS} clients saw the end, sockets: {held}")
+
+fn h2_case(name str, kind int) !
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    before := open_count()
+    mut told := 0
+    for _ in 0..ROUNDS
+        server := spawn h2_one(l, kind)
+        conn := net.connect("127.0.0.1", port)?
+        conn.write_bytes(h2_request())?
+        if _ := until_end(conn)
+            told += 1
+        conn.close()
+        server.wait() else continue
+        print("{name}: the handler did not trap")
+    time.sleep_ms(100)
+    report(name, told, before, open_count())
+    l.close()
+
+fn http1_case() !
+    srv := net.serve("127.0.0.1:0")?
+    port := srv.addr().split(":")[1].to_int() else 0
+    server := spawn http.run(srv, request_handler)
+    before := open_count()
+    mut told := 0
+    for _ in 0..ROUNDS
+        conn := net.connect("127.0.0.1", port)?
+        conn.write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+        if text := until_end(conn)
+            if text.starts_with(b"HTTP/1.1 500")
+                told += 1
+        conn.close()
+    time.sleep_ms(100)
+    report("HTTP/1.1", told, before, open_count())
+    srv.close()
+    server.wait() else
+        print("HTTP/1.1: run reports the trap at the end")
+
+fn sse_handler(req sse.Request)
+    if req.path == "/trap"
+        print(boom())
+    st := req.open() else return
+    st.send(sse.event("still here")) else return
+
+fn sse_run(srv sse.Server)
+    srv.run_with(sse_handler, 2) else
+        print("SSE: run reports the trap at the end")
+
+fn sse_case() !
+    srv := sse.listen("127.0.0.1:0")?
+    port := srv.addr().split(":")[1].to_int() else 0
+    server := spawn sse_run(srv)
+    before := open_count()
+    mut told := 0
+    for _ in 0..ROUNDS
+        conn := net.connect("127.0.0.1", port)?
+        conn.write("GET /trap HTTP/1.1\r\nHost: x\r\nAccept: text/event-stream\r\n\r\n")?
+        if _ := until_end(conn)
+            told += 1
+        conn.close()
+    time.sleep_ms(100)
+    report("SSE", told, before, open_count())
+    # Two workers and twenty traps: a worker that trapped was replaced.
+    conn := net.connect("127.0.0.1", port)?
+    conn.write("GET /ok HTTP/1.1\r\nHost: x\r\nAccept: text/event-stream\r\n\r\n")?
+    text := until_end(conn) else b""
+    print("SSE after the traps: {if text.contains(b"still here") then "answered" else "no answer"}")
+    conn.close()
+    srv.close()
+    server.wait()?
+
+fn main() !
+    h2_case("HTTP/2 streams", 0)?
+    h2_case("HTTP/2 requests", 1)?
+    h2_case("HTTP/2 at once", 2)?
+    http1_case()?
+    sse_case()?
