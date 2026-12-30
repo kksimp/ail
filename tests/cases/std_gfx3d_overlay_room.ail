@@ -1,0 +1,24 @@
+## The buffer of what is drawn over a view (std.gfx3d.10): a device shades pixels in groups, so at a height or
+## width that is no multiple of the group it also reads where pixels past the frame's edge would be. Those reads
+## stay inside the buffer; reading past its end stopped a program at odd heights on a software driver.
+
+use std.gfx3d.vulkan
+
+## The bytes the farthest pixel of the last group of `group` by `group` ends at.
+fn reach(w int, h int, group int) int
+    last_x := (w + group - 1) / group * group - 1
+    last_y := (h + group - 1) / group * group - 1
+    (last_y * w + last_x + 1) * 4
+
+fn main()
+    mut short := 0
+    mut most := 0
+    for w in [1, 2, 3, 64, 659, 1023, 1024, 2560]
+        for h in [1, 2, 3, 63, 64, 473, 721, 1440]
+            room := vulkan.overlay_room(w, h)
+            for group in [1, 2, 4]
+                if room < reach(w, h, group)
+                    short += 1
+            most = most.max(room - w * h * 4 - w * 16)
+    print("sizes with too little room: {short}")
+    print("bytes more than four rows: {most}")

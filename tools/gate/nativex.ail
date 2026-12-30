@@ -69,7 +69,18 @@ fn host_target() str
     u := sh("uname -s").out.trim()
     if u == "Darwin"
         return "aarch64-macos"
+    if on_windows()
+        return "x86_64-windows"
     "x86_64-linux"
+
+## Git for Windows' `sh` names itself MINGW64_NT or MSYS_NT.
+fn on_windows() bool
+    u := sh("uname -s").out
+    u.starts_with("MINGW") or u.starts_with("MSYS")
+
+## Where a chunk's program for `stem` goes; Windows starts only a file named `.exe`.
+fn exe_path(tmp str, target str, stem str) str
+    "{tmp}/exe-{target}-{stem}{if target.is_empty() and on_windows() then ".exe" else ""}"
 
 fn is_host_native() bool
     arch := sh("uname -m").out.trim()
@@ -259,13 +270,10 @@ fn nx_batch(chunk List[str], target str, root str, tmp str, tag str) bool
     for k in 0..chunk.len()
         sect := parts[k + 1]
         nl := sect.find("\n") else 0
-        fs.write_text("{tmp}/{tag}-{k}.hex", squeeze(sect.slice(
-            nl + 1,
-            sect.len(),
-        ))) else return false
-        exe := "{tmp}/exe-{target}-{stem_of(chunk[k])}"
-        w := sh("python3 -I -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read()))' < {tmp}/{tag}-{k}.hex > {exe} && chmod +x {exe} && rm {tmp}/{tag}-{k}.hex")
-        if w.status != 0
+        data := bytes.from_hex(squeeze(sect.slice(nl + 1, sect.len()))) else return false
+        exe := exe_path(tmp, target, stem_of(chunk[k]))
+        fs.write_bytes(exe, data) else return false
+        if sh("chmod +x {exe}").status != 0
             return false
     true
 
@@ -284,25 +292,28 @@ fn nx_build(chunk List[str], target str, root str, tmp str, tag str) List[str]
         nx_build(chunk[mid..], target, root, tmp, "{tag}b"),
     )
 
-fn nx_worker(chunk List[str], k int, target str, runner str, root str, tmp str) List[str]
-    mut fails := List[str]()
+## Builds and runs the programs of one chunk. Prints `@@RAN CASE` once a program was judged and, for a failure, a line
+## `@@FAIL` and why; `Run.executables` counts the first kind, so a program nobody ran is seen.
+fn nx_worker(chunk List[str], k int, target str, runner str, root str, tmp str)
     unbuilt := nx_build(chunk, target, root, tmp, "w{k}-{target}")
     for case in chunk
         stem := stem_of(case)
-        if why := nx_match(
+        why := nx_match(
             case,
             "{tmp}/scratch-{target}-{stem}",
-            "{tmp}/exe-{target}-{stem}",
+            exe_path(tmp, target, stem),
             target,
             runner,
             root,
             tmp,
             not unbuilt.contains(case),
         )
-            fails.push(why)
+        print("@@RAN {case}")
+        if w := why
+            print("@@FAIL")
+            print(w)
         # The program and its scratch files go as soon as it has run: a shard kept 250 MB of them to its end.
-        sh("rm -rf {tmp}/exe-{target}-{stem} {tmp}/scratch-{target}-{stem}-??????")
-    fails
+        sh("rm -rf {exe_path(tmp, target, stem)} {tmp}/scratch-{target}-{stem}-??????")
 
 fn cores() int
     n := sh("nproc 2>/dev/null || sysctl -n hw.ncpu").out.trim().to_int() else 4
@@ -311,8 +322,7 @@ fn cores() int
     n
 
 ## One chunk of the executables suite as its own process (`--chunk`): it builds the chunk
-## with one `build-many`, matches each program against `ail run`, and prints each failure
-## after a line `@@FAIL`.
+## with one `build-many`, and matches each program against its golden (`nx_worker`).
 fn chunk_main(args List[str])
     target := if args[1] == "-" then "" else args[1]
     runner := if args[2] == "-" then "" else args[2]
@@ -320,9 +330,7 @@ fn chunk_main(args List[str])
     tmp := args[4]
     root := args[5]
     chunk := args[6..]
-    for why in nx_worker(chunk, k, target, runner, root, tmp)
-        print("@@FAIL")
-        print(why)
+    nx_worker(chunk, k, target, runner, root, tmp)
 
 fn Run.executables(mut self, target str, runner str)
     mut cases := list_ext("tests/native/run", ".ail")
@@ -391,7 +399,6 @@ fn Run.executables(mut self, target str, runner str)
     else
         self.total += cases.len()
         self.ran += cases.len()
-    self.checks += cases.len()
     # One process per core (a shard: one), each with every n-th program so the chunks cost about the same.
     n := (env.get("NX_JOBS") else "0").to_int() else 0
     jobs := if n > 0 then n else (if self.shard_n > 1 then 1 else cores())
@@ -401,6 +408,7 @@ fn Run.executables(mut self, target str, runner str)
     for i in 0..cases.len()
         chunks[i % jobs].push(cases[i])
     mut kids := List[proc.Child]()
+    mut given := List[List[str]]()
     mut k := 0
     for chunk in chunks
         if chunk.len() > 0
@@ -417,24 +425,38 @@ fn Run.executables(mut self, target str, runner str)
                 ],
                 chunk,
             )
-            c := proc.start(BIN, argv) else err
+            # Through `sh`: Windows can't start the script `ail` itself.
+            c := proc.start("sh", cat(["-c", "exec {BIN} \"$@\"", "sh"], argv)) else err
                 self.red("native executables", "can't start a chunk: {err}")
                 continue
             kids.push(move c)
+            given.push(chunk)
         k += 1
     while kids.len() > 0
         kid := kids.pop() else break
+        asked := given.pop() else break
+        mut ran := Set[str]()
         mut why := List[str]()
         for line in kid.out
-            if line == "@@FAIL"
+            if line == "@@FAIL" or line.starts_with("@@RAN ")
                 if why.len() > 0
                     self.red("native executables", why.join("\n"))
                 why = List[str]()
+                if line != "@@FAIL"
+                    ran.add(line.slice(6, line.len()))
             else
                 why.push(line)
         if why.len() > 0
             self.red("native executables", why.join("\n"))
-        proc.wait(move kid) else 0
+        self.checks += ran.len()
+        # A chunk that dies says nothing about the programs it had left: they are red, not passed.
+        status := proc.wait(move kid) else -1
+        missing := [c for c in asked if not ran.contains(c)]
+        if status != 0 or not missing.is_empty()
+            self.red(
+                "native executables",
+                "a chunk ended with exit {status}; {missing.len()} of its {asked.len()} programs did not run: {missing.take(5).join(" ")}",
+            )
 
 ## Each tests/native/stack/NAME.ail against NAME.out and the first line of NAME.err (err.trap.1, ADR 0535).
 fn Run.stack(mut self, target str, runner str)
@@ -877,7 +899,7 @@ fn main() !
             "batch" => if native
                 r.batch()
             "executables" =>
-                if native
+                if native or on_windows()
                     r.executables("", "")
                 if q != "" and sh("uname -sm").out.trim() == "Linux x86_64"
                     r.executables("aarch64-linux", q)
@@ -909,6 +931,12 @@ fn main() !
     sh("rm -rf {tmp}")
     if shard_n > 1
         print("SHARD nativex {shard_k}/{shard_n} total {r.total} ran {r.ran}")
+    # A run that checked nothing says nothing: on a host without these tests it must not read as a pass.
+    if r.checks == 0 and r.fails == 0
+        r.red(
+            "nativex",
+            "no check ran: `{suites.join(" ")}` has none on this host or in this shard",
+        )
     if r.fails == 0
         print("NATIVEX GREEN ({r.checks} checks)")
     else

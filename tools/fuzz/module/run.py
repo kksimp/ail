@@ -2,12 +2,13 @@
 """One answer for one module (mod.unit.7): `ail check` finds the same mistakes in a file whether it is the program or a
 module that a program imports.
 
-  python3 tools/fuzz/module/run.py [NAME-PATTERN] [--ail CMD] [--every N] [--seconds N] [--keep DIR]
+  python3 tools/fuzz/module/run.py [NAME-PATTERN] [--ail CMD] [--every N] [--shard K/N] [--seconds N] [--keep DIR]
 
 The programs are the mistakes tests, the complete examples of the spec, the test cases and the modules of std. Each is
 checked three times: as the root module, as a module that the program imports and does not call, and as one whose `main`
 the program calls. The errors and warnings must be the same, by rule and position. ALLOWED lists what may differ, with
-the reason. Programs with no mistake are taken one in N (--every), since they find less. The last line is
+the reason. Programs with no mistake are taken one in N (--every), since they find less. `--shard K/N` takes every N-th
+of the programs from the K-th on (from 0), so N runs together take each once. The last line is
 `SAMECHECK GREEN` or `SAMECHECK RED (n programs)`; the status is 0 only for green.
 """
 
@@ -29,12 +30,8 @@ ALLOWED = {
     "expr.bind.14": "only the program's own main file gets unused-name warnings (expr.bind.14)",
     "expr.bind.15": "only the program's own main file gets unused-name warnings (expr.bind.14)",
 }
-# A rule that says nothing yet in a module about these words (ADR 1868, second step).
-LATER = {
-    "mod.unit.1": re.compile(r"is a prelude (type|trait);|is already a built-in trait"),
-    "expr.bind.5": re.compile(r"is already (a|an|the) (prelude |built-in )?(type|trait)"),
-    "trait.method.7": re.compile(""),
-}
+# An error that is still a warning in an imported module (ADR 1868).
+WARNS = ("expr.bind.5", "trait.method.7")
 # One program and rule each: the difference is right there.
 ALLOWED_IN = {
     ("cases/error_decl_errors", "expr.block.2"): "`main` is an ordinary function in a module, so it is checked as one",
@@ -46,20 +43,25 @@ MAIN = re.compile(r"^fn main\(\)[ \t]*$", re.M)
 
 def programs(root):
     """(name, {file: text}, whether it is known to hold a mistake)"""
-    for f in sorted(glob.glob("tests/mistakes/*.ail", root_dir=root)):
+    for f in under(root, "tests/mistakes/*.ail"):
         yield "mistakes/" + os.path.basename(f)[:-4], {"p.ail": read(root, f)}, True
-    for f in sorted(glob.glob("tests/cases/*.ail", root_dir=root)):
+    for f in under(root, "tests/cases/*.ail"):
         bad = os.path.exists(os.path.join(root, f[:-4] + ".rules"))
         yield "cases/" + os.path.basename(f)[:-4], {"p.ail": read(root, f)}, bad
-    for f in sorted(glob.glob("docs/spec/*.md", root_dir=root)):
+    for f in under(root, "docs/spec/*.md"):
         text = read(root, f)
         for m in re.finditer(r"^```ail([^\n]*)\n(.*?)^```", text, re.M | re.S):
             if m[2].strip() and "pkg=" not in m[1] and "fragment" not in m[1]:
                 line = text.count("\n", 0, m.start()) + 1
                 yield f"spec/{os.path.basename(f)[:-3]}:{line}", {"p.ail": m[2]}, "error=" in m[1]
-    for d in sorted({os.path.dirname(f) for f in glob.glob("std/**/*.ail", root_dir=root, recursive=True)} - {"std"}):
-        files = {os.path.basename(f): read(root, f) for f in sorted(glob.glob(d + "/*.ail", root_dir=root))}
+    for d in sorted({os.path.dirname(f) for f in under(root, "std/**/*.ail")} - {"std"}):
+        files = {os.path.basename(f): read(root, f) for f in under(root, d + "/*.ail")}
         yield d, files, True
+
+
+def under(root, pattern):
+    """The files under `root` that match, relative to it (`root_dir` of `glob` needs Python 3.10; macOS has 3.9)."""
+    return sorted(os.path.relpath(f, root) for f in glob.glob(os.path.join(glob.escape(root), pattern), recursive=True))
 
 
 def read(root, path):
@@ -112,7 +114,8 @@ def compare(ail, work, name, files):
         for k in sorted(alone.keys() ^ got.keys()):
             if k[4] in ALLOWED or (name.split(":")[0], k[4]) in ALLOWED_IN:
                 continue
-            if k in alone and k[4] in LATER and LATER[k[4]].search(alone[k]):
+            other = (*k[:3], "warning" if k in alone else "error", k[4])
+            if k[4] in WARNS and other in (got if k in alone else alone):
                 continue
             found.append((way, "missed" if k in alone else "extra", k, alone.get(k) or got.get(k)))
     if not found:
@@ -126,6 +129,7 @@ def main():
     # On Windows `ail` without `.exe` is the shell script; Git's `sh` runs it, as the other suites do.
     p.add_argument("--ail", default="sh ./ail" if os.name == "nt" else "./ail", help="the compiler to test")
     p.add_argument("--every", type=int, default=1, help="take one in N of the programs with no known mistake")
+    p.add_argument("--shard", default="0/1", help="K/N: part K, from 0, of N parts")
     p.add_argument("--seconds", type=int, default=900, help="stop, and fail, after this long")
     p.add_argument("--keep", default="", help="keep the programs that differ here")
     p.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
@@ -140,6 +144,10 @@ def main():
             if clean % a.every:
                 continue
         todo.append((name, files))
+    part, parts = map(int, a.shard.split("/"))
+    if not 0 <= part < parts:
+        p.error("--shard K/N needs 0 <= K < N")
+    total, todo = len(todo), todo[part::parts]
     end = time.monotonic() + a.seconds
     work = a.keep or tempfile.mkdtemp(prefix="ail-samecheck-")
     red = with_mistakes = 0
@@ -166,6 +174,8 @@ def main():
                 print(f"  {way}: {what} {k[0]}:{k[1]}:{k[2]} {k[3]}[{k[4]}] {words[:160]}")
     if not a.keep:
         shutil.rmtree(work, ignore_errors=True)
+    if parts > 1:
+        print(f"SHARD samecheck {part}/{parts} total {total} ran {len(todo)}")
     print(f"samecheck: {len(todo)} programs, {with_mistakes} with a mistake")
     print("SAMECHECK GREEN" if red == 0 else f"SAMECHECK RED ({red} programs)")
     sys.exit(1 if red else 0)

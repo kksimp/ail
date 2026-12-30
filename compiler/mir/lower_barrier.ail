@@ -74,6 +74,8 @@ fn gc_barriers_on(m Module) bool
 ## object older than the mark.
 fn wb_func(mut f Func, always bool)
     defs := defs_of(f)
+    # The barriers go in when every block is done: until then `defs` finds each instruction where it is.
+    mut done := [block.insts for block in f.blocks]
     for b in 0..f.blocks.len()
         mut out := List[Inst]()
         # Objects made in this block since its last call, and addresses in them.
@@ -96,7 +98,9 @@ fn wb_func(mut f Func, always bool)
                 and fresh.contains(i.arg(0))
                 fresh.add(i.dst)
         if added
-            f.blocks[b].insts = out
+            done[b] = out
+    for b in 0..f.blocks.len()
+        f.blocks[b].insts = done[b]
 
 ## The primitives that only read or write memory: no call, so no mark starts.
 fn wb_mem_prim(name str) bool

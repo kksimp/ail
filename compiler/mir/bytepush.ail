@@ -146,11 +146,11 @@ fn bp_value(mut g Func, t Ty) int
     g.names.push("")
     g.vals.len() - 1
 
-fn bp_prim(mut g Func, b int, name str, args List[int]) int
+fn bp_prim(mut g Func, mut to List[Inst], name str, args List[int]) int
     v := bp_value(mut g, Ty.Int)
     mut i := inst(v, "prim", args)
     i.name = name
-    g.blocks[b].insts.push(i)
+    to.push(i)
     v
 
 ## The list whose length `i` reads, or -1.
@@ -348,6 +348,8 @@ fn bp_carry(mut g Func, x int)
             starts[b] = bp_value(mut g, Ty.Int)
     mut repl := [v for v in 0..g.vals.len() + 2 * nb]
     mut done := [false for _ in 0..nb]
+    # The new instructions go in when all blocks are done: until then `defs` finds an address in the block it is in.
+    mut fresh := [block.insts for block in g.blocks]
     mut moved := true
     while moved
         moved = false
@@ -372,11 +374,13 @@ fn bp_carry(mut g Func, x int)
                     elif bp_sets(g, defs, x, i)
                         now = i.arg(1)
                 kept.push(i)
-            g.blocks[b].insts = kept
             if ahead[b] and now < 0
-                p := bp_prim(mut g, b, "list_addr", [x])
-                now = bp_prim(mut g, b, "load64", [p])
+                p := bp_prim(mut g, mut kept, "list_addr", [x])
+                now = bp_prim(mut g, mut kept, "load64", [p])
+            fresh[b] = kept
             ends[b] = now
+    for b in 0..nb
+        g.blocks[b].insts = fresh[b]
     for b in 0..nb
         for e in 0..g.blocks[b].term.targets.len()
             t := g.blocks[b].term.targets[e]
@@ -433,6 +437,8 @@ fn bp_once(mut g Func, x int)
 fn bp_tidy(mut g Func)
     defs := defs_of(g)
     mut repl := [v for v in 0..g.vals.len()]
+    # As in `bp_carry`: `defs` holds only while every block still has its instructions.
+    mut gone := [Set[int]() for _ in g.blocks]
     for b in 0..g.blocks.len()
         mut held := Map[int, int]()
         mut data := Map[int, int]()
@@ -457,10 +463,12 @@ fn bp_tidy(mut g Func)
                 held.clear()
             if data.len() > 0 and data.keys().any(|x| bp_forgets(g, defs, x, i))
                 data.clear()
-        if dead.len() > 0
+        gone[b] = dead
+    for b in 0..g.blocks.len()
+        if gone[b].len() > 0
             g.blocks[b].insts = [
                 g.blocks[b].insts[k]
-                for k in 0..g.blocks[b].insts.len() if not dead.contains(k)
+                for k in 0..g.blocks[b].insts.len() if not gone[b].contains(k)
             ]
     rename(mut g, repl)
 

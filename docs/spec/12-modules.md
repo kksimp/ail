@@ -13,7 +13,8 @@ Chapter key: `mod`
 **mod.unit.1** — All `.ail` files directly inside one directory form one
 module. Every top-level name declared in any of its files is visible in all of
 them without import. Duplicate top-level names within a module are a
-compile-time error. *(ADR 0097)*
+compile-time error, and so is an item of any module with the name of a prelude
+type or trait. *(ADR 0097, ADR 1868)*
 
 ```ail pkg=dupes tool=check,DIR status=2 expect=mod.unit.1 rules=mod.unit.1
 ```
@@ -84,9 +85,15 @@ the trait's file says, also for a type of another file. *(ADR 1842)*
 **mod.unit.7** — A file has the same errors whether it is the root module or a
 module that a program imports, and whether the program calls it or not. Only a
 rule that itself speaks of the root module (`mod.main.1`) or of the program's
-main file (`expr.bind.14`) depends on it. *(ADR 1868)*
+main file (`expr.bind.14`) depends on it. In an imported module two errors are
+warnings for now: a local named like a prelude type (`expr.bind.5`) and a bare
+call that names a method and a function (`trait.method.7`). The local and the
+method are taken. *(ADR 1868)*
 
 ```ail pkg=one_answer_errors tool=check,DIR status=2 expect=ct.derive.4 rules=mod.unit.7
+```
+
+```ail pkg=one_answer_items tool=check,DIR status=2 expect=MyDrop rules=mod.unit.1,mod.unit.7
 ```
 
 ```ail skip=context rules=mod.unit.2,mod.unit.5

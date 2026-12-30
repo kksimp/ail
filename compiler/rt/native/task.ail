@@ -690,17 +690,18 @@ fn worker_main(idx int)
                     store64(p + P_LIVE, live + 1)
                 s := load64(p + P_SEQ)
                 store64(p + P_IDLE, load64(p + P_IDLE) + 1)
+                io := park_io_sleep(idx)
                 unlock(p + P_LOCK)
                 if free
+                    # A free worker sleeps on this word, never in a readiness set: no kick,
+                    # which would only bring another worker like this one here.
                     futex_wake(p + P_SEQ, 1)
-                    # The idle thread may be on its way into its readiness set, where the
-                    # word's wake doesn't reach it.
-                    park_kick(1)
                 else
                     start_thread(p, live)
                 park_idle(idx, p + P_SEQ, s.bit_and(4294967295))
                 lock(p + P_LOCK)
                 store64(p + P_IDLE, load64(p + P_IDLE) - 1)
+                park_io_wake(io)
                 unlock(p + P_LOCK)
                 continue
         if rec != 0 and running <= limit and (wact > 0 or not is_e)
@@ -788,10 +789,12 @@ fn worker_main(idx int)
                     continue
             s := load64(p + P_SEQ)
             store64(p + P_IDLE, load64(p + P_IDLE) + 1)
+            io := park_io_sleep(idx)
             unlock(p + P_LOCK)
             park_idle(idx, p + P_SEQ, s.bit_and(4294967295))
             lock(p + P_LOCK)
             store64(p + P_IDLE, load64(p + P_IDLE) - 1)
+            park_io_wake(io)
             unlock(p + P_LOCK)
 
 ## An idle worker with nothing to mark sleeps at most `ms` milliseconds, or until a task or region is queued
@@ -805,10 +808,13 @@ fn gc_inc_nap(ms int)
         return
     s := load64(p + P_SEQ)
     store64(p + P_IDLE, load64(p + P_IDLE) + 1)
+    idx := worker_index()
+    io := if idx >= 0 then park_io_sleep(idx) else 0
     unlock(p + P_LOCK)
     futex_wait_timed(p + P_SEQ, s.bit_and(4294967295), ms)
     lock(p + P_LOCK)
     store64(p + P_IDLE, load64(p + P_IDLE) - 1)
+    park_io_wake(io)
     unlock(p + P_LOCK)
 
 ## Task `rec` ran to its end on worker `idx`: release its locks and publish its result.
@@ -2109,6 +2115,7 @@ fn hold_nap(p int, idx int, seen int)
     s := load64(p + P_SEQ)
     store64(p + P_IDLE, load64(p + P_IDLE) + 1)
     atomic_add(p + P_HPARK, 1)
+    io := park_io_sleep(idx)
     unlock(p + P_LOCK)
     # After `P_HPARK`: a region that starts now changes `P_HGEN` first and then looks at `P_HPARK`.
     if atomic_load(p + P_HGEN) == seen and atomic_load(p + P_HOLD) != 0
@@ -2116,6 +2123,7 @@ fn hold_nap(p int, idx int, seen int)
     lock(p + P_LOCK)
     store64(p + P_IDLE, load64(p + P_IDLE) - 1)
     atomic_add(p + P_HPARK, -1)
+    park_io_wake(io)
     unlock(p + P_LOCK)
 
 ## Wake the held workers that sleep, after `P_HGEN` changed. Nothing to do while they spin, as between the

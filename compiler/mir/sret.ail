@@ -21,10 +21,10 @@ fn sret_size(f Func) int
     for blk in f.blocks
         for i in blk.insts
             if i.op == "call" and i.name == "rt.obj_new" and i.dst >= 0 and i.argc() == 2
-                bytes := consts.get(i.arg(0)) else continue
+                n_bytes := consts.get(i.arg(0)) else continue
                 tag := consts.get(i.arg(1)) else continue
-                if tag == 4 and bytes > 0 and bytes % 8 == 0 and bytes <= STACK_MAX_BYTES
-                    objs[i.dst] = bytes
+                if tag == 4 and n_bytes > 0 and n_bytes % 8 == 0 and n_bytes <= STACK_MAX_BYTES
+                    objs[i.dst] = n_bytes
     mut size := 0
     mut ret := Set[int]()
     for b in 0..f.blocks.len()
@@ -34,10 +34,10 @@ fn sret_size(f Func) int
             if v < 0
                 return 0
             if objs.contains(v)
-                bytes := objs[v]
-                if size != 0 and size != bytes
+                n_bytes := objs[v]
+                if size != 0 and size != n_bytes
                     return 0
-                size = bytes
+                size = n_bytes
                 ret.add(v)
             elif sret_join(f, b) < 0
                 return 0
@@ -107,8 +107,8 @@ fn sret_via(f Func, objs Map[int, int]) Map[int, List[Ty]]
         if pi < 0
             continue
         o := blk.term.args[0][pi]
-        bytes := objs.get(o) else continue
-        via[o] = [Ty.Int for _ in 0..bytes / 8]
+        n_bytes := objs.get(o) else continue
+        via[o] = [Ty.Int for _ in 0..n_bytes / 8]
     if via.len() == 0
         return via
     mut seen := Map[int, List[bool]]()
@@ -153,8 +153,8 @@ fn sret_callee(mut f Func, parts List[int])
     for blk in f.blocks
         for i in blk.insts
             if i.op == "call" and i.name == "rt.obj_new" and i.dst >= 0 and i.argc() == 2
-                bytes := consts.get(i.arg(0)) else continue
-                objs[i.dst] = bytes
+                n_bytes := consts.get(i.arg(0)) else continue
+                objs[i.dst] = n_bytes
     via := sret_via(f, objs)
     out := f.vals.len()
     f.vals.push(f.ret)
@@ -258,15 +258,15 @@ fn sret_calls(mut f Func, conv Map[str, int], sum Map[str, List[bool]], parts Ma
     for b in 0..f.blocks.len()
         mut out := List[Inst]()
         for i in f.blocks[b].insts
-            bytes := conv.get(i.name) else 0
-            if i.op != "call" or bytes == 0 or i.dst < 0
+            n_bytes := conv.get(i.name) else 0
+            if i.op != "call" or n_bytes == 0 or i.dst < 0
                 out.push(i)
                 continue
             # The result first, then its parts.
             ps := parts.get(i.name) else List[int]()
             # A tuple result and the parts count against a limit of their own, so no struct result that
             # fitted the frame before them is pushed out of it.
-            need := bytes / 8 + 1
+            need := n_bytes / 8 + 1
             tuple := match f.vals[i.dst]
                 Tuple(_) => true
                 _ => false
@@ -281,7 +281,7 @@ fn sret_calls(mut f Func, conv Map[str, int], sum Map[str, List[bool]], parts Ma
                     words += need
             mut args := i.operands()
             for k in 0..ps.len() / 2 + 1
-                size := if k == 0 then bytes else ps[k * 2 - 1]
+                size := if k == 0 then n_bytes else ps[k * 2 - 1]
                 o := f.vals.len()
                 f.vals.push(if k == 0 then f.vals[i.dst] else Ty.Int)
                 f.names.push("")
@@ -348,17 +348,17 @@ fn sret_parts(f Func, sum Map[str, List[bool]]) List[int]
     for blk in f.blocks
         for i in blk.insts
             if i.op == "call" and i.name == "rt.obj_new" and i.dst >= 0 and i.argc() == 2
-                bytes := consts.get(i.arg(0)) else continue
+                n_bytes := consts.get(i.arg(0)) else continue
                 tag := consts.get(i.arg(1)) else continue
-                if tag == 4 and bytes > 0 and bytes % 8 == 0 and bytes <= STACK_MAX_BYTES
-                    objs[i.dst] = bytes
+                if tag == 4 and n_bytes > 0 and n_bytes % 8 == 0 and n_bytes <= STACK_MAX_BYTES
+                    objs[i.dst] = n_bytes
     mut ret := Set[int]()
     mut total := 0
     for blk in f.blocks
         if blk.term.kind == "return"
-            bytes := objs.get(blk.term.value) else return none_found
+            n_bytes := objs.get(blk.term.value) else return none_found
             ret.add(blk.term.value)
-            total = bytes / 8 + 1
+            total = n_bytes / 8 + 1
     # slot[off]: the size its objects have, -1 once something else is stored there or it is read back.
     mut slot := Map[int, int]()
     mut stored := Map[int, int]()

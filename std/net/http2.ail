@@ -1449,6 +1449,8 @@ fn Session.answer(mut self, handler fn(net.Request) net.Response) ! H2Error
 ## call fails with kind `Protocol`; one that does not begin with the preface
 ## fails with kind `NotHttp2` (a plain HTTP/1.1 request is answered `505`).
 pub fn serve_conn(conn net.Conn, handler fn(net.Request) net.Response) ! H2Error
+    # A trap in the handler must not leave the socket open (std.net.http2.13).
+    defer conn.close()
     mut s := new_session(conn)
     s.run_loop(handler) else err
         conn.close()
@@ -1802,9 +1804,9 @@ pub fn Stream.respond(self, status int, headers Map[str, str]) ! H2Error
 
 ## std.net.http2.13: `respond` with a list of fields, where a name may repeat (`set-cookie`).
 pub fn Stream.respond_fields(self, status int, fields List[Field]) ! H2Error
-    self.respond_block(self.block_of(status, fields)?)?
+    self.respond_block(checked_block(status, fields)?)?
 
-fn Stream.block_of(self, status int, fields List[Field]) bytes ! H2Error
+fn checked_block(status int, fields List[Field]) bytes ! H2Error
     if status < 200 or status > 599
         return usage("status {status} is not 200 to 599")
     reply_block(status, fields) else
@@ -1830,7 +1832,7 @@ fn Stream.respond_block(self, head bytes) ! H2Error
 ## std.net.http2.13: a whole response at once: `respond_fields`, `write` and `finish`
 ## with no trailers.
 pub fn Stream.reply(self, status int, fields List[Field], data bytes) ! H2Error
-    head := self.block_of(status, fields)?
+    head := checked_block(status, fields)?
     if l := self.link
         st := l.state.load()
         if st == 2
@@ -1962,6 +1964,25 @@ pub struct ServeOpts
     ## Parallel mode: leave `Stream.headers` and `Stream.query` empty, for a handler that
     ## reads `fields`.
     pub fields_only bool = false
+    ## Parallel mode: asked for a ready response before a handler is started.
+    pub at_once AtOnce? = none
+
+## std.net.http2.19: `ask` is called with the fields of each request that ended with its
+## headers. An `Answer` is sent at once, with no handler and no task; `none` leaves the
+## stream to the handler. It runs on the connection's task, so it must not wait.
+pub struct AtOnce
+    pub ask fn(List[Field]) Answer?
+
+## std.net.http2.19: a whole response, checked and encoded once, that any connection may
+## send any number of times (`ServeOpts.at_once`).
+pub struct Answer
+    head bytes
+    data bytes
+
+## std.net.http2.19: the `Answer` of `status`, `fields` and `data`, by the rules of
+## `Stream.reply`.
+pub fn answer_of(status int, fields List[Field], data bytes) Answer ! H2Error
+    Answer(head: checked_block(status, fields)?, data: data)
 
 ## std.net.http2.17: `serve_streams_after` with `opts`.
 pub fn serve_streams_with(conn net.Conn, opts ServeOpts, handler fn(Stream)) ! H2Error
@@ -2048,6 +2069,8 @@ fn Session.upgrade(mut self, fields List[Field], body bytes, settings bytes) ! H
     self.opened.push(1)
 
 fn stream_loop(conn net.Conn, sess ref Session, handler fn(Stream)) ! H2Error
+    # A trap in the handler must not leave the socket open (std.net.http2.14).
+    defer conn.close()
     if e := sess.err
         conn.close()
         return e
@@ -2414,20 +2437,13 @@ fn Session.par_cmd(mut self, c Cmd, mut waits List[Wait]) ! H2Error
 ## A whole response (`Stream.reply`): its body goes out at once when it fits in a frame
 ## and the send windows, else it waits its turn as a write.
 fn Session.par_reply(mut self, c Cmd, mut waits List[Wait]) ! H2Error
-    if self.streams[c.sid].answering
+    if self.streams[c.sid].answering or self.par_whole(c.sid, c.head, c.data)?
         return
-    n := c.data.len()
-    self.send_block(c.sid, c.head, n == 0)?
-    if n == 0
-        self.forget(c.sid)
-        return
-    self.streams[c.sid].answering = true
-    if n <= self.max_frame and n <= self.win and n <= self.streams[c.sid].win
-        self.send_frame(T_DATA, F_END_STREAM, c.sid, c.data, 0, n)?
-        self.win -= n
-        self.forget(c.sid)
-        return
-    _ := c.held.add(n)
+    _ := c.held.add(c.data.len())
+    self.par_queue(c, mut waits)
+
+## The body of the whole response `c`, then the stream's end, into `waits`.
+fn Session.par_queue(mut self, c Cmd, mut waits List[Wait])
     self.par_write(c, mut waits)
     waits.push(Wait(
         kind: C_FINISH,
@@ -2454,6 +2470,38 @@ fn Session.par_write(mut self, c Cmd, mut waits List[Wait])
         behind: self.streams[c.sid].wq > 0,
     ))
     self.streams[c.sid].wq += 1
+
+## Starts the response `head` and `data` of stream `sid`. True when all of it went out; else
+## `data` is left to wait as a write.
+fn Session.par_whole(mut self, sid int, head bytes, data bytes) bool ! H2Error
+    n := data.len()
+    self.send_block(sid, head, n == 0)?
+    if n > 0
+        if n > self.max_frame or n > self.win or n > self.streams[sid].win
+            self.streams[sid].answering = true
+            return false
+        self.send_frame(T_DATA, F_END_STREAM, sid, data, 0, n)?
+        self.win -= n
+    self.forget(sid)
+    true
+
+## The response `ServeOpts.at_once` gave for stream `sid`.
+fn Session.par_at_once(mut self, sid int, a Answer, mut waits List[Wait]) ! H2Error
+    if self.par_whole(sid, a.head, a.data)?
+        return
+    n := a.data.len()
+    c := Cmd(
+        kind: C_REPLY,
+        sid: sid,
+        back: Channel[Reply](1),
+        status: 0,
+        data: a.data,
+        code: 0,
+        quiet: true,
+        held: Atomic(n),
+    )
+    self.par_queue(c, mut waits)
+    self.par_waits(mut waits)?
 
 ## A handler's end (`C_DONE`): kept in `waits` while the stream has a write there.
 fn Session.par_end(mut self, c Cmd, mut waits List[Wait]) ! H2Error
@@ -2636,6 +2684,10 @@ fn par_serve(first Session, opts ServeOpts, handler fn(Stream)) ! H2Error
     cmds := Channel[Cmd](PAR_CALLS)
     turns := new_turns()
     stop := Atomic(0)
+    # A trap in `at_once` ends the connection: the reader task stops too, and the socket
+    # is closed.
+    defer conn.close()
+    defer stop.store(1)
     g := TaskGroup()
     g.add(spawn par_read(conn, got, stop, opts.idle_ms))
     bare := opts.fields_only
@@ -2660,12 +2712,23 @@ fn par_serve(first Session, opts ServeOpts, handler fn(Stream)) ! H2Error
                 if not w.quiet
                     w.back.send(ended_reply())
             waits = List[Wait]()
-        while s.opened.len() > 0 and s.busy < MAX_STREAMS
-            sid := s.opened[0]
-            s.opened = s.opened[1..]
+        fresh := s.opened
+        s.opened = []
+        mut begun := 0
+        while begun < fresh.len() and s.busy < MAX_STREAMS
+            sid := fresh[begun]
+            begun += 1
             if gone or not s.streams.contains(sid)
                 continue
             st := s.streams[sid]
+            if st.ended and st.data.len() == 0
+                if at_once := opts.at_once
+                    ask := at_once.ask
+                    if a := ask(st.fields)
+                        s.par_at_once(sid, a, mut waits) else err
+                            failure = err
+                            gone = true
+                        continue
             link := Link(
                 cmds: cmds,
                 back: Channel[Reply](1),
@@ -2677,6 +2740,8 @@ fn par_serve(first Session, opts ServeOpts, handler fn(Stream)) ! H2Error
             s.busy += 1
             turns.fresh.add(1)
             g.add(spawn par_call(s.peer, sid, s.streams[sid].fields, link, bare, handler))
+        if begun < fresh.len()
+            s.opened = fresh[begun..]
         # The frames of the calls that are ready go out in one write, not one each
         # (std.net.http2.19): a reply's head, body and end, and those of other streams.
         if batch < PAR_BATCH

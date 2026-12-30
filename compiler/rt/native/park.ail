@@ -95,6 +95,9 @@ PK_WIDLE := 40976
 ## 1 when parking is off (`AIL_PARK=0`, or Windows without `AIL_PARK=1`): a task then parks
 ## only when the pool has no thread left for a queued one (`park_starved`).
 PK_OFF := 40984
+## How many of the workers counted idle (`P_IDLE`) hold tasks parked on descriptors: a queued
+## task is not left to them (`worker_main`).
+PK_IOIDLE := 40992
 ## The wake table: `PARK_BUCKETS` buckets of two words, a spin lock and the first task
 ## parked on a word whose address falls in the bucket (`park_bucket`).
 PK_HASH := 41024
@@ -1147,12 +1150,25 @@ fn park_io_waits(idx int) bool
     pb := park_block()
     pb > PARK_OFF and load64(pb + PW_SZ * idx + PW_IO) > 0
 
-## How many idle workers wait in their readiness sets.
+## How many of the idle workers hold tasks parked on descriptors.
 fn park_io_idle() int
     pb := park_block()
     if pb <= PARK_OFF
         return 0
-    atomic_load(pb + PK_IDLE)
+    atomic_load(pb + PK_IOIDLE)
+
+## Worker `idx` is about to be counted idle: count it in `PK_IOIDLE` too when it holds tasks
+## parked on descriptors. What to hand `park_io_wake` when it is no longer idle. Both are
+## called with the pool locked, so `P_IDLE` and `PK_IOIDLE` agree.
+fn park_io_sleep(idx int) int
+    if not park_io_waits(idx)
+        return 0
+    atomic_add(park_block() + PK_IOIDLE, 1)
+    1
+
+fn park_io_wake(counted int)
+    if counted != 0
+        atomic_add(park_block() + PK_IOIDLE, -counted)
 
 ## Sleep while `*a == v`, as `futex_wait`, but no later than worker `idx`'s first parked
 ## task's time; with tasks parked on descriptors, in the worker's readiness set, where a

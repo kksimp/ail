@@ -2,6 +2,8 @@
 # list whose names may repeat (`set-cookie`), in both modes; with `ServeOpts.fields_only` a
 # parallel handler finds the request in `fields` alone. The client's window is 10 bytes, so the
 # 25-byte body waits for WINDOW_UPDATEs. Then 40 streams at once each get their own answer.
+# std.net.http2.19: with `ServeOpts.at_once` some of the same answers come from `Answer`s, two of
+# them made once and sent on both connections, and the client can't tell.
 use std.net.http2
 
 COOKIES := [
@@ -37,6 +39,25 @@ fn on_stream(s http2.Stream)
         line := "{s.method} {s.path} {s.headers.len()} {s.query.len()} {s.fields.len()}"
         s.reply(200, [], line.to_bytes()) else err
             print("other: {err}")
+
+## Answers `/long`, `/empty` and every other numbered path at once; the rest is the handler's.
+fn at_once(
+    fields List[http2.Field],
+    long http2.Answer,
+    empty http2.Answer,
+    asked Atomic[int],
+) http2.Answer?
+    target := (fields.find(|f| f.name == ":path") else return none).value
+    asked.add(1)
+    if target == "/long"
+        return long
+    if target == "/empty"
+        return empty
+    n := target.slice(1, target.len()).to_int() else return none
+    if n % 2 == 1
+        return none
+    a := http2.answer_of(200, [], "GET {target} at once".to_bytes()) else return none
+    a
 
 fn serve_one(l net.Listener, opts http2.ServeOpts) ! net.NetError | http2.H2Error
     conn := l.accept()?
@@ -168,7 +189,33 @@ fn round(name str, opts http2.ServeOpts) !
             break
     server.wait()?
 
+## A trap in `ask` ends the connection, well before its idle time.
+fn trapped() !
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    none_yet := List[http2.Answer]()
+    ask := http2.AtOnce(ask: |fields| none_yet[fields.len()])
+    server := spawn serve_one(l, http2.ServeOpts(parallel: true, at_once: ask))
+    conn := net.connect("127.0.0.1", port)?
+    conn.set_timeout(5000)
+    conn.write_bytes(PREFACE + frame(4, 0, 0, b"") + frame(1, 5, 1, request("/x")))?
+    server.wait() else
+        print("the connection ended")
+        return
+    print("no trap")
+
 fn main() !
     round("one at a time", http2.ServeOpts())?
     round("parallel", http2.ServeOpts(parallel: true))?
     round("fields only", http2.ServeOpts(parallel: true, fields_only: true))?
+    long := http2.answer_of(200, COOKIES, b"0123456789012345678901234")?
+    empty := http2.answer_of(204, [], b"")?
+    asked := Atomic(0)
+    ask := http2.AtOnce(ask: |fields| at_once(fields, long, empty, asked))
+    round("at once", http2.ServeOpts(parallel: true, at_once: ask))?
+    round("at once, again", http2.ServeOpts(parallel: true, at_once: ask))?
+    print("asked {asked.load()} times")
+    trapped()?
+    _ := http2.answer_of(200, [http2.Field(name: "a b", value: "x")], b"") else err
+        print("bad name: {err.kind}")
+        return

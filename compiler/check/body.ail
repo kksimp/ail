@@ -1092,9 +1092,18 @@ fn Checker.declare(mut self, n str, at ast.Pos) bool
             d = d.with_help("choose a different name; names can't be shadowed")
         diags.push(d)
         return false
-    # The prelude's own locals never meet the program's items, and a
-    # module's locals meet only its own (expr.bind.5).
-    if is_prelude_line(at.line) or module_at(prog, at) != ""
+    # The prelude's own locals never meet the program's items. A local of a module meets the module's own
+    # (`Resolver.local` reports that) and the prelude's types, never the root module's (expr.bind.5).
+    if is_prelude_line(at.line)
+        return true
+    if module_at(prog, at) != ""
+        if self.prelude_type_name(n)
+            self.warn(
+                "expr.bind.5",
+                at,
+                "`{n}` is already a type name",
+                "rename the local, e.g. `{n}_value`; {LATER_ERROR}",
+            )
         return true
     mut what := ""
     # A type, trait or constant of the root module may carry a mark (apart.ail).
@@ -1126,6 +1135,31 @@ fn Checker.declare(mut self, n str, at ast.Pos) bool
         d = d.with_note(prog.consts[j].pos, "`{n}` is declared here")
     diags.push(d)
     false
+
+## A mistake that only warns in an imported module, for one seed (ADR 1868).
+LATER_ERROR := "this is an error where the file is the program, and becomes one in every module"
+
+## trait.method.7 in a module: `n(...)` was read as `self.n(...)` (syntax.rewrite_self, which leaves both names at one
+## position), and the module has a function `n` too.
+fn Checker.bare_method_call(mut self, recv ast.Expr, n str, at ast.Pos)
+    match recv
+        Name("self", p) if p == at =>
+            m := module_at(prog, at)
+            if m != "" and fns.contains("{m}.{n}")
+                self.warn(
+                    "trait.method.7",
+                    at,
+                    "`{n}` is both a method of this type and a function",
+                    "write `self.{n}(...)` for the method, or rename one of them; {LATER_ERROR}",
+                )
+        _ => return
+
+## Whether `n` is a type of the prelude: a built-in one or one the prelude declares.
+fn Checker.prelude_type_name(self, n str) bool
+    if BUILTIN_TYPES.contains(n)
+        return true
+    d := types.get(n) else return false
+    is_prelude_line(def_pos(d).line)
 
 ## Declare a parameter of a function literal or a comprehension variable
 ## (expr.bind.6): unlike a statement's name it may reuse the name of a local
