@@ -405,7 +405,12 @@ fn win_getdents(fd int, buf int, n int) int
         store64(ent + 8, 0)
         store8(ent + 16, reclen % 256)
         store8(ent + 17, reclen / 256)
-        store8(ent + 18, if win_u32(data).bit_and(16) != 0 then 4 else 8)
+        # A link or junction to a directory is a reparse point: 10, a link, not 4, a directory.
+        attrs := win_u32(data)
+        store8(
+            ent + 18,
+            if attrs.bit_and(16) == 0 then 8 else if attrs.bit_and(1024) != 0 then 10 else 4,
+        )
         copy_bytes(ent + 19, name, nlen + 1)
         at += reclen
         store64(s + 16, 3)

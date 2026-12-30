@@ -16,15 +16,22 @@ fn main()
         print("write {err.kind}")
         return
     if (env.get("OS") else "") == "Windows_NT"
+        mut held := false
         unsafe
-            # GENERIC_READ, no sharing, OPEN_EXISTING. A virus scanner may have the new file open for a moment: ask again.
-            for _ in 0..100
-                h := CreateFileA(mem.cstr(path), 2147483648, 0, mem.null(), 3, 128, mem.null())
-                if h != -1
-                    break
-                time.sleep_ms(50)
-        text := fs.read_text(path) else ""
-        if text != ""
+            # GENERIC_READ, no sharing, OPEN_EXISTING. The second open must fail: it shows that the first one holds the
+            # file. `fs.read_text` can't show it, because it opens with backup semantics and read the held file in a
+            # session on a real Windows host.
+            for _ in 0..2
+                held = CreateFileA(
+                    mem.cstr(path),
+                    2147483648,
+                    0,
+                    mem.null(),
+                    3,
+                    128,
+                    mem.null(),
+                ) == -1
+        if not held
             print("the file is not held")
     m := fs.metadata(path) else err
         print("meta {err.kind}")
