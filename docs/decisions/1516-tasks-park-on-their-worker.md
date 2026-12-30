@@ -395,3 +395,18 @@ worker still starts one up to the target, as before.
 
 Rejected: **waking `qlen` workers from every spawn**, a wake too many for each task of a burst that one worker clears
 at once; **counting the hand-offs on their way**, a second count to keep right that covers only the first hole.
+
+## Amendment 2026-12-30: a cancel and a close wake a socket read however it waits
+
+A socket wait that keeps its thread (`AIL_PARK=0`, Windows without `AIL_PARK=1`, a mutex held) did not look for a
+cancel, so a cancelled read waited out its timeout (30 s by default), against conc.cancel.2. It waits in 100 ms
+slices now and looks between them, so a cancel ends it within a slice.
+
+With `AIL_PARK=1` on Windows, `close` did not wake a task parked in a read of the connection: the readiness request
+ends with `AFD_POLL_LOCAL_CLOSE`, and that result was dropped for a parked task's request too. It is reported now,
+and the read fails with `closed`.
+
+Rejected: **wake the thread at once** from `cancel`: it needs a second descriptor in every such wait and a
+per-thread wake object on Windows, for at most 100 ms on a path that is not the default on Linux and macOS.
+
+Decided by: AI (delegated, ADR 0076).
