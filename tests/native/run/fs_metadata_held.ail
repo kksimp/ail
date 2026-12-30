@@ -1,6 +1,14 @@
 # fs.metadata (std.fs.10) needs no right to read the file (ADR 1387). On Windows it opened the file for reading, so it
 # failed while another handle shared nothing. CreateFileA below holds the file that way; elsewhere it is just written.
-extern c "kernel32" fn CreateFileA(name *u8, access u32, share u32, sec *u8, disp u32, flags u32, template *u8) *u8
+extern c "kernel32" fn CreateFileA(
+    name *u8,
+    access u32,
+    share u32,
+    sec *u8,
+    disp u32,
+    flags u32,
+    template *u8,
+) int
 
 fn main()
     path := "ail_fs_metadata_held.txt"
@@ -9,8 +17,12 @@ fn main()
         return
     if (env.get("OS") else "") == "Windows_NT"
         unsafe
-            # GENERIC_READ, no sharing, OPEN_EXISTING.
-            CreateFileA(mem.cstr(path), 2147483648, 0, mem.null(), 3, 128, mem.null())
+            # GENERIC_READ, no sharing, OPEN_EXISTING. A virus scanner may have the new file open for a moment: ask again.
+            for _ in 0..100
+                h := CreateFileA(mem.cstr(path), 2147483648, 0, mem.null(), 3, 128, mem.null())
+                if h != -1
+                    break
+                time.sleep_ms(50)
         text := fs.read_text(path) else ""
         if text != ""
             print("the file is not held")
