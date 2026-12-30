@@ -654,7 +654,9 @@ shared surfaces or mapping, on a Mac its IOSurfaces, the swapchain and overlay),
 tells the host to drop its side (`{"v":1,"t":"viewoff","id":I}`), and then draws
 at the new size. A resized view does not change the window's size or move the
 keyboard. While the host has not answered the last frame, `show` waits for its
-answer. *(ADR 1692)*
+answer. The file of copied frames (std.gfx.8) is removed when the host answers
+buffer 1, not at the first `vsync`: a late redraw of the surface before can
+report buffer 0 as well. *(ADR 1692, ADR 1895)*
 
 **std.gfx3d.36** — `view.set_scale(s)`, above 0 and at most 8, draws `s` pixels
 for each point: `view.pixel_size()` is the size of the frames, and `w` and `h`
