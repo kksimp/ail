@@ -1,0 +1,43 @@
+## Between two binary pushes to a list whose length was just read, a table or a function value is taken out of a
+## struct and used behind the pushes: what it reads is its own, not the list's length (ADR 1855, type.bytes.17).
+
+struct Table
+    names Map[int, int]
+    n int
+
+struct Hook
+    f fn(int) int
+    n int
+
+fn table_len(mut out List[u8], t Table, v int) int
+    out.push_i64_le(v)
+    at := out.len()
+    names := t.names
+    out.push_i64_le(at)
+    out.push_i64_le(v)
+    names.len()
+
+fn hooked(mut out List[u8], h Hook, v int) int
+    out.push_i64_le(v)
+    at := out.len()
+    f := h.f
+    out.push_i64_le(at)
+    out.push_i64_le(v)
+    f(at)
+
+fn table_len_f32(mut out List[u8], t Table, v float) int
+    out.push_f32_le(v)
+    at := out.len()
+    names := t.names
+    out.push_f32_le(at.to_float())
+    names.len()
+
+fn main()
+    t := Table(names: {1: 2, 3: 4, 5: 6}, n: 2)
+    k := t.n + 8
+    h := Hook(f: |a| a * k, n: 2)
+    mut out := List[u8]()
+    print(table_len(mut out, t, 5))
+    print(hooked(mut out, h, 7))
+    print(table_len_f32(mut out, t, 1.0))
+    print(out)
