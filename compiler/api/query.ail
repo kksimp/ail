@@ -77,11 +77,9 @@ fn local_json(l check.LocalFact) J
         kv("col", col),
     ])
 
-fn sort_key(l check.LocalFact) int
-    mut at := 0
-    if p := l.at
-        at = p.line * 100000 + p.col
-    (if l.kind == "self" then 0 else 1) * 1000000000000 + at
+fn sort_key(l check.LocalFact)(int, int)
+    at := if p := l.at then ast.pos_key(p) else 0
+    (if l.kind == "self" then 0 else 1, at)
 
 ## `ail api --locals|--type|--refs [DIR] FILE LINE COL [--pretty]`; the exit
 ## status. `rest` holds the arguments, the flag among them.
@@ -329,7 +327,7 @@ fn answer_type(
     Asked(kvs: kvs, message: "")
 
 fn resolved_in(prog ast.Program, analysis check.Analysis, pos ast.Pos) str?
-    key := pos.line * 65536 + pos.col
+    key := ast.pos_key(pos)
     if id := analysis.symbols.get(key)
         return id
     analysis.weak_symbols.get(key)
