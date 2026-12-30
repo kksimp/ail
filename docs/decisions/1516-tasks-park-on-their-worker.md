@@ -395,3 +395,16 @@ worker still starts one up to the target, as before.
 
 Rejected: **waking `qlen` workers from every spawn**, a wake too many for each task of a burst that one worker clears
 at once; **counting the hand-offs on their way**, a second count to keep right that covers only the first hole.
+
+## Amendment 2026-12-30 (Windows): a write to a child's input takes what fits
+
+A write to the pipe of a child's input waited in `WriteFile` while the pipe was full, keeping the thread, also with
+`AIL_PARK=1`: with one thread, a server task the child was waiting for never ran. The parent's end of the pipe is now
+in no-wait mode (`PIPE_NOWAIT`), so a full pipe takes nothing, and the writer reads the child's output and parks for 1
+to 16 ms before it looks again, as it does after `EAGAIN` elsewhere. `proc.run` with input writes as before. Test:
+`tests/native/run/proc_stdin_unread`.
+
+Rejected: **named pipes with overlapped writes**, the better answer for latency, and a larger change to `win_launch`
+(ADR 1516, 2026-12-21).
+
+Decided by: AI (delegated, ADR 0076).
