@@ -10954,6 +10954,12 @@ fn Vulkan.overlay_pipeline(self, overlay Block, size int)(int, int, int, int, in
     release(layout_info)
     (make_overlay_pipeline(self.device, layout, self.render_pass)?, layout, set, set_layout, pool)
 
+## The bytes of the buffer for an overlay of `w` by `h` pixels. A device shades pixels in groups, and the ones
+## past the frame's last row and column read the buffer too, though what they get is never shown: two by two on
+## every device, so a row more where the height is odd, four by four on Mesa's software driver.
+pub fn overlay_room(w int, h int) int
+    ((h + 4) * w + 4) * 4
+
 ## Whether this Vulkan can present to a window.
 pub fn Vulkan.can_present(self) bool
     self.windows
@@ -10998,10 +11004,11 @@ pub fn Vulkan.attach(
     # STORAGE_BUFFER is 0x20. A new buffer is zeroed: nothing over the picture.
     ow := if over_w > 0 then over_w else w
     oh := if over_h > 0 then over_h else h
-    overlay := block(self.device, self.physical, ow * oh * 4, 0x20)?
+    room := overlay_room(ow, oh)
+    overlay := block(self.device, self.physical, room, 0x20)?
     unsafe
-        _ := memset(overlay.map, 0, ow * oh * 4)
-    pipeline, layout, set, set_layout, pool := self.overlay_pipeline(overlay, ow * oh * 4)?
+        _ := memset(overlay.map, 0, room)
+    pipeline, layout, set, set_layout, pool := self.overlay_pipeline(overlay, room)?
     self.window = Window(
         surface: surface,
         swapchain: chain,
