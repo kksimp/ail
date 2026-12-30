@@ -25,8 +25,13 @@ extern c "ail:rt" fn gpu_vec_addr(b bytes) int
 pub error struct RenderError "{self.why}"
     pub why str
 
-## The meshes and textures added so far and the GPU, if one is used.
+## A renderer: the meshes and textures added so far and the GPU, if one is used. It is a handle to one state: a copy
+## is the same renderer, and calls from tasks take turns (std.gfx3d.144). Each call takes about 100 ns for the lock, so
+## keep a question asked once for every item (`ready`, `texture_ready`, `pick`) out of loops over many items.
 pub struct Renderer
+    core Mutex[Stage]
+
+struct Stage
     meshes List[gfx3d.Mesh]
     textures List[gfx3d.Texture]
     shaders List[gfx3d.Shader] = []
@@ -134,13 +139,17 @@ pub fn open() Renderer
         return software()
     made := open_gpu() else err
         mut soft := software()
-        soft.no_gpu = err.why
+        with soft.core as mut c
+            c.no_gpu = err.why
         return soft
     made
 
+fn handle(made Stage) Renderer
+    Renderer(core: Mutex(made))
+
 ## The CPU rasteriser.
 pub fn software() Renderer
-    Renderer(
+    handle(Stage(
         meshes: [],
         textures: [],
         gone: Map[int, bool](),
@@ -148,13 +157,9 @@ pub fn software() Renderer
         vk: none,
         last: none,
         cover_keep: gfx3d.CoverKeep(),
-    )
+    ))
 
-## Why `open` gave the CPU though a GPU was asked for: what Metal or Vulkan
-## said. Empty when the renderer is the GPU's, or the CPU's by choice
-## (`software()`, `AIL_3D=software`). A game shows or logs it, since the CPU
-## draws the same picture many times slower.
-pub fn Renderer.refused(self) str
+fn Stage.refused(self) str
     self.no_gpu
 
 ## The GPU, or an error that says why there is none.
@@ -164,7 +169,7 @@ pub fn open_gpu() Renderer ! RenderError
     if fs.exists("/System/Library/CoreServices/SystemVersion.plist")
         made := metal.open() else err
             return RenderError(why: err.why)
-        return Renderer(
+        return handle(Stage(
             meshes: [],
             textures: [],
             gone: Map[int, bool](),
@@ -173,10 +178,10 @@ pub fn open_gpu() Renderer ! RenderError
             last: none,
             cover_keep: gfx3d.CoverKeep(),
             late_warn: late,
-        )
+        ))
     other := vulkan.open() else err
         return RenderError(why: err.why)
-    Renderer(
+    handle(Stage(
         meshes: [],
         textures: [],
         gone: Map[int, bool](),
@@ -185,12 +190,9 @@ pub fn open_gpu() Renderer ! RenderError
         last: none,
         cover_keep: gfx3d.CoverKeep(),
         late_warn: late,
-    )
+    ))
 
-## Whether items in view that stand wholly behind a solid box
-## (`Mesh.solid`) are left out of the picture (std.gfx3d.78): on at first, and
-## `AIL_3D_HIDE=0` turns it off. The picture is the same either way.
-pub fn Renderer.set_hiding(mut self, on bool)
+fn Stage.set_hiding(mut self, on bool)
     if gpu := self.gpu
         mut device := gpu
         device.turn_hiding(on)
@@ -200,58 +202,42 @@ pub fn Renderer.set_hiding(mut self, on bool)
         other.turn_hiding(on)
         self.vk = other
 
-## How many items in view the last frame left out as hidden, and how many it
-## looked at (std.gfx3d.78): 0 and 0 for a frame that tested nothing, and on
-## the CPU.
-pub fn Renderer.hidden(self)(int, int)
+fn Stage.hidden(self)(int, int)
     if gpu := self.gpu
         return (gpu.hider[0].hidden, gpu.hider[0].tested)
     if found := self.vk
         return (found.hider[0].hidden, found.hider[0].tested)
     (0, 0)
 
-## The items the last frame left out as hidden (std.gfx3d.78), by their
-## numbers in the scene's `items`: what a program gives `detail.Detail.pick`
-## as `seen: false`. Empty on the CPU and for a frame that tested nothing,
-## which the hider has when little was hidden of late; an item not listed
-## may still be out of sight. For spending less on an item (its chains, its
-## animation, a finer level); still list the item and its shadow in the next
-## scene, as it may be in sight by then.
-pub fn Renderer.hidden_items(self) List[int]
+fn Stage.hidden_items(self) List[int]
     if gpu := self.gpu
         return gpu.hider[0].gone
     if found := self.vk
         return found.hider[0].gone
     []
 
-## `metal`, `vulkan` or `software`.
-pub fn Renderer.backend(self) str
+fn Stage.backend(self) str
     if _ := self.gpu
         return "metal"
     if _ := self.vk
         return "vulkan"
     "software"
 
-## The graphics card's name as its driver gives it, or `software` for the CPU
-## rasteriser (std.gfx3d.147). To show, and to tell whether a saved level was
-## measured on this card; not to choose a level by.
-pub fn Renderer.card(self) str
+fn Stage.card(self) str
     if device := self.gpu
         return device.card()
     if device := self.vk
         return device.card()
     "software"
 
-## Keeps `mesh` and returns the handle an `Instance` names it by. A mesh is
-## uploaded to the GPU once.
-pub fn Renderer.add_mesh(mut self, mesh gfx3d.Mesh) int
+fn Stage.add_mesh(mut self, mesh gfx3d.Mesh) int
     self.meshes.push(mesh)
     self.await(self.meshes.len() - 1)
     self.meshes.len() - 1
 
 ## Notes that the mesh of `handle` may hold prepared bytes (std.gfx3d.75),
 ## which only a GPU's renderer uses: the CPU's drops them at once.
-fn Renderer.await(mut self, handle int)
+fn Stage.await(mut self, handle int)
     if self.meshes[handle].ready == none
         return
     if self.gpu == none and self.vk == none
@@ -261,7 +247,7 @@ fn Renderer.await(mut self, handle int)
 
 ## Drops the prepared bytes of the meshes the GPU has by now: they were for
 ## the hand-over, and a mesh would otherwise be kept twice.
-fn Renderer.settle(mut self)
+fn Stage.settle(mut self)
     if (self.waiting.len() == 0 and not self.saving) or self.loading() > 0
         return
     for handle in self.waiting
@@ -271,7 +257,7 @@ fn Renderer.settle(mut self)
         self.lighten()
 
 ## Lets go of what a GPU has its own copy of by now (std.gfx3d.138).
-fn Renderer.lighten(mut self)
+fn Stage.lighten(mut self)
     for handle in self.lightened..self.meshes.len()
         self.meshes[handle] = self.kept(self.meshes[handle])
     self.lightened = self.meshes.len()
@@ -280,7 +266,7 @@ fn Renderer.lighten(mut self)
     self.bared = self.textures.len()
 
 ## What stays of a mesh that a GPU has.
-fn Renderer.kept(self, mesh gfx3d.Mesh) gfx3d.Mesh
+fn Stage.kept(self, mesh gfx3d.Mesh) gfx3d.Mesh
     if self.picking then mesh.for_picking() else mesh.husk()
 
 ## What a frame still reads of a texture that a GPU has: how it is read and
@@ -313,17 +299,11 @@ fn bare(tex gfx3d.Texture) gfx3d.Texture
         blocks: if held == none then 0 else tex.blocks,
     )
 
-## From now on keeps in main memory only what `pick` and the frames themselves
-## read of each mesh and texture that a GPU has: a mesh's points, triangles,
-## joints and weights, and no picture (std.gfx3d.138). Without a GPU all is
-## kept, as it is what is drawn from. Without `picking` not even that stays, and
-## `pick` may not be called while a GPU draws.
-pub fn Renderer.save_memory(mut self, picking bool = true)
+fn Stage.save_memory(mut self, picking bool = true)
     self.saving = true
     self.picking = picking
 
-## Replaces the mesh of `handle`, on the GPU too (std.gfx3d.20).
-pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
+fn Stage.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
     requires handle >= 0 and handle < self.meshes.len()
     if gpu := self.gpu
         mut device := gpu
@@ -352,16 +332,10 @@ pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
         self.meshes[handle] = mesh
         self.await(handle)
 
-## Frees the mesh of `handle`; instances that still name it draw nothing
-## (std.gfx3d.20).
-pub fn Renderer.remove_mesh(mut self, handle int) ! RenderError
+fn Stage.remove_mesh(mut self, handle int) ! RenderError
     self.update_mesh(handle, gfx3d.empty_mesh())?
 
-## Most milliseconds of a frame that go to handing new meshes to the GPU; 0,
-## as at the start, hands each over whole in the frame that follows it
-## (std.gfx3d.73). With a limit a large mesh arrives over several frames and
-## is drawn once it is there whole.
-pub fn Renderer.set_load_limit(mut self, ms float)
+fn Stage.set_load_limit(mut self, ms float)
     if gpu := self.gpu
         mut device := gpu
         device.set_load_limit((ms * 1000000.0).round().to_int())
@@ -371,9 +345,7 @@ pub fn Renderer.set_load_limit(mut self, ms float)
         other.set_load_limit((ms * 1000000.0).round().to_int())
         self.vk = other
 
-## Whether the next frame draws the mesh of `handle`: false while it is still
-## on its way under a load limit (std.gfx3d.73).
-pub fn Renderer.ready(self, handle int) bool
+fn Stage.ready(self, handle int) bool
     requires handle >= 0 and handle < self.meshes.len()
     if gpu := self.gpu
         return gpu.ready(handle)
@@ -381,18 +353,14 @@ pub fn Renderer.ready(self, handle int) bool
         return found.ready(handle)
     true
 
-## How many meshes and pictures are still on their way (std.gfx3d.73, .74).
-pub fn Renderer.loading(self) int
+fn Stage.loading(self) int
     if gpu := self.gpu
         return gpu.loading(self.meshes.len()) + gpu.pictures_loading(self.textures.len())
     if found := self.vk
         return found.loading(self.meshes.len()) + found.pictures_loading(self.textures.len())
     0
 
-## Whether the next frame draws with the picture of `handle`: false while it
-## is still on its way under a load limit (std.gfx3d.74). Pictures arrive in
-## the order they were added.
-pub fn Renderer.texture_ready(self, handle int) bool
+fn Stage.texture_ready(self, handle int) bool
     requires handle >= 0 and handle < self.textures.len()
     mut late := 0
     if gpu := self.gpu
@@ -401,10 +369,7 @@ pub fn Renderer.texture_ready(self, handle int) bool
         late = found.pictures_loading(self.textures.len())
     handle < self.textures.len() - late
 
-## Keeps `shader` and returns the handle an `Instance.shader` names it by
-## (std.gfx3d.41). The first `prepare` or frame after it compiles all that were
-## added, at once, so a GPU that refuses one says so there.
-pub fn Renderer.add_shader(mut self, shader gfx3d.Shader) int ! RenderError
+fn Stage.add_shader(mut self, shader gfx3d.Shader) int ! RenderError
     if (self.gpu != none or self.vk != none) and shader.code.len() == 0
         return RenderError(why: "std.gfx3d.41: make the shader with `gfx3d.shader(name_of_a_function)`")
     if gpu := self.gpu
@@ -418,31 +383,17 @@ pub fn Renderer.add_shader(mut self, shader gfx3d.Shader) int ! RenderError
     self.shaders.push(shader)
     self.shaders.len() - 1
 
-## Keeps `img` and returns the handle an `Instance.texture` names it by
-## (std.gfx3d.17). It is uploaded to the GPU once. Its smaller sizes are made in
-## this call, some milliseconds for a picture of 1024 by 1024: during play make
-## them in a task with `gfx3d.texture(img)` and call `add_prepared`.
-pub fn Renderer.add_texture(mut self, img image.Image, anisotropy int = 1) int
+fn Stage.add_texture(mut self, img image.Image, anisotropy int = 1) int
     self.textures.push(gfx3d.texture(img, anisotropy: anisotropy))
     self.textures.len() - 1
 
-## Keeps two to four pictures of one size and returns the handle an
-## `Instance.layers` names them by (std.gfx3d.34).
-pub fn Renderer.add_layers(mut self, images List[image.Image], anisotropy int = 1) int
+fn Stage.add_layers(mut self, images List[image.Image], anisotropy int = 1) int
     requires images.len() >= 2 and images.len() <= gfx3d.LAYERS
     requires images.all(|i| i.width == images[0].width and i.height == images[0].height)
     self.textures.push(gfx3d.layered(images, anisotropy: anisotropy))
     self.textures.len() - 1
 
-## Keeps one cut of cloth with its rows of colors and returns the handle an
-## `Instance.texture` names it by; `Instance.dye_row` says which row the item
-## wears (std.gfx3d.142). `gfx3d.dyed` says what the pictures and `rows` are. One
-## picture and a row of colors for each outfit stand in for a whole picture of
-## every outfit. A cut made ahead or packed goes to `add_prepared`.
-##
-##     coat := r.add_dyes(picture, slots, [[0x7a1f1f, 0xd8c890], [0x1f3a7a, 0xc0c0c0]])?
-##     gfx3d.Instance(mesh: body, at: at, color: 0xffffff, texture: coat, dye_row: 1)
-pub fn Renderer.add_dyes(
+fn Stage.add_dyes(
     mut self,
     picture image.Image,
     slots image.Image,
@@ -460,12 +411,7 @@ pub fn Renderer.add_dyes(
         room: room,
     ))?
 
-## Adds `row`, made by `Texture.dye_row` of the texture that `handle` names, to its
-## dyes and gives the number items wear it by from the next frame on
-## (std.gfx3d.142). Only that row goes to the card, with the next frame and
-## without a wait, which needs a place there: `room` of `gfx3d.dyed`. Without one
-## it fails, and `update_prepared` hands the whole texture over again.
-pub fn Renderer.add_dye_row(mut self, handle int, row gfx3d.DyeRow) int ! RenderError
+fn Stage.add_dye_row(mut self, handle int, row gfx3d.DyeRow) int ! RenderError
     requires handle >= 0 and handle < self.textures.len()
     if self.gone.contains(handle)
         return RenderError(why: "std.gfx3d.30: texture {handle} was removed")
@@ -501,9 +447,7 @@ pub fn Renderer.add_dye_row(mut self, handle int, row gfx3d.DyeRow) int ! Render
     self.textures[handle].dyes = grown
     number
 
-## Keeps six square pictures of one size as surroundings and returns the handle
-## a `Scene.environment` names them by (std.gfx3d.50).
-pub fn Renderer.add_environment(mut self, faces List[image.Image]) int
+fn Stage.add_environment(mut self, faces List[image.Image]) int
     requires faces.len() == 6
     requires faces.all(|f| f.width == faces[0].width and f.height == f.width)
     self.textures.push(gfx3d.environment(faces))
@@ -517,12 +461,7 @@ pub fn Renderer.add_environment(mut self, faces List[image.Image]) int
             self.vk = other
     self.textures.len() - 1
 
-## Names the factors a scene's `shrink` may take, at most three, each above 1
-## and at most 2: a frame is drawn that many times smaller each way and
-## enlarged. `prepare` then makes their pictures, one set for each size, and a
-## frame that asks for another factor is drawn with the nearest named, so none
-## is made in play (std.gfx3d.133). None named, `shrink` does nothing.
-pub fn Renderer.prepare_shrinks(mut self, shrinks List[float])
+fn Stage.prepare_shrinks(mut self, shrinks List[float])
     requires shrinks.len() <= 3
     self.shrinks = [s.max(1.0).min(2.0) for s in shrinks]
     keeps := self.shrinks.len() + 1
@@ -542,7 +481,7 @@ pub fn Renderer.prepare_shrinks(mut self, shrinks List[float])
 
 ## The factor `scene` is drawn smaller by: of 1 and those named, the nearest to
 ## the one it asks.
-fn Renderer.shrunk_by(self, scene gfx3d.Scene) float
+fn Stage.shrunk_by(self, scene gfx3d.Scene) float
     mut best := 1.0
     for s in self.shrinks
         if (s - scene.shrink).abs() < (best - scene.shrink).abs()
@@ -550,36 +489,17 @@ fn Renderer.shrunk_by(self, scene gfx3d.Scene) float
     best
 
 ## The size a `w` by `h` frame of `scene` is drawn at.
-fn Renderer.shrunk(self, scene gfx3d.Scene, w int, h int)(int, int)
+fn Stage.shrunk(self, scene gfx3d.Scene, w int, h int)(int, int)
     by := self.shrunk_by(scene)
     if by == 1.0
         return (w, h)
     ((w.to_float() / by).round().to_int().max(1), (h.to_float() / by).round().to_int().max(1))
 
-## Makes now what the first `w` by `h` frames of `scene` would make on a GPU:
-## the frame's target, the passes its effects need and the shaders for the set
-## of effects it uses, so that no frame of a game waits for them
-## (std.gfx3d.63). The items count by their kinds: give it one of each kind
-## in play (a cut-out, a material, a posed mesh, particles). A game calls it
-## while loading; for each set of effects it will turn on there is
-## `prepare_all`. After the first call, with `AIL_3D_LATE_WARN=1` in the environment when the renderer
-## was opened, a later frame that had to make a pipeline says so on standard
-## error, once for each such set.
-pub fn Renderer.prepare(mut self, scene gfx3d.Scene, w int, h int) ! RenderError
+fn Stage.prepare(mut self, scene gfx3d.Scene, w int, h int) ! RenderError
     requires w > 0 and h > 0
     self.ready_for([scene], w, h, false, false)?
 
-## `prepare` for each of `scenes`, one for each set of effects a game will turn
-## on. A GPU's compiler then has the shaders of all of them to work on at once,
-## so a game waits less than when it calls `prepare` for one after the other.
-## It also makes the passes that enlarge a smaller frame, which `prepare` makes
-## only after `set_upscale` with more than 1 (std.gfx3d.99).
-##
-## A set nobody named waits for nothing either when each of its effects is in
-## one of the scenes, only its shaders then have the code of all of them.
-## With `any_effect` that goes for every effect AIL has, at the price of
-## longer loading: for a game that cannot say what it will turn on.
-pub fn Renderer.prepare_all(
+fn Stage.prepare_all(
     mut self,
     scenes List[gfx3d.Scene],
     w int,
@@ -589,7 +509,7 @@ pub fn Renderer.prepare_all(
     requires w > 0 and h > 0
     self.ready_for(scenes, w, h, true, any_effect)?
 
-fn Renderer.ready_for(
+fn Stage.ready_for(
     mut self,
     scenes List[gfx3d.Scene],
     w int,
@@ -642,21 +562,7 @@ fn Renderer.ready_for(
                     self.render_shared(each, w, h, target)?
     self.prepared = true
 
-## The number in `scenes` of the first one this computer draws `w` by `h` in
-## time (std.gfx3d.147). `scenes` is the game's busiest view, once at each of
-## its levels, the best first; `ms` is the time from one frame to the next,
-## 16.7 for 60 a second. In time means that nine frames in ten take less than
-## `LEVEL_ROOM` of it. The last scene is the answer when none before it is, and
-## on the CPU's renderer. Call it once while loading, after `prepare_all` was
-## given the same scenes; it draws off screen, a second or two at most on a
-## graphics card.
-pub fn Renderer.level_for(
-    mut self,
-    scenes List[gfx3d.Scene],
-    w int,
-    h int,
-    ms float,
-) int ! RenderError
+fn Stage.level_for(mut self, scenes List[gfx3d.Scene], w int, h int, ms float) int ! RenderError
     requires scenes.len() > 0 and w > 0 and h > 0 and ms > 0.0
     last := scenes.len() - 1
     if last == 0 or self.backend() == "software"
@@ -717,7 +623,7 @@ LEVEL_LATE := 3
 
 ## Whether nine in ten frames of `scene` take at most `limit` ms, after frames
 ## for `wake` ms that do not count. It stops at the frame that settles it.
-unsafe fn Renderer.in_time(
+unsafe fn Stage.in_time(
     mut self,
     scene gfx3d.Scene,
     w int,
@@ -762,7 +668,7 @@ unsafe fn Renderer.in_time(
 
 ## How many pipelines there are before a frame, or -1 when nobody asked to be
 ## told of late ones.
-fn Renderer.late_from(self) int
+fn Stage.late_from(self) int
     if not self.late_warn or not self.prepared
         return -1
     made, _ := self.pipelines_made()
@@ -770,7 +676,7 @@ fn Renderer.late_from(self) int
 
 ## Names on standard error what a scene given to `prepare` lacked, when the
 ## frame of `scene` had to make a pipeline: `since` is `late_from` before it.
-fn Renderer.tell_late(mut self, scene gfx3d.Scene, since int)
+fn Stage.tell_late(mut self, scene gfx3d.Scene, since int)
     if since < 0
         return
     made, _ := self.pipelines_made()
@@ -849,26 +755,14 @@ fn asks(scene gfx3d.Scene) str
         return "its items"
     out.join(", ")
 
-## How many pipelines the GPU's driver was asked for so far in this program,
-## and the milliseconds that took, added up (`prepare` makes several at once on
-## Vulkan, and waits less than that). Read around a frame, it says whether the
-## frame waited for one (std.gfx3d.63): a game checks that none is made in
-## play. 0 and 0.0 on the CPU.
-pub fn Renderer.pipelines_made(self)(int, float)
+fn Stage.pipelines_made(self)(int, float)
     if self.vk != none
         return vulkan.pipelines_made()
     if self.gpu != none
         return metal.pipelines_made()
     (0, 0.0)
 
-## Six pictures of `scene` as it is seen from `at`, each `size` pixels a side:
-## what `add_environment` and `update_environment` take, so that shiny things
-## mirror the scene itself (std.gfx3d.57). Nothing nearer `at` than `near` is
-## drawn, which leaves out a thing standing there. The scene's camera,
-## ambient occlusion and bloom play no part. Six frames are drawn and read
-## back: for now and then, not for every frame. `capture_side` draws one of
-## them, for a game that spreads the six over as many frames.
-pub fn Renderer.capture(
+fn Stage.capture(
     mut self,
     scene gfx3d.Scene,
     at gfx3d.Vec3,
@@ -881,12 +775,7 @@ pub fn Renderer.capture(
         faces.push(self.capture_side(scene, at, side, size: size, near: near)?)
     faces
 
-## Side `side` of what `capture` draws, 0 to 5 in the order `add_environment`
-## takes: one frame drawn and read back, so that a game can draw one side a
-## frame and hand the six to `update_environment` after the last
-## (std.gfx3d.57). A GPU keeps what it made for the frames of the game's own
-## size meanwhile.
-pub fn Renderer.capture_side(
+fn Stage.capture_side(
     mut self,
     scene gfx3d.Scene,
     at gfx3d.Vec3,
@@ -922,11 +811,7 @@ fn turned(drawn image.Image) image.Image
                 px.push(drawn.pixels[from + k])
     image.Image(width: size, height: size, pixels: bytes.from_list(px))
 
-## Makes surroundings that show the scene as it is now, and returns their
-## handle for `Scene.reflections` (std.gfx3d.136): six pictures `size` pixels a
-## side, black until the first `refresh_environment`, which a game calls once
-## a frame.
-pub fn Renderer.add_live_environment(mut self, size int = 128) int
+fn Stage.add_live_environment(mut self, size int = 128) int
     requires size >= 4 and size <= gfx3d.TEXTURE_SIZE
     mut px := List[u8]()
     px.reserve(size * size * 4)
@@ -946,31 +831,7 @@ pub fn Renderer.add_live_environment(mut self, size int = 128) int
     )
     handle
 
-## Draws one side of the live environment `handle` anew, from `scene` as it is
-## seen from `at`, and says whether it did (std.gfx3d.136). Call it once a
-## frame, before the frame. The first call, and one with `cut`, draws all six.
-## Nothing is drawn while no item in the camera's view mirrors anything, or
-## while the eye is farther than `reach` from `at`.
-##
-## `at` is best the shiny thing the player looks at, or the middle of the
-## street; it is taken anew every sixth call. What stands there is left out:
-## the items of `scene` numbered in `leave_out`, and what is nearer than
-## `near`. So are items wholly farther than `reach`.
-##
-## The pictures are right for a thing at `at` and shifted elsewhere. `walls`,
-## two corners of the box between the house fronts, from the road up to the
-## roofs, puts them in place for every window along the street (std.gfx3d.140).
-##
-## `reach` is what it costs. In a town of 20,000 items at 2560 by 1440 on an
-## RTX 3070 the 30 around a car added 0.5 ms to a frame and 300 added 2.3: keep
-## it near, for what a thing that small shows of the rest is a pixel or two, and
-## raise it only for a wide open place on a strong machine.
-##
-##     street := r.add_live_environment()
-##     scene.reflections = street
-##     # each frame
-##     _ := r.refresh_environment(street, scene, car, leave_out: [body, wheels])?
-pub fn Renderer.refresh_environment(
+fn Stage.refresh_environment(
     mut self,
     handle int,
     scene gfx3d.Scene,
@@ -1047,7 +908,7 @@ pub fn Renderer.refresh_environment(
     true
 
 ## Tells the pictures `handle` which street they show (std.gfx3d.140).
-fn Renderer.put_walls(mut self, handle int, walls (gfx3d.Vec3, gfx3d.Vec3)?)
+fn Stage.put_walls(mut self, handle int, walls (gfx3d.Vec3, gfx3d.Vec3)?)
     around := self.live_ones.get(handle) else return
     if box := walls
         a, b := box
@@ -1062,7 +923,7 @@ fn Renderer.put_walls(mut self, handle int, walls (gfx3d.Vec3, gfx3d.Vec3)?)
 ## `refresh_environment` where the pictures stay on the GPU: the round under
 ## way is drawn into one half of them and the last whole one read from the
 ## other, by turns.
-fn Renderer.refresh_on_card(
+fn Stage.refresh_on_card(
     mut self,
     handle int,
     was LiveAround,
@@ -1138,7 +999,7 @@ fn Renderer.refresh_on_card(
     self.live_ones[handle] = around
     true
 
-fn Renderer.add_side(mut self, took float?)
+fn Stage.add_side(mut self, took float?)
     before := self.sides_ms else return
     self.sides_ms = if more := took then before + more else none
 
@@ -1146,7 +1007,7 @@ fn Renderer.add_side(mut self, took float?)
 ## its picture is not there yet. Written as `draw_to` is, so that the device is
 ## changed in place: whether a side was drawn is asked of it, since a call with
 ## `else` whose value is kept made a copy of it.
-fn Renderer.card_side(mut self, seen gfx3d.Scene, size int, to gfx3d.LiveSide) bool ! RenderError
+fn Stage.card_side(mut self, seen gfx3d.Scene, size int, to gfx3d.LiveSide) bool ! RenderError
     mut why := ""
     mut failed := false
     mut drawn := false
@@ -1174,7 +1035,7 @@ fn Renderer.card_side(mut self, seen gfx3d.Scene, size int, to gfx3d.LiveSide) b
         return RenderError(why: why)
     drawn
 
-fn Renderer.put_live(mut self, handle int, faces List[image.Image], bright bool) ! RenderError
+fn Stage.put_live(mut self, handle int, faces List[image.Image], bright bool) ! RenderError
     mut tex := gfx3d.environment(faces)
     tex.bright = bright
     tex.live = true
@@ -1182,7 +1043,7 @@ fn Renderer.put_live(mut self, handle int, faces List[image.Image], bright bool)
 
 ## One side of a live environment by the CPU, `size` pixels a side. What the
 ## renderer keeps from the game's own frame for the next stays as it is.
-fn Renderer.draw_side(mut self, seen gfx3d.Scene, size int) image.Image
+fn Stage.draw_side(mut self, seen gfx3d.Scene, size int) image.Image
     px := soft.draw(
         self.meshes,
         self.live(seen),
@@ -1196,7 +1057,7 @@ fn Renderer.draw_side(mut self, seen gfx3d.Scene, size int) image.Image
 ## How far from its `at` the farthest part of item `i` can be, or -1 for an
 ## item that draws nothing. The item is read where it is: copies of 20,000 of
 ## them took longer than drawing the side.
-fn Renderer.span(mut self, scene gfx3d.Scene, i int) float
+fn Stage.span(mut self, scene gfx3d.Scene, i int) float
     n := scene.items[i].mesh
     if n < 0 or n >= self.meshes.len()
         return -1.0
@@ -1235,7 +1096,7 @@ fn farthest(low gfx3d.Vec3, high gfx3d.Vec3) float
 ## `size` pixels, which only flicker there. One that gives off light is kept.
 ## With `side`, only what can be seen on that side or throw a shadow into it.
 ## A scene's thousands of items are read in place, a line of memory of each.
-fn Renderer.items_near(
+fn Stage.items_near(
     mut self,
     scene gfx3d.Scene,
     at gfx3d.Vec3,
@@ -1281,7 +1142,7 @@ fn Renderer.items_near(
 
 ## Whether a frame of `scene` would show surroundings seen from `at`: its eye
 ## is within `reach` of it and an item in view takes them.
-fn Renderer.shows_around(mut self, scene gfx3d.Scene, at gfx3d.Vec3, reach float) bool
+fn Stage.shows_around(mut self, scene gfx3d.Scene, at gfx3d.Vec3, reach float) bool
     if eye := scene.camera.eye()
         if eye.minus(at).length() > reach
             return false
@@ -1300,9 +1161,7 @@ fn Renderer.shows_around(mut self, scene gfx3d.Scene, at gfx3d.Vec3, reach float
             return true
     false
 
-## Replaces the surroundings `handle` by six new pictures, on the GPU too
-## (std.gfx3d.57).
-pub fn Renderer.update_environment(mut self, handle int, faces List[image.Image]) ! RenderError
+fn Stage.update_environment(mut self, handle int, faces List[image.Image]) ! RenderError
     requires handle >= 0 and handle < self.textures.len()
     requires faces.len() == 6
     requires faces.all(|f| f.width == faces[0].width and f.height == f.width)
@@ -1312,15 +1171,11 @@ pub fn Renderer.update_environment(mut self, handle int, faces List[image.Image]
         return RenderError(why: "std.gfx3d.136: texture {handle} is a live environment, which refresh_environment draws")
     self.put_texture(handle, gfx3d.environment(faces))?
 
-## Keeps `img` as the weights of layers and returns the handle an
-## `Instance.weights` names it by (std.gfx3d.34).
-pub fn Renderer.add_weights(mut self, img image.Image) int
+fn Stage.add_weights(mut self, img image.Image) int
     self.textures.push(gfx3d.weight_texture(img))
     self.textures.len() - 1
 
-## Keeps `ground` and returns the handle a `Grass.ground` names it by
-## (std.gfx3d.95).
-pub fn Renderer.add_ground(mut self, ground gfx3d.Ground) int
+fn Stage.add_ground(mut self, ground gfx3d.Ground) int
     if gpu := self.gpu
         mut device := gpu
         _ := device.add_ground(ground)
@@ -1332,12 +1187,7 @@ pub fn Renderer.add_ground(mut self, ground gfx3d.Ground) int
     self.grounds.push(ground)
     self.grounds.len() - 1
 
-## Puts `ground` in the place of the one `handle` names: the fields that name
-## it grow on the new one from the next frame on, and the old one is let go
-## once no frame under way reads it (std.gfx3d.95). For land a program
-## reshapes: making a ground anew is cheap, and `add_ground` each time would
-## keep every old one. Nothing for a handle `add_ground` did not give.
-pub fn Renderer.set_ground(mut self, handle int, ground gfx3d.Ground)
+fn Stage.set_ground(mut self, handle int, ground gfx3d.Ground)
     if handle < 0 or handle >= self.grounds.len()
         return
     if gpu := self.gpu
@@ -1350,15 +1200,10 @@ pub fn Renderer.set_ground(mut self, handle int, ground gfx3d.Ground)
         self.vk = other
     self.grounds[handle] = ground
 
-## Lets go of the ground `handle` names: its heights and cover are freed and
-## a field that still names it has no blades. The handle is not given again.
-pub fn Renderer.release_ground(mut self, handle int)
+fn Stage.release_ground(mut self, handle int)
     self.set_ground(handle, gfx3d.no_ground())
 
-## Replaces the picture of the texture `handle`, on the GPU too; its anisotropy
-## stays (std.gfx3d.30). It makes the smaller sizes as `add_texture` does; during
-## play use `update_prepared`.
-pub fn Renderer.update_texture(mut self, handle int, img image.Image) ! RenderError
+fn Stage.update_texture(mut self, handle int, img image.Image) ! RenderError
     requires handle >= 0 and handle < self.textures.len()
     if self.gone.contains(handle)
         return RenderError(why: "std.gfx3d.30: texture {handle} was removed")
@@ -1366,13 +1211,7 @@ pub fn Renderer.update_texture(mut self, handle int, img image.Image) ! RenderEr
         return RenderError(why: "std.gfx3d.34: texture {handle} holds layers, which cannot be replaced")
     self.put_texture(handle, gfx3d.texture(img, anisotropy: self.textures[handle].anisotropy))?
 
-## Keeps a texture made by `gfx3d.texture`, `gfx3d.layered` or
-## `gfx3d.weight_texture` and returns its handle, as `add_texture`, `add_layers`
-## and `add_weights` do, without making the smaller sizes again: a task can make
-## them beside the frames (std.gfx3d.51). One in blocks (`gfx3d.packed`) goes to
-## the GPU as it is, and is unpacked for the CPU's renderer and a card that
-## cannot read blocks (std.gfx3d.110).
-pub fn Renderer.add_prepared(mut self, tex gfx3d.Texture) int ! RenderError
+fn Stage.add_prepared(mut self, tex gfx3d.Texture) int ! RenderError
     if why := tex.fault()
         return RenderError(why: "std.gfx3d.51: {why}")
     if tex.dyes != none
@@ -1381,7 +1220,7 @@ pub fn Renderer.add_prepared(mut self, tex gfx3d.Texture) int ! RenderError
     self.textures.len() - 1
 
 ## Makes the layouts a card reads dyes by (std.gfx3d.142), for the first ones.
-fn Renderer.dyes_ready(mut self) ! RenderError
+fn Stage.dyes_ready(mut self) ! RenderError
     if found := self.vk
         mut other := found
         mut why := ""
@@ -1391,22 +1230,17 @@ fn Renderer.dyes_ready(mut self) ! RenderError
         if why != ""
             return RenderError(why: why)
 
-## Whether textures in blocks go to the GPU as they are (std.gfx3d.110): a Mac
-## or a card that reads BC7 and BC5, and `AIL_3D_BC=0` not set. Otherwise they
-## are unpacked, to four bytes a pixel.
-pub fn Renderer.reads_blocks(self) bool
+fn Stage.reads_blocks(self) bool
     if gpu := self.gpu
         return gpu.blocks_ok
     if found := self.vk
         return found.blocks_ok
     false
 
-fn Renderer.readable(self, tex gfx3d.Texture) gfx3d.Texture
+fn Stage.readable(self, tex gfx3d.Texture) gfx3d.Texture
     if self.reads_blocks() then tex else gfx3d.unpacked(tex)
 
-## Replaces the texture `handle` by `tex`, on the GPU too, with the anisotropy
-## of `tex`; layers replace only layers (std.gfx3d.51).
-pub fn Renderer.update_prepared(mut self, handle int, tex gfx3d.Texture) ! RenderError
+fn Stage.update_prepared(mut self, handle int, tex gfx3d.Texture) ! RenderError
     requires handle >= 0 and handle < self.textures.len()
     if self.gone.contains(handle)
         return RenderError(why: "std.gfx3d.30: texture {handle} was removed")
@@ -1418,15 +1252,13 @@ pub fn Renderer.update_prepared(mut self, handle int, tex gfx3d.Texture) ! Rende
         return RenderError(why: "std.gfx3d.51: layers replace only layers, and a single picture only a single picture")
     self.put_texture(handle, self.readable(tex))?
 
-## Frees the texture `handle`; instances that still name it are drawn without it
-## (std.gfx3d.30).
-pub fn Renderer.remove_texture(mut self, handle int) ! RenderError
+fn Stage.remove_texture(mut self, handle int) ! RenderError
     requires handle >= 0 and handle < self.textures.len()
     blank := image.Image(width: 1, height: 1, pixels: bytes.from_list([255.to_u8() for _ in 0..4]))
     self.put_texture(handle, gfx3d.texture(blank), gone: true)?
     self.gone[handle] = true
 
-fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture, gone bool = false) ! RenderError
+fn Stage.put_texture(mut self, handle int, tex gfx3d.Texture, gone bool = false) ! RenderError
     self.textures[handle] = if handle < self.bared then bare(tex) else tex
     if gpu := self.gpu
         mut device := gpu
@@ -1451,7 +1283,7 @@ fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture, gone bool = fal
 ## Leaves `item` naming only textures that are what each field takes: layers
 ## where `layers` points, single pictures elsewhere. A see-through or bent item
 ## is drawn without layers. Says whether it changed anything (std.gfx3d.34).
-fn Renderer.fit_layers(self, mut item gfx3d.Instance) bool
+fn Stage.fit_layers(self, mut item gfx3d.Instance) bool
     mut changed := false
     if t := item.layers
         if not self.holds_layers(t) or self.textures[t].cube or item.clear() or item.is_posed()
@@ -1490,7 +1322,7 @@ fn Renderer.fit_layers(self, mut item gfx3d.Instance) bool
 
 ## Whether `item` can wear the row it names: its `texture` has it, and
 ## nothing else gives the item its color.
-fn Renderer.dresses(self, item gfx3d.Instance, row int) bool
+fn Stage.dresses(self, item gfx3d.Instance, row int) bool
     t := item.texture else return false
     if t < 0 or t >= self.textures.len() or self.gone.contains(t)
         return false
@@ -1504,32 +1336,14 @@ fn Renderer.dresses(self, item gfx3d.Instance, row int) bool
 
 ## Whether this renderer draws dyed cloth: all but a card that binds only four
 ## sets at once.
-fn Renderer.wears_dyes(self) bool
+fn Stage.wears_dyes(self) bool
     found := self.vk else return true
     found.wears_dyes()
 
-fn Renderer.holds_layers(self, handle int) bool
+fn Stage.holds_layers(self, handle int) bool
     handle >= 0 and handle < self.textures.len() and self.textures[handle].more.len() > 0
 
-## From each distance of `levels` on, measured from the camera's eye to an
-## item's `at`, items that name `mesh` are drawn, shadowed and picked with that
-## level's mesh instead, or not at all where it is `none`: a far tree as a few
-## triangles, a pebble not at all (std.gfx3d.52). The distances rise; an empty
-## list takes the levels away. A camera that sees along parallel lines has no
-## eye, and changes nothing.
-##
-## The distances are for a scene's `quality` of 1: at another they are
-## multiplied by it, so that the levels follow the budget of
-## `std.gfx3d.detail` as everything else does. With `zoom`, the
-## `Camera.zoom()` the distances were chosen at, they also follow the
-## camera's: seen through a lens twice as long, a thing keeps its finer mesh
-## twice as far.
-pub fn Renderer.set_detail(
-    mut self,
-    mesh int,
-    levels List[gfx3d.Detail],
-    zoom float = 0.0,
-) ! RenderError
+fn Stage.set_detail(mut self, mesh int, levels List[gfx3d.Detail], zoom float = 0.0) ! RenderError
     requires mesh >= 0 and mesh < self.meshes.len()
     mut last := 0.0
     for level in levels
@@ -1547,7 +1361,7 @@ pub fn Renderer.set_detail(
 
 ## The mesh an item of `mesh` at `at` is drawn with when seen from `eye`
 ## (std.gfx3d.52). `quality` is the scene's and `zoom` its camera's.
-fn Renderer.level(self, mesh int, at gfx3d.Vec3, eye gfx3d.Vec3, quality float, zoom float) int
+fn Stage.level(self, mesh int, at gfx3d.Vec3, eye gfx3d.Vec3, quality float, zoom float) int
     if mesh < 0 or mesh >= self.details.len() or self.details[mesh].len() == 0
         return mesh
     mut scale := quality
@@ -1562,7 +1376,7 @@ fn Renderer.level(self, mesh int, at gfx3d.Vec3, eye gfx3d.Vec3, quality float, 
     wanted
 
 ## Gives each item of `shown` the mesh its distance asks for (std.gfx3d.52).
-fn Renderer.detail(self, mut shown gfx3d.Scene)
+fn Stage.detail(self, mut shown gfx3d.Scene)
     if self.details.len() == 0
         return
     eye := shown.camera.eye() else return
@@ -1574,7 +1388,7 @@ fn Renderer.detail(self, mut shown gfx3d.Scene)
             shown.items[i].mesh = wanted
 
 ## Whether `detail` would change an item of `scene`: one stands far enough for another mesh.
-fn Renderer.swaps(self, scene gfx3d.Scene) bool
+fn Stage.swaps(self, scene gfx3d.Scene) bool
     if self.details.len() == 0
         return false
     eye := scene.camera.eye() else return false
@@ -1596,7 +1410,7 @@ fn Renderer.swaps(self, scene gfx3d.Scene) bool
 ## that is not is drawn with no copy made of it, which for a large one costs milliseconds
 ## a frame; that a renderer holds layers, surroundings, shaders or levels of detail, or that
 ## items name a shader or layers that are there, does not by itself ask for the copy.
-fn Renderer.changes(mut self, scene gfx3d.Scene) bool
+fn Stage.changes(mut self, scene gfx3d.Scene) bool
     if self.swaps(scene)
         return true
     if t := scene.environment
@@ -1625,11 +1439,11 @@ fn Renderer.changes(mut self, scene gfx3d.Scene) bool
 
 ## Whether the texture `handle` cannot be a plain picture: removed, or layers
 ## or surroundings.
-fn Renderer.unfit(self, handle int) bool
+fn Stage.unfit(self, handle int) bool
     self.gone.contains(handle) or self.holds_layers(handle)
 
 ## Whether `clean` would change `item`.
-fn Renderer.misfit(self, item gfx3d.Instance) bool
+fn Stage.misfit(self, item gfx3d.Instance) bool
     if t := item.layers
         # Layers that are drawn take the item's picture, normal map and
         # cut-off away; those that are not are taken away themselves.
@@ -1670,7 +1484,7 @@ fn Renderer.misfit(self, item gfx3d.Instance) bool
     false
 
 ## Whether `handle` is one of `add_environment` that is still there.
-fn Renderer.surrounds(self, handle int) bool
+fn Stage.surrounds(self, handle int) bool
     handle >= 0
         and handle < self.textures.len()
         and self.textures[handle].cube
@@ -1678,7 +1492,7 @@ fn Renderer.surrounds(self, handle int) bool
 
 ## `scene` as it is drawn: each item with the mesh its distance asks for, and
 ## none naming a removed texture. One copy, changed in place.
-fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
+fn Stage.live(self, scene gfx3d.Scene) gfx3d.Scene
     mut shown := scene
     self.detail(mut shown)
     self.clean(mut shown)
@@ -1691,7 +1505,7 @@ fn Renderer.live(self, scene gfx3d.Scene) gfx3d.Scene
     shown
 
 ## Leaves no item of `shown` naming a removed texture.
-fn Renderer.clean(self, mut shown gfx3d.Scene)
+fn Stage.clean(self, mut shown gfx3d.Scene)
     # Surroundings are a handle of `add_environment` and nothing else.
     if t := shown.environment
         if not self.surrounds(t)
@@ -1755,30 +1569,21 @@ fn Renderer.clean(self, mut shown gfx3d.Scene)
         if changed
             shown.items[i] = item
 
-## What the last frame drawn or presented cost (std.gfx3d.29), or `none` before
-## the first.
-pub fn Renderer.timings(self) gfx3d.Timings?
+fn Stage.timings(self) gfx3d.Timings?
     self.last
 
-## Keeps a copy of `made` for frames to be lit by; `Scene.probes` names them by
-## the handle (std.gfx3d.94).
-pub fn Renderer.add_probes(mut self, made probes.Probes) int
+fn Stage.add_probes(mut self, made probes.Probes) int
     self.held_probes.push(made)
     self.card_probes(self.held_probes.len() - 1)
     self.held_probes.len() - 1
 
-## Replaces the probes of `handle`, after they were filled or settled further.
-pub fn Renderer.update_probes(mut self, handle int, made probes.Probes) ! RenderError
+fn Stage.update_probes(mut self, handle int, made probes.Probes) ! RenderError
     if handle < 0 or handle >= self.held_probes.len()
         return RenderError(why: "std.gfx3d.94: no probes have this handle")
     self.held_probes[handle] = made
     self.card_probes(handle)
 
-## `update_probes` for probes in the open (std.gfx3d.149): what
-## `probes.in_the_open` takes, without making the probes. On a graphics card it
-## costs what one look at each number costs, under a millisecond for 8,192
-## probes, so a frame can call it; no work has to be moved to another task.
-pub fn Renderer.update_open_probes(
+fn Stage.update_open_probes(
     mut self,
     handle int,
     g probes.Grid,
@@ -1805,7 +1610,7 @@ pub fn Renderer.update_open_probes(
         self.vk = other
 
 ## Hands the probes of `handle` to the graphics card, where there is one.
-fn Renderer.card_probes(mut self, handle int)
+fn Stage.card_probes(mut self, handle int)
     if self.gpu == none and self.vk == none
         return
     # Before the device is taken out, which a read of the renderer would copy.
@@ -1825,7 +1630,7 @@ fn Renderer.card_probes(mut self, handle int)
 ## called once the device is back in its place: a call that takes the whole
 ## renderer while the device is out made a copy of the device, 1.3 ms a frame
 ## with 20,000 items.
-fn Renderer.noted(mut self, cost gfx3d.Timings?)
+fn Stage.noted(mut self, cost gfx3d.Timings?)
     mut held := cost else
         self.last = none
         return
@@ -1835,7 +1640,7 @@ fn Renderer.noted(mut self, cost gfx3d.Timings?)
 
 ## The CPU rasteriser's picture of `scene`, timed and counted: it draws what the
 ## camera can see.
-fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
+fn Stage.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     start := time.mono_ns()
     mut px := List[u8]()
     mut probed := List[probes.Probes]()
@@ -1963,8 +1768,7 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     )
     px
 
-## Draws `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
-pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! RenderError
+fn Stage.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! RenderError
     # Not a `requires`: the native backend can't report one on a function taking a pointer.
     if w <= 0 or h <= 0
         return RenderError(why: "a picture needs a positive size")
@@ -1977,7 +1781,7 @@ pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! 
     self.draw_to(scene, w, h, dst)?
 
 ## Draws `scene_shown`, which is `Renderer.live` of the scene asked for.
-fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! RenderError
+fn Stage.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! RenderError
     # The device is stored back before an error leaves: after a call that
     # failed it is as that call left it, which the copy taken out no longer
     # describes. Written so that the compiler changes it in place.
@@ -2015,30 +1819,24 @@ fn Renderer.draw_to(mut self, scene_shown gfx3d.Scene, w int, h int, dst *u8) ! 
     unsafe
         _ := memmove(dst, gpu_vec_addr(held), held.len())
 
-## A surface the GPU can draw into and the window can show, or `none` without a
-## GPU (std.gfx3d.9).
-pub fn Renderer.shared(mut self, w int, h int) metal.Shared?
+fn Stage.shared(mut self, w int, h int) metal.Shared?
     mut device := self.gpu else return none
     made := device.shared(w, h) else return none
     self.gpu = device
     made
 
-## Lets go of a surface from `shared`.
-pub fn Renderer.unshare(self, target metal.Shared)
+fn Stage.unshare(self, target metal.Shared)
     metal.release_shared(target)
 
-## Gives the app host, which receives under `name`, the right to show `target`.
-pub fn Renderer.offer(self, name str, target metal.Shared) ! RenderError
+fn Stage.offer(self, name str, target metal.Shared) ! RenderError
     metal.send_surface(name, target) else err
         return RenderError(why: err.why)
 
-## Whether frames can go straight to a window of their own (std.gfx3d.9).
-pub fn Renderer.can_present(self) bool
+fn Stage.can_present(self) bool
     device := self.vk else return false
     device.can_present()
 
-## Presents into the native window `handle` from now on, `w` by `h` frames.
-pub fn Renderer.attach(
+fn Stage.attach(
     mut self,
     handle int,
     display str,
@@ -2060,21 +1858,18 @@ pub fn Renderer.attach(
     if failed
         return RenderError(why: why)
 
-## Lets go of the attached window.
-pub fn Renderer.detach(mut self)
+fn Stage.detach(mut self)
     if found := self.vk
         mut other := found
         other.detach()
         self.vk = other
 
-## Replaces what lies over the window's frames with the premultiplied BGRA
-## pixels at `src`, of the frame's size.
-pub fn Renderer.set_overlay(self, src *u8)
+fn Stage.set_overlay(self, src *u8)
     device := self.vk else return
     device.set_overlay(src)
 
 ## Presents `scene_shown`, which is `Renderer.live` of the scene asked for.
-fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
+fn Stage.show(mut self, scene_shown gfx3d.Scene) ! RenderError
     since := self.late_from()
     mut why := ""
     mut failed := false
@@ -2096,8 +1891,7 @@ fn Renderer.show(mut self, scene_shown gfx3d.Scene) ! RenderError
     self.settle()
     self.tell_late(scene_shown, since)
 
-## Draws `scene` into the attached window, with no copy through the program.
-pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
+fn Stage.present(mut self, scene gfx3d.Scene) ! RenderError
     if self.vk == none
         return RenderError(why: "std.gfx3d.9: there is no GPU")
     self.live_ns = 0
@@ -2108,37 +1902,24 @@ pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
         return self.show(shown)?
     self.show(scene)?
 
-## Whether the GPU can draw a scene smaller than it is shown and enlarge it:
-## `render_shared` on Metal with MetalFX, macOS 13 and later (std.gfx3d.65),
-## and `present` and `render_enlarged` on Vulkan (std.gfx3d.99).
-pub fn Renderer.can_upscale(self) bool
+fn Stage.can_upscale(self) bool
     if self.vk != none
         return true
     device := self.gpu else return false
     device.enlarges
 
-## Has `present` draw each frame `factor` times smaller each way than the
-## window, from 1 to 4, and enlarge it (std.gfx3d.99). The window's overlay
-## stays as sharp as the window.
-pub fn Renderer.set_upscale(mut self, factor float)
+fn Stage.set_upscale(mut self, factor float)
     self.upscale = factor.max(1.0).min(4.0)
     if found := self.vk
         mut other := found
         other.set_upscale(factor)
         self.vk = other
 
-## The frame `render_shared` gave the GPU with `ahead` and has not waited for
-## (std.gfx3d.64): its command buffer for `metal.keep_flight` and
-## `metal.landed`, or 0.
-pub fn Renderer.under_way(self) int
+fn Stage.under_way(self) int
     device := self.gpu else return 0
     device.under_way()
 
-## Draws `scene`, `w` by `h`, into `target`, with no copy through the program.
-## A larger `target` gets the picture enlarged, where `can_upscale()`. With
-## `ahead` the call returns once the GPU has the frame, and `target` must not
-## be shown before `under_way()` has finished (std.gfx3d.64).
-pub fn Renderer.render_shared(
+fn Stage.render_shared(
     mut self,
     scene gfx3d.Scene,
     w int,
@@ -2154,7 +1935,7 @@ pub fn Renderer.render_shared(
 
 ## Draws `scene_shown`, which is `Renderer.live` of the scene asked for, into
 ## a shared surface.
-fn Renderer.share(
+fn Stage.share(
     mut self,
     scene_shown gfx3d.Scene,
     w int,
@@ -2190,8 +1971,7 @@ fn Renderer.share(
     self.settle()
     self.tell_late(scene_shown, since)
 
-## `scene` as a `w` by `h` picture.
-pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError
+fn Stage.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError
     requires w > 0 and h > 0
     px := if self.backend()
         != "software" then self.read_back(scene, w, h)? elif self.changes(scene) then bytes.from_list(
@@ -2200,12 +1980,7 @@ pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! 
     image.image(w, h, px) else err
         return RenderError(why: err.why)
 
-## `scene` drawn `w` by `h` and enlarged to an `out_w` by `out_h` picture
-## (std.gfx3d.99), as a view with `set_upscale` shows it where the GPU
-## enlarges: with no window, for a picture to keep or to compare. Each call
-## makes a new picture of that size, so a program that draws one for every frame
-## calls `render_enlarged_to` with bytes it keeps.
-pub fn Renderer.render_enlarged(
+fn Stage.render_enlarged(
     mut self,
     scene gfx3d.Scene,
     w int,
@@ -2239,15 +2014,13 @@ pub fn Renderer.render_enlarged(
         return RenderError(why: err.why)
 
 ## Tells Metal which size the next frame is a smaller one of; (0, 0) for none.
-fn Renderer.drawn_as(mut self, size(int, int))
+fn Stage.drawn_as(mut self, size(int, int))
     if gpu := self.gpu
         mut device := gpu
         device.family = size
         self.gpu = device
 
-## `render_enlarged` into the `out_w * out_h * 4` bytes at `dst`: a program that
-## keeps them for every frame spends no time on a new picture for each.
-pub fn Renderer.render_enlarged_to(
+fn Stage.render_enlarged_to(
     mut self,
     scene gfx3d.Scene,
     w int,
@@ -2272,7 +2045,7 @@ pub fn Renderer.render_enlarged_to(
 
 ## `render_enlarged_to` on Vulkan, for `scene_shown`, which is `Renderer.live`
 ## of the scene asked for.
-fn Renderer.enlarge_on(
+fn Stage.enlarge_on(
     mut self,
     scene_shown gfx3d.Scene,
     w int,
@@ -2320,19 +2093,615 @@ fn unsharpened(scene gfx3d.Scene) gfx3d.Scene
 ## of its own, a list and the bytes were three passes over a full HD picture's
 ## 8 MB and a mapping made and given back for each frame. Each picture has
 ## bytes of its own, so one the program still holds never changes.
-fn Renderer.read_back(mut self, scene gfx3d.Scene, w int, h int) bytes ! RenderError
+fn Stage.read_back(mut self, scene gfx3d.Scene, w int, h int) bytes ! RenderError
     held := bytes.zeros(w * h * 4)
     unsafe
         self.render_to(scene, w, h, mem.null().offset(gpu_vec_addr(held)))?
     held
 
-## The number in `scene.items` of the nearest instance under the pixel `x`,
-## `y` of a `w` by `h` view, or `none` (std.gfx3d.6). Not after
-## `save_memory(picking: false)` with a GPU: the meshes' triangles are gone then.
-pub fn Renderer.pick(self, scene gfx3d.Scene, x float, y float, w int, h int) int?
+fn Stage.pick(self, scene gfx3d.Scene, x float, y float, w int, h int) int?
     requires self.picking or (self.gpu == none and self.vk == none)
     if self.details.len() == 0
         return soft.pick(self.meshes, scene, x, y, w, h)
     mut shown := scene
     self.detail(mut shown)
     soft.pick(self.meshes, shown, x, y, w, h)
+
+## Why `open` gave the CPU though a GPU was asked for: what Metal or Vulkan
+## said. Empty when the renderer is the GPU's, or the CPU's by choice
+## (`software()`, `AIL_3D=software`). A game shows or logs it, since the CPU
+## draws the same picture many times slower.
+pub fn Renderer.refused(self) str
+    with self.core as mut c
+        return c.refused()
+    unreachable("the block above returns")
+
+## Whether items in view that stand wholly behind a solid box
+## (`Mesh.solid`) are left out of the picture (std.gfx3d.78): on at first, and
+## `AIL_3D_HIDE=0` turns it off. The picture is the same either way.
+pub fn Renderer.set_hiding(mut self, on bool)
+    with self.core as mut c
+        c.set_hiding(on)
+
+## How many items in view the last frame left out as hidden, and how many it
+## looked at (std.gfx3d.78): 0 and 0 for a frame that tested nothing, and on
+## the CPU.
+pub fn Renderer.hidden(self)(int, int)
+    with self.core as mut c
+        return c.hidden()
+    unreachable("the block above returns")
+
+## The items the last frame left out as hidden (std.gfx3d.78), by their
+## numbers in the scene's `items`: what a program gives `detail.Detail.pick`
+## as `seen: false`. Empty on the CPU and for a frame that tested nothing,
+## which the hider has when little was hidden of late; an item not listed
+## may still be out of sight. For spending less on an item (its chains, its
+## animation, a finer level); still list the item and its shadow in the next
+## scene, as it may be in sight by then.
+pub fn Renderer.hidden_items(self) List[int]
+    with self.core as mut c
+        return c.hidden_items()
+    unreachable("the block above returns")
+
+## `metal`, `vulkan` or `software`.
+pub fn Renderer.backend(self) str
+    with self.core as mut c
+        return c.backend()
+    unreachable("the block above returns")
+
+## The graphics card's name as its driver gives it, or `software` for the CPU
+## rasteriser (std.gfx3d.147). To show, and to tell whether a saved level was
+## measured on this card; not to choose a level by.
+pub fn Renderer.card(self) str
+    with self.core as mut c
+        return c.card()
+    unreachable("the block above returns")
+
+## Keeps `mesh` and returns the handle an `Instance` names it by. A mesh is
+## uploaded to the GPU once.
+pub fn Renderer.add_mesh(mut self, mesh gfx3d.Mesh) int
+    with self.core as mut c
+        return c.add_mesh(mesh)
+    unreachable("the block above returns")
+
+## From now on keeps in main memory only what `pick` and the frames themselves
+## read of each mesh and texture that a GPU has: a mesh's points, triangles,
+## joints and weights, and no picture (std.gfx3d.138). Without a GPU all is
+## kept, as it is what is drawn from. Without `picking` not even that stays, and
+## `pick` may not be called while a GPU draws.
+pub fn Renderer.save_memory(mut self, picking bool = true)
+    with self.core as mut c
+        c.save_memory(picking: picking)
+
+## Replaces the mesh of `handle`, on the GPU too (std.gfx3d.20).
+pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
+    with self.core as mut c
+        c.update_mesh(handle, mesh)?
+
+## Frees the mesh of `handle`; instances that still name it draw nothing
+## (std.gfx3d.20).
+pub fn Renderer.remove_mesh(mut self, handle int) ! RenderError
+    with self.core as mut c
+        c.remove_mesh(handle)?
+
+## Most milliseconds of a frame that go to handing new meshes to the GPU; 0,
+## as at the start, hands each over whole in the frame that follows it
+## (std.gfx3d.73). With a limit a large mesh arrives over several frames and
+## is drawn once it is there whole.
+pub fn Renderer.set_load_limit(mut self, ms float)
+    with self.core as mut c
+        c.set_load_limit(ms)
+
+## Whether the next frame draws the mesh of `handle`: false while it is still
+## on its way under a load limit (std.gfx3d.73).
+pub fn Renderer.ready(self, handle int) bool
+    with self.core as mut c
+        return c.ready(handle)
+    unreachable("the block above returns")
+
+## How many meshes and pictures are still on their way (std.gfx3d.73, .74).
+pub fn Renderer.loading(self) int
+    with self.core as mut c
+        return c.loading()
+    unreachable("the block above returns")
+
+## Whether the next frame draws with the picture of `handle`: false while it
+## is still on its way under a load limit (std.gfx3d.74). Pictures arrive in
+## the order they were added.
+pub fn Renderer.texture_ready(self, handle int) bool
+    with self.core as mut c
+        return c.texture_ready(handle)
+    unreachable("the block above returns")
+
+## Keeps `shader` and returns the handle an `Instance.shader` names it by
+## (std.gfx3d.41). The first `prepare` or frame after it compiles all that were
+## added, at once, so a GPU that refuses one says so there.
+pub fn Renderer.add_shader(mut self, shader gfx3d.Shader) int ! RenderError
+    with self.core as mut c
+        return c.add_shader(shader)?
+    unreachable("the block above returns")
+
+## Keeps `img` and returns the handle an `Instance.texture` names it by
+## (std.gfx3d.17). It is uploaded to the GPU once. Its smaller sizes are made in
+## this call, some milliseconds for a picture of 1024 by 1024: during play make
+## them in a task with `gfx3d.texture(img)` and call `add_prepared`.
+pub fn Renderer.add_texture(mut self, img image.Image, anisotropy int = 1) int
+    with self.core as mut c
+        return c.add_texture(img, anisotropy: anisotropy)
+    unreachable("the block above returns")
+
+## Keeps two to four pictures of one size and returns the handle an
+## `Instance.layers` names them by (std.gfx3d.34).
+pub fn Renderer.add_layers(mut self, images List[image.Image], anisotropy int = 1) int
+    with self.core as mut c
+        return c.add_layers(images, anisotropy: anisotropy)
+    unreachable("the block above returns")
+
+## Keeps one cut of cloth with its rows of colors and returns the handle an
+## `Instance.texture` names it by; `Instance.dye_row` says which row the item
+## wears (std.gfx3d.142). `gfx3d.dyed` says what the pictures and `rows` are. One
+## picture and a row of colors for each outfit stand in for a whole picture of
+## every outfit. A cut made ahead or packed goes to `add_prepared`.
+##
+##     coat := r.add_dyes(picture, slots, [[0x7a1f1f, 0xd8c890], [0x1f3a7a, 0xc0c0c0]])?
+##     gfx3d.Instance(mesh: body, at: at, color: 0xffffff, texture: coat, dye_row: 1)
+pub fn Renderer.add_dyes(
+    mut self,
+    picture image.Image,
+    slots image.Image,
+    rows List[List[int]],
+    over image.Image? = none,
+    anisotropy int = 1,
+    room int = 0,
+) int ! RenderError
+    with self.core as mut c
+        return c.add_dyes(picture, slots, rows, over: over, anisotropy: anisotropy, room: room)?
+    unreachable("the block above returns")
+
+## Adds `row`, made by `Texture.dye_row` of the texture that `handle` names, to its
+## dyes and gives the number items wear it by from the next frame on
+## (std.gfx3d.142). Only that row goes to the card, with the next frame and
+## without a wait, which needs a place there: `room` of `gfx3d.dyed`. Without one
+## it fails, and `update_prepared` hands the whole texture over again.
+pub fn Renderer.add_dye_row(mut self, handle int, row gfx3d.DyeRow) int ! RenderError
+    with self.core as mut c
+        return c.add_dye_row(handle, row)?
+    unreachable("the block above returns")
+
+## Keeps six square pictures of one size as surroundings and returns the handle
+## a `Scene.environment` names them by (std.gfx3d.50).
+pub fn Renderer.add_environment(mut self, faces List[image.Image]) int
+    with self.core as mut c
+        return c.add_environment(faces)
+    unreachable("the block above returns")
+
+## Names the factors a scene's `shrink` may take, at most three, each above 1
+## and at most 2: a frame is drawn that many times smaller each way and
+## enlarged. `prepare` then makes their pictures, one set for each size, and a
+## frame that asks for another factor is drawn with the nearest named, so none
+## is made in play (std.gfx3d.133). None named, `shrink` does nothing.
+pub fn Renderer.prepare_shrinks(mut self, shrinks List[float])
+    with self.core as mut c
+        c.prepare_shrinks(shrinks)
+
+## Makes now what the first `w` by `h` frames of `scene` would make on a GPU:
+## the frame's target, the passes its effects need and the shaders for the set
+## of effects it uses, so that no frame of a game waits for them
+## (std.gfx3d.63). The items count by their kinds: give it one of each kind
+## in play (a cut-out, a material, a posed mesh, particles). A game calls it
+## while loading; for each set of effects it will turn on there is
+## `prepare_all`. After the first call, with `AIL_3D_LATE_WARN=1` in the environment when the renderer
+## was opened, a later frame that had to make a pipeline says so on standard
+## error, once for each such set.
+pub fn Renderer.prepare(mut self, scene gfx3d.Scene, w int, h int) ! RenderError
+    with self.core as mut c
+        c.prepare(scene, w, h)?
+
+## `prepare` for each of `scenes`, one for each set of effects a game will turn
+## on. A GPU's compiler then has the shaders of all of them to work on at once,
+## so a game waits less than when it calls `prepare` for one after the other.
+## It also makes the passes that enlarge a smaller frame, which `prepare` makes
+## only after `set_upscale` with more than 1 (std.gfx3d.99).
+##
+## A set nobody named waits for nothing either when each of its effects is in
+## one of the scenes, only its shaders then have the code of all of them.
+## With `any_effect` that goes for every effect AIL has, at the price of
+## longer loading: for a game that cannot say what it will turn on.
+pub fn Renderer.prepare_all(
+    mut self,
+    scenes List[gfx3d.Scene],
+    w int,
+    h int,
+    any_effect bool = false,
+) ! RenderError
+    with self.core as mut c
+        c.prepare_all(scenes, w, h, any_effect: any_effect)?
+
+## The number in `scenes` of the first one this computer draws `w` by `h` in
+## time (std.gfx3d.147). `scenes` is the game's busiest view, once at each of
+## its levels, the best first; `ms` is the time from one frame to the next,
+## 16.7 for 60 a second. In time means that nine frames in ten take less than
+## `LEVEL_ROOM` of it. The last scene is the answer when none before it is, and
+## on the CPU's renderer. Call it once while loading, after `prepare_all` was
+## given the same scenes; it draws off screen, a second or two at most on a
+## graphics card.
+pub fn Renderer.level_for(
+    mut self,
+    scenes List[gfx3d.Scene],
+    w int,
+    h int,
+    ms float,
+) int ! RenderError
+    with self.core as mut c
+        return c.level_for(scenes, w, h, ms)?
+    unreachable("the block above returns")
+
+## How many pipelines the GPU's driver was asked for so far in this program,
+## and the milliseconds that took, added up (`prepare` makes several at once on
+## Vulkan, and waits less than that). Read around a frame, it says whether the
+## frame waited for one (std.gfx3d.63): a game checks that none is made in
+## play. 0 and 0.0 on the CPU.
+pub fn Renderer.pipelines_made(self)(int, float)
+    with self.core as mut c
+        return c.pipelines_made()
+    unreachable("the block above returns")
+
+## Six pictures of `scene` as it is seen from `at`, each `size` pixels a side:
+## what `add_environment` and `update_environment` take, so that shiny things
+## mirror the scene itself (std.gfx3d.57). Nothing nearer `at` than `near` is
+## drawn, which leaves out a thing standing there. The scene's camera,
+## ambient occlusion and bloom play no part. Six frames are drawn and read
+## back: for now and then, not for every frame. `capture_side` draws one of
+## them, for a game that spreads the six over as many frames.
+pub fn Renderer.capture(
+    mut self,
+    scene gfx3d.Scene,
+    at gfx3d.Vec3,
+    size int = 128,
+    near float = 0.1,
+) List[image.Image] ! RenderError
+    with self.core as mut c
+        return c.capture(scene, at, size: size, near: near)?
+    unreachable("the block above returns")
+
+## Side `side` of what `capture` draws, 0 to 5 in the order `add_environment`
+## takes: one frame drawn and read back, so that a game can draw one side a
+## frame and hand the six to `update_environment` after the last
+## (std.gfx3d.57). A GPU keeps what it made for the frames of the game's own
+## size meanwhile.
+pub fn Renderer.capture_side(
+    mut self,
+    scene gfx3d.Scene,
+    at gfx3d.Vec3,
+    side int,
+    size int = 128,
+    near float = 0.1,
+) image.Image ! RenderError
+    with self.core as mut c
+        return c.capture_side(scene, at, side, size: size, near: near)?
+    unreachable("the block above returns")
+
+## Makes surroundings that show the scene as it is now, and returns their
+## handle for `Scene.reflections` (std.gfx3d.136): six pictures `size` pixels a
+## side, black until the first `refresh_environment`, which a game calls once
+## a frame.
+pub fn Renderer.add_live_environment(mut self, size int = 128) int
+    with self.core as mut c
+        return c.add_live_environment(size: size)
+    unreachable("the block above returns")
+
+## Draws one side of the live environment `handle` anew, from `scene` as it is
+## seen from `at`, and says whether it did (std.gfx3d.136). Call it once a
+## frame, before the frame. The first call, and one with `cut`, draws all six.
+## Nothing is drawn while no item in the camera's view mirrors anything, or
+## while the eye is farther than `reach` from `at`.
+##
+## `at` is best the shiny thing the player looks at, or the middle of the
+## street; it is taken anew every sixth call. What stands there is left out:
+## the items of `scene` numbered in `leave_out`, and what is nearer than
+## `near`. So are items wholly farther than `reach`.
+##
+## The pictures are right for a thing at `at` and shifted elsewhere. `walls`,
+## two corners of the box between the house fronts, from the road up to the
+## roofs, puts them in place for every window along the street (std.gfx3d.140).
+##
+## `reach` is what it costs. In a town of 20,000 items at 2560 by 1440 on an
+## RTX 3070 the 30 around a car added 0.5 ms to a frame and 300 added 2.3: keep
+## it near, for what a thing that small shows of the rest is a pixel or two, and
+## raise it only for a wide open place on a strong machine.
+##
+##     street := r.add_live_environment()
+##     scene.reflections = street
+##     # each frame
+##     _ := r.refresh_environment(street, scene, car, leave_out: [body, wheels])?
+pub fn Renderer.refresh_environment(
+    mut self,
+    handle int,
+    scene gfx3d.Scene,
+    at gfx3d.Vec3,
+    near float = 0.1,
+    reach float = 30.0,
+    leave_out List[int] = [],
+    cut bool = false,
+    walls (gfx3d.Vec3, gfx3d.Vec3)? = none,
+) bool ! RenderError
+    with self.core as mut c
+        return c.refresh_environment(
+            handle,
+            scene,
+            at,
+            near: near,
+            reach: reach,
+            leave_out: leave_out,
+            cut: cut,
+            walls: walls,
+        )?
+    unreachable("the block above returns")
+
+## Replaces the surroundings `handle` by six new pictures, on the GPU too
+## (std.gfx3d.57).
+pub fn Renderer.update_environment(mut self, handle int, faces List[image.Image]) ! RenderError
+    with self.core as mut c
+        c.update_environment(handle, faces)?
+
+## Keeps `img` as the weights of layers and returns the handle an
+## `Instance.weights` names it by (std.gfx3d.34).
+pub fn Renderer.add_weights(mut self, img image.Image) int
+    with self.core as mut c
+        return c.add_weights(img)
+    unreachable("the block above returns")
+
+## Keeps `ground` and returns the handle a `Grass.ground` names it by
+## (std.gfx3d.95).
+pub fn Renderer.add_ground(mut self, ground gfx3d.Ground) int
+    with self.core as mut c
+        return c.add_ground(ground)
+    unreachable("the block above returns")
+
+## Puts `ground` in the place of the one `handle` names: the fields that name
+## it grow on the new one from the next frame on, and the old one is let go
+## once no frame under way reads it (std.gfx3d.95). For land a program
+## reshapes: making a ground anew is cheap, and `add_ground` each time would
+## keep every old one. Nothing for a handle `add_ground` did not give.
+pub fn Renderer.set_ground(mut self, handle int, ground gfx3d.Ground)
+    with self.core as mut c
+        c.set_ground(handle, ground)
+
+## Lets go of the ground `handle` names: its heights and cover are freed and
+## a field that still names it has no blades. The handle is not given again.
+pub fn Renderer.release_ground(mut self, handle int)
+    with self.core as mut c
+        c.release_ground(handle)
+
+## Replaces the picture of the texture `handle`, on the GPU too; its anisotropy
+## stays (std.gfx3d.30). It makes the smaller sizes as `add_texture` does; during
+## play use `update_prepared`.
+pub fn Renderer.update_texture(mut self, handle int, img image.Image) ! RenderError
+    with self.core as mut c
+        c.update_texture(handle, img)?
+
+## Keeps a texture made by `gfx3d.texture`, `gfx3d.layered` or
+## `gfx3d.weight_texture` and returns its handle, as `add_texture`, `add_layers`
+## and `add_weights` do, without making the smaller sizes again: a task can make
+## them beside the frames (std.gfx3d.51). One in blocks (`gfx3d.packed`) goes to
+## the GPU as it is, and is unpacked for the CPU's renderer and a card that
+## cannot read blocks (std.gfx3d.110).
+pub fn Renderer.add_prepared(mut self, tex gfx3d.Texture) int ! RenderError
+    with self.core as mut c
+        return c.add_prepared(tex)?
+    unreachable("the block above returns")
+
+## Whether textures in blocks go to the GPU as they are (std.gfx3d.110): a Mac
+## or a card that reads BC7 and BC5, and `AIL_3D_BC=0` not set. Otherwise they
+## are unpacked, to four bytes a pixel.
+pub fn Renderer.reads_blocks(self) bool
+    with self.core as mut c
+        return c.reads_blocks()
+    unreachable("the block above returns")
+
+## Replaces the texture `handle` by `tex`, on the GPU too, with the anisotropy
+## of `tex`; layers replace only layers (std.gfx3d.51).
+pub fn Renderer.update_prepared(mut self, handle int, tex gfx3d.Texture) ! RenderError
+    with self.core as mut c
+        c.update_prepared(handle, tex)?
+
+## Frees the texture `handle`; instances that still name it are drawn without it
+## (std.gfx3d.30).
+pub fn Renderer.remove_texture(mut self, handle int) ! RenderError
+    with self.core as mut c
+        c.remove_texture(handle)?
+
+## From each distance of `levels` on, measured from the camera's eye to an
+## item's `at`, items that name `mesh` are drawn, shadowed and picked with that
+## level's mesh instead, or not at all where it is `none`: a far tree as a few
+## triangles, a pebble not at all (std.gfx3d.52). The distances rise; an empty
+## list takes the levels away. A camera that sees along parallel lines has no
+## eye, and changes nothing.
+##
+## The distances are for a scene's `quality` of 1: at another they are
+## multiplied by it, so that the levels follow the budget of
+## `std.gfx3d.detail` as everything else does. With `zoom`, the
+## `Camera.zoom()` the distances were chosen at, they also follow the
+## camera's: seen through a lens twice as long, a thing keeps its finer mesh
+## twice as far.
+pub fn Renderer.set_detail(
+    mut self,
+    mesh int,
+    levels List[gfx3d.Detail],
+    zoom float = 0.0,
+) ! RenderError
+    with self.core as mut c
+        c.set_detail(mesh, levels, zoom: zoom)?
+
+## What the last frame drawn or presented cost (std.gfx3d.29), or `none` before
+## the first.
+pub fn Renderer.timings(self) gfx3d.Timings?
+    with self.core as mut c
+        return c.timings()
+    unreachable("the block above returns")
+
+## Keeps a copy of `made` for frames to be lit by; `Scene.probes` names them by
+## the handle (std.gfx3d.94).
+pub fn Renderer.add_probes(mut self, made probes.Probes) int
+    with self.core as mut c
+        return c.add_probes(made)
+    unreachable("the block above returns")
+
+## Replaces the probes of `handle`, after they were filled or settled further.
+pub fn Renderer.update_probes(mut self, handle int, made probes.Probes) ! RenderError
+    with self.core as mut c
+        c.update_probes(handle, made)?
+
+## `update_probes` for probes in the open (std.gfx3d.149): what
+## `probes.in_the_open` takes, without making the probes. On a graphics card it
+## costs what one look at each number costs, under a millisecond for 8,192
+## probes, so a frame can call it; no work has to be moved to another task.
+pub fn Renderer.update_open_probes(
+    mut self,
+    handle int,
+    g probes.Grid,
+    sides List[float],
+    share List[float],
+) ! RenderError
+    with self.core as mut c
+        c.update_open_probes(handle, g, sides, share)?
+
+## Draws `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
+pub fn Renderer.render_to(mut self, scene gfx3d.Scene, w int, h int, dst *u8) ! RenderError
+    with self.core as mut c
+        c.render_to(scene, w, h, dst)?
+
+## A surface the GPU can draw into and the window can show, or `none` without a
+## GPU (std.gfx3d.9).
+pub fn Renderer.shared(mut self, w int, h int) metal.Shared?
+    with self.core as mut c
+        return c.shared(w, h)
+    unreachable("the block above returns")
+
+## Lets go of a surface from `shared`.
+pub fn Renderer.unshare(self, target metal.Shared)
+    with self.core as mut c
+        c.unshare(target)
+
+## Gives the app host, which receives under `name`, the right to show `target`.
+pub fn Renderer.offer(self, name str, target metal.Shared) ! RenderError
+    with self.core as mut c
+        c.offer(name, target)?
+
+## Whether frames can go straight to a window of their own (std.gfx3d.9).
+pub fn Renderer.can_present(self) bool
+    with self.core as mut c
+        return c.can_present()
+    unreachable("the block above returns")
+
+## Presents into the native window `handle` from now on, `w` by `h` frames.
+pub fn Renderer.attach(
+    mut self,
+    handle int,
+    display str,
+    w int,
+    h int,
+    over_w int = 0,
+    over_h int = 0,
+) ! RenderError
+    with self.core as mut c
+        c.attach(handle, display, w, h, over_w: over_w, over_h: over_h)?
+
+## Lets go of the attached window.
+pub fn Renderer.detach(mut self)
+    with self.core as mut c
+        c.detach()
+
+## Replaces what lies over the window's frames with the premultiplied BGRA
+## pixels at `src`, of the frame's size.
+pub fn Renderer.set_overlay(self, src *u8)
+    with self.core as mut c
+        c.set_overlay(src)
+
+## Draws `scene` into the attached window, with no copy through the program.
+pub fn Renderer.present(mut self, scene gfx3d.Scene) ! RenderError
+    with self.core as mut c
+        c.present(scene)?
+
+## Whether the GPU can draw a scene smaller than it is shown and enlarge it:
+## `render_shared` on Metal with MetalFX, macOS 13 and later (std.gfx3d.65),
+## and `present` and `render_enlarged` on Vulkan (std.gfx3d.99).
+pub fn Renderer.can_upscale(self) bool
+    with self.core as mut c
+        return c.can_upscale()
+    unreachable("the block above returns")
+
+## Has `present` draw each frame `factor` times smaller each way than the
+## window, from 1 to 4, and enlarge it (std.gfx3d.99). The window's overlay
+## stays as sharp as the window.
+pub fn Renderer.set_upscale(mut self, factor float)
+    with self.core as mut c
+        c.set_upscale(factor)
+
+## The frame `render_shared` gave the GPU with `ahead` and has not waited for
+## (std.gfx3d.64): its command buffer for `metal.keep_flight` and
+## `metal.landed`, or 0.
+pub fn Renderer.under_way(self) int
+    with self.core as mut c
+        return c.under_way()
+    unreachable("the block above returns")
+
+## Draws `scene`, `w` by `h`, into `target`, with no copy through the program.
+## A larger `target` gets the picture enlarged, where `can_upscale()`. With
+## `ahead` the call returns once the GPU has the frame, and `target` must not
+## be shown before `under_way()` has finished (std.gfx3d.64).
+pub fn Renderer.render_shared(
+    mut self,
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    target metal.Shared,
+    ahead bool = false,
+) ! RenderError
+    with self.core as mut c
+        c.render_shared(scene, w, h, target, ahead: ahead)?
+
+## `scene` as a `w` by `h` picture.
+pub fn Renderer.render(mut self, scene gfx3d.Scene, w int, h int) image.Image ! RenderError
+    with self.core as mut c
+        return c.render(scene, w, h)?
+    unreachable("the block above returns")
+
+## `scene` drawn `w` by `h` and enlarged to an `out_w` by `out_h` picture
+## (std.gfx3d.99), as a view with `set_upscale` shows it where the GPU
+## enlarges: with no window, for a picture to keep or to compare. Each call
+## makes a new picture of that size, so a program that draws one for every frame
+## calls `render_enlarged_to` with bytes it keeps.
+pub fn Renderer.render_enlarged(
+    mut self,
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    out_w int,
+    out_h int,
+) image.Image ! RenderError
+    with self.core as mut c
+        return c.render_enlarged(scene, w, h, out_w, out_h)?
+    unreachable("the block above returns")
+
+## `render_enlarged` into the `out_w * out_h * 4` bytes at `dst`: a program that
+## keeps them for every frame spends no time on a new picture for each.
+pub fn Renderer.render_enlarged_to(
+    mut self,
+    scene gfx3d.Scene,
+    w int,
+    h int,
+    out_w int,
+    out_h int,
+    dst *u8,
+) ! RenderError
+    with self.core as mut c
+        c.render_enlarged_to(scene, w, h, out_w, out_h, dst)?
+
+## The number in `scene.items` of the nearest instance under the pixel `x`,
+## `y` of a `w` by `h` view, or `none` (std.gfx3d.6). Not after
+## `save_memory(picking: false)` with a GPU: the meshes' triangles are gone then.
+pub fn Renderer.pick(self, scene gfx3d.Scene, x float, y float, w int, h int) int?
+    with self.core as mut c
+        return c.pick(scene, x, y, w, h)
+    unreachable("the block above returns")

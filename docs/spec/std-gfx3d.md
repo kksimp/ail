@@ -668,7 +668,9 @@ shared surfaces or mapping, on a Mac its IOSurfaces, the swapchain and overlay),
 tells the host to drop its side (`{"v":1,"t":"viewoff","id":I}`), and then draws
 at the new size. A resized view does not change the window's size or move the
 keyboard. While the host has not answered the last frame, `show` waits for its
-answer. *(ADR 1692)*
+answer. The file of copied frames (std.gfx.8) is removed when the host answers
+buffer 1, not at the first `vsync`: a late redraw of the surface before can
+report buffer 0 as well. *(ADR 1692, ADR 1895)*
 
 **std.gfx3d.36** — `view.set_scale(s)`, above 0 and at most 8, draws `s` pixels
 for each point: `view.pixel_size()` is the size of the frames, and `w` and `h`
@@ -4729,3 +4731,9 @@ fn main()
     scene.items[0].order = -1
     print("the lake first: {scene.draw_order()}")
 ```
+
+**std.gfx3d.144** — A `render.Renderer` is a handle to one state: a copy of it, held in another variable, a struct or a
+task, is the same renderer, with the same meshes, textures, shaders and device. Its methods take turns: a call from one
+task waits while another task's call runs, a frame included. A method that traps leaves the renderer poisoned, so that
+later calls trap (conc.share.6). A call costs about 100 ns for the lock, so a question asked once for every item
+(`ready`, `texture_ready`, `pick`) does not belong in a loop over many items. A frame copies nothing the renderer holds. *(ADR 1858)*

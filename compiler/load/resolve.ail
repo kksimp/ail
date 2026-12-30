@@ -115,14 +115,21 @@ fn resolve_with(
         if f.within == ast.Within.TopLevel and f.owner == none
             add_item(prog.files, mut item_at, mut firsts, f.name, f.pos)
             fn_keys.add(item_key(module_at(prog.files, f.pos), f.name))
+    mut type_keys := Set[str]()
     for s in prog.structs
         add_item(prog.files, mut item_at, mut firsts, s.name, s.pos)
+        type_keys.add(item_key(module_at(prog.files, s.pos), s.name))
     for e in prog.enums
         add_item(prog.files, mut item_at, mut firsts, e.name, e.pos)
+        type_keys.add(item_key(module_at(prog.files, e.pos), e.name))
     for t in prog.traits
         add_item(prog.files, mut item_at, mut firsts, t.name, t.pos)
     for c in prog.consts
         add_item(prog.files, mut item_at, mut firsts, c.name, c.pos)
+    for e in firsts
+        if e.0 != ""
+            if d := core_clash(apart, e.1, type_keys.contains(item_key(e.0, e.1)), e.2)
+                found.push(d)
     # Each module's map is built once, not copied and written back per item.
     mut item_modules := modules
     for e in firsts
@@ -647,7 +654,13 @@ fn Resolver.types(mut self, ts List[ast.TypeRef]) List[ast.TypeRef]
 fn Resolver.type_ref(mut self, t ast.TypeRef) ast.TypeRef
     shape := match t.shape
         Named(name, args) =>
-            n := self.type_name(name, t.pos)
+            # A function's name is no type: beside `fn bytes`, `b bytes` is the built-in one (mod.unit.7).
+            of_fn := self.fn_keys.contains(item_key(self.module, name))
+            mut n := name
+            if of_fn
+                self.passed_by(name)
+            else
+                n = self.type_name(name, t.pos)
             ast.TypeShape.Named(n, self.types(args))
         Optional(inner) => ast.TypeShape.Optional(self.type_ref(inner))
         RefTo(inner) => ast.TypeShape.RefTo(self.type_ref(inner))

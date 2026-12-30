@@ -66,11 +66,16 @@ to 2 MB, 1 GB live, most of it small objects; cloud x86-64, 4 shared cores; two 
 | 3, of 8 | 26-30 ms to 0.2 ms | 164-174 ms to 14-17 ms | 4 of 900 to 0-1 |
 | 5, of 8 | 26-29 ms to 0.1 ms | 256-309 ms to 22-46 ms | 5 of 900 to 2-3 |
 
-Twice, and not more: the time is a sum over threads, and a sweep in the stop, by all threads at once, sums to more than one
-beside the program (in the game 60-80 ms after 10-20). So one such sweep makes the next collection look near as well. With
-four times, 3 to 7 collections of a drive of the game, in pairs 50 to 270 ms apart, still swept 4.5 to 12 ms in their
-stop: the first of each pair had 3.2 to 3.9 times its sweep. Ten tasks that take big blocks on the same machine: 0.1 to
-0.3 times (`int`, bytes), four that take lists of lists 0.3 to 1.1.
+Twice, and not more: in the game the limit was four times at first, and 3 to 7 collections of a drive, in pairs 50 to 270 ms
+apart, still swept 4.5 to 12 ms in their stop: the first of each pair had 3.2 to 3.9 times its sweep. Ten tasks that take
+big blocks on the same machine: 0.1 to 0.3 times (`int`, bytes).
+
+The time is a sum over threads, and a sweep in the stop, by all threads at once, sums to several times one beside the program
+(in the game 60-80 ms after 10-20), because they share the memory's speed. Compared by that time, one sweep in the stop made
+the next collection look near as well: four tasks that take lists of lists have 2.3 to 3.0 times their sweep while they sweep
+beside the program, and after one collection below two they swept in their stops for the rest of the run (runs with a mean stop of
+0.1 ms, and of 18 ms). So a sweep in the stop counts what its pages cost in the last sweep beside the program (`gc_calm_stop`,
+heap state word 531), or its own time when that is less or none was measured yet.
 
 `tests/stress/gc_lowpause_crew.ail` reads the log and fails when such collections sweep in their stop: without this rule 67
 of 69 do.

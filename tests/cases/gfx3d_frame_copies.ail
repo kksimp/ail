@@ -1,0 +1,32 @@
+## A frame must not copy what the renderer holds. One method of the renderer that makes the compiler
+## copy its device's lists costs milliseconds in a large scene and no clock inside the renderer shows
+## it, but the copies fill the heap: so the collections over many frames of a still scene are counted
+## (std.gfx3d.144). Prints the same where there is no GPU.
+use std.gc
+use std.gfx3d
+use std.gfx3d.render
+
+fn scene_of(box int) gfx3d.Scene
+    mut items := List[gfx3d.Instance]()
+    for k in 0..4000
+        items.push(gfx3d.Instance(mesh: box, at: gfx3d.v3((k % 80).to_float() - 40.0, (k / 80).to_float() - 25.0, 0.0), color: 0x204080 + k, scale: gfx3d.v3(0.6, 0.6, 0.6)))
+    gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 90.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0), items, 0x101010)
+
+fn frames(mut r render.Renderer, scene gfx3d.Scene, dst *u8, n int) int ! render.RenderError
+    before := gc.stats()["collections"]
+    for _ in 0..n
+        r.render_to(scene, 64, 64, dst)?
+    gc.stats()["collections"] - before
+
+fn main() ! render.RenderError
+    mut r := render.open()
+    mut runs := 0
+    if r.backend() != "software"
+        box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+        scene := scene_of(box)
+        unsafe
+            dst := mem.alloc(64 * 64 * 4, 0.to_u8())
+            _ := frames(mut r, scene, dst, 5)?
+            runs = frames(mut r, scene, dst, 100)?
+            mem.free(dst)
+    print(if runs <= 10 then "no copies" else "{runs} collections in 100 frames: the renderer's state is being copied")

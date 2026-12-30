@@ -395,3 +395,11 @@ worker still starts one up to the target, as before.
 
 Rejected: **waking `qlen` workers from every spawn**, a wake too many for each task of a burst that one worker clears
 at once; **counting the hand-offs on their way**, a second count to keep right that covers only the first hole.
+
+## Amendment 2026-12-30: which idle worker is free
+
+A worker that goes idle with tasks parked on descriptors is counted where it is counted idle, under the pool's lock
+(`PK_IOIDLE`), and a queued task is left only to the other idle workers. The hand-over wakes a sleeper on the queue's
+word and no readiness set. Test: `task_park_net` under `strace` with 24 workers (suite `misc`).
+
+Decided by: AI (delegated, ADR 0076).

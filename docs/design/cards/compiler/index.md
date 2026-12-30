@@ -6,7 +6,7 @@ ast  215 items
 attachcli  25 items
 budget  28 items
 cheader  55 items
-check  769 items
+check  770 items
 checktests  30 items
 codegen  101 items
 derive  45 items
@@ -18,8 +18,8 @@ fix  129 items
 fixrun  18 items
 fmt  74 items
 help  14 items
-load  205 items
-mir  1962 items
+load  206 items
+mir  1964 items
 msl  55 items
 obj  73 items
 pkg  79 items
