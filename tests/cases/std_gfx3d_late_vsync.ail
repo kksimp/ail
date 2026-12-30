@@ -1,0 +1,60 @@
+## After a resize, a late redraw of the surface before reports buffer 0, as the
+## new surface's first frame does (std.gfx3d.35). The new surface's file must
+## still be there for the host to open, and go once the host has shown it.
+use std.app
+use std.fs
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.viewport
+
+fn vsync(text str) app.Event
+    mut ev := app.event(app.EventKind.Vsync)
+    ev.id = "v"
+    ev.text = text
+    ev
+
+## The path in the last `surface` line, "" where the mapping has a name instead (Windows).
+fn path_of(sent List[str]) str
+    mut path := ""
+    for line in sent
+        if line.contains("\"t\":\"surface\"")
+            path = (parse_json(line) else Json.Null).text("path", "")
+    path
+
+fn kept(path str) bool
+    path == "" or fs.exists(path)
+
+fn gone(path str) bool
+    path == "" or not fs.exists(path)
+
+fn main()
+    mut view := viewport.new("v", 40, 30)
+    mut r := render.software()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    scene := gfx3d.scene(cam, [], 0x203040)
+    _ := view.tick(app.event(app.EventKind.Start))
+    view.show(mut r, scene)
+    first := path_of(view.lines())
+    print("the first surface's file is there: {kept(first)}")
+    for text in ["0", "1"]
+        asked := view.tick(vsync(text)) != none
+        print("buffer {text} asks for the next frame: {asked}")
+        view.show(mut r, scene)
+    print("the first file is gone: {gone(first)}")
+    _ := view.lines()
+    # The window is pulled: the answer to the frame in flight, then the new size.
+    view.resize(50, 40)
+    _ := view.tick(vsync("0"))
+    view.show(mut r, scene)
+    second := path_of(view.lines())
+    print("the second file is there: {kept(second)}")
+    # The host drew the old surface once more before it read these lines.
+    _ := view.tick(vsync("0"))
+    view.show(mut r, scene)
+    print("after a late redraw of the old surface: {kept(second)}")
+    # It has opened the new one now.
+    _ := view.tick(vsync("1"))
+    view.show(mut r, scene)
+    print("after the new surface's own frame it is gone: {gone(second)}")
+    view.close(mut r)
+    print("copied {view.copied_frames} frames, failed: {view.failed != ""}")
