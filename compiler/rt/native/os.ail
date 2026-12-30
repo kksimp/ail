@@ -2430,14 +2430,25 @@ fn fs_drop(b str, at int, n int)
 
 ## `fs.lock(b, at, n)` and `fs.unlock(b, at, n)` (std.fs.43, ADR 1331): `mlock` and `munlock` over the pages of
 ## the range. A lock the system refuses (the limit on locked memory, or no permission) fails with the kind of
-## its error; Windows fails with `other` (`VirtualLock` is not wired to a view yet). An empty range succeeds.
+## its error; on Windows (`VirtualLock`, `VirtualUnlock`) that kind is `other`. An empty range succeeds.
 fn fs_lock(b str, at int, n int, on bool, where str)
-    if target() == 3
-        os_fail_kind(K_OTHER)
-        os_error("", K_OTHER, where)
-        return
-    first := fs_page_span(b, at, n, 0)
+    first := fs_pages(b, at, n, 0)
     if first == 0
+        os_succeed()
+        return
+    if target() == 3
+        size := fs_pages(b, at, n, 1)
+        ok := if on then import_call("VirtualLock", first, size, 0, 0) else import_call(
+            "VirtualUnlock",
+            first,
+            size,
+            0,
+            0,
+        )
+        if ok.bit_and(4294967295) == 0
+            os_fail_kind(K_OTHER)
+            os_error("", K_OTHER, where)
+            return
         os_succeed()
         return
     k := if on then os_pick(149, 228, 203) else os_pick(150, 229, 204)
