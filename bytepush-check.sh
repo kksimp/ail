@@ -1,18 +1,28 @@
 #!/bin/bash
-# Lists the functions that the bytepush fault of seed 2026.12.30a builds differently. Linux x86-64.
+# Lists the functions that the bytepush fault of seed 2026.12.30a builds differently. Runs on Linux x86-64 and checks each
+# program as it is built for Linux x86-64, macOS (ARM64) and Windows (x86-64).
 #
 #   bash bytepush-check.sh AIL_CHECKOUT PROGRAM.ail [MORE.ail ...]
+#   TARGETS="aarch64-macos" bash bytepush-check.sh ...      only these targets
 #
-# AIL_CHECKOUT is a git checkout of kksimp/ail that has commit f94c1f8c or 6fca6b53. It is only read: the script works in a
-# clone of it in a new temporary folder, adds a patch to one compiler file there (below, plain text) and builds that
+# AIL_CHECKOUT is a git checkout of kksimp/ail that has commit f94c1f8c or 6fca6b53, on a branch or only fetched. It is
+# only read: the script works in a checkout of its own in a new temporary folder, adds a patch to one compiler file there (below, plain text) and builds that
 # compiler once, which takes some minutes. Then it lowers each program with the repaired pass and the faulty one and
 # compares every function. Nothing of the programs is run or written.
 set -euo pipefail
-[ $# -ge 2 ] || { sed -n 2,9p "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n 2,13p "$0"; exit 2; }
 ail=$(cd "$1" && pwd); shift
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-at=6fca6b53; git -C "$ail" cat-file -e "$at^{commit}" 2>/dev/null || at=f94c1f8c
-git clone -q --no-checkout "$ail" "$work/ail"
+targets=${TARGETS:-x86_64-linux aarch64-macos x86_64-windows}
+at=
+for c in 6fca6b53 f94c1f8c; do
+    [ -n "$at" ] || at=$(git -C "$ail" rev-parse -q --verify "$c^{commit}" 2>/dev/null) || at=
+done
+[ -n "$at" ] || { echo "$ail has neither commit f94c1f8c nor 6fca6b53: git fetch origin main first"; exit 2; }
+# A repository that reads the objects of the checkout, so that a commit on no branch is found too (a clone leaves it out).
+objects=$(cd "$ail" && cd "$(git rev-parse --git-path objects)" && pwd)
+git init -q "$work/ail"
+echo "$objects" > "$work/ail/.git/objects/info/alternates"
 git -C "$work/ail" checkout -q --detach "$at"
 sed -n '/^PATCH_BEGIN$/,/^PATCH_END$/p' "$0" | sed '1d;$d' > "$work/check.patch"
 git -C "$work/ail" apply "$work/check.patch"
@@ -38,18 +48,22 @@ fn main()
     mut out := List[u8]()
     print(known(mut out, Table(names: {1: 2}, n: 2), 5))
 EOF
-"$work/ail/ail" build --counts "$work/known.ail" > "$work/log" 2>&1 || true
-grep -q '^BYTEPUSH built differently: known$' "$work/log" || { echo "the check does not work here:"; tail -20 "$work/log"; exit 2; }
+for t in $targets; do
+    "$work/ail/ail" build --counts --target "$t" "$work/known.ail" > "$work/log" 2>&1 || true
+    grep -q '^BYTEPUSH built differently: known$' "$work/log" || { echo "the check does not work for $t:"; tail -20 "$work/log"; exit 2; }
+done
 bad=0
 for f in "$@"; do
-    if ! "$work/ail/ail" build --counts "$f" > "$work/log" 2>&1; then
-        echo "$f: does not build, NOT checked:"; tail -5 "$work/log"; bad=2; continue
-    fi
-    if grep '^BYTEPUSH' "$work/log" | sort -u; then
-        echo "$f: the functions above are affected"; [ $bad = 2 ] || bad=1
-    else
-        echo "$f: no function is affected"
-    fi
+    for t in $targets; do
+        if ! "$work/ail/ail" build --counts --target "$t" "$f" > "$work/log" 2>&1; then
+            echo "$f ($t): does not build, NOT checked:"; tail -5 "$work/log"; bad=2; continue
+        fi
+        if grep '^BYTEPUSH' "$work/log" | sort -u; then
+            echo "$f ($t): the functions above are affected"; [ $bad = 2 ] || bad=1
+        else
+            echo "$f ($t): no function is affected"
+        fi
+    done
 done
 exit $bad
 PATCH_BEGIN
