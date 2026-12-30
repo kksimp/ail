@@ -1700,6 +1700,7 @@ fn Gate.misc(mut self, tmp str)
         if x.status != 0 or not x.out.ends_with("4 passed, 0 failed\n")
             self.red("schedule cancel seed {seed}", x.out)
 
+    self.park_handoff(tmp)
     # conc.sched.3: more unfinished tasks than a scheduled run holds is said, not "out of memory".
     full := "tests/schedule/full.ail"
     free := ail_run(["run", full]) else return
@@ -1709,6 +1710,21 @@ fn Gate.misc(mut self, tmp str)
         y := ail_run(["run", schedule, full]) else return
         if y.status != 1 or not y.err.starts_with("trap[conc.sched.3]:")
             self.red("80 tasks, {schedule}", "exit {y.status}\n{y.out}{y.err}")
+
+## Queued tasks beside many workers with network waits (conc.task.12): `task_park_net` with 24 workers, slowed by
+## `strace` so their waits overlap. Linux with `strace` only.
+fn Gate.park_handoff(mut self, tmp str)
+    if proc.which("strace") == none or sh_run("strace -f -o /dev/null true 2>/dev/null").status != 0
+        print("misc: strace not available; the hand-over check is skipped")
+        return
+    bin := "{tmp}/park_handoff"
+    b := ail_run(["build", "tests/native/threads1/task_park_net.ail", "-o", bin]) else return
+    if b.status != 0
+        self.red("park hand-over build", b.err)
+        return
+    r := sh_run("AIL_THREADS=24 timeout 60 strace -f -c -o /dev/null {bin} 2>&1")
+    if r.status != 0 or not r.out.contains("children 8 sum 28")
+        self.red("park hand-over", "exit {r.status} (124: not done in 60 s)\n{r.out}")
 
 ## The documentation checks in tools/ (doc_scripts.rs, ported; ADR 0002), and what mac-gate.sh picks to run (ADR 1658).
 fn Gate.docs(mut self)
