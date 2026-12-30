@@ -55,7 +55,7 @@ fn Lower.rows_guard(mut self, code int, name str, rule str, npos ast.Pos)
 
 ## `ys.rows_*(...)`; none (not this call) for a receiver or arguments it does not take.
 fn Lower.rows_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos ast.Pos) Val?
-    f32 := name.starts_with("rows_u4i8_f32")
+    narrow := name.starts_with("rows_u4i8_f32")
     six := name == "rows_q6_k_fast"
         or name == "rows_q6_k_sb"
         or name == "rows_q3_k_sb"
@@ -68,7 +68,7 @@ fn Lower.rows_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos a
         if a.label != none or a.mutable
             return none
     ys := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
-    if ys.ty != Ty.List(if f32 then Ty.F32 else Ty.Float)
+    if ys.ty != Ty.List(if narrow then Ty.F32 else Ty.Float)
         return none
     if name.starts_with("rows_u4i8")
         return self.rows_u4i8_call(ys, name, args, npos)
@@ -89,8 +89,8 @@ fn Lower.rows_floats(mut self, e ast.Expr, elem Ty) Val?
 ## `rows_u4i8_bf16` reads the scales and biases as bfloat16 (type.bytes.32, ADR 1409): the flag travels in bit 60 of the word `rbg`.
 ## `rows_u4i8_f32` and `rows_u4i8_f32_bf16` (type.bytes.50, ADR 1417) are the same on `List[f32]`, by `rt.rows_u4i8_f32`.
 fn Lower.rows_u4i8_call(mut self, ys Val, name str, args List[ast.Arg], npos ast.Pos) Val?
-    f32 := name.starts_with("rows_u4i8_f32")
-    elem := if f32 then Ty.F32 else Ty.Float
+    narrow := name.starts_with("rows_u4i8_f32")
+    elem := if narrow then Ty.F32 else Ty.Float
     bf16 := name.ends_with("_bf16")
     w := self.bdot_operand(args[0].value)?
     sc := self.bdot_operand(args[1].value)?
@@ -115,14 +115,14 @@ fn Lower.rows_u4i8_call(mut self, ys Val, name str, args List[ast.Arg], npos ast
         [wn, scn, bin, xt.id, sx.id, cx.id, xs.id, n[0].id, n[1].id, n[2].id, n[3].id],
         Ty.Int,
     )
-    self.rows_guard(code, name, if f32 then "type.bytes.50" else "type.bytes.32", npos)
+    self.rows_guard(code, name, if narrow then "type.bytes.50" else "type.bytes.32", npos)
     # `rb` and `g` travel as one word, `rb * 2^17 + g`, and the rows as `r0 * 2^32 + r1` (all in range now).
     mut rbg := op("add", [op("mul", [n[0].id, konst(131072, Ty.Int)], Ty.Int), n[1].id], Ty.Int)
     if bf16
         rbg = op("add", [rbg, konst(1152921504606846976, Ty.Int)], Ty.Int)
     span := op("add", [op("mul", [n[2].id, konst(4294967296, Ty.Int)], Ty.Int), n[3].id], Ty.Int)
     call(
-        if f32 then "rt.rows_u4i8_f32" else "rt.rows_u4i8",
+        if narrow then "rt.rows_u4i8_f32" else "rt.rows_u4i8",
         [
             ys.id,
             w.list,
