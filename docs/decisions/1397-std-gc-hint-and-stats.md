@@ -1,6 +1,6 @@
 # 1397. `std.gc`: a collector hint and pause statistics
 
-- **Status:** Accepted
+- **Status:** Accepted (low-pause builds: amended by [ADR 1874](1874-gc-hint-starts-a-low-pause-mark.md))
 - **Date:** 2026-11-30
 - **Decided by:** AI (delegated, ADR 0076), requested by the designer through the coordinator
 - **Topic:** 23 — Compiler architecture

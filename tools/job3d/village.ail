@@ -15,12 +15,14 @@
 ## 4. the budget                      std.gfx3d.107
 ## 5. fixed things by the same number std.gfx3d.52
 ## 6. less work out of sight          std.gfx3d.78
+## 7. levels made from the near mesh  std.gfx3d.122
 use std.chains
 use std.env
 use std.fs
 use std.gfx3d
 use std.gfx3d.detail
 use std.gfx3d.render
+use std.gfx3d.simplify
 use std.image
 use std.image.png
 use std.time
@@ -96,25 +98,18 @@ fn cape_mesh() gfx3d.Mesh
                 mesh.indices.push(k)
     mesh
 
-## The far figure: the body in 8 sides with the cape hanging still, as one
-## mesh. A level without the cape would lose part of the outline, and a fade
+## `mesh` with the cape hanging still, as one mesh: what the far figure is made
+## from. A level without the cape would lose part of the outline, and a fade
 ## to it would show its pattern there.
-fn far_figure(tall List[float], round List[float]) gfx3d.Mesh
-    mut mesh := lathe(tall, round, 8)
-    first := mesh.positions.len() / 3
-    for col in 0..5
-        a := 0.2 + 2.74 * col.to_float() / 4.0
-        for row in 0..2
-            out := 0.23 + 0.14 * row.to_float()
-            for x in [a.cos() * out, 1.42 - row.to_float(), a.sin() * out]
-                mesh.positions.push(x)
-            for x in [a.cos(), 0.0, a.sin()]
-                mesh.normals.push(x)
-    for col in 0..4
-        i := first + col * 2
-        for k in [i, i + 1, i + 2, i + 2, i + 1, i + 3, i, i + 2, i + 1, i + 2, i + 3, i + 1]
-            mesh.indices.push(k)
-    mesh
+fn caped(mesh gfx3d.Mesh) gfx3d.Mesh
+    mut out := mesh
+    cape := cape_mesh()
+    first := out.vertex_count()
+    out.positions.extend(cape.positions)
+    out.normals.extend(cape.normals)
+    for i in cape.indices
+        out.indices.push(first + i)
+    out
 
 ## The numbers of `from`, three a place, moved by `place` into `to`.
 fn placed(place gfx3d.Mat4, from List[float], mut to List[float])
@@ -146,6 +141,10 @@ fn draws(c detail.Choice) List[(int, float)]
         return [(c.was, c.mix), (c.level, c.mix - 1.0)]
     [(c.level, 0.0)]
 
+## How many triangles each of `meshes` has.
+fn counts(meshes List[gfx3d.Mesh]) str
+    ["{mesh.triangle_count()}" for mesh in meshes].join(" ")
+
 ## The middle and the nine tenths longest of `xs`.
 fn spread(xs List[float]) str
     if xs.len() == 0
@@ -166,18 +165,30 @@ fn main() ! render.RenderError
             frames = n.max(1)
     mut r := if args.contains("cpu") then render.software() else render.open()
 
-    # The levels of a villager, finest first. Like colours in all of them,
-    # so that a fade between two shows no pattern.
+    # Part 7: only the finest of each thing is modelled; the coarser levels are
+    # made from it for the sizes its kind is drawn at. A game does this on a
+    # task as the level loads, or in its build. People may be off by two pixels:
+    # they move, and one level fades into the next.
+    made := time.mono_ns()
+    body_from := [400.0, 120.0, 12.0]
+    face_from := [150.0, 40.0, 16.0, 4.0]
     tall := [0.0, 0.02, 0.5, 0.95, 1.1, 1.38, 1.46, 1.5]
     round := [0.0, 0.2, 0.17, 0.15, 0.17, 0.21, 0.1, 0.0]
-    body_mesh := [
-        r.add_mesh(lathe(tall, round, 64)),
-        r.add_mesh(lathe(tall, round, 24)),
-        r.add_mesh(far_figure(tall, round)),
+    figure := lathe(tall, round, 64)
+    # The far figure wears its cape; the near ones have it as an item.
+    figures := [
+        figure,
+        simplify.levels(figure, body_from, off: 2.0, height: 1.7)[0].mesh,
+        simplify.levels(caped(figure), body_from, off: 2.0, height: 1.7)[1].mesh,
     ]
+    body_mesh := [r.add_mesh(mesh) for mesh in figures]
     face_tall := [1.44, 1.47, 1.53, 1.6, 1.66, 1.7]
     face_round := [0.0, 0.06, 0.1, 0.105, 0.08, 0.0]
-    face_mesh := [r.add_mesh(lathe(face_tall, face_round, n)) for n in [64, 32, 16, 6]]
+    near_face := lathe(face_tall, face_round, 64)
+    mut heads := [near_face]
+    for far in simplify.levels(near_face, face_from, off: 2.0)
+        heads.push(far.mesh)
+    face_mesh := [r.add_mesh(mesh) for mesh in heads]
     # The whole figure as one, for the shadow.
     all_tall := [0.0, 0.02, 0.5, 0.95, 1.1, 1.38, 1.47, 1.53, 1.6, 1.66, 1.7]
     all_round := [0.0, 0.24, 0.23, 0.22, 0.22, 0.22, 0.08, 0.1, 0.105, 0.08, 0.0]
@@ -188,8 +199,16 @@ fn main() ! render.RenderError
     house := r.add_mesh(gfx3d.box(7.0, 4.0, 7.0).hiding_all())
     crown_tall := [2.0, 2.4, 3.4, 4.6, 5.6, 6.0]
     crown_round := [0.0, 1.1, 1.7, 1.5, 0.8, 0.0]
-    tree := r.add_mesh(lathe(crown_tall, crown_round, 48))
-    tree_far := r.add_mesh(lathe(crown_tall, crown_round, 7))
+    crown := lathe(crown_tall, crown_round, 48)
+    tree := r.add_mesh(crown)
+    # Fixed things have no fade, so one pixel. A crown 8 m tall is 180 pixels
+    # at 40 m and 90 at 80 m, where its far meshes take over (part 5); 24 at
+    # 300 m, where it is no longer drawn.
+    mut crowns := [crown]
+    for far in simplify.levels(crown, [180.0, 90.0, 24.0])
+        crowns.push(far.mesh)
+    tree_far := [r.add_mesh(mesh) for mesh in crowns[1..]]
+    made_ms := (time.mono_ns() - made).to_float() / 1.0e6
     trunk := r.add_mesh(gfx3d.box(0.5, 4.8, 0.5))
 
     mut cloth := chains.chains()
@@ -266,15 +285,19 @@ fn main() ! render.RenderError
     # Part 1: the kinds. Faces: four at their best and twelve at the second
     # level. Bodies: by the figure's whole height.
     mut d := detail.detail()
-    faces := d.kind(detail.Kind(from: [150.0, 40.0, 16.0, 4.0], slots: [4, 12], weight: 0.5))
-    bodies := d.kind(detail.Kind(from: [400.0, 120.0, 12.0], slots: [6]))
+    faces := d.kind(detail.Kind(from: face_from, slots: [4, 12], weight: 0.5))
+    bodies := d.kind(detail.Kind(from: body_from, slots: [6]))
     # Part 4: 60 frames a second.
     d.pace(16.7)
     # Part 5: the trees.
     if not plain
         r.set_detail(
             tree,
-            [gfx3d.Detail(from: 40.0, mesh: tree_far), gfx3d.Detail(from: 300.0)],
+            [
+                gfx3d.Detail(from: 40.0, mesh: tree_far[0]),
+                gfx3d.Detail(from: 80.0, mesh: tree_far[1]),
+                gfx3d.Detail(from: 300.0),
+            ],
             zoom: scene.camera.zoom(),
         )?
 
@@ -429,6 +452,7 @@ fn main() ! render.RenderError
                 "{err}"
             print(if told == "" then "wrote {name}" else told)
     print("{r.backend()}, {wide}x{high}, {frames} frames, {if plain then "plain" else "detail"}; middle / nine tenths of the frames:")
+    print("levels made and loaded in {made_ms:.1} ms; triangles, nearest first: figure {counts(figures)}, face {counts(heads)}, tree {counts(crowns)}")
     print("frame {spread(walls)} ms, card {spread(cards)} ms, the program's own part {spread(games)} ms")
     n := frames.to_float()
     print("triangles in view {triangles / walls.len()}, capes worked out {awake.to_float() / n:.1} of {people.len()}")

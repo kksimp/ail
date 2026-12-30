@@ -462,7 +462,16 @@ fn gc_sweep_from(k int, top_i int) int
 ## Sweep pages `from` to `to` into results block `r`. A range may start inside a
 ## large block or a span (tag 3 or 5): those pages are skipped, and the range
 ## that holds the block's first page sweeps it whole, past its own end.
+## With threads in a low-pause build its time is added up (`gc_calm`).
 fn gc_sweep_range(r int, from int, to int)
+    if hs(H_GCMODE) != 1 or load64(global(MULTI)) == 0
+        gc_sweep_pages(r, from, to)
+        return
+    t0 := hg_now()
+    gc_sweep_pages(r, from, to)
+    _ := atomic_add(heap_state() + 8 * H_SWNS, (hg_now() - t0).max(0))
+
+fn gc_sweep_pages(r int, from int, to int)
     if hs(H_SNAPCHECK) == 3
         gsc_poison(from, to)
     base := hs(H_BASE)
@@ -791,12 +800,14 @@ fn gc_tune(goal_mb int, growth int)
 ## allows have been allocated since the last collection, else do nothing.
 ## True when it collected. With threads it takes the allocation lock as a
 ## refill does, so the collection stops the others the usual way.
+## A low-pause build starts a mark instead (`gc_hint_run`, ADR 1874).
 fn gc_hint() bool
     goal := hs(H_THRESH)
     if goal <= 0 or hs(H_ALLOCD) * 2 < goal
         return false
+    mut ran := true
     if load64(global(MULTI)) == 0
-        gc_collect()
+        ran = gc_hint_run()
     else
         lock(global(ALLOC_LOCK))
         atomic_store(global(ALLOC_OWNER), thread_id())
@@ -805,10 +816,23 @@ fn gc_hint() bool
             atomic_store(global(ALLOC_OWNER), 0)
             unlock(global(ALLOC_LOCK))
             return false
-        gc_collect()
+        ran = gc_hint_run()
         atomic_store(global(ALLOC_OWNER), 0)
         unlock(global(ALLOC_LOCK))
-    hset(HG_HINTS, hs(HG_HINTS) + 1)
+    if ran
+        hset(HG_HINTS, hs(HG_HINTS) + 1)
+    ran
+
+## The collection a hint asks for. Beside a low-pause build's program only its start is a
+## stop: the mark goes on as one that the goal started (gc_inc.ail). While a mark runs or the
+## last sweep still owes pages the hint does nothing, since either would have to end in a stop.
+fn gc_hint_run() bool
+    if hs(H_GCMODE) == 1
+        if hs(H_MARKING) != 0 or hs(H_SWTOP) != 0
+            return false
+        if gc_inc_start(hs(H_ALLOCD))
+            return true
+    gc_collect()
     true
 
 ## `gc.stats()` (mem.gc.8): the collector's counters as a `Map[str, int]`:
@@ -848,14 +872,18 @@ fn gc_collect()
     # With threads, every other one parks first (native-abi.md §10); the
     # collector holds the allocation lock, so none can allocate meanwhile.
     t0 := hg_now()
+    glog_open(t0)
     gc_stop_world()
+    glog_phase(GP_WAIT)
     hg_begin()
     # The wait for the others to park is part of the pause they all spend (mem.gc.5).
     hset(HG_T0, t0)
     # Blocks in the threads' caches go back first (ADR 0943).
     tb_flush()
+    glog_phase(GP_CACHES)
     # The last collection's sweep must end before marks are set again.
     gc_lazy_finish(false)
+    glog_phase(GP_OWED)
     m := heap_state()
     if hs(26) != 0
         gc_verify()
@@ -869,13 +897,18 @@ fn gc_collect()
         gc_scan_range(sp, stack_end_self())
         gc_scan_threads()
         gc_scan_range(global(OUT_BUF), globals_end())
+        glog_phase(GP_ROOTS)
         # With threads and a large heap the parked threads help (ADR 0944).
         if not gc_par_mark()
             gc_drain()
     gc_pin_empty()
+    glog_phase(GP_MARK)
     gc_snapcheck(sp)
     if hs(25) != 0
         gc_census()
+    glog_phase(GP_CHECK)
     gc_sweep()
     gc_inc_after_sweep()
+    glog_phase(GP_SWEEP)
     gc_start_world()
+    glog_close(GK_WHOLE)

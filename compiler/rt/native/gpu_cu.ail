@@ -391,7 +391,9 @@ fn gcu_encode(st int, cmd int, h int, pso int)
 fn gcu_commit_wait(st int, cmd int) int
     cu := load64(st + 8 * GS_DEV)
     mut ok := load64(cmd + 8 * GCU_FAILED) == 0
-    ok = gcu_ok(cu, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) and ok
+    # The thread counts as parked for the collector while it waits (ADR 1877).
+    r := ffi_wait(load64(cu + 8 * (GCU_FN + 2 * 10)), 0, 0, 0, 0, 0, 0)
+    ok = r.bit_and(4294967295) == 0 and ok
     for c in 0..load64(cmd + 8 * GCU_NCHUNK)
         gcu_release_buf(st, load64(cmd + 8 * (GCU_CHUNKS + c)))
     mem_drop(cmd)

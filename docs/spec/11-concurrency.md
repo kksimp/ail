@@ -494,7 +494,9 @@ other ready tasks run first in, first out. Pooled loops and tasks run on the
 scheduler too (`conc.par.9`). Native programs pay for the mode only when
 they ask for it: the scheduler is read from the process environment once,
 when the first task starts, and a build for `--schedule=random` adds switch
-points at atomic operations. *(ADRs 0186, 0207)*
+points at atomic operations. A scheduled run, fixed or random
+(conc.sched.1), holds a thread for each unfinished task and runs at most 64 at
+once: starting one more traps with conc.sched.3. *(ADRs 0186, 0207)*
 
 **conc.sched.2** — When a test fails under a random schedule, `ail test`
 prints `schedule seed SEED: replay with ...` after its summary, and with

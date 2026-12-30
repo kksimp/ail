@@ -1,0 +1,107 @@
+## A field taken out, changed and stored back is changed in place when nothing in between reads the field
+## (lower_back.ail, own.val.1). `dev.n` is `self.dev.n`, so it must be the value before the change, also
+## behind a block, a loop or a handler that had a local of its own named `dev`: that name ended with it.
+## Not formatted: `ail fmt` writes `self.dev.n` (fmt.self), which was right all along.
+struct Dev
+    n int
+    xs List[int]
+
+struct Out
+    dev Dev
+    k int
+
+fn Dev.fail(mut self, k int) ! Fail
+    self.n += k
+    if k > 1
+        return Fail(msg: "no")
+
+fn Out.branch(mut self, c bool) int
+    mut other := self.dev
+    other.n += 1
+    if c
+        dev := 5
+        other.n += dev
+    seen := dev.n
+    self.dev = other
+    seen
+
+fn Out.otherwise(mut self, c bool) int
+    mut other := self.dev
+    other.n += 1
+    if c
+        other.n += 1
+    else
+        dev := 5
+        other.n += dev
+    seen := dev.n
+    self.dev = other
+    seen
+
+fn Out.each(mut self) int
+    mut other := self.dev
+    other.n += 1
+    for dev in 0..3
+        other.xs.push(dev)
+    seen := dev.xs.len()
+    self.dev = other
+    seen
+
+fn Out.turns(mut self) int
+    mut other := self.dev
+    mut i := 0
+    while i < 2
+        dev := i + 1
+        other.n += dev
+        i += 1
+    seen := dev.n
+    self.dev = other
+    seen
+
+fn Out.handler(mut self, k int) int
+    mut other := self.dev
+    other.fail(k) else dev
+        self.k = dev.msg.len()
+    seen := dev.n
+    self.dev = other
+    seen
+
+fn Out.nested(mut self, c bool) int
+    mut other := self.dev
+    for i in 0..2
+        if c
+            dev := i
+            other.n += dev
+        other.n += dev.n
+    self.dev = other
+    self.dev.n
+
+fn Out.list(mut self) int
+    mut xs := self.dev.xs
+    for dev in 0..2
+        xs.push(dev)
+    seen := dev.xs.len()
+    self.dev.xs = xs
+    seen
+
+# The local is still there: it is what the name means.
+fn Out.same(mut self) int
+    mut other := self.dev
+    k := 40
+    if other.n > 0
+        other.n += k
+    other.n += k
+    self.dev = other
+    self.dev.n
+
+fn main()
+    mut o := Out(dev: Dev(n: 10, xs: [1]), k: 0)
+    print("branch {o.branch(true)} {o.dev.n}")
+    print("branch {o.branch(false)} {o.dev.n}")
+    print("otherwise {o.otherwise(false)} {o.dev.n}")
+    print("each {o.each()} {o.dev.xs}")
+    print("turns {o.turns()} {o.dev.n}")
+    print("handler {o.handler(1)} {o.dev.n} {o.k}")
+    print("handler {o.handler(2)} {o.dev.n} {o.k}")
+    print("nested {o.nested(true)}")
+    print("list {o.list()} {o.dev.xs}")
+    print("same {o.same()}")

@@ -68,6 +68,18 @@ if [ "$rc" != 70 ] || ! grep -q "gc verify snapshot: " "$tmp/err"; then
   fail=$((fail + 1))
 fi
 
+# The log of the stops (ADR 1872): a line for each with AIL_GC_LOG=1, none without.
+AIL_GC_LOG=1 run_one "$tmp/selftest" gc_lowpause_lists
+if [ "$rc" != 0 ] || ! grep -q "^gc stop: .* took .* ms: " "$tmp/err"; then
+  echo "FAIL AIL_GC_LOG=1 printed no stop (exit $rc)"
+  fail=$((fail + 1))
+fi
+run_one "$tmp/selftest" gc_lowpause_lists
+if grep -q "^gc stop: " "$tmp/err"; then
+  echo "FAIL the log of the stops is on without AIL_GC_LOG"
+  fail=$((fail + 1))
+fi
+
 for mode in "${modes[@]}"; do
   for s in "${progs[@]}"; do
     exe="$tmp/$s-$mode"

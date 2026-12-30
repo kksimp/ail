@@ -1,0 +1,80 @@
+## A renderer that adds, replaces or drops a mesh has only the items of that
+## mesh placed again (std.gfx3d.20, `Places.renew`): what is kept from frame to
+## frame is what a first `Scene.place` and `Scene.reach` work out, and in a
+## frame without changes no item is placed.
+use std.gfx3d
+
+fn next(mut seed int) int
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    seed / 256
+
+fn main()
+    mut seed := 5
+    mut meshes := [gfx3d.box(1.0, 1.0 + (n % 5).to_float(), 2.0) for n in 0..40]
+    mut boxes := [mesh.bounds() for mesh in meshes]
+    mut bent := [false for _ in meshes]
+    # Some items name a mesh that comes later, one names none.
+    mut items := [
+        gfx3d.Instance(
+            mesh: next(mut seed) % 60,
+            at: gfx3d.v3((n % 50).to_float() * 3.0, 0.0, (n / 50).to_float() * 3.0),
+            color: 0x808080,
+            turn: n.to_float() * 0.1,
+        )
+        for n in 0..2000
+    ]
+    items[9].mesh = -1
+    cam := gfx3d.camera(gfx3d.v3(20.0, 9.0, 60.0), gfx3d.v3(40.0, 0.0, 0.0), 60.0, 1.5)
+    mut scene := gfx3d.scene(cam, items, 0)
+    scene.light.shadows = true
+    mut kept := gfx3d.Places()
+    mut same := 0
+    mut few := 0
+    mut still := 0
+    for step in 0..60
+        mut changed := List[int]()
+        if step > 0 and step % 3 == 0 and meshes.len() < 60
+            # A new one, by the length of `boxes` alone.
+            changed.push(meshes.len())
+            meshes.push(gfx3d.box(3.0, 1.0, 1.0 + step.to_float()))
+            boxes.push(meshes[meshes.len() - 1].bounds())
+            bent.push(false)
+        if step % 3 == 1
+            for _ in 0..2
+                n := next(mut seed) % meshes.len()
+                meshes[n] = if step % 2 == 0 then gfx3d.empty_mesh() else gfx3d.box(
+                    1.0,
+                    2.0,
+                    step.to_float(),
+                )
+                boxes[n] = meshes[n].bounds()
+                kept.renew(n)
+                if not changed.contains(n)
+                    changed.push(n)
+        scene.place(mut kept, boxes, bent)
+        scene.reach(mut kept, meshes, held: 0)
+        mut fresh := gfx3d.Places()
+        scene.place(mut fresh, boxes, bent)
+        scene.reach(mut fresh, meshes)
+        if kept.at == fresh.at and kept.reach == fresh.reach
+            same += 1
+        else
+            print("step {step} differs")
+        if step == 0
+            continue
+        mut want := 0
+        for item in scene.items
+            if changed.contains(item.mesh)
+                want += 1
+        if kept.moved == want and not kept.fresh and kept.moved_from.len() == want * 5
+            few += 1
+        if changed.len() == 0 and kept.moved == 0
+            still += 1
+    print("the same as placed anew: {same} of 60")
+    print("only the items of what changed: {few} of 59, {still} frames with none")
+    # Never placed again, the list of what changed does not grow for ever.
+    for n in 0..5000
+        kept.renew(n % 60)
+    print("bounded: {kept.renewed.len() < 4097}")
+    scene.place(mut kept, boxes, bent)
+    print("then all: {kept.fresh}, none left: {kept.renewed.len()}")

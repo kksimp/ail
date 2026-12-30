@@ -305,15 +305,16 @@ fn Lower.note_owned(mut self, name str, value ast.Expr)
 ## `name := value else other`: the local owns its object, as `bind_let`'s
 ## does, when `value` makes one nobody else holds and the `else` either
 ## leaves or gives a new value; its last use then moves (own.val.1, #2084).
-## A fallback or handler that may be a place is not copied, so it keeps the
-## copies.
+## A handler whose block always leaves counts as leaving. A fallback or
+## handler that may be a place is not copied, so it keeps the copies.
 fn Lower.note_else_owned(mut self, name str, value ast.Expr, other ast.Else)
     if not owns_fresh(value)
         return
     leaves := match other
         Leave => true
         Fallback(x) => fresh_fallback(x)
-        Handler => false
+        # A handler that always leaves gives the binding no value, as a `Leave` does.
+        Handler(_, body, _) => handler_leaves(body)
     if not leaves
         return
     key := lookup(name) else return
@@ -322,6 +323,17 @@ fn Lower.note_else_owned(mut self, name str, value ast.Expr, other ast.Else)
         return
     facts.owned.add("{fname}|{key}")
     facts.locals.add("{fname}|{key}")
+
+## Whether a handler's block always leaves: its last statement is `return`, `break` or `continue`, so the
+## binding only ever holds what `value` gave (err.else.3).
+@allow("expr.match.3") fn handler_leaves(body List[ast.Stmt]) bool
+    if body.len() == 0
+        return false
+    match body[body.len() - 1]
+        Return => true
+        Break => true
+        Continue => true
+        _ => false
 
 ## Whether an `else` fallback makes a new value: a literal or a call.
 fn fresh_fallback(x ast.Expr) bool

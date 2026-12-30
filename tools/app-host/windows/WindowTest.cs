@@ -2,6 +2,8 @@
 // (std.app.51), web fonts (std.app.3) and views sent faster than they are drawn (std.app.40). It sends no mouse or keyboard input and reads no screen, so it also runs on a machine where nobody
 // is signed in, such as an SSH session. window-test.ps1 compiles it together with Host.cs.
 //   WindowTest.exe [PICTURE.png]     the window with its menu bar is drawn into PICTURE.png
+//   WindowTest.exe fonts N           only the web fonts, sent in the Nth order; window-test.ps1 starts it several
+//                                    times, since a fault here can differ from one start to the next
 // Prints `window test: GREEN`, or `window test: RED ...` and exits 1.
 using System;
 using System.Collections.Generic;
@@ -261,31 +263,157 @@ static class WindowTest
         Check("no menus, no shortcut", !took && s == "", s);
     }
 
-    /// Web fonts (std.app.3): each id draws in the family of its own file, whatever the order of the names.
-    static void WebFonts()
+    // Font files of Windows: the id each is sent under, the file, its family and its one face.
+    static readonly string[][] Faces = {
+        new[] { "t", "times.ttf", "Times New Roman", "" },
+        new[] { "a", "arial.ttf", "Arial", "" },
+        new[] { "c", "cour.ttf", "Courier New", "" },
+        new[] { "b", "arialbd.ttf", "Arial", "b" },
+        new[] { "g", "georgia.ttf", "Georgia", "" },
+        new[] { "i", "timesi.ttf", "Times New Roman", "i" },
+        new[] { "v", "verdana.ttf", "Verdana", "" },
+        new[] { "m", "comic.ttf", "Comic Sans MS", "" },
+        new[] { "r", "trebuc.ttf", "Trebuchet MS", "" },
+        new[] { "d", "courbd.ttf", "Courier New", "b" },
+    };
+
+    /// A line of text drawn as the canvas draws a `Str`, as gray values.
+    static byte[] Picture(Font f)
     {
-        string dir = Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
-        string[][] files = {
-            new[] { "t", "times.ttf", "Times New Roman" },
-            new[] { "a", "arial.ttf", "Arial" },
-            new[] { "c", "cour.ttf", "Courier New" },
-            new[] { "b", "arialbd.ttf", "Arial" },
-        };
-        foreach (string[] one in files)
+        using (var bmp = new Bitmap(420, 60))
+        using (Graphics g = Graphics.FromImage(bmp))
         {
-            string file = Path.Combine(dir, one[1]);
-            if (!File.Exists(file)) { Console.WriteLine("skip web fonts: no " + file); return; }
-            Fonts.Store(one[0], Convert.ToBase64String(File.ReadAllBytes(file)));
+            g.Clear(Color.White);
+            TextMode.Apply(g);
+            TextMode.Draw(g, "Hamburgefonstiv 0123 Qg", f, Color.Black, 4, 4);
+            var gray = new byte[bmp.Width * bmp.Height];
+            for (int y = 0, k = 0; y < bmp.Height; y++)
+                for (int x = 0; x < bmp.Width; x++, k++)
+                {
+                    Color c = bmp.GetPixel(x, y);
+                    gray[k] = (byte)((c.R + c.G + c.B) / 3);
+                }
+            return gray;
         }
-        var saw = new StringBuilder();
-        bool right = true;
-        foreach (string[] one in files)
+    }
+
+    static long Apart(byte[] a, byte[] b)
+    {
+        long sum = 0;
+        for (int i = 0; i < a.Length; i++) sum += Math.Abs(a[i] - b[i]);
+        return sum;
+    }
+
+    /// Web fonts (std.app.3): text in `web:<id>` must look like the installed font of that file more than like any
+    /// other font here or the host's own. The files are sent from a second thread, as the host's reader does.
+    static void WebFonts(int order)
+    {
+        string dir = Environment.GetEnvironmentVariable("AIL_TEST_FONTS") ?? Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
+        var faces = new List<string[]>();
+        for (int i = 0; i < Faces.Length; i++)
+        {
+            string[] one = Faces[(i * 3 + order) % Faces.Length];
+            // The picture to compare with is drawn in the installed font.
+            if (File.Exists(Path.Combine(dir, one[1])) && new Font(one[2], 22, Style(one), GraphicsUnit.Pixel).Name == one[2]) faces.Add(one);
+            else Console.WriteLine("skip web font: no " + one[1] + " or it is not installed as " + one[2]);
+        }
+        if (faces.Count < 4) { Check("four font files or more to send", false, faces.Count + " in " + dir); return; }
+        var reader = new Thread(delegate ()
+        {
+            foreach (string[] one in faces) Fonts.Store(one[0], Convert.ToBase64String(File.ReadAllBytes(Path.Combine(dir, one[1]))));
+        });
+        reader.Start();
+        reader.Join();
+        var names = new StringBuilder();
+        bool named = true;
+        foreach (string[] one in faces)
         {
             string got = Fonts.WebFamily(one[0]);
-            saw.Append(one[0] + "=" + got + " ");
-            right = right && got == one[2];
+            names.Append(one[0] + "=" + got + " ");
+            named = named && got == one[2];
         }
-        Check("each web font draws in its own family, in any order of names", right, saw.ToString());
+        Check("each web font has the family of its own file", named, names.ToString());
+
+        // Alone: the only file of its family that was sent. Together: files of one family, each with its own face.
+        var alone = new StringBuilder();
+        var together = new StringBuilder();
+        for (int round = 0; round < 3; round++)
+        {
+            float px = 22 + round * 3; // a new size makes new fonts
+            var like = new Dictionary<string, byte[]>();
+            foreach (string[] one in faces) like[one[0]] = Picture(new Font(one[2], px, Style(one), GraphicsUnit.Pixel));
+            like["the host's own font"] = Picture(Fonts.Get("sans", px, false, false, false));
+            foreach (string[] one in faces)
+            {
+                int kin = 0;
+                foreach (string[] other in faces) if (other[2] == one[2]) kin++;
+                string nearest = "";
+                long least = long.MaxValue;
+                try
+                {
+                    byte[] saw = Picture(Fonts.Get("web:" + one[0], px, false, false, false));
+                    nearest = one[0];
+                    least = Apart(saw, like[one[0]]);
+                    foreach (var pair in like)
+                    {
+                        long d = Apart(saw, pair.Value);
+                        if (d < least) { least = d; nearest = pair.Key; }
+                    }
+                }
+                catch (Exception e) { nearest = e.Message; }
+                if (nearest != one[0]) (kin > 1 ? together : alone).Append(one[1] + " at " + px + " drawn as " + nearest + "; ");
+            }
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        Check("each web font is drawn in its own typeface", alone.Length == 0, alone.ToString());
+        Check("web fonts of one family keep their own faces", together.Length == 0, together.ToString());
+    }
+
+    static FontStyle Style(string[] face)
+    {
+        return face[3] == "b" ? FontStyle.Bold : face[3] == "i" ? FontStyle.Italic : FontStyle.Regular;
+    }
+
+    /// A font that comes after text was measured in it, one sent again and one replaced under its id (std.app.3).
+    static void WebFontsLater()
+    {
+        string dir = Environment.GetEnvironmentVariable("AIL_TEST_FONTS") ?? Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
+        // The first was sent under no id before, the second is what `web:b` draws in.
+        string first = Path.Combine(dir, "tahoma.ttf"), second = Path.Combine(dir, "arialbd.ttf");
+        if (!File.Exists(first) || !File.Exists(second)) { Console.WriteLine("skip late web fonts: no tahoma.ttf or arialbd.ttf"); return; }
+        byte[] own = Picture(Fonts.Get("sans", 24, false, false, false));
+        Check("a web font not sent yet is drawn in sans", Apart(Picture(Fonts.Get("web:late", 24, false, false, false)), own) == 0, "another font");
+        Fonts.Store("late", "bm90IGEgZm9udA==");
+        byte[] half = File.ReadAllBytes(first);
+        Array.Resize(ref half, half.Length / 2);
+        Fonts.Store("late", Convert.ToBase64String(half));
+        // And one that lists its tables, all of them empty: Windows is asked and refuses it.
+        byte[] blank = File.ReadAllBytes(second);
+        int body = 12 + 16 * (blank[4] << 8 | blank[5]);
+        Array.Clear(blank, body, blank.Length - body);
+        for (int n = 0; n < 3; n++) { blank[blank.Length - 1] = (byte)n; Fonts.Store("late", Convert.ToBase64String(blank)); }
+        Check("data that is no font changes nothing", Apart(Picture(Fonts.Get("web:late", 24, false, false, false)), own) == 0, "another font");
+        Fonts.Store("late", Convert.ToBase64String(File.ReadAllBytes(first)));
+        string saw = Fonts.Get("web:late", 24, false, false, false).Name;
+        Check("a web font is used from when it comes", saw == "Tahoma", saw);
+        Font before = Fonts.Get("web:late", 24, false, false, false);
+        Fonts.Store("late", Convert.ToBase64String(File.ReadAllBytes(first)));
+        Check("the same file sent again changes nothing", ReferenceEquals(before, Fonts.Get("web:late", 24, false, false, false)), "a new font");
+        Fonts.Store("late", Convert.ToBase64String(File.ReadAllBytes(second)));
+        // The second has a bold face alone. Windows may call it regular when it is asked for that, so what counts
+        // is what is drawn.
+        Font f = Fonts.Get("web:late", 24, false, false, true);
+        byte[] now = Picture(Fonts.Get("web:late", 24, false, false, false));
+        long bold = Apart(now, Picture(new Font("Arial", 24, FontStyle.Bold, GraphicsUnit.Pixel)));
+        long plain = Apart(now, Picture(new Font("Arial", 24, FontStyle.Regular, GraphicsUnit.Pixel)));
+        Check("another file under the same id takes its place", f.Name == "Arial" && f.Underline && bold < plain, f.Name + " " + f.Style + ", " + bold + " from bold, " + plain + " from regular");
+        Fonts.Store("late", Convert.ToBase64String(File.ReadAllBytes(first)));
+        saw = Fonts.Get("web:late", 24, false, false, false).Name;
+        Check("and the first file again takes its own", saw == "Tahoma", saw);
+        Fonts.Store("late2", Convert.ToBase64String(File.ReadAllBytes(first)));
+        saw = Fonts.Get("web:late2", 24, false, false, false).Name + " " + Fonts.Get("web:late", 24, false, false, false).Name;
+        Check("one file under two ids is drawn under both", saw == "Tahoma Tahoma", saw);
     }
 
     [STAThread]
@@ -298,12 +426,14 @@ static class WindowTest
         Application.SetCompatibleTextRenderingDefault(false);
         try
         {
-            using (var form = new HostForm())
+            if (args.Length == 2 && args[0] == "fonts") { WebFonts(int.Parse(args[1])); WebFontsLater(); }
+            else using (var form = new HostForm())
             {
                 form.Show();
                 Application.DoEvents();
                 Steps(form, args.Length > 0 ? args[0] : "");
-                WebFonts();
+                WebFonts(0);
+                WebFontsLater();
                 Flood(form);
             }
         }

@@ -5,12 +5,16 @@
 ## `densityN`, `reachN`, `nearN` (every blade up to N m), `thinN` (thinned again from N m on), `pointsN` (9, 5 or 3), `walk` (120 frames walking,
 ## prints the largest change between frames), `save` (writes grass-VIEW.png), `tuftsN` (0 to 1), `floorN` (0: the ground stays as drawn), `ahead` (Metal:
 ## 240 frames into shared surfaces, each recorded while the card draws the one before, as a game in a window
-## does; prints the middle frame's time on the clock).
+## does; prints the middle frame's time on the clock and the program's own part of it).
+## `alone` (as `ahead`, but each picture waits for the one before: what the card does for one picture by itself).
+## `postsN` (with `shadows`: N by N bushes over the meadow, in three squares of the map: a village's worth of casters).
 ## `long` (2,000 frames of a still view, not eight: prints the middle, the slowest 1% and every
 ## frame of over 1.5 times the middle on the card, with where in the frame it was slow).
 ## `feetN` (the share of low blades at the feet), `kinds` (a `growth` picture that
 ## says what the field says: the same blades, read from it), `mixed` (one that is dry in spots).
 ## `snowN` (0 to 1) lays snow. `lush` is the tall green meadow of growth.ail's `green lush`.
+## `motion` (24 frames of slow walking, 1 cm each, or with `rest` of nothing moving at all: prints what changes from one
+## to the next, and the pixels that jump and jump back, which are seen as flicker).
 ## Prints the blades and points sent and the frame's times.
 use std.env
 use std.fs
@@ -53,6 +57,48 @@ fn number(word str, name str) float?
         return none
     word.slice(name.len(), word.len()).to_float()
 
+## The largest difference of a channel between two pixels.
+fn apart(p int, q int) int
+    mut most := 0
+    if p != q
+        for k in 1..4
+            most = most.max((((p >> (k * 8)) & 255) - ((q >> (k * 8)) & 255)).abs())
+    most
+
+## Prints how 24 pictures of a slow walk change, or of a view at rest.
+fn moved(mut r render.Renderer, mut scene gfx3d.Scene, w int, h int, view float, rest bool) !
+    mid := SIDE / 2.0
+    r.prepare(scene, w, h)?
+    mut last := List[image.Image]()
+    mut changed := 0
+    mut much := 0
+    mut back := 0
+    for f in 0..24
+        step := if rest then 0.0 else f.to_float() * 0.01
+        eye_z := mid - view - step
+        scene.camera = gfx3d.camera(
+            gfx3d.v3(mid - step, hill(mid, mid - view) + 1.7, eye_z),
+            gfx3d.v3(mid, hill(mid, mid) + 0.3, mid),
+            60.0,
+            w.to_float() / h.to_float(),
+        )
+        scene.time = if rest then 1.0 else f.to_float() / 60.0
+        now := r.render(scene, w, h)?
+        if last.len() == 2
+            for y in 0..h
+                for x in 0..w
+                    d := apart(now.pixel(x, y), last[1].pixel(x, y))
+                    if d == 0
+                        continue
+                    changed += 1
+                    if d > 16
+                        much += 1
+                        if apart(now.pixel(x, y), last[0].pixel(x, y)) <= 4
+                            back += 1
+            last.remove_at(0)
+        last.push(now)
+    print("grass: {if rest then "at rest" else "walking"}, a picture: {changed / 22} pixels change, {much / 22} by more than 16 of 255, {back / 22} of them jump back")
+
 fn main() !
     args := env.args()
     w := args[0].to_int()?
@@ -82,9 +128,13 @@ fn main() !
     )
     mut grassy := true
     mut walk := false
+    mut motion := false
+    mut rest := false
     mut save := false
     mut long := false
     mut ahead := false
+    mut alone := false
+    mut posts := 0
     mut grown := ""
     for word in words
         if word == "none"
@@ -99,12 +149,18 @@ fn main() !
             scene.grade = gfx3d.Grade()
         elif word == "walk"
             walk = true
+        elif word == "motion"
+            motion = true
+        elif word == "rest"
+            rest = true
         elif word == "save"
             save = true
         elif word == "long"
             long = true
         elif word == "ahead"
             ahead = true
+        elif word == "alone"
+            alone = true
         elif word == "lush"
             field.height = 0.36
             field.width = 0.018
@@ -125,6 +181,10 @@ fn main() !
             field.density = v
         elif v := number(word, "reach")
             field.reach = v
+        elif v := number(word, "posts")
+            posts = v.to_int()
+            light.shadow_steps = 3
+            light.shadow_reach = 80.0
         elif v := number(word, "points")
             field.points = v.to_int()
         elif v := number(word, "detail")
@@ -170,7 +230,16 @@ fn main() !
             at: gfx3d.v3(mid + 2.0, hill(mid, mid) + 4.0, mid - 8.0),
             color: 0x8a8a8a,
         ))
-    if ahead
+        bush := r.add_mesh(gfx3d.crown(1.6, 1.8, 120, 0.5))
+        for n in 0..posts * posts
+            px := (n % posts).to_float() * 160.0 / posts.to_float() + mid - 80.0
+            pz := (n / posts).to_float() * 160.0 / posts.to_float() + mid - 80.0
+            scene.items.push(gfx3d.Instance(
+                mesh: bush,
+                at: gfx3d.v3(px, hill(px, pz) + 0.7, pz),
+                color: 0x8a6f4d,
+            ))
+    if ahead or alone
         mut targets := List[metal.Shared]()
         for _ in 0..3
             if target := r.shared(w, h)
@@ -187,15 +256,27 @@ fn main() !
         )
         r.prepare(scene, w, h)?
         mut spans := List[int]()
+        mut own := List[float]()
+        mut sent := (0, 0)
         for f in 0..240
             scene.time = f.to_float() / 60.0
             start := time.mono_ns()
-            r.render_shared(scene, w, h, targets[f % 3], ahead: true)?
+            r.render_shared(scene, w, h, targets[f % 3], ahead: ahead)?
             if f >= 20
                 spans.push(time.mono_ns() - start)
+                if times := r.timings()
+                    own.push(times.cpu_ms)
+                    sent = (times.blades, times.blade_points)
         spans.sort()
+        own.sort()
         print("grass: view {view} m, {w} x {h}, backend {r.backend()}")
         print("grass: frame on the clock: middle {spans[spans.len() / 2].to_float() / 1000000.0} ms, slowest tenth from {spans[spans.len() * 9 / 10].to_float() / 1000000.0} ms")
+        if own.len() > 0
+            print("grass: program {own[own.len() / 2]:.3} ms of it")
+        print("grass: {sent.0} blades, {sent.1} points sent")
+        return
+    if motion
+        moved(mut r, mut scene, w, h, view, rest)?
         return
     # As a game does before its first frame: the pipelines of the scene's
     # effects are made now, not one a frame while frames are timed.

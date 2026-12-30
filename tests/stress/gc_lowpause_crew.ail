@@ -1,0 +1,119 @@
+# stress.gc: helper tasks that are never idle, beside idle workers and a main thread that makes small objects
+# (`gc_pool_quiet`, `gc_calm`, ADR 1873). While collections are far apart such a pool counts as quiet, so the
+# idle workers sweep while three tasks and the main thread all allocate; each checks what it keeps. The gate
+# also builds this program low-pause and runs it under `AIL_GC_VERIFY=snapshot-poison`.
+# Then the program runs itself with `AIL_GC_LOG=1` and reads the lines: if every low-pause collection still
+# sweeps in its stop, the helpers' work has cost the main thread the whole sweep again.
+use std.env
+use std.fs
+use std.io
+use std.proc
+use std.task
+use std.time
+
+struct Rec
+    id int
+    kids List[int]
+
+fn compute(k int, turns int) int
+    mut x := k
+    for i in 0..turns
+        x = (x * 31 + i) % 1000003
+    x
+
+# Computes, then makes a list of 60 to 800 KB, and checks the oldest of the eight it keeps before it drops it.
+fn crew(seed int, until int, turns int) int
+    mut bad := 0
+    mut held := [[0] for _ in 0..8]
+    mut n := 0
+    while time.mono_ns() < until
+        if compute(n + seed, turns) < 0
+            bad += 1
+        old := held[n % 8]
+        for i in 0..old.len()
+            if i % 509 == 0 and old[i] != old[0] + i
+                bad += 1
+        held[n % 8] = [i + n + seed for i in 0..8000 + (n * 7919 + seed * 31) % 92000]
+        n += 1
+    bad
+
+fn scene(n int) List[List[Rec]]
+    [[Rec(id: i * 100 + j, kids: [i, j, i + j]) for j in 0..100] for i in 0..n]
+
+fn scene_bad(s List[List[Rec]]) int
+    mut bad := 0
+    for i, row in s.enumerate()
+        for j, r in row.enumerate()
+            if r.id != i * 100 + j or r.kids.len() != 3 or r.kids[2] != i + j
+                bad += 1
+    bad
+
+# The main thread's frames: small objects, then a rest, so that collections stay far apart.
+fn frames(until int) int
+    mut bad := 0
+    mut last := [Rec(id: 0, kids: [0])]
+    mut f := 0
+    while time.mono_ns() < until
+        next := [Rec(id: f + i, kids: [i, f]) for i in 0..4000]
+        for i in 0..last.len()
+            if last.len() > 1 and (last[i].id != f - 1 + i or last[i].kids[1] != f - 1)
+                bad += 1
+        last = next
+        f += 1
+        time.sleep_ms(8)
+    bad
+
+fn run(ms int) int
+    task.set_threads(8)
+    keep := scene(4000)
+    until := time.mono_ns() + ms * 1000000
+    mut hs := TaskGroup[int]()
+    for i in 0..3
+        hs.add(spawn crew(i + 1, until, 100000))
+    mut bad := frames(until)
+    done := hs.wait_all() else [1]
+    bad += done.sum()
+    bad + scene_bad(keep)
+
+# Runs `main` again with the log on. A sweep of this heap in the stop takes milliseconds, a sweep left to a worker none.
+fn log_bad() int
+    mut opts := proc.options()
+    opts.env["AIL_GC_LOG"] = "1"
+    opts.env["AIL_GC_VERIFY"] = ""
+    opts.timeout_ms = 100000
+    exe := env.executable() else return 1
+    # The gate builds this program with no extension, and Windows starts only a file that has one (std.proc.1).
+    copied := env.get("OS") == "Windows_NT" and not exe.to_lower().ends_with(".exe")
+    start := if copied then "{exe}.exe" else exe
+    if copied
+        fs.copy(exe, start) else return 1
+    r := proc.run_with(start, ["child"], opts) else return 1
+    if copied
+        fs.remove(start) else return 1
+    if r.out.trim() != "0"
+        print("under the log: {r.out.trim()} values wrong, status {r.status}")
+        return 1
+    mut ends := 0
+    mut beside := 0
+    for line in r.err.lines()
+        if line.starts_with("gc stop: end ")
+            ends += 1
+            sweep := line.split(", sweep ").get(1) else "0.000"
+            if sweep.starts_with("0.")
+                beside += 1
+    # The default collector makes no such line.
+    if ends < 4 or beside * 2 >= ends
+        return 0
+    print("{ends - beside} of {ends} low-pause collections swept in their stop")
+    1
+
+fn main()
+    if env.args().len() > 0
+        print("{run(4000)}")
+        return
+    bad := run(2000) + log_bad()
+    if bad == 0
+        print("STRESS GREEN")
+    else
+        print("{bad} wrong")
+        io.exit(1)

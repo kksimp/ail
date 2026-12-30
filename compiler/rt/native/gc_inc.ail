@@ -55,7 +55,7 @@ H_IWLAST := 445
 ## may not be queued anywhere yet, so the mark is not idle.
 H_IBUSY := 449
 
-## 1 for a mark that began with a quiet pool: its debt is `gc_inc_due` (ADR 1764).
+## 1 for a mark that began with a quiet pool, or found one later (ADR 1873): its debt is `gc_inc_due` (ADR 1764).
 H_IQUIET := 509
 
 GI_TIMED := 16
@@ -110,6 +110,7 @@ fn gc_inc_fastlim() int
 fn gc_inc_after_sweep()
     if hs(H_GCMODE) != 1
         return
+    hset(H_SWEND, hg_now())
     hset(H_IPACE, hs(H_ALLOCD) + GI_PACE)
     hset(H_FASTLIM, gc_inc_fastlim())
 
@@ -128,9 +129,11 @@ fn gc_inc_pace(a int)
     # pages off this thread's share, and one that gets no core leaves it all.
     low := gc_bg_low()
     left := (goal / 5 * 4 - (a - paid)).max(paid)
+    t0 := glog_now()
     stop := hs(H_SWCUR) + (low - hs(H_SWCUR)).max(0) * paid / left + 1
     while hs(H_SWTOP) != 0 and hs(H_SWCUR) < stop and hs(H_SWCUR) < low
         gc_lazy_pay_n((stop - hs(H_SWCUR)).min(SW_BATCH))
+    glog_paid(GL_SWEPT, t0)
     hset(H_IPACE, a + GI_PACE)
     hset(H_FASTLIM, gc_inc_fastlim())
 
@@ -168,13 +171,18 @@ fn gc_inc_start(a int) bool
     # The wait for the others to park is part of the pause they all spend
     # (mem.gc.5), as in `gc_collect`.
     t0 := hg_now()
+    glog_open(t0)
     gc_stop_world()
+    glog_phase(GP_WAIT)
     hset(HG_T0, t0)
     # Blocks in the threads' caches go back first (ADR 0943); while marking,
     # the caches stay empty.
     tb_flush()
+    glog_phase(GP_CACHES)
     # The last collection's sweep ends before marks are set again.
     gc_lazy_finish(false)
+    gc_calm(t0)
+    glog_phase(GP_OWED)
     m := heap_state()
     sp := gc_regs(m + 8 * H_REGS)
     hset(H_MARKN, 0)
@@ -207,8 +215,10 @@ fn gc_inc_start(a int) bool
     hset(H_MARKING, 1)
     gc_hdr_flag()
     hset(H_FASTLIM, 0)
+    glog_phase(GP_ROOTS)
     hg_pause_part()
     gc_start_world()
+    glog_close(GK_START)
     gc_inc_wake_helpers()
     true
 
@@ -216,7 +226,9 @@ fn gc_inc_start(a int) bool
 ## shared one still hold, then starts the lazy sweep.
 fn gc_inc_finish()
     t0 := hg_now()
+    glog_open(t0)
     gc_stop_world()
+    glog_phase(GP_WAIT)
     hg_begin()
     hset(HG_T0, t0)
     gc_inc_finish_stopped()
@@ -228,13 +240,17 @@ fn gc_inc_finish()
 ## marking. True when the mark ended.
 fn gc_inc_try_end() bool
     t0 := hg_now()
+    glog_open(t0)
     gc_stop_world()
+    glog_phase(GP_WAIT)
     hset(HG_T0, t0)
     gc_inc_take_all()
     atomic_add(heap_state() + 8 * H_IWORK, gc_inc_drain(GI_SLICE_MAX))
+    glog_phase(GP_MARK)
     if load64(gc_stack() + 16) != 0
         hg_pause_part()
         gc_start_world()
+        glog_close(GK_LOOK)
         gc_inc_wake_helpers()
         return false
     hg_begin()
@@ -245,6 +261,7 @@ fn gc_inc_try_end() bool
 ## The rest of the finish, the world stopped.
 fn gc_inc_finish_stopped()
     tb_flush()
+    glog_phase(GP_CACHES)
     gc_inc_take_all()
     mut work := hs(H_IWORK)
     while load64(gc_stack() + 16) != 0
@@ -252,6 +269,8 @@ fn gc_inc_finish_stopped()
     hset(H_IWLAST, work.max(GI_LIVE_MIN))
     # `gc_inc_start` left the allocation at the mark's start here, negated.
     hset(HG_BLACK, hs(HG_BLACK) + hs(H_ALLOCD))
+    glog_ends(hs(HG_BLACK), hs(H_ALLOCD) >= hs(H_IHARD))
+    glog_phase(GP_MARK)
     # `AIL_GC_VERIFY=snapshot`: no marked object may point to an unmarked one (gc_snapcheck.ail).
     if hs(H_SNAPCHECK) != 0
         gc_snapcheck(gc_regs(heap_state() + 8 * H_REGS))
@@ -261,11 +280,14 @@ fn gc_inc_finish_stopped()
     hset(H_FASTLIM, gc_inc_fastlim())
     if hs(25) != 0
         gc_census()
+    glog_phase(GP_CHECK)
     gc_sweep()
     # Only the sweep of a quiet mark is left to the workers (`gc_bg_may`).
     hset(H_IQUIET, 0)
     gc_inc_after_sweep()
+    glog_phase(GP_SWEEP)
     gc_start_world()
+    glog_close(GK_END)
     # The idle workers sweep what a quiet mark left owed (gc_bg.ail).
     if hs(H_SWTOP) != 0
         gc_inc_wake_helpers()
@@ -293,7 +315,9 @@ fn gc_inc_step(bytes int, a int)
     if owed < GI_SLICE_MIN
         hset(H_IOWED, owed)
         return
+    t0 := glog_now()
     done := gc_inc_timed(0, owed.min(GI_SLICE_MAX))
+    glog_paid(GL_PAID, t0)
     hset(H_IOWED, (owed - done).max(0))
     if load64(gc_stack() + 16) == 0
         gc_inc_finish()
@@ -739,6 +763,15 @@ fn gc_inc_pay()
     m := heap_state()
     if hs(H_MARKING) == 0
         return
+    # A mark that began with a busy pool goes on as a quiet one once workers are idle (ADR
+    # 1873): from here the work all threads have done counts, and the schedule is a quarter
+    # as steep (`gc_inc_start`). One thread wins the swap; another that reads the old ratio
+    # beside the new flag owes at most what it would have owed.
+    if hs(H_IQUIET) == 0
+        and atomic_load(m + 8 * H_IOWED) >= GI_SLICE_MIN
+        and gc_pool_quiet()
+        and atomic_cas(m + 8 * H_IQUIET, 0, 1) == 0
+        hset(H_IRATIO, (hs(H_IRATIO) / 4).max(16))
     quiet := hs(H_IQUIET) != 0
     owed := if quiet then gc_inc_due() else atomic_load(m + 8 * H_IOWED)
     if owed < GI_SLICE_MIN
@@ -749,7 +782,9 @@ fn gc_inc_pay()
     c := gc_inc_local()
     if c == 0
         return
+    t0 := glog_now()
     done := gc_inc_timed(c, budget)
+    glog_paid(GL_PAID, t0)
     # What is left goes to the shared stack, where idle workers take it.
     if load64(c + 16) != 0
         gcp_lock(m)
@@ -811,6 +846,11 @@ fn gc_inc_take_all()
 fn gc_inc_help(head int) bool
     if hs(H_MARKING) == 0 and hs(H_SWTOP) != 0 and load64(head) == 0
         return gc_bg_step()
+    if hv_owed() and load64(head) == 0
+        if atomic_load(global(GC_REQ)) != 0
+            gc_park()
+            return true
+        return hv_step()
     if hs(H_MARKING) == 0 or hs(H_TBLK) == 0 or load64(head) != 0
         return false
     c := gc_inc_local()
@@ -832,6 +872,8 @@ fn gc_inc_help(head int) bool
 ## could wait for it for good while every idle worker wakes each millisecond
 ## (kksimp/ail#2519). When no thread marked during the wait (`H_IWORK` the
 ## same, the shared stack still empty), take the work (`gc_inc_share_all`).
+## The wait is an idle worker's sleep (`gc_inc_nap`), so a task queued meanwhile starts at once: Windows
+## rounds 1 ms up to a tick of its clock, as much as 16 ms, and a frame that waits for the task took as long.
 fn gc_inc_wait_others()
     m := heap_state()
     w := atomic_load(m + 8 * H_IWORK)
@@ -844,7 +886,8 @@ fn gc_inc_wait_others()
         if gc_inc_idle()
             gc_inc_end()
             return
-    futex_wait_timed(m + 8 * H_MARKING, 1, 1)
+    # `snapshot-poison` sleeps for long, so a task that has to wait for it shows (tests/stress/gc_lowpause_nap.ail).
+    gc_inc_nap(if hs(H_SNAPCHECK) == 3 then 200 else 1)
     if atomic_load(m + 8 * H_IWORK) == w and atomic_load(gc_stack() + 16) == 0
         if gc_inc_idle()
             gc_inc_end()
@@ -859,10 +902,14 @@ fn gc_inc_share_all()
     atomic_store(global(ALLOC_OWNER), thread_id())
     if hs(H_MARKING) != 0
         t0 := hg_now()
+        glog_open(t0)
         gc_stop_world()
+        glog_phase(GP_WAIT)
         hset(HG_T0, t0)
         gc_inc_take_all()
+        glog_phase(GP_MARK)
         hg_pause_part()
         gc_start_world()
+        glog_close(GK_SHARE)
     atomic_store(global(ALLOC_OWNER), 0)
     unlock(global(ALLOC_LOCK))

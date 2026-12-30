@@ -1,0 +1,34 @@
+# mem.gc.1: a pool that has nothing left to do keeps nothing its last tasks were given. An idle worker's saved context
+# named the task it had run, the task its arguments, and a stale word of its stack a finished parallel loop with all the
+# loop's body read: here about 100 MB of lists, for as long as the workers slept.
+use std.gc
+
+fn weigh(d List[int]) int
+    q := [x % 7 par for x in d]
+    q[3] + q[9]
+
+fn stage(d List[List[int]], seed int) List[int]
+    mut out := [0 for _ in 0..d.len()]
+    par for i in 0..d.len()
+        out[i] = d[i][seed] - i + weigh(d[i]) * 0
+    out
+
+fn load(n int) int
+    d := [[i + k for k in 0..60] for i in 0..n]
+    a := spawn stage(d, 1)
+    b := spawn stage(d, 2)
+    (a.wait() else []).sum() + (b.wait() else []).sum()
+
+## The live bytes a collection leaves: churn until three more have run.
+fn settle() int
+    first := gc.stats().get("collections") else 0
+    mut n := 0
+    while (gc.stats().get("collections") else 0) < first + 3
+        for i in 0..1000
+            n += [i, i + 1, n].len()
+    gc.stats().get("live_bytes") else 0
+
+fn main()
+    task.set_threads(4)
+    print(load(100_000))
+    print(settle() < 6_000_000)

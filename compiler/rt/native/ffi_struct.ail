@@ -442,9 +442,13 @@ fn ffi_cs(addr int, desc str, argw int) int
     store64(cur, r0)
     ffi_cs_get(d, cur, rbuf, st)
 
-## Whether a C callback runs on a thread AIL started (ffi.cb.4): the main
-## thread, whose stack lies between the limit and the top, or a worker.
+## Whether a C callback may run AIL code here (ffi.cb.4): on a thread AIL started, and not in a call that counts as
+## parked (ffi_wait.ail), because the collector may be at work.
 fn ffi_cb_ok() bool
+    ffi_own_thread() and not ffi_in_wait()
+
+## The main thread, whose stack lies between the limit and the top, or a worker.
+fn ffi_own_thread() bool
     if worker_index() >= 0
         return true
     s := sp()
@@ -454,4 +458,6 @@ fn ffi_cb_ok() bool
 
 ## The message of ffi.cb.4.
 fn ffi_cb_msg() int
+    if ffi_own_thread()
+        return str_addr("a C callback was called while its thread waits, parked for the collector")
     str_addr("a C callback was called on a thread AIL did not start, where the collector cannot find its values")

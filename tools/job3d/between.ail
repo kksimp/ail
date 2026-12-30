@@ -1,0 +1,113 @@
+## What drawing particles in their place among see-through items costs
+## (std.gfx3d.152): ten panes with smoke and sparks on both sides of each.
+## Built at the commit before and at this one the work a pixel does is the
+## same, so the difference is the draws and changes of pipeline.
+##
+##     ./ail build tools/job3d/between.ail -o between
+##     ./between [PARTICLES] [PANES] [FRAMES] [WIDTH HEIGHT]
+use std.env
+use std.gfx3d
+use std.gfx3d.metal
+use std.gfx3d.render
+use std.mem
+use std.time
+
+fn ranked(times List[float], share float) float
+    mut sorted := times
+    sorted.sort()
+    if sorted.len() == 0
+        return 0.0
+    sorted[((sorted.len() - 1).to_float() * share).round().to_int()]
+
+fn main() ! render.RenderError
+    args := env.args()
+    mut size := [2000, 10, 300, 1920, 1080]
+    for n in 0..args.len().min(5)
+        size[n] = args[n].to_int() else size[n]
+    many, panes, frames := (size[0], size[1], size[2])
+    w, h := (size[3], size[4])
+    mut r := render.open_gpu()?
+    floor := r.add_mesh(gfx3d.box(60.0, 0.2, 60.0))
+    glass := r.add_mesh(gfx3d.box(3.0, 2.5, 0.05))
+    mut items := [gfx3d.Instance(
+        mesh: floor,
+        at: gfx3d.v3(0.0, -0.1, 0.0),
+        color: 0x607050,
+        rough: 0.9,
+    )]
+    for n in 0..panes
+        items.push(gfx3d.Instance(
+            mesh: glass,
+            at: gfx3d.v3((n * 7 % 10).to_float() - 4.5, 1.25, 4.0 - 2.0 * n.to_float()),
+            color: 0x80b0a0,
+            veil: 0,
+            alpha: 0.4,
+        ))
+    mut smoke := List[gfx3d.Particle]()
+    mut sparks := List[gfx3d.Particle]()
+    for n in 0..many / 2
+        at := gfx3d.v3(
+            (n * 7919 % 1000).to_float() * 0.012 - 6.0,
+            (n * 104729 % 1000).to_float() * 0.003,
+            6.0 - (n * 15485863 % 1000).to_float() * 0.024,
+        )
+        smoke.push(gfx3d.Particle(at: at, size: 0.4, color: 0xc0c0c0, alpha: 0.2))
+        sparks.push(gfx3d.Particle(
+            at: at.plus(gfx3d.v3(0.1, 0.2, 0.05)),
+            size: 0.05,
+            color: 0xff9030,
+        ))
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(
+            gfx3d.v3(0.0, 2.0, 9.0),
+            gfx3d.v3(0.0, 1.0, -6.0),
+            60.0,
+            w.to_float() / h.to_float(),
+        ),
+        items: items,
+        light: gfx3d.default_light(),
+        background: 0x203040,
+    )
+    scene.veils = [gfx3d.Veil()]
+    if many > 0
+        scene.particles = [
+            gfx3d.Particles(points: smoke),
+            gfx3d.Particles(points: sparks, add: true),
+        ]
+    r.prepare(scene, w, h)?
+    mut targets := List[metal.Shared]()
+    for _ in 0..3
+        if made := r.shared(w, h)
+            targets.push(made)
+    mut card := List[float]()
+    mut clock := List[float]()
+    mut program := List[float]()
+    mut draws := 0
+    began := time.mono_ns()
+    mut f := 0
+    mut settled := false
+    unsafe
+        dst := mem.alloc(w * h * 4, 0.to_u8())
+        while clock.len() < frames
+            t := f.to_float() * 0.02
+            scene.camera = gfx3d.camera(
+                gfx3d.v3(t.sin() * 0.5, 2.0, 9.0),
+                gfx3d.v3(0.0, 1.0, -6.0),
+                60.0,
+                w.to_float() / h.to_float(),
+            )
+            start := time.mono_ns()
+            if targets.len() == 3
+                r.render_shared(scene, w, h, targets[f % 3], ahead: true)?
+            else
+                r.render_to(scene, w, h, dst)?
+            took := (time.mono_ns() - start).to_float() / 1.0e6
+            settled = settled or (time.mono_ns() - began) >= 3_000_000_000
+            if settled
+                clock.push(took)
+                if times := r.timings()
+                    card.push(times.gpu_ms else 0.0)
+                    draws = times.draws
+                    program.push(times.cpu_ms)
+            f += 1
+    print("{r.backend()}: {many} particles, {panes} panes, {w}x{h}: {draws} draws, card {ranked(card, 0.5):.3} ms, program {ranked(program, 0.5):.3} ms, frame on the clock {ranked(clock, 0.5):.3} ms")
