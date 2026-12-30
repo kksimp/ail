@@ -30,7 +30,7 @@ The gate suite `samecheck` (`tools/fuzz/module/run.py`) holds it: every mistakes
 module is checked as the root module, imported, and imported with its `main` called, and the rules and positions are
 compared. What may differ is a short list in the tool, with a reason each.
 
-This comes in two steps. The first mends what was refused wrongly and what was missed about derive generators and type
+It came in two steps. The first mended what was refused wrongly and what was missed about derive generators and type
 parameters. The second is about names: an item of a module named like a prelude type or trait is refused (mod.unit.1), and
 two rules that code out there breaks begin as warnings in an imported module, and are errors in a file alone as before: a
 local named like a prelude type (expr.bind.5), and a bare call that names a method and a function (trait.method.7). They
@@ -46,6 +46,17 @@ become errors in a later seed. Neither changed what a program does: the local an
 ## Consequences
 
 - A generator's failure in a module (ct.derive.1-4, ct.gen.1) is now an error of `ail check`; before, the build said so.
-- Until the second step the tool allows those three rules to be silent in a module. Prelude types that a program may declare
-  itself (`Json`, `Grid`, `Heap`) stay allowed in a module.
-- Tests: the packages `one_answer` and `one_answer_errors`.
+- **Programs that stop building:** those with a module that declares
+  - a struct, enum, trait, function or constant named `Absent`, `Add`, `AtomicOrder`, `Cancelled`, `Div`, `Drop`, `Eq`,
+    `Hash`, `Mul`, `Neg`, `Ord`, `Ordering`, `Rem`, `Sub`, `ToStr` or `Trapped`;
+  - a struct or enum named `Atomic`, `Channel`, `List`, `Map`, `Mutex`, `Option`, `Set`, `Task`, `TaskGroup`, or like a
+    built-in type (`bytes`, `f32`, `str`).
+
+  The message at the declaration is "`Neg` is a prelude trait; rename yours, e.g. `MyNeg`". The new name goes in the module
+  and in the files that name it (`css.Neg`). The program's own file was held to this before.
+- Of the 405 files of the corpus and the examples, std, the compiler and ten applications, one item is hit: a struct `Neg`.
+- A function may have the name of a built-in type (`fn bytes`), and in its module the type keeps its name. Before, a module
+  with one could not write the type.
+- An item with a prelude name stops the check of its module there, so follow-on mistakes show once it is renamed.
+- Prelude types that a program may declare itself (`Json`, `Grid`, `Heap`) stay allowed in a module.
+- Tests: the packages `one_answer`, `one_answer_errors`, `one_answer_names` and `one_answer_items`.

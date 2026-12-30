@@ -1,0 +1,84 @@
+## Stress program for a low-pause build (mem.gc.11, ADR 1541): objects move between holders while marks run, and a
+## function sets several fields, calls and then stores into an object it reads from a field. Every object is live all
+## the time, so each keeps its number and its text. `ail selftest stress` runs it under the snapshot check.
+
+struct Node
+    next ref Node?
+    tag str
+    n int
+
+struct Trio
+    x int
+    y int
+    z int
+    w int
+
+struct State
+    a str
+    b str
+    c str
+    node ref Node
+    n int
+
+fn make(k int, n int) Trio
+    if k <= 0
+        return Trio(x: n, y: k, z: n + 1, w: n * 2)
+    t := make(k - 1, n + 1)
+    Trio(x: t.y, y: t.x + 1, z: t.w, w: t.z)
+
+fn step(mut s State, o State, c ref Node?, k int) int
+    s.a = o.a
+    s.b = o.b
+    s.c = o.c
+    t := make(k, s.n)
+    v := s.node
+    v.next = c
+    t.x + t.y * t.z + t.w
+
+fn build(d int) ref Node
+    mut r := ref Node(next: none, tag: "leaf", n: 0)
+    for i in 1..d
+        r = ref Node(next: r, tag: "t{i}", n: i)
+    r
+
+fn main()
+    # Old data that takes a mark a while.
+    keep := [build(50) for _ in 0..4000]
+    size := 2000
+    mut states := List[State]()
+    for i in 0..size
+        states.push(State(
+            a: "1",
+            b: "2",
+            c: "3",
+            node: ref Node(next: ref Node(next: none, tag: "own {i}", n: i), tag: "h", n: 0),
+            n: 1,
+        ))
+    o := State(a: "4", b: "5", c: "6", node: ref Node(next: none, tag: "c", n: 3), n: 2)
+    mut bad := 0
+    mut sum := 0
+    for r in 0..120
+        for i in 0..size
+            j := (i * 7 + r) % size
+            # Take the node out of one place and put it into another: it is live all the time.
+            old := states[i].node.next else continue
+            mut s := states[i]
+            sum += step(mut s, o, states[j].node.next, 1)
+            states[i] = s
+            states[j].node.next = old
+            junk := "junk {i} {r}"
+            sum += junk.len()
+        mut seen := 0
+        for i in 0..size
+            if n := states[i].node.next
+                if bad < 3 and n.tag != "own {n.n}"
+                    io.eprint("round {r} place {i}: {n.n} {n.tag}")
+                if n.n < 0 or n.n >= size or n.tag != "own {n.n}"
+                    bad += 1
+                seen += n.n
+        if seen != size * (size - 1) / 2
+            bad += 1
+    if bad > 0 or keep.len() != 4000 or sum == 0
+        print("{bad} objects lost")
+        return
+    print("STRESS GREEN")

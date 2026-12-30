@@ -409,4 +409,10 @@ and the read fails with `closed`.
 Rejected: **wake the thread at once** from `cancel`: it needs a second descriptor in every such wait and a
 per-thread wake object on Windows, for at most 100 ms on a path that is not the default on Linux and macOS.
 
+## Amendment 2026-12-30: which idle worker is free
+
+A worker that goes idle with tasks parked on descriptors is counted where it is counted idle, under the pool's lock
+(`PK_IOIDLE`), and a queued task is left only to the other idle workers. The hand-over wakes a sleeper on the queue's
+word and no readiness set. Test: `task_park_net` under `strace` with 24 workers (suite `misc`).
+
 Decided by: AI (delegated, ADR 0076).

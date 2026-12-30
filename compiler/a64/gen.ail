@@ -1551,9 +1551,9 @@ fn Gen.poll(mut self, i mir.Inst)
 fn Gen.push(mut self, i mir.Inst)
     # The value first: building a constant may use the scratch registers.
     v := i.arg(1)
-    float := self.f.vals[v].is_float()
+    is_float := self.f.vals[v].is_float()
     # x0 is free between calls.
-    r := if float then self.fpr(v, X0) else self.gpr(v, 0)
+    r := if is_float then self.fpr(v, X0) else self.gpr(v, 0)
     l := self.gpr(i.arg(0), S0)
     # `imm` 1: a loop guard saw room for every push the loop makes (native.bce.6).
     room := i.imm == 1
@@ -1565,7 +1565,7 @@ fn Gen.push(mut self, i mir.Inst)
         self.a.cmp_rr(S2, S1)
         self.a.b_cond(EQ, slow)
     self.a.ldr(S1, l, 16)
-    if float
+    if is_float
         # `rt.list_pushs` pushes onto a `List[f32]`: a single (ADR 1592).
         self.store_float(r, S1, S2, 0, if i.name == "rt.list_pushs" then 4 else 8)
     else
@@ -1575,7 +1575,7 @@ fn Gen.push(mut self, i mir.Inst)
     if room
         return
     self.a.bind(done)
-    self.colds.push(ColdPush(slow: slow, done: done, name: i.name, l: l, r: r, float: float))
+    self.colds.push(ColdPush(slow: slow, done: done, name: i.name, l: l, r: r, float: is_float))
 
 ## The grow calls of the function's pushes, each returning to its push.
 fn Gen.gen_colds(mut self)

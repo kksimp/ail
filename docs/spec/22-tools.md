@@ -2158,7 +2158,10 @@ what it holds ([own.val.1](07-ownership.md)): the type, what the copy is for (th
 function it is passed to, a store, a push, a return), and the line or the nearest line before it when the
 executable has one. A copy made on every pass of a loop is printed under that loop as `copies:`; one made
 once a call is printed with the function's own lines. Copies inside the functions `FN` calls are reported
-when those are asked about. Nothing is printed for a value that is read in place. *([ADR 1744](../decisions/1744-hidden-copy-report.md))*
+when those are asked about. Nothing is printed for a value that is read in place. A value taken out of a field,
+changed and stored back in the same block is changed in place unless a line in between may leave the block or
+read the field; when one does, the remark names that line. *([ADR 1744](../decisions/1744-hidden-copy-report.md),
+[ADR 1871](../decisions/1871-change-in-place-across-statements.md))*
 
 ```ail tool=perf,--explain,frames,FILE expect=copies: rules=tool.perf.7
 struct Scene
@@ -2184,7 +2187,8 @@ or a struct with what it holds ([own.val.1](07-ownership.md)), sorted by file an
 `once a call` or `on every pass of the loop at line N`. `LINE` is the statement where the source names it (the
 binding, the call the copy is passed to), else the nearest line the executable records, else the line of the
 function. Functions of the standard library are left out unless `FILE` is in it or the option is written `--copies-all`, and a copy that came into a
-function with a call the optimizer put inline is reported in the function it was written in. A program with no
+function with a call the optimizer put inline is reported in the function it was written in, also when no call
+of that function is left. A program with no
 copy prints `FILE: no copies`. The exit status is 0 either way: a copy is not an error. The line and what the
 copy is for are noted before calls are put inline, so a copy stays listed when the function it was passed to is
 no longer a call, and so does the copy of an argument that is taken before its call because a later argument may
@@ -2205,6 +2209,29 @@ fn frames(s Scene, k int) int
 
 fn main()
     print(frames(Scene(items: [1, 2, 3], frame: 0), 4))
+```
+
+```ail tool=build,--copies,FILE expect=because rules=tool.perf.7,tool.perf.8
+struct Deck
+    cards List[int]
+    turns int
+
+struct Game
+    deck Deck
+    log List[int]
+
+fn Game.play(mut self, n int)
+    mut deck2 := self.deck
+    deck2.cards.push(n)
+    self.log.push(self.deck.turns)     # reads the field: `deck2` stays a copy
+    deck2.turns += n
+    self.deck = deck2
+
+fn main()
+    mut games := [Game(deck: Deck(cards: [], turns: 0), log: [])]
+    for i in 0..3
+        games[0].play(i)
+    print("{games[0].log} {games[0].deck.cards}")
 ```
 
 ```ail tool=build,--copies,FILE expect=main.ail:20: rules=tool.perf.8
