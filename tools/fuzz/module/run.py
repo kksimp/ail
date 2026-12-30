@@ -47,20 +47,25 @@ MAIN = re.compile(r"^fn main\(\)[ \t]*$", re.M)
 
 def programs(root):
     """(name, {file: text}, whether it is known to hold a mistake)"""
-    for f in sorted(glob.glob("tests/mistakes/*.ail", root_dir=root)):
+    for f in under(root, "tests/mistakes/*.ail"):
         yield "mistakes/" + os.path.basename(f)[:-4], {"p.ail": read(root, f)}, True
-    for f in sorted(glob.glob("tests/cases/*.ail", root_dir=root)):
+    for f in under(root, "tests/cases/*.ail"):
         bad = os.path.exists(os.path.join(root, f[:-4] + ".rules"))
         yield "cases/" + os.path.basename(f)[:-4], {"p.ail": read(root, f)}, bad
-    for f in sorted(glob.glob("docs/spec/*.md", root_dir=root)):
+    for f in under(root, "docs/spec/*.md"):
         text = read(root, f)
         for m in re.finditer(r"^```ail([^\n]*)\n(.*?)^```", text, re.M | re.S):
             if m[2].strip() and "pkg=" not in m[1] and "fragment" not in m[1]:
                 line = text.count("\n", 0, m.start()) + 1
                 yield f"spec/{os.path.basename(f)[:-3]}:{line}", {"p.ail": m[2]}, "error=" in m[1]
-    for d in sorted({os.path.dirname(f) for f in glob.glob("std/**/*.ail", root_dir=root, recursive=True)} - {"std"}):
-        files = {os.path.basename(f): read(root, f) for f in sorted(glob.glob(d + "/*.ail", root_dir=root))}
+    for d in sorted({os.path.dirname(f) for f in under(root, "std/**/*.ail")} - {"std"}):
+        files = {os.path.basename(f): read(root, f) for f in under(root, d + "/*.ail")}
         yield d, files, True
+
+
+def under(root, pattern):
+    """The files under `root` that match, relative to it (`root_dir` of `glob` needs Python 3.10; macOS has 3.9)."""
+    return sorted(os.path.relpath(f, root) for f in glob.glob(os.path.join(glob.escape(root), pattern), recursive=True))
 
 
 def read(root, path):
