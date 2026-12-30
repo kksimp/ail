@@ -380,9 +380,24 @@ fn net_poll_blocked(fd int, events int, ms int) int
     if pr != PARK_NO
         return pr
     wait_enter()
-    r := net_poll(fd, events, ms)
+    r := net_poll_held(fd, events, ms)
     wait_leave()
     r
+
+## A wait that keeps its thread (parking off, a mutex held), in slices so that a cancel of the
+## task ends it (conc.cancel.2): `net_poll`'s result, or `PARK_CANCELLED`.
+fn net_poll_held(fd int, events int, ms int) int
+    deadline := if ms < 0 then -1 else time_mono_ms() + ms
+    while true
+        if task_cancelled()
+            return PARK_CANCELLED
+        mut slice := 100
+        if deadline >= 0
+            slice = (deadline - time_mono_ms()).max(0).min(100)
+        r := net_poll(fd, events, slice)
+        if r != 0 or (deadline >= 0 and time_mono_ms() >= deadline)
+            return r
+    0
 
 ## Whether a wait of `ms` is parked for the collector (see `blocked_enter`): on
 ## every thread, the main one too, else a collection that another task asks for
