@@ -407,4 +407,10 @@ to 16 ms before it looks again, as it does after `EAGAIN` elsewhere. `proc.run` 
 Rejected: **named pipes with overlapped writes**, the better answer for latency, and a larger change to `win_launch`
 (ADR 1516, 2026-12-21).
 
+## Amendment 2026-12-30: which idle worker is free
+
+A worker that goes idle with tasks parked on descriptors is counted where it is counted idle, under the pool's lock
+(`PK_IOIDLE`), and a queued task is left only to the other idle workers. The hand-over wakes a sleeper on the queue's
+word and no readiness set. Test: `task_park_net` under `strace` with 24 workers (suite `misc`).
+
 Decided by: AI (delegated, ADR 0076).

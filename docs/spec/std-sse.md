@@ -313,4 +313,4 @@ Details moved out of the numbered rules above, so `ail explain` stays short.
 
 #### More on std.sse.14
 
-`srv.run_with(handler, workers int)` sets the number of tasks, the most streams open at once. A failed `accept` of kind other than `Closed` is skipped.
+`srv.run_with(handler, workers int)` sets the number of tasks, the most streams open at once. A failed `accept` of kind other than `Closed` is skipped. A handler that traps has its connection closed and its task replaced, so no request can end the server; `run` fails with the first trap once the server has closed (as `http.route.4`).
