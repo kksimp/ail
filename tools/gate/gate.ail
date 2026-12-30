@@ -5387,11 +5387,16 @@ fn Gate.samecheck(mut self, tmp str)
     if py == ""
         print("SKIPPED samecheck: no Python 3 found")
         return
-    # Three `ail` processes a program. Beside other suites on Windows, where a start costs most, 15 minutes were too few.
+    # `samecheck@K/N`: one part. Three `ail` processes a program: beside other suites on Windows, where a start costs
+    # most, 15 minutes are too few even for a part.
+    shard := if self.shard_count > 1 then " --shard {self.part}/{self.shard_count}" else ""
     limit := if env.get("OS") == "Windows_NT" then 3600 else 900
-    r := sh_run("{py} tools/fuzz/module/run.py --every 5 --keep \"{tmp}/samecheck\" --seconds {limit} 2>&1")
+    r := sh_run("{py} tools/fuzz/module/run.py --every 5{shard} --keep \"{tmp}/samecheck\" --seconds {limit} 2>&1")
+    for l in r.out.lines()
+        if l.starts_with("SHARD ")
+            print(l)
     if r.status != 0 or not r.out.contains("SAMECHECK GREEN")
-        self.red("samecheck", "exit {r.status}\n{r.out}")
+        self.red("samecheck", "exit {r.status}\n{no_shard_lines(r.out)}")
 
 ## ---- apicontract: the semantic API as a contract (ADR 1117; docs/design/semantic-api.md)
 ## Positions (Unicode, tabs, CRLF, EOF, multi-line), fix edits that carry the text they replace and refuse to apply

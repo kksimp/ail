@@ -2,12 +2,13 @@
 """One answer for one module (mod.unit.7): `ail check` finds the same mistakes in a file whether it is the program or a
 module that a program imports.
 
-  python3 tools/fuzz/module/run.py [NAME-PATTERN] [--ail CMD] [--every N] [--seconds N] [--keep DIR]
+  python3 tools/fuzz/module/run.py [NAME-PATTERN] [--ail CMD] [--every N] [--shard K/N] [--seconds N] [--keep DIR]
 
 The programs are the mistakes tests, the complete examples of the spec, the test cases and the modules of std. Each is
 checked three times: as the root module, as a module that the program imports and does not call, and as one whose `main`
 the program calls. The errors and warnings must be the same, by rule and position. ALLOWED lists what may differ, with
-the reason. Programs with no mistake are taken one in N (--every), since they find less. The last line is
+the reason. Programs with no mistake are taken one in N (--every), since they find less. `--shard K/N` takes every N-th
+of the programs from the K-th on (from 0), so N runs together take each once. The last line is
 `SAMECHECK GREEN` or `SAMECHECK RED (n programs)`; the status is 0 only for green.
 """
 
@@ -126,6 +127,7 @@ def main():
     # On Windows `ail` without `.exe` is the shell script; Git's `sh` runs it, as the other suites do.
     p.add_argument("--ail", default="sh ./ail" if os.name == "nt" else "./ail", help="the compiler to test")
     p.add_argument("--every", type=int, default=1, help="take one in N of the programs with no known mistake")
+    p.add_argument("--shard", default="0/1", help="K/N: part K, from 0, of N parts")
     p.add_argument("--seconds", type=int, default=900, help="stop, and fail, after this long")
     p.add_argument("--keep", default="", help="keep the programs that differ here")
     p.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
@@ -140,6 +142,10 @@ def main():
             if clean % a.every:
                 continue
         todo.append((name, files))
+    part, parts = map(int, a.shard.split("/"))
+    if not 0 <= part < parts:
+        p.error("--shard K/N needs 0 <= K < N")
+    total, todo = len(todo), todo[part::parts]
     end = time.monotonic() + a.seconds
     work = a.keep or tempfile.mkdtemp(prefix="ail-samecheck-")
     red = with_mistakes = 0
@@ -166,6 +172,8 @@ def main():
                 print(f"  {way}: {what} {k[0]}:{k[1]}:{k[2]} {k[3]}[{k[4]}] {words[:160]}")
     if not a.keep:
         shutil.rmtree(work, ignore_errors=True)
+    if parts > 1:
+        print(f"SHARD samecheck {part}/{parts} total {total} ran {len(todo)}")
     print(f"samecheck: {len(todo)} programs, {with_mistakes} with a mistake")
     print("SAMECHECK GREEN" if red == 0 else f"SAMECHECK RED ({red} programs)")
     sys.exit(1 if red else 0)
