@@ -103,6 +103,25 @@ fn narrow_row(xs List[int]) int
         out.push_u8(x % 256)
     out.len()
 
+# A number made of the list's own length, in a loop inside another: the outer loop's block also reads the length, and
+# nothing between forgets it.
+fn numbered(counts List[int]) List[u8]
+    mut out := List[u8]()
+    for n in counts
+        for i in 0..n
+            out.push_f32_le((out.len() / 4).to_float())
+    out
+
+# The same with the length read again after the inner loop, and two pushes a pass.
+fn numbered_rows(counts List[int], mut ends List[int]) List[u8]
+    mut out := List[u8]()
+    for n in counts
+        for i in 0..n
+            out.push_i32_le(out.len())
+            out.push_u16_le(out.len())
+        ends.push(out.len())
+    out
+
 fn differ(a List[u8], b List[u8]) int
     if a == b then 0 else 1
 
@@ -158,6 +177,9 @@ fn main()
     mut l := List[u8]()
     s := looked([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], mut l)
     print("looked {s} {l.len()}")
+    print("numbered {numbered([2, 0, 3])}")
+    mut ends := List[int]()
+    print("rows {numbered_rows([1, 0, 2], mut ends)} {ends}")
     t := spawn narrow([1, 2, 70000, 4])
     print("trap {if _ := t.wait() then false else true}")
     u := spawn narrow_row([1, 65534, 65535, 4])
