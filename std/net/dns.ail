@@ -193,7 +193,7 @@ fn change_record(c Change) Record
 ## Waits until every server in `servers` answers `value` among the TXT
 ## records of `name` (dns.7), asking every `step_ms` for up to `ms`.
 pub fn wait_txt(servers List[str], name str, value str, ms int, step_ms int) ! DnsError
-    start := time.now_ms()
+    start := time.mono_ns() / 1000000
     while true
         mut all := true
         for s in servers
@@ -205,7 +205,7 @@ pub fn wait_txt(servers List[str], name str, value str, ms int, step_ms int) ! D
                 break
         if all
             return
-        if time.now_ms() - start > ms
+        if time.mono_ns() / 1000000 - start > ms
             return dns_fail(-1, "the TXT record {name} did not reach every name server in time")
         time.sleep_ms(step_ms)
 
@@ -447,9 +447,9 @@ fn udp_exchange(addr str, q bytes, id int, ms int) bytes ! DnsError
     u.send_to(addr, q) else err
         u.close()
         return dns_fail(-1, "send to {addr}: {err}")
-    start := time.now_ms()
+    start := time.mono_ns() / 1000000
     while true
-        left := ms - (time.now_ms() - start)
+        left := ms - (time.mono_ns() / 1000000 - start)
         if left <= 0
             break
         d := u.recv(left) else err

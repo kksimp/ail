@@ -104,7 +104,7 @@ P_STEP := 856
 P_WPIN := 864
 # `task.hold(true)` (conc.par.30): 1 while the main thread holds the pool's workers, else 0; the word
 # the held workers watch (it changes when a held region starts and when the hold ends); the region
-# they take part in now (0 when none); and how many of them sleep on that word.
+# they take part in now (0 when none); and how many of them sleep (`hold_nap`).
 P_HOLD := 872
 P_HGEN := 880
 P_HGRP := 888
@@ -710,7 +710,28 @@ fn worker_main(idx int)
             store64(p + P_QLEN, load64(p + P_QLEN) - 1)
             if next == 0
                 store64(p + P_TAIL, 0)
+            # Tasks queued together may all have been left to this worker: each queuing saw it
+            # idle, and one that keeps its thread for descriptors (above) hands on to it and
+            # sleeps. See that another looks at the next one, which would else wait until
+            # this one's task ends or waits.
+            # A parallel region wakes its own runners, no more than it needs (conc.par.22).
+            # A new thread leaves the main thread its core, as a region does (#2660): while that one waits it is
+            # counted in `P_BLOCKED`, and `running` is one less than the workers at work.
+            more := next != 0
+                and load64(next + T_ID) != PAR_RUNNER
+                and load64(p + P_QLEN) > atomic_load(p + P_SPIN)
+            kick := more and load64(p + P_IDLE) > 0
+            mut fresh := -1
+            if kick
+                store64(p + P_SEQ, load64(p + P_SEQ) + 1)
+            elif more and running < load64(p + P_TARGET) - 1 and load64(p + P_LIVE) < MAXW
+                fresh = load64(p + P_LIVE)
+                store64(p + P_LIVE, fresh + 1)
             unlock(p + P_LOCK)
+            if kick
+                park_kick(1)
+            elif fresh >= 0
+                start_thread(p, fresh)
             spun = false
             store64(p + P_CUR + SLOT_SZ * idx, rec)
             # `task.spare(true)` belongs to the task that set it (conc.par.28).
@@ -747,11 +768,16 @@ fn worker_main(idx int)
                 store64(p + P_EIDLE, load64(p + P_EIDLE) - 1)
                 unlock(p + P_LOCK)
                 continue
+            # An idle worker writes the lines of the collector's log (gc_log.ail).
+            if rec == 0 and glog_waits()
+                unlock(p + P_LOCK)
+                glog_flush()
+                continue
             # While a low-pause mark runs, an idle worker marks (gc_inc.ail). Not a worker the
             # cap holds back from a queued task: it goes on to sleep counted idle, or the
             # workers would all spin here counted running and none take the task (a parked
             # waiter leaves the pool one thread over its cap, #2517).
-            if (hs(H_MARKING) != 0 or hs(H_SWTOP) != 0) and rec == 0
+            if (hs(H_MARKING) != 0 or hs(H_SWTOP) != 0 or hv_owed()) and rec == 0
                 unlock(p + P_LOCK)
                 if gc_inc_help(p + P_HEAD)
                     continue
@@ -767,6 +793,23 @@ fn worker_main(idx int)
             lock(p + P_LOCK)
             store64(p + P_IDLE, load64(p + P_IDLE) - 1)
             unlock(p + P_LOCK)
+
+## An idle worker with nothing to mark sleeps at most `ms` milliseconds, or until a task or region is queued
+## (`gc_inc_wait_others`): on the pool's own word and counted idle, as `worker_main` sleeps, because who queues a task
+## wakes only workers that are counted so.
+fn gc_inc_nap(ms int)
+    p := load64(global(TASKS))
+    lock(p + P_LOCK)
+    if load64(p + P_HEAD) != 0
+        unlock(p + P_LOCK)
+        return
+    s := load64(p + P_SEQ)
+    store64(p + P_IDLE, load64(p + P_IDLE) + 1)
+    unlock(p + P_LOCK)
+    futex_wait_timed(p + P_SEQ, s.bit_and(4294967295), ms)
+    lock(p + P_LOCK)
+    store64(p + P_IDLE, load64(p + P_IDLE) - 1)
+    unlock(p + P_LOCK)
 
 ## Task `rec` ran to its end on worker `idx`: release its locks and publish its result.
 fn task_ran(p int, idx int, rec int)
@@ -791,6 +834,9 @@ fn finish_task(rec int, state int)
     if load64(rec + T_GRP) != 0
         chunk_end(rec, state)
         return
+    # And of what it was given: a handle, or a stale word, keeps no more than the result.
+    store_wb_words(rec + T_ARGS, (T_CANC - T_ARGS) / 8)
+    zero_words(rec + T_ARGS, T_CANC - T_ARGS)
     atomic_xchg(rec + T_STATE, state)
     # Nothing waits for a region's runner: its end needs no wake (a system call a runner, conc.par.22).
     if load64(rec + T_ID) != PAR_RUNNER
@@ -1654,6 +1700,19 @@ fn par_frec(at int, grp int, c int) int
     store64(rec + T_LIMIT, 0)
     rec
 
+## This thread (`k`, -1 the main thread) runs no more chunks of `grp`: its record lets go of the region and of what the
+## loop's body read. It kept both alive until the thread ran a chunk of another region, which for a worker may be never
+## (mem.gc.1). A region whose chunks have records of their own may run inside a chunk that uses this one: leave it then.
+fn par_let_go(p int, grp int, k int)
+    if load64(g_fast(grp)) == 0
+        return
+    rec := load64(if k < 0 then p + P_MREC else p + P_FREC + 8 * k)
+    if rec != 0
+        task_wb(rec + T_ARGS)
+        store64(rec + T_ARGS, 0)
+        task_wb(rec + T_GRP)
+        store64(rec + T_GRP, 0)
+
 ## The record of chunk `c` of `grp` once it ended, or 0 when it kept nothing (`g_fast`).
 fn chunk_done(grp int, c int) int
     r := load64(grp + 8 + 8 * c)
@@ -1669,7 +1728,7 @@ fn par_run(rec int, idx int)
     while true
         c := atomic_add(g_next(grp), 1)
         if c >= n
-            return
+            break
         if atomic_load(global(GC_REQ)) != 0
             gc_park()
         crec := chunk_rec(p, grp, c, idx)
@@ -1677,6 +1736,7 @@ fn par_run(rec int, idx int)
         par_chunk(grp, crec)
         store64(p + P_CUR + SLOT_SZ * idx, rec)
         chunk_end(crec, 2)
+    par_let_go(p, grp, idx)
 
 ## A chunk ended in `state` (2 done, 3 trapped): publish it, count it, and when it was
 ## the last of the group wake the caller, if it sleeps. A trapped chunk ends its runner,
@@ -1737,6 +1797,7 @@ fn chunk_keep(rec int, grp int, state int)
         return
     p := load64(global(TASKS))
     k := worker_index()
+    store_wb_put(rec + T_ARGS, 0)
     atomic_xchg(rec + T_STATE, state)
     if state == 3
         atomic_add(g_fast(grp) + 8, 1)
@@ -1848,6 +1909,7 @@ fn par_join(p int, idx int, grp int) bool
         par_chunk(grp, crec)
         store64(p + P_CUR + SLOT_SZ * idx, 0)
         chunk_end(crec, 2)
+    par_let_go(p, grp, idx)
     held_release(idx + 1)
     # A failure a chunk left (conc.task.6) is a runner's result, which nothing reads.
     if failed()
@@ -1873,8 +1935,7 @@ fn task_hold(on bool)
         atomic_store(p + P_HOLD, 0)
         atomic_store(p + P_HGRP, 0)
         atomic_add(p + P_HGEN, 1)
-        if atomic_load(p + P_HPARK) > 0
-            futex_wake(p + P_HGEN, MAXW)
+        hold_wake(p)
         return
     if atomic_load(p + P_HOLD) != 0 or load64(p + P_TARGET) < 2 or env_count("AIL_HOLD") == 0
         return
@@ -1948,8 +2009,7 @@ fn hold_start(p int, id int, env int, lo int, hi int) int
         store64(grp + 8 + 8 * c, rec)
     atomic_store(p + P_HGRP, grp)
     atomic_add(p + P_HGEN, 1)
-    if atomic_load(p + P_HPARK) > 0
-        futex_wake(p + P_HGEN, MAXW)
+    hold_wake(p)
     grp
 
 ## Thread `slot` of a held region (0 the main thread, `idx` -1; worker `idx` is slot `idx + 1`) runs
@@ -1959,6 +2019,7 @@ fn hold_start(p int, id int, env int, lo int, hi int) int
 fn hold_take(p int, grp int, slot int, idx int)
     if load64(g_fast(grp)) != 0
         hold_share(p, grp, slot, idx)
+        par_let_go(p, grp, idx)
         return
     n := load64(grp)
     nt := load64(g_hw(grp))
@@ -2030,15 +2091,43 @@ fn hold_look(p int, idx int)
         if pool_look(p, p + P_HGEN, seen, i, lowp)
             dt := time_mono_ns() - t0
             if dt > HOLD_PARK_NS
-                atomic_add(p + P_HPARK, 1)
-                if atomic_load(p + P_HGEN) == seen and atomic_load(p + P_HOLD) != 0
-                    park_idle(idx, p + P_HGEN, seen.bit_and(4294967295))
-                atomic_add(p + P_HPARK, -1)
+                hold_nap(p, idx, seen)
                 # Back to `worker_main`, which runs a parked task whose sleep is over (conc.task.12)
                 # and comes back here; a region started meanwhile is still at `P_HGRP`.
                 return
             elif dt > HOLD_SPIN_NS
                 yield_cpu()
+
+## A held worker that saw no region for `HOLD_PARK_NS` sleeps as any idle worker does: on the pool's own
+## word and counted idle, so a task queued meanwhile wakes it (conc.par.30). It slept on `P_HGEN`, uncounted:
+## the tasks queued during a hold were all left to the one worker that is not held, one after the other.
+fn hold_nap(p int, idx int, seen int)
+    lock(p + P_LOCK)
+    if load64(p + P_HEAD) != 0
+        unlock(p + P_LOCK)
+        return
+    s := load64(p + P_SEQ)
+    store64(p + P_IDLE, load64(p + P_IDLE) + 1)
+    atomic_add(p + P_HPARK, 1)
+    unlock(p + P_LOCK)
+    # After `P_HPARK`: a region that starts now changes `P_HGEN` first and then looks at `P_HPARK`.
+    if atomic_load(p + P_HGEN) == seen and atomic_load(p + P_HOLD) != 0
+        park_idle(idx, p + P_SEQ, s.bit_and(4294967295))
+    lock(p + P_LOCK)
+    store64(p + P_IDLE, load64(p + P_IDLE) - 1)
+    atomic_add(p + P_HPARK, -1)
+    unlock(p + P_LOCK)
+
+## Wake the held workers that sleep, after `P_HGEN` changed. Nothing to do while they spin, as between the
+## regions of a loop.
+fn hold_wake(p int)
+    if atomic_load(p + P_HPARK) == 0
+        return
+    lock(p + P_LOCK)
+    store64(p + P_SEQ, load64(p + P_SEQ) + 1)
+    unlock(p + P_LOCK)
+    futex_wake(p + P_SEQ, MAXW)
+    park_kick(MAXW)
 
 ## Wait for every chunk; whether none trapped. The main thread runs chunks itself
 ## first, as a worker of the region; it then looks at the last ones for a moment and
@@ -2069,6 +2158,7 @@ fn par_wait(grp int) bool
             par_chunk(grp, crec)
             store64(p + P_MCHUNK, outer)
             chunk_end(crec, 2)
+        par_let_go(p, grp, k)
     if atomic_load(p + P_JOIN) == grp
         atomic_store(p + P_JOIN, 0)
     # The word the end shows in, and its value then.
@@ -2095,11 +2185,15 @@ fn par_wait(grp int) bool
     if own
         store64(p_hthr(0) + HT_ACT, 0)
     mut ok := true
+    # No chunk reads what the loop's body was given any more. A thread that ran some may still name the group in a stale
+    # word of its stack, for good when it sleeps from here on: let the group keep the results only (mem.gc.1).
     if load64(g_fast(grp)) != 0
         ok = atomic_load(g_fast(grp) + 8) == 0
+        store_wb_put(g_fast(grp) + 16, 0)
     else
         for c in 0..n
             crec := load64(grp + 8 + 8 * c)
+            store_wb_put(crec + T_ARGS, 0)
             race_join(load64(crec + T_RACE))
             if atomic_load(crec + T_STATE) != 2
                 ok = false
@@ -2559,6 +2653,12 @@ fn blocked_check()
     flush_to(2)
     sys_exit(70)
 
+## Whether this thread counts as parked, as in a C call that waits (ffi_wait.ail): AIL code must not run then.
+fn ffi_in_wait() bool
+    if load64(global(MULTI)) == 0
+        return false
+    atomic_load(load64(global(TASKS)) + P_PARK + 8 * thread_slot()) != 0
+
 ## Publish this thread's stack pointer and callee-saved registers, so the
 ## collector may scan the thread while it sleeps. Gives the stack pointer.
 fn blocked_enter() int
@@ -2615,13 +2715,15 @@ fn gc_held_threads() int
 ## in hand (its `P_CUR` word, read without the pool's lock: a wrong answer only
 ## picks the other pace). The others sleep, and mark once a low-pause mark
 ## starts (`gc_inc_help`), so the mark may be given more time (gc_inc.ail, ADR 1764).
+## While collections are far apart (`gc_calm`) a quarter of the workers without work is enough (ADR 1873).
 fn gc_pool_quiet() bool
     p := load64(global(TASKS))
+    live := load64(p + P_LIVE)
     mut busy := 0
-    for k in 0..load64(p + P_LIVE)
+    for k in 0..live
         if atomic_load(p + P_CUR + SLOT_SZ * k) != 0
             busy += 1
-    busy <= 1
+    busy <= 1 or (live - busy) * 4 >= live and hs(H_CALM) != 0
 
 ## Ask every other thread to park and wait until each has. A thread that
 ## computes without reaching the runtime delays the collection, nothing else.

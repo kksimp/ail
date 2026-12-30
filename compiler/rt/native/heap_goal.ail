@@ -6,7 +6,8 @@
 ## slack, at least a floor. Both start small, so the heap peaks near twice
 ## the live data, and widen only while collecting takes more than a set share
 ## of the recent run time. After each sweep the free pages the next cycle
-## will not need go back to the system.
+## will not need go back to the system: at once, or in a low-pause build a
+## piece at a time beside the program (heap_give.ail).
 
 # Words of the heap state block (`heap.ail`); 460-488, 493 and 494 are this file's (487 and 488 for heap_avail.ail).
 ## The slack in quarters: the goal is `live / 4 * slack`.
@@ -108,10 +109,12 @@ fn hg_now() int
     ts := heap_state() + 8 * HG_TS
     t := target()
     if t == 3
+        # Threads that mark read the clock at the same time, all through these words. The frequency never changes and the
+        # counter only by a moment, so a word another thread wrote is as good. One word for both gave times days off.
         import_call("QueryPerformanceFrequency", ts, 0, 0, 0)
         f := load64(ts)
-        import_call("QueryPerformanceCounter", ts, 0, 0, 0)
-        c := load64(ts)
+        import_call("QueryPerformanceCounter", ts + 8, 0, 0, 0)
+        c := load64(ts + 8)
         if f <= 0
             return 0
         return c / f * 1000000000 + c % f * 1000000000 / f
@@ -307,12 +310,15 @@ fn hg_grow(live int, floor int) int
 ## out lowest first (`heap_pages_try`), so the lowest free ones are kept:
 ## enough for `goal` bytes, a quarter more and `HG_SPARE`, and never under three quarters
 ## of what the last collection kept, so one small cycle after a large one
-## returns a part and a run of them returns the rest.
+## returns a part and a run of them returns the rest. Windows gives pages back only in a low-pause
+## build, at the end of a window of time (`hv_window`).
 fn hg_release(goal int)
     base := hs(H_BASE)
     pt := hs(H_PAGES)
     pm := hs(H_PMARK)
     top_i := (hs(H_TOP) - base) / PAGE
+    # A piece whose call is over counts as free again.
+    hv_finish()
     mut keep := (goal + goal / 4 + HG_SPARE) / PAGE
     last := hs(HG_KEEP)
     if keep < last - last / 4
@@ -320,10 +326,24 @@ fn hg_release(goal int)
     # The pages the program reserved stay (mem.gc.13).
     keep = keep.max(hs(RS_PAGES))
     hset(HG_KEEP, keep)
+    # A low-pause build gives them back later, a piece at a time (heap_give.ail).
+    later := hs(H_GCMODE) == 1
+    if target() == 3 and not later
+        return
     mut free := 0
     mut run := 0
     mut pi := 0
+    if later and hs(H_SNAPCHECK) == 3
+        # `snapshot-poison`: from the lowest free page on, where the allocator takes pages, so the two meet.
+        keep = 0
+    elif target() == 3 and hs(26) == 0 and hs(H_SNAPCHECK) == 0
+        # The checks of `AIL_GC_VERIFY` do not wait for a window: the more goes back, the more they see.
+        keep = hv_window(keep, top_i)
+        if keep < 0
+            return
     while pi < top_i
+        if later and free >= keep
+            break
         t := load64(pt + 8 * pi)
         if t == 0 and free >= keep and load8(pm + pi) != HG_GIVEN
             run += 1
@@ -336,16 +356,16 @@ fn hg_release(goal int)
                 free += 1
             # A whole span is stepped over by its first page's count.
             pi += if t.bit_and(255) == 2 then t.shr(8) else 1
+    if later
+        hv_plan(pi, top_i)
+        return
     if run >= HG_RUN
         hg_give(top_i - run, run)
 
 ## Return pages `first` to `first + n`, all free, to the system: the whole
 ## `HG_ALIGN` blocks inside them. Their contents are lost, which nothing
-## reads: a reused page is zeroed or filled by its taker. Windows keeps them.
+## reads: a reused page is zeroed or filled by its taker.
 fn hg_give(first int, n int)
-    t := target()
-    if t == 3
-        return
     pm := hs(H_PMARK)
     for k in 0..n
         store8(pm + first + k, HG_GIVEN)
@@ -353,9 +373,17 @@ fn hg_give(first int, n int)
     base := hs(H_BASE)
     a := (base + first * PAGE + HG_ALIGN - 1) / HG_ALIGN * HG_ALIGN
     b := (base + (first + n) * PAGE) / HG_ALIGN * HG_ALIGN
-    if b <= a
+    if b > a
+        hg_advise(a, b)
+
+## Tell the system that what the addresses `a` to `b` hold is not needed any more.
+fn hg_advise(a int, b int)
+    if target() == 3
+        # MEM_DECOMMIT: the addresses stay reserved, and a touch of them is a fault until `hg_reuse`
+        # commits them again.
+        import_call("VirtualFree", a, b - a, 16384, 0)
         return
-    if t == 2
+    if target() == 2
         # MADV_FREE_REUSABLE leaves the process's footprint at once; where
         # the system refuses it, MADV_FREE.
         if syscall(75, a, b - a, 7, 0, 0, 0) < 0
@@ -372,13 +400,25 @@ fn hg_reuse(p int, np int)
     pm := hs(H_PMARK)
     first := (p - hs(H_BASE)) / PAGE
     mut n := 0
+    mut low := np
+    mut high := 0
     for k in 0..np
         if load8(pm + first + k) == HG_GIVEN
             store8(pm + first + k, 0)
             n += 1
+            low = low.min(k)
+            high = k + 1
     if n == 0
         return
     hset(HG_OUT, hs(HG_OUT) - n)
+    if target() == 3
+        hset(HV_NBACK, hs(HV_NBACK) + n)
+        # MEM_COMMIT over every system page that the given ones touch. It does nothing to one that is
+        # in use. With no memory left it fails, and the program ends as when the heap cannot grow.
+        a := (p + low * PAGE) / 4096 * 4096
+        if import_call("VirtualAlloc", a, p + high * PAGE - a, 4096, 4) == 0
+            fail(1, 0, 0)
+        return
     if target() == 2
         # MADV_FREE_REUSE keeps the system's count of the process right; it
         # does nothing to memory that was not given back.

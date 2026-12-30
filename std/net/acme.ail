@@ -543,7 +543,7 @@ fn Client.pause(self, h Map[str, str])
 ## `invalid` (`Invalid`, with the failed challenge's detail), at most
 ## `Options.wait_ms`.
 pub fn Client.wait_authorization(mut self, url str) Authorization ! AcmeError
-    start := time.now_ms()
+    start := time.mono_ns() / 1000000
     while true
         r := self.post(url, "", "")?
         a := self.authorization_from(url, r)?
@@ -561,7 +561,7 @@ pub fn Client.wait_authorization(mut self, url str) Authorization ! AcmeError
                 retry_after: 0,
                 message: "the authorization for {a.identifier} is {a.status.name().to_lower()}: {why}",
             )
-        if time.now_ms() - start > self.options.wait_ms
+        if time.mono_ns() / 1000000 - start > self.options.wait_ms
             return fail(AcmeKind.Timeout, "the authorization for {a.identifier} is still pending")
         self.pause(r.headers)
     unreachable("the loop returns")
@@ -631,7 +631,7 @@ pub fn Client.finalize(mut self, o Order, csr_der bytes) Order ! AcmeError
 
 ## acme.10: polls the order until it is `valid` (returned) or `invalid`.
 pub fn Client.wait_order(mut self, url str) Order ! AcmeError
-    start := time.now_ms()
+    start := time.mono_ns() / 1000000
     while true
         r := self.post(url, "", "")?
         o := order_of(url, body_json(r, "order")?)?
@@ -647,7 +647,7 @@ pub fn Client.wait_order(mut self, url str) Order ! AcmeError
                 retry_after: 0,
                 message: "the order is {o.status.name().to_lower()}: {o.error}",
             )
-        if time.now_ms() - start > self.options.wait_ms
+        if time.mono_ns() / 1000000 - start > self.options.wait_ms
             return fail(AcmeKind.Timeout, "the order is still {o.status.name().to_lower()}")
         self.pause(r.headers)
     unreachable("the loop returns")
@@ -712,14 +712,14 @@ pub fn Client.obtain(mut self, names List[str], solver Solver, replaces str) Iss
     Issued(chain: chain, key: key, info: info, order: done)
 
 fn Client.wait_ready(mut self, url str) Order ! AcmeError
-    start := time.now_ms()
+    start := time.mono_ns() / 1000000
     while true
         o := self.order(url)?
         if o.status == Status.Ready or o.status == Status.Valid
             return o
         if o.status != Status.Pending
             return fail(AcmeKind.Invalid, "the order is {o.status.name().to_lower()}: {o.error}")
-        if time.now_ms() - start > self.options.wait_ms
+        if time.mono_ns() / 1000000 - start > self.options.wait_ms
             return fail(AcmeKind.Timeout, "the order did not become ready")
         time.sleep_ms(self.options.poll_ms)
     unreachable("the loop returns")

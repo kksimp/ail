@@ -439,38 +439,126 @@ static class Fonts
         }
     }
 
-    /// Web fonts sent as `Font` ops (std.app.3): the file bytes live in memory for the process,
-    /// and `web:<id>` draws in the family found in them.
-    static readonly List<PrivateFontCollection> web = new List<PrivateFontCollection>();
-    static readonly Dictionary<string, FontFamily> webFamilies = new Dictionary<string, FontFamily>();
+    /// A web font sent as a `Font` op (std.app.3): its bytes, pinned where Windows reads them, and a collection
+    /// that holds this file alone. Both stay for the whole process: Windows goes on using them for as long as
+    /// anything is drawn in the font. A shared collection would mix the faces of one family: `web:<id>` of a
+    /// bold file would draw in the regular face sent under another id.
+    sealed class WebFont
+    {
+        public byte[] Bytes;
+        public PrivateFontCollection Alone;
+        public FontFamily Family;
+    }
+    static readonly Dictionary<string, WebFont> web = new Dictionary<string, WebFont>();
+    /// Fonts that another file replaced under the same id: text may still be drawn in them.
+    static readonly List<WebFont> replaced = new List<WebFont>();
+    /// Files that Windows could not read, not to be asked for again.
+    static readonly List<WebFont> refused = new List<WebFont>();
+    /// Every collection in which Windows found no font. They are kept, not disposed: see `Load`.
+    static readonly List<PrivateFontCollection> empty = new List<PrivateFontCollection>();
 
+    /// Keeps a web font under `id`. Data that is empty or can't be read keeps what `id` has.
     public static void Store(string id, string b64)
     {
         if (b64.Length == 0) return;
         try
         {
             byte[] bytes = Convert.FromBase64String(b64);
-            // Each file has a collection of its own, which stays with its bytes for the whole process: Windows goes
-            // on using both for as long as anything is drawn in the font.
-            IntPtr mem = Marshal.AllocCoTaskMem(bytes.Length);
-            Marshal.Copy(bytes, 0, mem, bytes.Length);
-            PrivateFontCollection one = new PrivateFontCollection();
-            one.AddMemoryFont(mem, bytes.Length);
+            WebFont had, one = null;
             lock (web)
             {
-                web.Add(one);
-                FontFamily[] its = one.Families;
-                if (its.Length > 0) webFamilies[id] = its[0];
+                web.TryGetValue(id, out had);
+                // A file is given to Windows once, whatever ids it is sent under and however often.
+                foreach (WebFont f in web.Values) if (Same(f.Bytes, bytes)) one = f;
+                foreach (WebFont f in replaced) if (Same(f.Bytes, bytes)) one = f;
+                foreach (WebFont f in refused) if (Same(f.Bytes, bytes)) one = f;
+            }
+            if (one != null && one == had) return;
+            if (one == null) one = Load(bytes);
+            if (one == null || one.Family == null) return;
+            lock (web)
+            {
+                if (had != null && !replaced.Contains(had)) replaced.Add(had);
+                web[id] = one;
+            }
+            // Fonts made for this id before now are `sans` or the replaced file.
+            lock (cache)
+            {
+                var old = new List<string>();
+                foreach (string key in cache.Keys) if (key.StartsWith("web:" + id + "|", StringComparison.Ordinal)) old.Add(key);
+                foreach (string key in old) cache.Remove(key);
             }
         }
         catch (Exception) { }
     }
 
+    /// `bytes` as a font of its own, null when they are no font, with no family when Windows can't read them.
+    /// After a file it can't read, Windows may find no font in the next good one either: in 1 start of 6 when the
+    /// first one's collection is kept, in 5 of 6 when it is disposed. That collection stays empty, but the same
+    /// file in another is read, at the third try at the latest where it was watched (PR 3598).
+    static WebFont Load(byte[] bytes)
+    {
+        if (!IsFont(bytes)) return null;
+        var one = new WebFont { Bytes = bytes };
+        GCHandle pin = GCHandle.Alloc(bytes, GCHandleType.Pinned); // for good
+        for (int n = 0; n < 8 && one.Family == null; n++)
+        {
+            one.Alone = new PrivateFontCollection();
+            try
+            {
+                one.Alone.AddMemoryFont(pin.AddrOfPinnedObject(), bytes.Length);
+                FontFamily[] its = one.Alone.Families;
+                if (its.Length > 0) one.Family = its[0];
+            }
+            catch (Exception) { }
+            if (one.Family == null) lock (web) { empty.Add(one.Alone); }
+        }
+        if (one.Family == null) lock (web) { refused.Add(one); }
+        return one;
+    }
+
+    /// Whether `b` starts like a TrueType or OpenType file and holds every table it lists. Windows is not asked
+    /// to read anything else.
+    static bool IsFont(byte[] b)
+    {
+        if (b.Length < 12) return false;
+        long kind = Number(b, 0);
+        if (kind == 0x74746366) return true; // `ttcf`, a file of several fonts
+        if (kind != 0x00010000 && kind != 0x4F54544F && kind != 0x74727565) return false; // or `OTTO` or `true`
+        int tables = b[4] << 8 | b[5];
+        if (tables == 0 || b.Length < 12 + tables * 16) return false;
+        for (int t = 0; t < tables; t++)
+            if (Number(b, 12 + t * 16 + 8) + Number(b, 12 + t * 16 + 12) > b.Length) return false;
+        return true;
+    }
+
+    static long Number(byte[] b, int at)
+    {
+        return (long)b[at] << 24 | (long)b[at + 1] << 16 | (long)b[at + 2] << 8 | b[at + 3];
+    }
+
+    static bool Same(byte[] a, byte[] b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+        return true;
+    }
+
+    /// A style that `f` has, as near to `want` as it goes. A file with only a bold or italic face has no regular
+    /// style, and Windows refuses to make a font in a style that is not there.
+    static FontStyle StyleIn(FontFamily f, FontStyle want)
+    {
+        FontStyle line = want & FontStyle.Underline, face = want & ~FontStyle.Underline;
+        foreach (FontStyle s in new[] { face, face | FontStyle.Bold, face | FontStyle.Italic, FontStyle.Bold | FontStyle.Italic, FontStyle.Regular })
+            if (f.IsStyleAvailable(s)) return s | line;
+        return want;
+    }
+
     /// The family `web:<id>` draws in, "" when no font was stored under `id`. For WindowTest.cs.
     public static string WebFamily(string id)
     {
-        FontFamily f;
-        lock (web) { return webFamilies.TryGetValue(id, out f) ? f.Name : ""; }
+        WebFont f;
+        lock (web) { return web.TryGetValue(id, out f) ? f.Family.Name : ""; }
     }
 
     static Dictionary<string, string> installed;
@@ -513,43 +601,46 @@ static class Fonts
         return generic ?? "sans";
     }
 
+    /// Called from the window's thread, which draws, and the reader's, which measures.
     public static Font Get(string family0, double size, bool bold, bool italic, bool underline)
     {
         string family = Resolve(family0);
         float s = size > 0 ? (float)size : 13;
         string key = family + "|" + s + "|" + bold + italic + underline;
-        Font f;
-        if (!cache.TryGetValue(key, out f))
+        lock (cache)
         {
-            FontStyle st = (bold ? FontStyle.Bold : 0) | (italic ? FontStyle.Italic : 0) | (underline ? FontStyle.Underline : 0);
-            FontFamily wf = null;
-            if (family.StartsWith("web:")) lock (web) { webFamilies.TryGetValue(family.Substring(4), out wf); }
-            if (wf != null)
+            Font f;
+            if (!cache.TryGetValue(key, out f))
             {
-                FontStyle ws = wf.IsStyleAvailable(st) ? st : (FontStyle.Regular | (underline ? FontStyle.Underline : 0));
-                f = new Font(wf, s, ws, GraphicsUnit.Pixel);
+                FontStyle st = (bold ? FontStyle.Bold : 0) | (italic ? FontStyle.Italic : 0) | (underline ? FontStyle.Underline : 0);
+                WebFont wf = null;
+                if (family.StartsWith("web:")) lock (web) { web.TryGetValue(family.Substring(4), out wf); }
+                if (wf != null) f = new Font(wf.Family, s, StyleIn(wf.Family, st), GraphicsUnit.Pixel);
+                else
+                {
+                    string name = family == "sans" || family.StartsWith("web:") ? Sans : family == "serif" ? "Georgia" : family == "mono" ? Mono : family;
+                    try { f = new Font(name, s, st, GraphicsUnit.Pixel); }
+                    catch (ArgumentException) { f = new Font(name, s, FontStyle.Regular | (underline ? FontStyle.Underline : 0), GraphicsUnit.Pixel); }
+                }
+                cache[key] = f;
             }
-            else
-            {
-                string name = family == "sans" || family.StartsWith("web:") ? Sans : family == "serif" ? "Georgia" : family == "mono" ? Mono : family;
-                try { f = new Font(name, s, st, GraphicsUnit.Pixel); }
-                catch (ArgumentException) { f = new Font(name, s, FontStyle.Regular | (underline ? FontStyle.Underline : 0), GraphicsUnit.Pixel); }
-            }
-            cache[key] = f;
+            return f;
         }
-        return f;
     }
 
     public static Font Make(string face, float px, FontStyle st)
     {
         string key = "face|" + face + "|" + px + "|" + (int)st;
-        Font f;
-        if (!cache.TryGetValue(key, out f))
+        lock (cache)
         {
-            f = new Font(face, px, st, GraphicsUnit.Pixel);
-            cache[key] = f;
+            Font f;
+            if (!cache.TryGetValue(key, out f))
+            {
+                f = new Font(face, px, st, GraphicsUnit.Pixel);
+                cache[key] = f;
+            }
+            return f;
         }
-        return f;
     }
 
     /// The natural line height of `sans` at 13 points, whole points (std.app.34), like `cell_h` for `mono`.

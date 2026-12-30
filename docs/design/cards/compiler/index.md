@@ -19,9 +19,9 @@ fixrun  18 items
 fmt  74 items
 help  14 items
 load  205 items
-mir  1958 items
+mir  1962 items
 msl  55 items
-obj  70 items
+obj  73 items
 pkg  79 items
 ptx  81 items
 scaffold  9 items

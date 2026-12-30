@@ -260,11 +260,17 @@ fn Gate.selfhost(mut self)
     if (env.get("OS") else "") == "Windows_NT"
         cmd = "powershell"
         cmd_args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools/self-host/run.ps1"]
-    r := proc.run(cmd, cmd_args, none, 3600000) else
-        self.red("selfhost", "could not start {cmd}")
+    r := proc.run(cmd, cmd_args, none, 3600000) else e
+        self.red("selfhost", no_run("{cmd}", e))
         return
     if r.status != 0
         self.red("selfhost", r.out.lines().last() else "failed")
+
+## Why `what` gave no result: it ran past its time limit, or it never started.
+fn no_run(what str, e proc.ProcError) str
+    if e.kind == proc.ProcKind.TimedOut
+        return "{what} was over its time limit"
+    "could not start {what}: {e}"
 
 ## The parity probe (ADR 0925): tools/gate/parity.ail prints one line per feature, and every line must be
 ## `FEATURE works` but for the ones tests/parity/expected-differences.txt lists for this host (`HOST FEATURE STATE`,
@@ -281,8 +287,8 @@ fn Gate.parity(mut self)
         w := l.words()
         if w.len() >= 3 and w[0] == host
             expected[w[1]] = w[2]
-    r := proc.run("./ail", ["run", "tools/gate/parity.ail"], "", 3600000) else
-        self.red("parity", "could not start tools/gate/parity.ail")
+    r := proc.run("./ail", ["run", "tools/gate/parity.ail"], "", 3600000) else e
+        self.red("parity", no_run("tools/gate/parity.ail", e))
         return
     out_lines := lf(r.out).lines()
     last := out_lines.last() else ""
@@ -386,7 +392,8 @@ fn case_run(args List[str], threads int) proc.Output ! proc.ProcError
     # `run` waits until nobody holds the child's output any more. A process the case left behind can hold it for ever
     # (on Windows the alarm ends Git's perl, not what it started), and the whole suite then waits: name the case instead.
     proc.run("sh", cat(["-c", script, "sh"], args), none, (secs + 60) * 1000) else err
-        print("STUCK {args.last() else ""}: after {secs + 60} s something it started still held its output")
+        if err.kind == proc.ProcKind.TimedOut
+            print("STUCK {args.last() else ""}: after {secs + 60} s something it started still held its output")
         return err
 
 ## tests/cases/native_only.txt: the stems of cases that use features only the native CLI has.
@@ -1693,6 +1700,16 @@ fn Gate.misc(mut self, tmp str)
         if x.status != 0 or not x.out.ends_with("4 passed, 0 failed\n")
             self.red("schedule cancel seed {seed}", x.out)
 
+    # conc.sched.3: more unfinished tasks than a scheduled run holds is said, not "out of memory".
+    full := "tests/schedule/full.ail"
+    free := ail_run(["run", full]) else return
+    if free.status != 0 or free.out != "3160\n"
+        self.red("80 tasks, free schedule", "exit {free.status}\n{free.out}{free.err}")
+    for schedule in ["--schedule=fixed", "--schedule=random:1"]
+        y := ail_run(["run", schedule, full]) else return
+        if y.status != 1 or not y.err.starts_with("trap[conc.sched.3]:")
+            self.red("80 tasks, {schedule}", "exit {y.status}\n{y.out}{y.err}")
+
 ## The documentation checks in tools/ (doc_scripts.rs, ported; ADR 0002), and what mac-gate.sh picks to run (ADR 1658).
 fn Gate.docs(mut self)
     if (env.get("OS") else "") != "Windows_NT"
@@ -2002,6 +2019,10 @@ fn Gate.limits(mut self, tmp str)
     m := ail_run(["run", "--max-memory", "100", "{case}/limit_memory.ail"]) else return
     if m.status != 1 or not m.err.contains("trap[run.limit.2]")
         self.red("--max-memory", "exit {m.status}\n{m.err}")
+    # Tasks whose blocks fit under the limit end by themselves (ADR 0726).
+    f := ail_run(["run", "--max-memory", "95", "{case}/limit_memory_tasks.ail"]) else return
+    if f.status != 0 or f.out != "192000000\n"
+        self.red("--max-memory with room", "exit {f.status}\n{f.err}")
     t := ail_run(["test", "--timeout", "200", "{case}/limit_test_timeout.ail"]) else return
     if t.status != 1
         self.red("test --timeout", "exit {t.status}\n{t.out}")
@@ -3210,8 +3231,8 @@ fn no_shard_lines(out str) str
 fn Gate.spec(mut self)
     # A shard (`spec@K/N`) goes on to spec.ail, which checks the fences i % N == K.
     shard := if self.shard_count > 1 then ["{self.part}/{self.shard_count}"] else []
-    r := proc.run("./ail", cat(["run", "tools/gate/spec.ail"], shard), "", 3600000) else
-        self.red("spec", "could not start tools/gate/spec.ail")
+    r := proc.run("./ail", cat(["run", "tools/gate/spec.ail"], shard), "", 3600000) else e
+        self.red("spec", no_run("tools/gate/spec.ail", e))
         return
     for l in r.out.lines()
         if l.starts_with("SHARD ")
@@ -3320,6 +3341,10 @@ fn Gate.native_misc(mut self)
     sb := native_run(["test", "tests/native_test/stubs.ail"]) else return
     if sb.status != 0 or not sb.out.contains(" 0 failed")
         self.red("std.test stubs", "exit {sb.status}\n{sb.out}{sb.err}")
+    # std.proc.2, std.proc.4: a child's time limit does not follow the wall clock.
+    cc := native_run(["test", "tests/native_test/child_clock.ail"]) else return
+    if cc.status != 0 or not cc.out.contains("3 passed, 0 failed")
+        self.red("a child's time limit", "exit {cc.status}\n{cc.out}{cc.err}")
     # test.golden.1-4, test.temp.1-2 (ADR 1229): golden files and fixture directories work in a test run.
     gd := native_run(["test", "tests/native_test/golden.ail"]) else return
     if gd.status != 0 or not gd.out.contains(" 0 failed")
@@ -5342,15 +5367,29 @@ fn Gate.toolfuzz(mut self, tmp str)
 ## The model fuzz in its fast form (fuzz.model.1-3, ADR 1768): 40 random programs from seed 1, each against the lines
 ## that a model in Python says it prints. It stops itself after 15 minutes, and a failure names its seed.
 fn Gate.modelfuzz(mut self, tmp str)
-    # Asked to run, not only looked up: Windows has a `python3` that only opens its shop.
-    names := ["python3", "python", "py"]
-    py := names.find(|n| sh_run("{n} -I -c \"print(1)\" 2>&1").status == 0) else ""
+    py := python3_name()
     if py == ""
         print("SKIPPED modelfuzz: no Python 3 found")
         return
     r := sh_run("{py} tools/fuzz/model/run.py 40 1 \"{tmp}/modelfuzz\" --seconds 900 2>&1")
     if r.status != 0 or not r.out.contains("MODELFUZZ GREEN")
         self.red("modelfuzz", "exit {r.status}\n{r.out}")
+
+## The command that runs Python 3, or "". Asked to run, not only looked up: Windows has a `python3` that only opens
+## its shop.
+fn python3_name() str
+    ["python3", "python", "py"].find(|n| sh_run("{n} -I -c \"print(1)\" 2>&1").status == 0) else ""
+
+## One answer for one module (mod.unit.7, ADR 1868): the mistakes tests, spec examples, test cases and std's modules,
+## each checked as the program and as a module that a program imports.
+fn Gate.samecheck(mut self, tmp str)
+    py := python3_name()
+    if py == ""
+        print("SKIPPED samecheck: no Python 3 found")
+        return
+    r := sh_run("{py} tools/fuzz/module/run.py --every 5 --keep \"{tmp}/samecheck\" --seconds 900 2>&1")
+    if r.status != 0 or not r.out.contains("SAMECHECK GREEN")
+        self.red("samecheck", "exit {r.status}\n{r.out}")
 
 ## ---- apicontract: the semantic API as a contract (ADR 1117; docs/design/semantic-api.md)
 ## Positions (Unicode, tabs, CRLF, EOF, multi-line), fix edits that carry the text they replace and refuse to apply
@@ -5951,8 +5990,8 @@ fn Gate.par_cores(mut self)
 ## Programs that got slower with every answer right (gate.counts.1-3, ADR 1790): parallel loops, vector loops and copies of
 ## a fixed set of programs against tests/counts/expected.txt (tools/gate/counts.ail).
 fn Gate.counts(mut self)
-    r := proc.run("./ail", ["run", "tools/gate/counts.ail"], "", 3600000) else
-        self.red("counts", "could not start tools/gate/counts.ail")
+    r := proc.run("./ail", ["run", "tools/gate/counts.ail"], "", 3600000) else e
+        self.red("counts", no_run("tools/gate/counts.ail", e))
         return
     if r.status != 0
         or not lf(r.out).contains("\nCOUNTS GREEN ") and not r.out.starts_with("COUNTS GREEN ")
@@ -5990,6 +6029,7 @@ fn main() !
         "checkfuzz",
         "toolfuzz",
         "modelfuzz",
+        "samecheck",
         "checkbench",
         "golden",
         "apicontract",
@@ -6069,6 +6109,7 @@ fn main() !
             "checkfuzz" => g.checkfuzz(tmp)
             "toolfuzz" => g.toolfuzz(tmp)
             "modelfuzz" => g.modelfuzz(tmp)
+            "samecheck" => g.samecheck(tmp)
             "checkbench" => g.checkbench()
             "golden" => g.golden()
             "apicontract" => g.apicontract(tmp)

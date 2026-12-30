@@ -58,12 +58,17 @@ their hair should be visible but doesn't need every strand perfect".
   pictures to draw into and to read; the M2 is the machine to plan for.
 - **Changing `add_texture` to spread color itself.** Every picture with
   see-through pixels would change in its smaller copies.
+- **Throwing holes away before the light on Vulkan as well**, for every
+  cut-out. Built and timed on 2026-12-28: an RTX 3070 at 2560x1440 gains
+  nothing with leaves, grass cards, fences or hair (1.34 ms before and after),
+  and every later look at a neighbouring pixel would have to come before that
+  point. Only software Vulkan got faster.
 
 ## Consequences
 
 - Close hair is shaded twice where its alpha is between 0 and the cutoff
-  or on the solid part's edge; a pixel all inside the solid part is thrown
-  away in the second draw (on Metal before it is lit).
+  or on the solid part's edge; a pixel all inside the solid part, or with
+  alpha 0, is thrown away in the second draw (on Metal before it is lit).
 - A sheet seen nearly edge-on, whose alpha averages to under the cutoff, is
   a haze where the plain cut-out shows dashes.
 - The second draw's pipelines are made in the first frame that needs them.

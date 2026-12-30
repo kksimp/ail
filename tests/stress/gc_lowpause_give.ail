@@ -1,0 +1,123 @@
+# Free pages go back to the system a piece at a time, by an idle worker or by the threads that
+# allocate, while others take free pages (heap_give.ail, ADR 1187, mem.gc.5). Each round fills
+# about 100 MB, lets go of it, and then takes pages again from two tasks at once; what a block
+# holds must still be there after the next pieces went back. A page taken before the
+# system's call is over loses what was just written to it.
+# The lowest free pages are kept, and small needs are met from them. So a part of the heap is left
+# full of short holes, and the takers ask for blocks that fit only above it, where the pieces go.
+# On Windows a page that went back is gone until it is asked for again, and a touch of it ends the
+# program. So one task keeps asking for free pages to be made ready (`gc.reserve`, which touches them
+# with the heap's lock let go), and another has the system write to fresh memory: a file read whole.
+use std.fs
+use std.gc
+use std.proc
+use std.time
+
+fn block(n int, seed int) List[int]
+    [i * 3 + seed for i in 0..n]
+
+fn whole(b List[int], seed int) bool
+    for i, x in b.enumerate()
+        if x != i * 3 + seed
+            return false
+    true
+
+# The short blocks of this list stay, the longer ones between them go: holes of six pages.
+fn holes(n int) List[List[int]]
+    mut stay := [block(2050, 0)]
+    mut go := [block(12000, 0)]
+    for i in 1..n
+        stay.push(block(2050, i))
+        go.push(block(12000, i))
+    if go.len() == n then stay else go
+
+fn peak(mb int) int
+    mut keep := [block(131072, 0)]
+    for i in 1..mb
+        keep.push(block(131072, i))
+    mut good := 0
+    for i, b in keep.enumerate()
+        if whole(b, i)
+            good += 1
+    good
+
+# Blocks of many sizes, each kept for sixteen turns.
+fn taker(seed int, rounds int) int
+    mut held := [block(9000, seed) for _ in 0..16]
+    mut seeds := [seed for _ in 0..16]
+    mut bad := 0
+    for k in 0..rounds
+        at := (k * 7 + seed) % 16
+        if not whole(held[at], seeds[at])
+            bad += 1
+        seeds[at] = k
+        held[at] = block(
+            if k % 3 == 0 then 3000 + k * 977 % 60000 else 100000 + k * 7919 % 200000,
+            k,
+        )
+        if k % 64 == 0
+            time.sleep_ms(1)
+    for i, b in held.enumerate()
+        if not whole(b, seeds[i])
+            bad += 1
+    bad
+
+# Free pages made ready again and again while pieces go back.
+fn reserver(rounds int)
+    for _ in 0..rounds
+        gc.reserve(24)
+        time.sleep_ms(1)
+
+# How many of the reads did not bring back the text that was written.
+fn reader(path str, text str, rounds int) int
+    mut bad := 0
+    for _ in 0..rounds
+        got := fs.read_text(path) else ""
+        if got != text
+            bad += 1
+    bad
+
+# Lists that grow in place, into the free pages after them.
+fn grower(rounds int) int
+    mut bad := 0
+    for r in 0..rounds
+        mut long := block(8000, r)
+        for i in 8000..200000
+            long.push(i * 3 + r)
+        if not whole(long, r)
+            bad += 1
+    bad
+
+fn main()
+    task.set_threads(4)
+    mut lost := 0
+    text := "a line of a file read whole into fresh memory\n".repeat(20000)
+    path := "{fs.temp_dir()}/gc_lowpause_give_{proc.pid()}.txt"
+    fs.write_text(path, text) else return
+    for r in 0..6
+        low := holes(1000)
+        n := peak(100)
+        busy := r % 2 == 1
+        a := spawn taker(r, 200)
+        d := spawn reserver(10)
+        g := spawn grower(60)
+        e := spawn reader(path, text, 20)
+        mut more := 0
+        if busy
+            # No worker is idle: the threads that allocate give the pages back.
+            b := spawn taker(r + 1, 200)
+            c := spawn taker(r + 2, 200)
+            more = (b.wait() else -1) + (c.wait() else -1)
+        more += (e.wait() else -1) + (g.wait() else -1)
+        bad := taker(r + 3, 200) + (a.wait() else -1) + more
+        d.wait() else return
+        gc.reserve(0)
+        mut low_bad := 0
+        for i, b in low.enumerate()
+            if not whole(b, i)
+                low_bad += 1
+        spoiled := 100 - n + bad + low_bad
+        print("round {r}: {spoiled} spoiled")
+        lost += spoiled
+    fs.remove(path) else return
+    print(if lost == 0 then "STRESS GREEN" else "STRESS RED: {lost} blocks spoiled")

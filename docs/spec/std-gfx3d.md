@@ -98,7 +98,8 @@ GPU yet. *(ADR 1692)*
 show through: the color counts `alpha` and what is behind `1 - alpha`; 0 draws
 nothing and cannot be picked. See-through instances are drawn after the opaque
 ones, the farthest `at` first (`scene.draw_order()`), are hidden by nearer
-opaque surfaces and hide nothing. Of a see-through mesh only the front faces
+opaque surfaces and hide nothing; particles and soft edges come between them
+by distance (std.gfx3d.152), and `order` changes the order (std.gfx3d.154). Of a see-through mesh only the front faces
 show: those whose corners run anticlockwise on screen, as `box` and `extrude`
 build them. Two see-through instances that pass through each other are not
 sorted within. Opaque instances may be drawn in any order, so that those of one
@@ -178,7 +179,13 @@ kept within 1.55 of it. *(ADR 1692)*
 
 **std.gfx3d.20** — `renderer.update_mesh(handle, mesh)` replaces a mesh, on the
 GPU too, and `renderer.remove_mesh(handle)` frees it: instances that still name
-it draw and pick nothing. A handle is not given out again. *(ADR 1692)*
+it draw and pick nothing. A handle is not given out again. A frame that is
+still being drawn when its mesh or texture goes shows it as it was, and on
+Vulkan the program does not wait for that frame: the memory is let go once the
+card has finished with it, and the new mesh is copied to the card by the next
+frame's own commands. When the GPU has no room for the new mesh,
+`update_mesh` fails and the handle keeps the mesh it had. *(ADR 1692, ADR 1887,
+ADR 1888)*
 
 **std.gfx3d.138** — After `renderer.save_memory()` a renderer with a GPU keeps
 of each mesh, once the GPU has it, only its points, triangles, joints, weights,
@@ -299,8 +306,9 @@ channel of the weights (red, green, blue, alpha for the first to the fourth)
 times its own alpha; where nothing weighs, the first layer shows, and without
 `weights` they weigh the same. A channel without a layer is not counted. The
 mean takes the place of `texture`, so `color`, vertex colors, lights and shadows
-apply to it; `texture`, `normals` and `cutoff` are not used, and a see-through or
-bent instance is drawn without layers. The smaller sizes of a weight picture are
+apply to it, and `roughness` (std.gfx3d.52) lies over the mesh by its `uvs` as
+it does without layers; `texture`, `normals` and `cutoff` are not used, and a
+see-through or bent instance is drawn without layers. The smaller sizes of a weight picture are
 the plain mean of its numbers. A texture of layers cannot be updated, only
 removed. *(ADR 1692)*
 
@@ -380,8 +388,9 @@ fn main()
     print(gfx3d.grain(3, 7) < 1.0)
 ```
 
-**std.gfx3d.40** — `Scene.particles` are groups drawn after the items, in the
-list's order. Each `Particle` is a square of side `size` centered `at`, facing
+**std.gfx3d.40** — `Scene.particles` are groups drawn after the solid items, in
+the list's order, and among the see-through ones by distance
+(std.gfx3d.152). Each `Particle` is a square of side `size` centered `at`, facing
 the camera, in its `color` and `alpha` times its group's `texture` (color and
 alpha), unlit, hidden by nearer surfaces and hiding none. A group's particles
 are drawn farthest first, laid over what is behind by their alpha, or with `add`
@@ -573,7 +582,12 @@ of `tools/job3d/world.ail`); `renderer.prepare` makes them ahead
 picture, on the GPU too, and keeps its anisotropy. `renderer.remove_texture(handle)`
 frees it: instances that still name it are drawn as if they named none, for any
 of `texture`, `normals` and `roughness`. A handle is not given out again, and a
-removed one cannot be updated. *(ADR 1692)*
+removed one cannot be updated. On Vulkan a picture is copied to the GPU by the
+next frame's own commands, and neither call waits for it. `add_texture` and
+`update_texture` make the picture's smaller sizes in the call, some
+milliseconds for one of 1024 by 1024 pixels: during play make them in a task
+and use `add_prepared` or `update_prepared` (std.gfx3d.51). *(ADR 1692,
+ADR 1890)*
 
 **std.gfx3d.51** — `renderer.add_prepared(tex)` keeps a `gfx3d.Texture` and
 returns its handle, and `renderer.update_prepared(handle, tex)` replaces one, as
@@ -1266,7 +1280,8 @@ angle `h` kept within 90° of `lean`, `weight / 4` times the sum over both of
 pixel's shade is `max(1 - sum of open / sum of whole, 0) * strength`, so a
 flat open surface has none whichever way it faces. Against the ring, a face
 with shallow steps beside it, as a neck under a chin, keeps its light, and a
-crease keeps its shade. *(ADR 1802)*
+crease keeps its shade. So the ring suits wide scenes seen from afar, and
+`horizon` faces and anything close. *(ADR 1802)*
 
 ```ail rules=std.gfx3d.91
 use std.gfx3d
@@ -1497,7 +1512,7 @@ from any side. A GPU renderer may then leave out of the picture any item in
 view that stands wholly behind such boxes, and the picture is the same as
 with every item drawn. Only the picture's list is cut: a hidden item casts
 its shadow as before. A box counts only for an item that is opaque
-(`alpha` 1, no `cutoff`), has no `shader`, does not sway in the scene's wind
+(`alpha` 1, no `cutoff`, no `veil`), has no `shader`, does not sway in the scene's wind
 and whose mesh has no joints, and never where the view's near side cuts into
 it or the eye is inside it. An item is left out only when the box around it
 (std.gfx3d.11), with every corner in front of the eye, is behind solid boxes
@@ -2686,12 +2701,25 @@ shadows. `rain_open(map, rain_slot(square), x, y, z)` is how open to the
 rain a place is: the share of the 2 by 2 texels around it, counted as
 shadows count theirs (std.gfx3d.14), in which nothing lies more than
 `RAIN_BIAS` (0.2) above it; 1 outside the square, `RAIN_EDGE` (6) texels
-from its edge. A surface's wetness and its share of a puddle (std.gfx3d.82)
+from its edge. On a GPU a picture reads the drawing of that square that the
+picture before made, with the place the square had then, so that nothing
+waits for a drawing of its own picture; what moves under or over a cover
+moves its dry place, and the snow on it, one picture later. It reads its
+own where no picture before made one, as the first with rain, where the
+square is of another size or shape, where its middle went more than
+`COVER_STRIDE` (0.125) of `size / 2` since, as after a camera's jump, and
+with `RainCover.late` false. The cover ends at the edge of its own square
+where that is no more than 3 texels from the older one's. So with nothing
+under or over a cover moving, and a camera that stands or walks, the two
+pictures are the same, up to 1 level of 255 at a pixel here and there on
+Vulkan. The
+processor's renderer follows the same rule. The two drawings take 8 MB from
+the first picture with a cover on. A surface's wetness and its share of a puddle (std.gfx3d.82)
 are multiplied by it, so that covered ground is dry, has no puddle and no
 rings (std.gfx3d.83). Veils (std.gfx3d.68) are not covered. A scene without
 `rain_cover` is drawn by shaders without this code (`EXTRA_COVER`) with the
 map it had, as before to the bit; the renderers agree as closely as on
-shadows. *(ADR 1782)*
+shadows. *(ADR 1782, ADR 1882)*
 
 ```ail rules=std.gfx3d.85
 use std.gfx3d
@@ -2833,6 +2861,21 @@ which is the float itself for an item with none. A `Finish` with no more than
 `near` set changes no picture: the skin, cloth and hair it can hold are rules
 of their own. *(ADR 1800, ADR 1820)*
 
+What one person costs near the eye, on an M2 at 1920x1080 under the sun and its
+shadows: a head of 10,000 triangles with 16,000 of long loose hair, in
+milliseconds a frame while frames overlap. Lamps, fog and mirrors add to it, as
+they do to every material.
+
+| | 1.5 m away | 0.6 m away |
+|---|---|---|
+| The head and its hair, no finish | 0.19 | 0.35 |
+| Skin (std.gfx3d.92) | + 0.04 | + 0.09 |
+| Soft hair edges (std.gfx3d.113) | + 0.09 | + 0.17 |
+| The shine of strands (std.gfx3d.119) | + 0.03 | + 0.08 |
+
+Hair that fills the whole picture is another matter: soft edges take about 3 ms
+there, and the shine 1.
+
 ```ail rules=std.gfx3d.89
 use std.gfx3d
 
@@ -2918,8 +2961,9 @@ fn main()
 
 **std.gfx3d.113** — The soft edge of a cut-out, for hair. A solid cut-out
 (std.gfx3d.25) whose `finish` (std.gfx3d.89) has a `fringe`, from 0 to 1, is
-drawn as before, and then its soft edge: after every other item, those items
-once more, the furthest first by `Instance.at`. In that second draw a pixel
+drawn as before, and then its soft edge: after the solid items, those items
+once more, the furthest first by `Instance.at`, each in its place among the
+see-through items (std.gfx3d.152). In that second draw a pixel
 where the picture's alpha is under the `cutoff` and above 0 is laid over what
 is behind by `fringe_share`, which is
 `alpha / cutoff * fringe * finish_share(pixels, near)`, wherever nothing drawn
@@ -3168,7 +3212,8 @@ first frame after it is there whole; until then an item naming it is not
 drawn. `renderer.ready(handle)` says whether the next frame draws a mesh and
 `renderer.loading()` how many are still on their way. A mesh replaced by
 `update_mesh` while on its way arrives as the new one. The limit is a goal
-measured on the clock, not a promise: one piece may take longer. The CPU's
+measured on the clock, not a promise: one piece may take longer. On Vulkan the
+card's copying is counted by its bytes, as nothing waits for it (ADR 1888). The CPU's
 renderer takes no limit and hands every mesh over at once: `ready` is true and
 `loading` 0. *(ADR 1736)*
 
@@ -3218,7 +3263,10 @@ bytes, and `load(bytes)` gives the probes back, or `none`. A renderer takes a
 copy with `add_probes`, `update_probes` replaces it, and `Scene.probes` names
 it: where a box holds a place (up to half a spacing past its outer probes,
 fading out over the next), the probes' light stands in for the ambient light of
-lit items, items with a shader included. A scene without probes is drawn as
+lit items, items with a shader included. Only the light of the
+place is replaced: what an item gives off itself (`Instance.glow`) is added as
+without probes, and a mirrored sky (std.gfx3d.48) holds none of it. A scene
+without probes is drawn as
 before. A place in a cell that is not clean costs a graphics card more, so a
 game lays its grids inside its rooms where it can. *(ADR 1806)*
 
@@ -3235,6 +3283,17 @@ probes, so a frame can call it; the box may differ in size and place from the
 one the handle had. It fails with std.gfx3d.149 where `sides` or `share` have
 another length or the box does not fit, and with std.gfx3d.94 for a handle
 there is none of. *(ADR 1875)*
+
+**std.gfx3d.153** — On Metal, probes whose cells are all clean
+(std.gfx3d.94) are drawn with a mesh shader that does not hold the sum for the other
+cells, which costs a card time by being there. `probes.walled()` says whether
+a cell is not clean, or not yet traced; the renderer asks it of the probes it
+is given and picks the shader by itself, and both show the same picture for
+clean cells. Only `prepare` of a scene whose cells are all clean makes the
+pipelines without the sum, together with those that hold it, so a wall that
+goes up or comes down in play makes none, and a scene that has walls when it
+is prepared, or is drawn without `prepare`, pays nothing for them and keeps the
+sum. *(ADR 1885)*
 
 **std.gfx3d.95** — `Scene.grass` is a list of `Grass` fields, empty by
 default; a scene without one is drawn as before, to the bit and at the cost
@@ -3614,6 +3673,42 @@ false, which still means no shadow whatever `shows` says. Outside the item's
 own pixels a picture with the item for the shadow alone is the picture with
 the whole item. *(ADR 1816)*
 
+**std.gfx3d.128** — `Instance.edge_on`, 0 by default, leaves a cut-out
+(std.gfx3d.25) out of the camera's picture where it is seen almost edge-on: a
+picture on a card seen that flat smears into streaks. It is a sine, that of
+the angle between the surface and the line of sight, rounded to one of 1/32 to
+15/32 when over 0; 0.25, about 14 degrees, suits most plants. A pixel seen no steeper than that
+is left out whatever its alpha; from there to one and a half times it the
+cut-off rises from 1 down to the item's own and the pixel is covered in
+proportion (`gfx3d.edge_share`), so a card goes softly, its leaves shrinking,
+and one near the eye may go at one end only. A renderer without coverage
+leaves out what would be covered less than half. A soft edge (std.gfx3d.113)
+goes in the same proportion. The surface is that of the
+triangle as drawn, bent and swayed, and not that of its normals. Shadows,
+picking and hiding are as without it, and so is an item with no `cutoff`, a
+veil, a ground of layers and a sky. It suits cards that face all ways, as in a
+crown or a tuft: cards that all face one way are all gone from their edge.
+A scene without such an item pays nothing. One with it pays in every pixel of
+those cards: a wood with all its trees at 0.25 takes 0.80 ms more of a frame on
+an M2 at 1920x1080 (4.01 for 3.21), 0.13 ms on an RTX 3070 at 2560x1440. So
+give it to the trees that stand near, where the streaks show.
+*(ADR 1836)*
+
+```ail rules=std.gfx3d.128
+use std.gfx3d
+
+fn main()
+    leaves := gfx3d.Instance(
+        mesh: 0,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0x4a7a32,
+        cutoff: 0.5,
+        edge_on: 0.25,
+    )
+    step := leaves.edge_step()
+    print("{step} {[gfx3d.edge_share(step, s) for s in [0.1, 0.25, 0.3125, 0.375, 1.0]]}")   # 8 [0.0, 0.0, 0.5, 1.0, 1.0]
+```
+
 **std.gfx3d.110** — `Texture.blocks` is 0 for plain pictures, four bytes a
 pixel, or `BC7` or `BC5`: then each picture's `pixels` are its blocks of 4 by 4
 pixels, 16 bytes each, row by row, its `width` and `height` still in pixels.
@@ -3679,6 +3774,10 @@ of a patch seen from 5 to 150 units is within 8 levels of 255. The share is
 taken by how much grows there, the cover's alpha between its four nearest
 pixels (`Ground.cover_share`), so a path or bare earth of the cover keeps
 its colour, and so does a pixel outside every field's square or of a veil.
+What stands on the ground rather than being ground keeps its colour too
+(`Instance.stands(bends)`): a cut-out (`cutoff` over 0, without `layers`) and
+an item drawn by its mesh's bones. Other items take the ground's colour also
+while they fade or are see-through.
 A blade's foot, the colour blades sink to and their evened mean follow the
 same sums. In a wet scene (std.gfx3d.49) that ground, by the same share
 (`gfx3d.grass_lawn` gives both), holds no film of water, no puddle and no
@@ -3693,7 +3792,7 @@ taken as the blades are drawn. `Scene.lawned()` says whether any field
 does this; then the scene is drawn by the lit shaders with the effect
 `EXTRA_LAWN`, built ahead like the others (std.gfx3d.63), and a scene
 without such a field runs none of its code and draws the picture it drew.
-With `floor` 0 a field leaves the ground as it is drawn. *(ADR 1822)*
+With `floor` 0 a field leaves the ground as it is drawn. *(ADR 1822, 1893)*
 
 ```ail rules=std.gfx3d.115
 use std.gfx3d
@@ -4350,7 +4449,8 @@ shows from a depth of `HEAP_SKY` on is sky. Fog does not touch the clouds. The
 sides of a live environment (std.gfx3d.136) hold them, so shiny things mirror
 them, and so do mirrors that use the frame before (std.gfx3d.84); a `sky` or a
 still environment that is mirrored does not. A scene without them pays nothing and
-draws as before. *(ADR 1851)*
+draws as before. A card works a quarter of them out in each frame
+(std.gfx3d.151). *(ADR 1851)*
 
 ```ail rules=std.gfx3d.141
 use std.gfx3d
@@ -4361,6 +4461,37 @@ fn main()
     mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 0.0), gfx3d.v3(0.0, 20.0, -90.0), 55.0, 1.0), [], 0x90b0d0)
     scene.clouds = gfx3d.Clouds(picture: r.add_texture(gfx3d.cloud_picture()), cover: 0.4, height: 500.0, size: 2400.0, thick: 400.0)
     print(scene.heaped())
+```
+
+**std.gfx3d.151** — On a graphics card a frame works out a quarter of the small
+picture of the clouds with volume (std.gfx3d.141): one texel of each square of
+`HEAP_SIDE` (2) each way, the four in turn. The others come from the picture of
+the frame before, from the place where the same piece of cloud was then, as the
+camera and the wind moved it. Texels that were not in view then are smoothed from
+those worked out around them, until their turn comes. Nothing is mixed with older
+values: a view that stands still in still air is, from its first frame on, exactly
+the picture that is worked out whole.
+
+A frame works all of it out when there is no frame before of that size, when more
+than four of nine places spread over the view were not in view, when the eye went
+farther past the clouds than 0.02 of how far it is over or under their layer (so in
+every frame that moves inside it), when the sun's or the sky's light on them changed
+by more than 0.005 of itself (or of 0.2, if that is more), and when the clouds have
+another shape, height, size or picture. So a cut needs no word from the game, two
+views drawn in turns are both whole, and so are the sides of a live environment.
+
+`Clouds.quarters: false` works the whole picture out in each frame, as the software
+renderer always does. *(ADR 1879)*
+
+```ail rules=std.gfx3d.151
+use std.gfx3d
+
+fn main()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 2.0, 0.0), gfx3d.v3(0.0, 20.0, -90.0), 55.0, 1.0), [], 0x90b0d0)
+    scene.clouds = gfx3d.Clouds(picture: 0, height: 500.0, size: 2400.0, thick: 400.0)
+    if first := scene.heap_turn(1920, 1080, none)
+        if next := scene.heap_turn(1920, 1080, first.past)
+            print("{first.fill.len()} {next.fill.len()}")
 ```
 
 **std.gfx3d.145** — Where rain leaves water standing, a surface mirrors the
@@ -4524,4 +4655,79 @@ use std.gfx3d
 fn main()
     for step in gfx3d.level_steps()
         print("{step.name} {step.drawn}")
+```
+
+**std.gfx3d.152** — Particles (std.gfx3d.40) and the soft edges of cut-outs
+(std.gfx3d.113) are drawn in their place among the see-through items
+(std.gfx3d.11, std.gfx3d.68), so that a pane, smoke or water hides what is
+behind it. A particle, by its own `at`, and a soft edge, by its item's, come
+before the first see-through item that is nearer to the eye than they are; at
+the same distance they come after the item. Distance is what `draw_order` sorts
+by, so a large see-through item counts as standing at its `at`, and one that
+particles pass through has some of them wholly behind it and the rest wholly
+before it.
+
+- Between two see-through items the farthest soft edges come first. Particles
+  of one group stay in their order and groups in the list's. Of a soft edge and
+  particles with no see-through item between them, the particles farther than
+  the edge come first.
+- A frame draws particles in at most `CUTS_MOST`, 16, places, each with at most
+  one draw a group. When more see-through items and soft edges than that part
+  them, the 16 places nearest the eye are kept and every particle farther than
+  those is drawn in the farthest of them.
+- Particles nearer than every see-through item and soft edge are drawn last,
+  after falling rain and snow (std.gfx3d.116).
+- Items laid on others (`Veil.laid`) are drawn before all of these.
+
+A frame with no see-through item and no soft edge draws its particles once,
+after everything, and one with neither particles nor soft edges is drawn as
+before: the picture is the same to the bit. `scene.cuts(seen, swarm, height)`
+gives the places for a renderer, from the particles `scene.swarm_into` lays out.
+*(ADR 1883)*
+
+```ail rules=std.gfx3d.152
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    wall := r.add_mesh(gfx3d.box(4.0, 4.0, 0.1))
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    pane := gfx3d.Instance(mesh: wall, at: origin, color: 0x00ff00, alpha: 0.75)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 9.0), origin, 45.0, 1.0)
+    mut scene := gfx3d.scene(cam, [pane], 0x000000)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    # A red particle behind the pane, then in front of it.
+    for z in [-2.0, 2.0]
+        dot := gfx3d.Particle(at: gfx3d.v3(0.0, 0.0, z), size: 1.0, color: 0xff0000)
+        scene.particles = [gfx3d.Particles(points: [dot])]
+        img := r.render(scene, 64, 64)?
+        print("{z}: red {(img.pixel(32, 32) >> 24) & 255}")
+```
+
+**std.gfx3d.154** — `Instance.order`, 0 by default, is when an item is drawn
+among the see-through ones: those with the lowest number first, and those of one
+number by distance (std.gfx3d.11). It is for an item whose `at` says too little:
+a lake at -1 is under all the glass, smoke and particles that stand on it, near
+or far, and a glow at 1 is over them. Particles count as 0: they come after
+every item under 0 and before every one over 0. A soft edge (std.gfx3d.113) takes
+its item's number; a solid item is otherwise drawn as without one, and so is an
+item laid on others (`Veil.laid`). Solid surfaces still hide what is behind them,
+whatever its number. With every number 0 the picture is the same as before.
+`scene.sort_clear(mut items)` puts numbers of see-through items in this order.
+*(ADR 1886)*
+
+```ail rules=std.gfx3d.154
+use std.gfx3d
+
+fn main()
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    # The middle of a long lake is nearer than a pane at its far end.
+    lake := gfx3d.Instance(mesh: 0, at: origin, color: 0x204060, alpha: 0.8)
+    pane := gfx3d.Instance(mesh: 1, at: gfx3d.v3(0.0, 1.0, -20.0), color: 0xffffff, alpha: 0.3)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 30.0), origin, 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [lake, pane], 0x000000)
+    print("by distance: {scene.draw_order()}")
+    scene.items[0].order = -1
+    print("the lake first: {scene.draw_order()}")
 ```

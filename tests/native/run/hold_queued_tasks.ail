@@ -1,0 +1,38 @@
+## conc.par.30: tasks queued while `task.hold(true)` holds the workers start on as many threads as are
+## free, also once the held workers sleep. They used to run one after the other on one thread.
+use std.task
+use std.time
+
+## Keeps its thread until all `n` tasks run, for at most 2 seconds.
+fn one(begun Atomic[int], n int, late Atomic[int])
+    begun.add(1)
+    began := time.mono_ns()
+    while begun.load() < n
+        if time.since_ms(began) >= 2000
+            late.add(1)
+            return
+
+fn main() !
+    task.set_threads(4)
+    late := Atomic(0)
+    mut out := [0 for _ in 0..64]
+    task.hold(true)
+    for k in 0..20
+        par for i in 0..64
+            out[i] += i * k
+        # The held workers sleep after a millisecond with no region.
+        time.sleep_ms(5)
+        begun := Atomic(0)
+        g := TaskGroup()
+        for _ in 0..3
+            g.add(spawn one(begun, 3, late))
+        g.wait_all()?
+        if late.load() > 0
+            break
+    # A region that starts while they sleep wakes them.
+    time.sleep_ms(5)
+    par for i in 0..64
+        out[i] += 1
+    task.hold(false)
+    print("together: {late.load() == 0}")
+    print("last: {out[63]}")

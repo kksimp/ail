@@ -1391,6 +1391,7 @@ fn fill_triangle(
     lawn_fields List[gfx3d.Grass] = [],
     lawn_block List[float] = [],
     lawn_grounds List[gfx3d.Ground] = [],
+    stands bool = false,
     finishes List[gfx3d.Finish] = [],
     drinks (float, float) = (0.0, 0.0),
     snowfall float = 0.0,
@@ -1418,6 +1419,11 @@ fn fill_triangle(
     y1 := pixel(highest(a.y, b.y, c.y), h)
     # The pixels the item's `fade` leaves out (std.gfx3d.108).
     fading := item.fade_code()
+    # What is seen edge-on (std.gfx3d.128): the plane the triangle lies in.
+    edge_on := if veil == none then item.edge_step() else 0
+    mut plane := gfx3d.v3(0.0, 0.0, 0.0)
+    if edge_on > 0
+        plane = b.p.minus(a.p).cross(c.p.minus(a.p)).unit()
     # The corners the pictures are read by, moved in each pixel by a relief.
     mut ta := a
     mut tb := b
@@ -1509,14 +1515,29 @@ fn fill_triangle(
             # The picture's alpha where only a cut-out's soft edge is drawn
             # (std.gfx3d.113).
             mut edge_alpha := 0.0
+            # How much of a surface seen edge-on stays, and the cut-off it has.
+            mut stays := 1.0
+            mut edge_cut := item.cutoff
             if picture := tex
                 if item.cutoff > 0.0 and veil == none
                     u, v, level := placed(picture, a, b, c, area, cx, cy)
                     edge_alpha = sample_alpha(picture, u, v, level)
-                    if fringe
-                        if edge_alpha >= item.cutoff or edge_alpha <= 0.0
+                    if edge_on > 0
+                        spot := a.p
+                            .times(pa)
+                            .plus(b.p.times(pb))
+                            .plus(c.p.times(pc))
+                            .times(1.0 / (pa + pb + pc))
+                        share := gfx3d.edge_share(edge_on, plane.dot(camera.towards(spot)).abs())
+                        # Only its soft edge goes on under a half.
+                        if share <= 0.0 or (share < 0.5 and not fringe)
                             continue
-                    elif edge_alpha < item.cutoff
+                        stays = share
+                        edge_cut = 1.0 + (item.cutoff - 1.0) * share
+                    if fringe
+                        if edge_alpha >= edge_cut or edge_alpha <= 0.0
+                            continue
+                    elif edge_alpha < edge_cut
                         continue
                 tint = if row := item.dye_row then dyed(
                     picture,
@@ -1688,7 +1709,7 @@ fn fill_triangle(
             # The ground under grass (std.gfx3d.115), which holds no water.
             mut lawn := none
             mut lawn_share := 0.0
-            if lawn_block.len() > 0 and veil == none
+            if lawn_block.len() > 0 and veil == none and not stands
                 kept, part := gfx3d.grass_over(lawn_fields, lawn_block, lawn_grounds, at_world)
                 lawn = kept
                 lawn_share = part
@@ -2013,9 +2034,9 @@ fn fill_triangle(
                             share = gfx3d.fringe_share(
                                 finishes[first],
                                 edge_alpha,
-                                item.cutoff,
+                                edge_cut,
                                 detail / far,
-                            )
+                            ) * stays
                 px[at * 4] = mix(r, px[at * 4], share)
                 px[at * 4 + 1] = mix(g, px[at * 4 + 1], share)
                 px[at * 4 + 2] = mix(bl, px[at * 4 + 2], share)
@@ -2116,11 +2137,12 @@ fn shadow_map(
     scene gfx3d.Scene,
     squares List[gfx3d.ShadowStep],
     textures List[gfx3d.Texture],
+    roof Roof?,
 ) List[float]
     n := gfx3d.SHADOW_SIZE
     mut map := [1.0 for _ in 0..n * n]
     for square in squares
-        shadow_square(mut map, meshes, scene, square, textures)
+        shadow_square(mut map, meshes, scene, square, textures, n: gfx3d.SHADOW_SIZE)
     casting := scene.lamp_shadows()
     points := scene.lamps_in_order()
     for slot in 0..casting
@@ -2130,8 +2152,11 @@ fn shadow_map(
         for face in 0..6
             lamp_square(mut map, meshes, scene, textures, lamp, casting, slot, face)
     # What keeps the rain off, seen from above (std.gfx3d.85).
-    if q := scene.rain_square()
-        shadow_square(mut map, meshes, scene, q, textures)
+    if above := roof
+        q := above.square
+        for y in 0..q.side
+            for x in 0..q.side
+                map[(q.y + y) * n + q.x + x] = above.texels[y * q.side + x]
     map
 
 ## A corner of a triangle on its way into a lamp's square: clip x, y, z and w,
@@ -2274,15 +2299,29 @@ fn lamp_triangle(
             if z < map[y * n + x]
                 map[y * n + x] = z
 
-## Draws what casts into one square of the map (std.gfx3d.43).
+## What a frame reads of what keeps the rain off (std.gfx3d.85): the square
+## and its texels, row by row.
+pub struct Roof
+    pub square gfx3d.ShadowStep
+    pub texels List[float]
+
+## The rain's square of `scene` as this picture has it, `none` without one.
+pub fn roofed(meshes List[gfx3d.Mesh], scene gfx3d.Scene, textures List[gfx3d.Texture] = []) Roof?
+    square := scene.rain_square() else return none
+    mut texels := [1.0 for _ in 0..square.side * square.side]
+    shadow_square(mut texels, meshes, scene, square.laid_at(0, 0), textures, n: square.side)
+    Roof(square: square, texels: texels)
+
+## Draws what casts into one square of the map (std.gfx3d.43), whose rows are
+## `n` texels long.
 fn shadow_square(
     mut map List[float],
     meshes List[gfx3d.Mesh],
     scene gfx3d.Scene,
     square gfx3d.ShadowStep,
     textures List[gfx3d.Texture],
+    n int,
 )
-    n := gfx3d.SHADOW_SIZE
     lm := square.matrix
     half := 0.5 * square.side.to_float()
     left := square.x.to_float()
@@ -2642,6 +2681,7 @@ pub fn draw(
     eye float = 1.0,
     probed List[probes.Probes] = [],
     grounds List[gfx3d.Ground] = [],
+    roof Roof? = none,
 ) List[u8]
     requires w > 0 and h > 0
     px, _ := draw_deep(
@@ -2654,6 +2694,7 @@ pub fn draw(
         eye: eye,
         probed: probed,
         grounds: grounds,
+        roof: roof,
     )
     px
 
@@ -2850,6 +2891,7 @@ pub fn draw_deep(
     glass_depth List[float] = [],
     probed List[probes.Probes] = [],
     grounds List[gfx3d.Ground] = [],
+    roof Roof? = none,
 )(List[u8], List[float])
     requires w > 0 and h > 0
     # The camera's matrix, shaken in frame `count` of smoothing (std.gfx3d.70).
@@ -2873,7 +2915,12 @@ pub fn draw_deep(
     lm := if shadows then scene.light_matrix(meshes, boxes: boxes) else gfx3d.identity()
     squares := scene.shadow_squares(lm, meshes, boxes: boxes)
     slots := gfx3d.shadow_slots(squares)
-    map := if shadows then shadow_map(meshes, scene, squares, textures) else List[float]()
+    # The cover the picture reads: its own when the caller has none.
+    mut above := roof
+    if above == none and shadows
+        above = roofed(meshes, scene, textures: textures)
+    over := if found := above then found.square else none
+    map := if shadows then shadow_map(meshes, scene, squares, textures, above) else List[float]()
     knobs := scene.knobs()
     curve := scene.camera.depth_curve()
     # Water that mirrors follows the line through this frame (std.gfx3d.120).
@@ -2887,7 +2934,7 @@ pub fn draw_deep(
             if found := picture_of(textures, c.picture)
                 if not found.cube and found.more.len() == 0
                     cloudy = found
-    cover := if scene.covered() then gfx3d.rain_slot(scene.rain_square()) else List[float]()
+    cover := if scene.covered() then gfx3d.rain_slot(over) else List[float]()
     mut cones := List[float]()
     if scene.coned()
         cones = gfx3d.cone_block(light.points, most: scene.lamp_limit())
@@ -2930,20 +2977,30 @@ pub fn draw_deep(
     mut lawn_block := List[float]()
     if scene.lawned()
         lawn_block = scene.grass_block(grounds, [0 for _ in grounds], seen, eye: eye)
-    # The soft edges of cut-outs come last (std.gfx3d.113).
-    mut order := scene.draw_order()
-    firsts := order.len()
-    for n in scene.fringed(h.to_float())
-        order.push(n)
-    for turn in 0..order.len()
-        n := order[turn]
-        fringe := turn >= firsts
-        item := scene.items[n]
-        if item.mesh < 0 or item.mesh >= meshes.len() or not item.eyed()
-            continue
-        if creases != none and shaded_depth.len() == 0 and item.unshaded()
+    # What the camera sees, in the order it is drawn, and between the
+    # see-through items the soft edges of cut-outs and the particles
+    # (std.gfx3d.152).
+    order := [n for n in scene.draw_order() if in_sight(scene, meshes, boxes, n)]
+    mut swarm := gfx3d.Swarm()
+    scene.swarm_into(mut swarm)
+    cuts := scene.cuts(order, swarm, h.to_float())
+    mut steps := List[gfx3d.Part]()
+    mut next := 0
+    for n in order
+        if next < cuts.len() and cuts[next].before == n
+            steps.extend(cuts[next].parts)
+            next += 1
+        steps.push(gfx3d.Part(item: n, first: WHOLE))
+    if next < cuts.len() and cuts[next].before == gfx3d.AT_END
+        steps.extend(cuts[next].parts)
+        next += 1
+    for step in steps
+        n := step.item
+        fringe := n < 0 or step.first != WHOLE
+        item := scene.items[n.max(0)]
+        if creases != none and shaded_depth.len() == 0 and n >= 0 and item.unshaded()
             shaded_depth = depth
-        if (item.clear() and not scene.is_laid(n)) or fringe
+        if fringe or (item.clear() and not scene.is_laid(n))
             if grassy
                 grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm, cover)
                 grassy = false
@@ -2962,15 +3019,8 @@ pub fn draw_deep(
                 hazes = none
             if looks and solid.len() == 0
                 solid = px
-        unposed, far := boxes[item.mesh]
-        low, high := item.reach(
-            meshes[item.mesh].skinned(),
-            unposed,
-            far,
-            wind: scene.wind,
-            stemmed: meshes[item.mesh].stemmed(),
-        )
-        if not scene.camera.sees(item.model(), low, high)
+        if n < 0
+            sparkle(mut px, depth, scene, swarm, step, textures, w, h, seen)
             continue
         mesh, model := blown(scene, item, meshes[item.mesh].posed(item.joints()), seen: seen)
         # A mark is drawn a little nearer than it is (std.gfx3d.131).
@@ -2981,6 +3031,7 @@ pub fn draw_deep(
         # A veil takes no shader and no layers (std.gfx3d.68).
         soft := scene.veil_of(n)
         painter := if soft == none then shader_of(shaders, item.shader) else none
+        stands := item.stands(item.is_posed() and meshes[item.mesh].skinned())
         normals := picture_of(textures, item.normals)
         roughness := picture_of(textures, item.roughness)
         for t in 0..mesh.indices.len() / 3
@@ -3038,9 +3089,12 @@ pub fn draw_deep(
                     cones: cones,
                     many: many,
                     probed: probed,
-                    lawn_fields: (if lawn_block.len() > 0 then scene.grass else []),
+                    # Read only with a block. Lists chosen by an `if` here would
+                    # be copied for each triangle, all heights of a ground too.
+                    lawn_fields: scene.grass,
                     lawn_block: lawn_block,
-                    lawn_grounds: (if lawn_block.len() > 0 then grounds else []),
+                    lawn_grounds: grounds,
+                    stands: stands,
                     finishes: scene.finishes,
                     drinks: scene.soaks(item),
                     snowfall: scene.snow_cover,
@@ -3065,12 +3119,37 @@ pub fn draw_deep(
         shine_air(mut px, depth, block, scene, map, slots, lm, w, h)
     if block := hazes
         glow_air(mut px, depth, block, scene, w, h, light, map)
-    shower(mut px, depth, scene, w, h, seen, map)
-    splashed(mut px, depth, scene, w, h, seen, map)
-    sparkle(mut px, depth, scene, textures, w, h, seen)
+    shower(mut px, depth, scene, w, h, seen, map, over)
+    splashed(mut px, depth, scene, w, h, seen, map, over)
+    if next < cuts.len()
+        for part in cuts[next].parts
+            sparkle(mut px, depth, scene, swarm, part, textures, w, h, seen)
     if block := scene.bloom_block(w, h)
         glow(mut px, block, w, h)
     (px, depth)
+
+## Of a step of a frame, that the whole item is drawn and not its soft edge.
+WHOLE := -2
+
+## Whether item `n` is for the camera's picture and may be in it.
+fn in_sight(
+    scene gfx3d.Scene,
+    meshes List[gfx3d.Mesh],
+    boxes List[(gfx3d.Vec3, gfx3d.Vec3)],
+    n int,
+) bool
+    item := scene.items[n]
+    if item.mesh < 0 or item.mesh >= meshes.len() or not item.eyed()
+        return false
+    unposed, far := boxes[item.mesh]
+    low, high := item.reach(
+        meshes[item.mesh].skinned(),
+        unposed,
+        far,
+        wind: scene.wind,
+        stemmed: meshes[item.mesh].stemmed(),
+    )
+    scene.camera.sees(item.model(), low, high)
 
 fn shader_of(shaders List[gfx3d.Shader], handle int?) gfx3d.Shader?
     at := handle else return none
@@ -3088,11 +3167,12 @@ fn shower(
     h int,
     seen gfx3d.Mat4,
     map List[float],
+    over gfx3d.ShadowStep?,
 )
     count := scene.fallen()
     if count == 0
         return
-    block := scene.rain_block(seen, w, h)
+    block := scene.rain_block(seen, w, h, roof: over)
     for i in 0..count
         drop := gfx3d.rain_drop(block, i, map: map) else continue
         ux := drop.bx - drop.ax
@@ -3134,11 +3214,12 @@ fn splashed(
     h int,
     seen gfx3d.Mat4,
     map List[float],
+    over gfx3d.ShadowStep?,
 )
     count := scene.splash_count()
     if count == 0 or map.len() == 0
         return
-    block := scene.rain_block(seen, w, h)
+    block := scene.rain_block(seen, w, h, roof: over)
     m := seen.m
     for i in 0..count
         ring := gfx3d.rain_splash(block, i, map) else continue
@@ -3147,12 +3228,12 @@ fn splashed(
         color := [byte_of(ring.color.x), byte_of(ring.color.y), byte_of(ring.color.z)]
         # The drops, each a soft square of 3 pixels.
         for q in ring.drops
-            over := m[3] * q.x + m[7] * q.y + m[11] * q.z + m[15]
-            if not (over > 0.05)
+            deep := m[3] * q.x + m[7] * q.y + m[11] * q.z + m[15]
+            if not (deep > 0.05)
                 continue
-            sx := ((m[0] * q.x + m[4] * q.y + m[8] * q.z + m[12]) / over + 1.0) * 0.5 * w.to_float()
-            sy := (1.0 - (m[1] * q.x + m[5] * q.y + m[9] * q.z + m[13]) / over) * 0.5 * h.to_float()
-            sz := (m[2] * q.x + m[6] * q.y + m[10] * q.z + m[14]) / over
+            sx := ((m[0] * q.x + m[4] * q.y + m[8] * q.z + m[12]) / deep + 1.0) * 0.5 * w.to_float()
+            sy := (1.0 - (m[1] * q.x + m[5] * q.y + m[9] * q.z + m[13]) / deep) * 0.5 * h.to_float()
+            sz := (m[2] * q.x + m[6] * q.y + m[10] * q.z + m[14]) / deep
             for y in pixel(sy - 1.5, h)..pixel(sy + 2.5, h)
                 for x in pixel(sx - 1.5, w)..pixel(sx + 2.5, w)
                     qx := (x.to_float() + 0.5 - sx) / 1.5
@@ -3168,10 +3249,10 @@ fn splashed(
         for dx, dz in [(0.0, 0.0), (r, 0.0), (0.0, r)]
             x := p.x + dx
             z := p.z + dz
-            over := m[3] * x + m[7] * p.y + m[11] * z + m[15]
-            if not (over > 0.05)
+            deep := m[3] * x + m[7] * p.y + m[11] * z + m[15]
+            if not (deep > 0.05)
                 break
-            ends.push((((m[0] * x + m[4] * p.y + m[8] * z + m[12]) / over + 1.0) * 0.5 * w.to_float(), (1.0 - (m[1] * x + m[5] * p.y + m[9] * z + m[13]) / over) * 0.5 * h.to_float(), (m[2] * x + m[6] * p.y + m[10] * z + m[14]) / over))
+            ends.push((((m[0] * x + m[4] * p.y + m[8] * z + m[12]) / deep + 1.0) * 0.5 * w.to_float(), (1.0 - (m[1] * x + m[5] * p.y + m[9] * z + m[13]) / deep) * 0.5 * h.to_float(), (m[2] * x + m[6] * p.y + m[10] * z + m[14]) / deep))
         if ends.len() != 3 or ends[0].2 < 0.0
             continue
         mid := ends[0]
@@ -3199,77 +3280,72 @@ fn splashed(
                 for k, c in color.enumerate()
                     px[at * 4 + k] = mix(c, px[at * 4 + k], ring.alpha * share)
 
-## Draws the scene's particles over the items (std.gfx3d.40): each a rectangle
-## on the screen at one depth, hidden by what is nearer and hiding nothing.
+## Draws the particles `part` of `swarm` (std.gfx3d.40): each a rectangle on
+## the screen at one depth, hidden by what is nearer and hiding nothing.
 fn sparkle(
     mut px List[u8],
     depth List[float],
     scene gfx3d.Scene,
+    swarm gfx3d.Swarm,
+    part gfx3d.Part,
     textures List[gfx3d.Texture],
     w int,
     h int,
     seen gfx3d.Mat4,
 )
-    records, groups := scene.sparks()
-    if groups.len() == 0
-        return
     right, up := scene.camera.axes()
     m := seen.m
-    packed := bytes.from_list(records)
-    mut n := 0
-    for group in groups
-        tex := picture_of(textures, group.texture)
-        for _ in 0..group.count
-            values := [packed.f32_le(n * gfx3d.PARTICLE_BYTES + k * 4) for k in 0..12]
-            n += 1
-            half := values[3] * 0.5
-            center := gfx3d.v3(values[0], values[1], values[2])
-            mid := clip_of(m, center)
-            # The square faces the camera, so all of it is at its center's depth.
-            if mid.3 <= 0.0 or mid.2 < 0.0 or mid.2 > mid.3
+    group := swarm.groups[part.group]
+    tex := picture_of(textures, group.texture)
+    for n in part.first..part.first + part.count
+        values := [swarm.records.f32_le(n * gfx3d.PARTICLE_BYTES + k * 4) for k in 0..12]
+        half := values[3] * 0.5
+        center := gfx3d.v3(values[0], values[1], values[2])
+        mid := clip_of(m, center)
+        # The square faces the camera, so all of it is at its center's depth.
+        if mid.3 <= 0.0 or mid.2 < 0.0 or mid.2 > mid.3
+            continue
+        z := mid.2 / mid.3
+        a := clip_of(m, center.minus(right.times(half)).plus(up.times(half)))
+        c := clip_of(m, center.plus(right.times(half)).minus(up.times(half)))
+        left := (a.0 / a.3 + 1.0) * 0.5 * w.to_float()
+        top := (1.0 - a.1 / a.3) * 0.5 * h.to_float()
+        wide := (c.0 / c.3 + 1.0) * 0.5 * w.to_float() - left
+        tall := (1.0 - c.1 / c.3) * 0.5 * h.to_float() - top
+        if not (wide > 0.0 and tall > 0.0)
+            continue
+        mut level := 0.0
+        if picture := tex
+            across := picture.levels[0].width.to_float() / wide
+            down := picture.levels[0].height.to_float() / tall
+            level = level_of((across * across).max(down * down))
+        for y in pixel(top - 0.5, h)..pixel(top + tall + 0.5, h)
+            v := (y.to_float() + 0.5 - top) / tall
+            if v < 0.0 or v >= 1.0
                 continue
-            z := mid.2 / mid.3
-            a := clip_of(m, center.minus(right.times(half)).plus(up.times(half)))
-            c := clip_of(m, center.plus(right.times(half)).minus(up.times(half)))
-            left := (a.0 / a.3 + 1.0) * 0.5 * w.to_float()
-            top := (1.0 - a.1 / a.3) * 0.5 * h.to_float()
-            wide := (c.0 / c.3 + 1.0) * 0.5 * w.to_float() - left
-            tall := (1.0 - c.1 / c.3) * 0.5 * h.to_float() - top
-            if not (wide > 0.0 and tall > 0.0)
-                continue
-            mut level := 0.0
-            if picture := tex
-                across := picture.levels[0].width.to_float() / wide
-                down := picture.levels[0].height.to_float() / tall
-                level = level_of((across * across).max(down * down))
-            for y in pixel(top - 0.5, h)..pixel(top + tall + 0.5, h)
-                v := (y.to_float() + 0.5 - top) / tall
-                if v < 0.0 or v >= 1.0
+            for x in pixel(left - 0.5, w)..pixel(left + wide + 0.5, w)
+                u := (x.to_float() + 0.5 - left) / wide
+                at := y * w + x
+                if u < 0.0 or u >= 1.0 or z >= depth[at]
                     continue
-                for x in pixel(left - 0.5, w)..pixel(left + wide + 0.5, w)
-                    u := (x.to_float() + 0.5 - left) / wide
-                    at := y * w + x
-                    if u < 0.0 or u >= 1.0 or z >= depth[at]
-                        continue
-                    mut texel := gfx3d.v3(1.0, 1.0, 1.0)
-                    mut alpha := values[7]
-                    if picture := tex
-                        texel = sample(picture, u, v, level)
-                        alpha *= sample_alpha(picture, u, v, level)
-                    keep := values[11]
-                    shown := [
-                        byte_of(texel.x * values[4] * keep + values[8]),
-                        byte_of(texel.y * values[5] * keep + values[9]),
-                        byte_of(texel.z * values[6] * keep + values[10]),
-                    ]
-                    for k, color in shown.enumerate()
-                        under := px[at * 4 + k]
-                        if group.add
-                            sum := under.to_int()
-                                + (color.to_int().to_float() * alpha + 0.5).to_int()
-                            px[at * 4 + k] = sum.min(255).to_u8()
-                        else
-                            px[at * 4 + k] = mix(color, under, alpha)
+                mut texel := gfx3d.v3(1.0, 1.0, 1.0)
+                mut alpha := values[7]
+                if picture := tex
+                    texel = sample(picture, u, v, level)
+                    alpha *= sample_alpha(picture, u, v, level)
+                keep := values[11]
+                shown := [
+                    byte_of(texel.x * values[4] * keep + values[8]),
+                    byte_of(texel.y * values[5] * keep + values[9]),
+                    byte_of(texel.z * values[6] * keep + values[10]),
+                ]
+                for k, color in shown.enumerate()
+                    under := px[at * 4 + k]
+                    if group.add
+                        sum := under.to_int() + (color.to_int().to_float() * alpha + 0.5).to_int()
+                        px[at * 4 + k] = sum.min(255).to_u8()
+                    else
+                        px[at * 4 + k] = mix(color, under, alpha)
 
 ## One point of a blade on the screen: pixel position, depth and color.
 struct Tip

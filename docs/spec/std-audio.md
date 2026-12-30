@@ -739,6 +739,8 @@ fn main() !
         print("no audio device: {err.kind}")
         return
     device.close(move c)
+```
+
 ```ail rules=std.audio.45
 use std.audio.fft
 fn main()

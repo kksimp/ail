@@ -1,0 +1,24 @@
+# A C callback in a program that starts no tasks (ffi.cb.4, ADR 1877): it links the runtime without the scheduler.
+use std.mem
+
+extern c fn qsort(base *int, n u64, size u64, cmp fn(*int, *int) i32)
+
+fn compare(a *int, b *int) i32
+    mut d := 0
+    unsafe
+        d = a.read() - b.read()
+    if d < 0
+        return (-1).to_i32()
+    (if d > 0 then 1 else 0).to_i32()
+
+fn main()
+    unsafe
+        p := mem.alloc(3, 0)
+        p.write(19)
+        p.offset(1).write(3)
+        p.offset(2).write(7)
+        qsort(p, 3, 8, compare)
+        print(p.read())
+        print(p.offset(2).read())
+        print(mem.c_fn(compare).is_null())
+        mem.free(p)

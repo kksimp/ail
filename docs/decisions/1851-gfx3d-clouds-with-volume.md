@@ -4,6 +4,7 @@
 - Date: 2026-12-26
 - Decided by: AI (delegated, ADR 0076)
 - Spec: std.gfx3d.141, std.gfx3d.124
+- Amended by: [ADR 1879](1879-gfx3d-clouds-a-quarter-a-frame.md)
 
 ## Context
 

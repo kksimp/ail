@@ -52,6 +52,9 @@ pub struct Renderer
     before_w int = 0
     ## How many frames smoothing over frames has drawn since a cut.
     before_count int = 0
+    ## The rain's square as the last frame drew it, and what is known of it.
+    roof soft.Roof? = none
+    cover_keep gfx3d.CoverKeep
     before_vp gfx3d.Mat4? = none
     ## The camera matrix of the last frame drawn with motion blur
     ## (std.gfx3d.80).
@@ -137,7 +140,15 @@ pub fn open() Renderer
 
 ## The CPU rasteriser.
 pub fn software() Renderer
-    Renderer(meshes: [], textures: [], gone: Map[int, bool](), gpu: none, vk: none, last: none)
+    Renderer(
+        meshes: [],
+        textures: [],
+        gone: Map[int, bool](),
+        gpu: none,
+        vk: none,
+        last: none,
+        cover_keep: gfx3d.CoverKeep(),
+    )
 
 ## Why `open` gave the CPU though a GPU was asked for: what Metal or Vulkan
 ## said. Empty when the renderer is the GPU's, or the CPU's by choice
@@ -160,6 +171,7 @@ pub fn open_gpu() Renderer ! RenderError
             gpu: made,
             vk: none,
             last: none,
+            cover_keep: gfx3d.CoverKeep(),
             late_warn: late,
         )
     other := vulkan.open() else err
@@ -171,6 +183,7 @@ pub fn open_gpu() Renderer ! RenderError
         gpu: none,
         vk: other,
         last: none,
+        cover_keep: gfx3d.CoverKeep(),
         late_warn: late,
     )
 
@@ -312,14 +325,6 @@ pub fn Renderer.save_memory(mut self, picking bool = true)
 ## Replaces the mesh of `handle`, on the GPU too (std.gfx3d.20).
 pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
     requires handle >= 0 and handle < self.meshes.len()
-    if handle < self.spans.len()
-        self.spans[handle] = -1.0
-    # One that was let go of before stays so: the GPU is given `mesh` below.
-    if handle < self.lightened
-        self.meshes[handle] = self.kept(mesh)
-    else
-        self.meshes[handle] = mesh
-        self.await(handle)
     if gpu := self.gpu
         mut device := gpu
         device.replace(handle, mesh)
@@ -337,6 +342,15 @@ pub fn Renderer.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
         self.vk = other
     if failed
         return RenderError(why: why)
+    # After the GPU: one it had no room for leaves the old mesh in place.
+    if handle < self.spans.len()
+        self.spans[handle] = -1.0
+    # One that was let go of before stays so.
+    if handle < self.lightened
+        self.meshes[handle] = self.kept(mesh)
+    else
+        self.meshes[handle] = mesh
+        self.await(handle)
 
 ## Frees the mesh of `handle`; instances that still name it draw nothing
 ## (std.gfx3d.20).
@@ -405,7 +419,9 @@ pub fn Renderer.add_shader(mut self, shader gfx3d.Shader) int ! RenderError
     self.shaders.len() - 1
 
 ## Keeps `img` and returns the handle an `Instance.texture` names it by
-## (std.gfx3d.17). It is uploaded to the GPU once.
+## (std.gfx3d.17). It is uploaded to the GPU once. Its smaller sizes are made in
+## this call, some milliseconds for a picture of 1024 by 1024: during play make
+## them in a task with `gfx3d.texture(img)` and call `add_prepared`.
 pub fn Renderer.add_texture(mut self, img image.Image, anisotropy int = 1) int
     self.textures.push(gfx3d.texture(img, anisotropy: anisotropy))
     self.textures.len() - 1
@@ -787,7 +803,7 @@ LATE_NAMES := [
     "many lamps",
     "a finish",
     "contact shadows",
-    "light near by",
+    "walls between light probes",
     "dithering",
     "light probes",
     "ground under grass",
@@ -799,6 +815,7 @@ LATE_NAMES := [
     "a fine relief",
     "drops on a surface",
     "snow",
+    "cards seen edge-on",
 ]
 
 ## What of `scene` needs pipelines of its own, in words.
@@ -1339,7 +1356,8 @@ pub fn Renderer.release_ground(mut self, handle int)
     self.set_ground(handle, gfx3d.no_ground())
 
 ## Replaces the picture of the texture `handle`, on the GPU too; its anisotropy
-## stays (std.gfx3d.30).
+## stays (std.gfx3d.30). It makes the smaller sizes as `add_texture` does; during
+## play use `update_prepared`.
 pub fn Renderer.update_texture(mut self, handle int, img image.Image) ! RenderError
     requires handle >= 0 and handle < self.textures.len()
     if self.gone.contains(handle)
@@ -1405,10 +1423,10 @@ pub fn Renderer.update_prepared(mut self, handle int, tex gfx3d.Texture) ! Rende
 pub fn Renderer.remove_texture(mut self, handle int) ! RenderError
     requires handle >= 0 and handle < self.textures.len()
     blank := image.Image(width: 1, height: 1, pixels: bytes.from_list([255.to_u8() for _ in 0..4]))
-    self.put_texture(handle, gfx3d.texture(blank))?
+    self.put_texture(handle, gfx3d.texture(blank), gone: true)?
     self.gone[handle] = true
 
-fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture) ! RenderError
+fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture, gone bool = false) ! RenderError
     self.textures[handle] = if handle < self.bared then bare(tex) else tex
     if gpu := self.gpu
         mut device := gpu
@@ -1418,9 +1436,14 @@ fn Renderer.put_texture(mut self, handle int, tex gfx3d.Texture) ! RenderError
     mut failed := false
     if found := self.vk
         mut other := found
-        other.replace_texture(handle, tex) else err
-            failed = true
-            why = err.why
+        if gone
+            other.remove_texture(handle, tex) else err
+                failed = true
+                why = err.why
+        else
+            other.replace_texture(handle, tex) else err
+                failed = true
+                why = err.why
         self.vk = other
     if failed
         return RenderError(why: why)
@@ -1774,7 +1797,7 @@ pub fn Renderer.update_open_probes(
     head, size, texels := probes.open_card(g, sides, share)
     if found := self.gpu
         mut device := found
-        device.hold_probes(handle, head, size, texels)
+        device.hold_probes(handle, head, size, texels, walls: false)
         self.gpu = device
     if found := self.vk
         mut other := found
@@ -1788,9 +1811,10 @@ fn Renderer.card_probes(mut self, handle int)
     # Before the device is taken out, which a read of the renderer would copy.
     w, h, d, texels := self.held_probes[handle].sampled()
     floats := self.held_probes[handle].packed()
+    walls := self.held_probes[handle].walled()
     if found := self.gpu
         mut device := found
-        device.hold_probes(handle, floats, (w, h, d), texels)
+        device.hold_probes(handle, floats, (w, h, d), texels, walls: walls)
         self.gpu = device
     if found := self.vk
         mut other := found
@@ -1826,6 +1850,13 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
     streak := scene.motion_block(self.moved_vp, w, h)
     if scene.motion != none
         self.moved_vp = scene.camera.view_proj
+    # What keeps the rain off as the frame before had it (std.gfx3d.85), and
+    # this frame's own for the next.
+    mut roof := none
+    if square := scene.turn_cover(mut self.cover_keep)
+        now := soft.roofed(self.meshes, scene, textures: self.textures)
+        roof = if self.cover_keep.read == self.cover_keep.turn then now else self.roof
+        self.roof = now
     # Whether the next frame follows lines through this one (std.gfx3d.84, .90).
     keeps := scene.mirror_frame != none or scene.light.contact_walk() > 0.0
     if not keeps and self.glass.len() > 0
@@ -1845,6 +1876,7 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             eye: eye,
             probed: probed,
             grounds: self.grounds,
+            roof: roof,
         )
     else
         if how := scene.smoothing
@@ -1867,6 +1899,7 @@ fn Renderer.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             glass_depth: self.glass_depth,
             probed: probed,
             grounds: self.grounds,
+            roof: roof,
         )
         if keeps
             self.glass = now

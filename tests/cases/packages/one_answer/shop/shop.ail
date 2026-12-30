@@ -1,0 +1,65 @@
+# mod.unit.7, ADR 1868: what a file may write as the program, it may write as a module that a program imports.
+pub error struct Missing
+    name str
+
+pub error enum Parse
+    Bad(at int)
+    Empty
+
+struct Point
+    x int
+    y int
+
+pub trait Named
+    fn name(self) str
+
+struct Shop
+    n int
+
+impl Named for Shop
+    fn name(self) str
+        "shop {self.n}"
+
+fn find(n int) int ! Missing | Parse
+    if n == 0
+        return Missing(name: "zero")
+    if n == 1
+        return Parse.Bad(at: 7)
+    if n == 2
+        return Parse.Empty
+    n
+
+## `match` on a union of the module's own error types (err.match.1).
+pub fn told(n int) str
+    v := find(n) else e
+        return match e
+            Missing => "missing {e.name}"
+            Parse.Bad(at) => "bad at {at}"
+            Parse.Empty => "empty"
+    "{v}"
+
+fn made(n int) Point
+    Point(x: n, y: n * 2)
+
+## A pattern that names the module's own struct (expr.match.14).
+pub fn place(n int) str
+    match made(n)
+        Point(x: 0) => "origin"
+        Point(x, y) => "{x},{y}"
+
+fn told_name(x any Named) str
+    x.name()
+
+## `any` with the module's own trait (trait.any.1).
+pub fn names() str
+    xs := List[any Named]()
+    "{told_name(Shop(n: 3))} {xs.len()}"
+
+fn drop_file(n int)
+    print("drop {n}")
+
+@fixture("drop_file") fn made_file() int
+    4
+
+@test @needs("made_file") fn uses_file(made_file int)
+    assert_eq(made_file, 4)

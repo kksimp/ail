@@ -81,6 +81,14 @@ the trait's file says, also for a type of another file. *(ADR 1842)*
 ```ail pkg=names_leak_import tool=check,DIR status=2 expect=`words` rules=mod.unit.6
 ```
 
+**mod.unit.7** — A file has the same errors whether it is the root module or a
+module that a program imports, and whether the program calls it or not. Only a
+rule that itself speaks of the root module (`mod.main.1`) or of the program's
+main file (`expr.bind.14`) depends on it. *(ADR 1868)*
+
+```ail pkg=one_answer_errors tool=check,DIR status=2 expect=ct.derive.4 rules=mod.unit.7
+```
+
 ```ail skip=context rules=mod.unit.2,mod.unit.5
 geometry/          ail run geometry
     main.ail       use geo         (the root module: main.ail and extra.ail)
@@ -231,6 +239,8 @@ compile-time error at its position in the manifest. *(ADR 0230)*
 ```
 
 ```
+```
+
 ```ail skip=context rules=mod.pkg.1,mod.pkg.2,mod.pkg.3
 package notes caps fs
 dep geo path ../geo caps fs
@@ -273,6 +283,8 @@ imports it, it resolves its own imports and manifest (`mod.pkg.3`), and its
 ```
 
 ```
+```
+
 ```ail skip=context rules=mod.pkg.6
 package notes
 dep geo git "https://example.com/geo.git" tag v1.2 caps fs
@@ -384,6 +396,8 @@ prints the line of the package in the current directory as one JSON object, with
 ```
 
 ```
+```
+
 ```ail skip=context rules=mod.pkg.13
 package allium gc low-pause
 ```
