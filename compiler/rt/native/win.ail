@@ -170,8 +170,8 @@ fn win_dir_slot(h int) int
             return s
     0
 
-## Remember directory `h`, opened from the wide path in `w`.
-fn win_dir_add(h int, w int) bool
+## Remember directory `h`, opened from the wide path in `w`: 0, or a negative `errno`.
+fn win_dir_add(h int, w int) int
     base := os_scratch(OS_WIN_DIRS)
     for i in 0..WIN_DIR_SLOTS
         s := base + WIN_DIR_SIZE * i
@@ -182,6 +182,10 @@ fn win_dir_add(h int, w int) bool
             mut n := 0
             while win_unit(w, n) != 0 and n < 400
                 n += 1
+            # A longer path does not fit in the slot: no listing at all, rather than one of a path cut short.
+            if win_unit(w, n) != 0
+                store64(s, 0)
+                return -36
             copy_bytes(s + 24, w, 2 * n)
             mut o := n
             if n > 0 and win_unit(w, n - 1) != 92
@@ -189,8 +193,8 @@ fn win_dir_add(h int, w int) bool
                 o += 1
             win_put16(s + 24, o, 42)
             win_put16(s + 24, o + 1, 0)
-            return true
-    false
+            return 0
+    -24
 
 fn win_dir_drop(s int)
     f := load64(s + 8)
@@ -231,9 +235,10 @@ fn win_open(path int, flags int, mode int) int
         if not dir
             import_call("CloseHandle", h, 0, 0, 0)
             return -20
-        if not win_dir_add(h, w)
+        added := win_dir_add(h, w)
+        if added < 0
             import_call("CloseHandle", h, 0, 0, 0)
-            return -24
+            return added
     elif flags.bit_and(1024) != 0
         import_call("SetFilePointerEx", h, 0, 0, 2)
     h
@@ -374,10 +379,13 @@ fn win_getdents(fd int, buf int, n int) int
             f := import_call("FindFirstFileW", s + 24, data, 0, 0)
             if f == -1
                 code := import_call("GetLastError", 0, 0, 0, 0)
+                e := win_err()
                 store64(s + 16, 2)
-                if code == 2 or code == 18
+                # Only the root of an empty drive has no entry at all (`C:\*`): any other directory holds `.`. For one of
+                # those "file not found" means that its path is too long, and saying "empty" would lose its files.
+                if code == 18 or code == 2 and win_unit(s + 24, 4) == 0
                     break
-                return win_err()
+                return if code == 2 then -36 else e
             store64(s + 8, f)
             store64(s + 16, 1)
         elif st == 3

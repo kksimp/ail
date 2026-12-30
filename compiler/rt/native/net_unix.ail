@@ -129,7 +129,10 @@ fn net_connect_unix_within(path str, ms int, at str) int
     if ms <= 0
         return net_fail(url, "other", "a timeout is at least 1 millisecond, not {ms}", at)
     pol_fs(path, true, "net.connect_unix")
-    fd := nu_dial(path, ms)
+    mut fd := nu_dial(path, ms)
+    if fd == -111 and target() == 3 and os_access(os_cstr(OS_PATH_A, path)) == -2
+        # Winsock refuses a connect to a path with no file, too.
+        fd = -2
     if fd == NU_TIMEOUT
         return net_fail(url, "timed_out", "can't connect to {url}: connection timed out", at)
     if fd == -2
