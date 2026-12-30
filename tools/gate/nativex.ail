@@ -321,16 +321,16 @@ fn cores() int
         return 1
     n
 
-## One chunk of the executables suite as its own process (`--chunk`): it builds the chunk
-## with one `build-many`, and matches each program against its golden (`nx_worker`).
+## One chunk of the executables suite as its own process: `--chunk FILE`, where the file's lines are the target, the
+## runner, the chunk's number, the scratch folder, the root and then the programs. It builds the chunk with one
+## `build-many`, and matches each program against its golden (`nx_worker`).
 fn chunk_main(args List[str])
-    target := if args[1] == "-" then "" else args[1]
-    runner := if args[2] == "-" then "" else args[2]
-    k := args[3].to_int() else 0
-    tmp := args[4]
-    root := args[5]
-    chunk := args[6..]
-    nx_worker(chunk, k, target, runner, root, tmp)
+    f := slurp(args[1]).lines()
+    if f.len() < 6
+        io.eprint("no programs in {args[1]}")
+        io.exit(2)
+    k := f[2].to_int() else 0
+    nx_worker(f[5..], k, f[0], f[1], f[4], f[3])
 
 fn Run.executables(mut self, target str, runner str)
     mut cases := list_ext("tests/native/run", ".ail")
@@ -412,21 +412,19 @@ fn Run.executables(mut self, target str, runner str)
     mut k := 0
     for chunk in chunks
         if chunk.len() > 0
-            argv := cat(
-                [
-                    "run",
-                    "tools/gate/nativex.ail",
-                    "--chunk",
-                    if target.is_empty() then "-" else target,
-                    if runner.is_empty() then "-" else runner,
-                    "{k}",
-                    self.tmp,
-                    self.root,
-                ],
-                chunk,
-            )
+            # In a file, not as arguments: a shard's 300 names are too much for the way `./ail` starts on Windows.
+            list := "{self.tmp}/chunk-{target}-{k}.txt"
+            fs.write_text(
+                list,
+                "{cat([target, runner, "{k}", self.tmp, self.root], chunk).join("\n")}\n",
+            ) else
+                self.red("native executables", "can't write {list}")
+                continue
             # Through `sh`: Windows can't start the script `ail` itself.
-            c := proc.start("sh", cat(["-c", "exec {BIN} \"$@\"", "sh"], argv)) else err
+            c := proc.start("sh", [
+                "-c",
+                "exec {BIN} run tools/gate/nativex.ail --chunk {list}",
+            ]) else err
                 self.red("native executables", "can't start a chunk: {err}")
                 continue
             kids.push(move c)
