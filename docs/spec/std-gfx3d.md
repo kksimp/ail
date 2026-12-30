@@ -4731,3 +4731,9 @@ fn main()
     scene.items[0].order = -1
     print("the lake first: {scene.draw_order()}")
 ```
+
+**std.gfx3d.144** — A `render.Renderer` is a handle to one state: a copy of it, held in another variable, a struct or a
+task, is the same renderer, with the same meshes, textures, shaders and device. Its methods take turns: a call from one
+task waits while another task's call runs, a frame included. A method that traps leaves the renderer poisoned, so that
+later calls trap (conc.share.6). A call costs about 100 ns for the lock, so a question asked once for every item
+(`ready`, `texture_ready`, `pick`) does not belong in a loop over many items. A frame copies nothing the renderer holds. *(ADR 1858)*
