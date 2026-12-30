@@ -100,77 +100,81 @@ fn Lower.back_root_name(self, key str) str
 ## Whether nothing inside a value of type `t` leads to a shared object that may hold a struct `root`. A
 ## pointer holds no collected object (unsafe.ptr.5), and a `ref` whose content can't hold a `root` is not
 ## the cell the root may be in. A closure, a box or a synchronised object may hold anything.
-fn Lower.back_blind(self, t Ty, root str, on List[str]) bool
+fn Lower.back_blind(self, t Ty, root str) bool
+    mut seen := Set[str]()
+    self.back_blind_in(t, root, mut seen)
+
+## `back_blind` for the types not in `seen` yet: one that is there is being looked at, or was found blind.
+fn Lower.back_blind_in(self, t Ty, root str, mut seen Set[str]) bool
     match t
         Int | Float | Bool | Str | Bytes | Byte | Char | F32 | Unit | Vec2 | Vec4 | Sized(_) | Ptr(_) | Tensor(_) => true
-        List(e) => self.back_blind(e, root, on)
-        Set(e) => self.back_blind(e, root, on)
-        Opt(e) => self.back_blind(e, root, on)
-        Map(a, b) => self.back_blind(a, root, on) and self.back_blind(b, root, on)
+        List(e) => self.back_blind_in(e, root, mut seen)
+        Set(e) => self.back_blind_in(e, root, mut seen)
+        Opt(e) => self.back_blind_in(e, root, mut seen)
+        Map(a, b) => self.back_blind_in(a, root, mut seen) and self.back_blind_in(b, root, mut seen)
         Tuple(es) =>
             for e in es
-                if not self.back_blind(e, root, on)
+                if not self.back_blind_in(e, root, mut seen)
                     return false
             true
-        Ref(inner) => not self.back_holds(inner, root, []) and self.back_blind(inner, root, on)
+        Ref(inner) =>
+            mut held := Set[str]()
+            not self.back_holds(inner, root, mut held) and self.back_blind_in(inner, root, mut seen)
         Struct(n) =>
-            if on.contains(n)
+            if seen.contains(n)
                 return true
             slots := structs.get(n) else return false
-            mut deeper := on
-            deeper.push(n)
+            seen.add(n)
             for sl in slots
-                if not self.back_blind(sl.ty, root, deeper)
+                if not self.back_blind_in(sl.ty, root, mut seen)
                     return false
             true
         Enum(n) =>
-            if on.contains(n)
+            if seen.contains(n)
                 return true
             cases := enums.get(n) else return false
-            mut deeper := on
-            deeper.push(n)
+            seen.add(n)
             for c in cases
                 for sl in c.fields
-                    if not self.back_blind(sl.ty, root, deeper)
+                    if not self.back_blind_in(sl.ty, root, mut seen)
                         return false
             true
         _ => false
 
-## Whether a value of type `t` may hold a struct `root`, in itself or through anything it holds.
-fn Lower.back_holds(self, t Ty, root str, on List[str]) bool
+## Whether a value of type `t` may hold a struct `root`, in itself or through anything it holds. Types in `seen` are
+## being looked at, or hold none.
+fn Lower.back_holds(self, t Ty, root str, mut seen Set[str]) bool
     match t
         Int | Float | Bool | Str | Bytes | Byte | Char | F32 | Unit | Vec2 | Vec4 | Sized(_) | Ptr(_) | Tensor(_) => false
-        List(e) => self.back_holds(e, root, on)
-        Set(e) => self.back_holds(e, root, on)
-        Opt(e) => self.back_holds(e, root, on)
-        Ref(e) => self.back_holds(e, root, on)
-        Map(a, b) => self.back_holds(a, root, on) or self.back_holds(b, root, on)
+        List(e) => self.back_holds(e, root, mut seen)
+        Set(e) => self.back_holds(e, root, mut seen)
+        Opt(e) => self.back_holds(e, root, mut seen)
+        Ref(e) => self.back_holds(e, root, mut seen)
+        Map(a, b) => self.back_holds(a, root, mut seen) or self.back_holds(b, root, mut seen)
         Tuple(es) =>
             for e in es
-                if self.back_holds(e, root, on)
+                if self.back_holds(e, root, mut seen)
                     return true
             false
         Struct(n) =>
             if n == root
                 return true
-            if on.contains(n)
+            if seen.contains(n)
                 return false
             slots := structs.get(n) else return true
-            mut deeper := on
-            deeper.push(n)
+            seen.add(n)
             for sl in slots
-                if self.back_holds(sl.ty, root, deeper)
+                if self.back_holds(sl.ty, root, mut seen)
                     return true
             false
         Enum(n) =>
-            if on.contains(n)
+            if seen.contains(n)
                 return false
             cases := enums.get(n) else return true
-            mut deeper := on
-            deeper.push(n)
+            seen.add(n)
             for c in cases
                 for sl in c.fields
-                    if self.back_holds(sl.ty, root, deeper)
+                    if self.back_holds(sl.ty, root, mut seen)
                         return true
             false
         _ => true
@@ -225,7 +229,7 @@ fn Lower.back_window(mut self, body List[ast.Stmt], at int, binder str, steps Li
     key := lookup(steps[0]) else return false
     rkey := "{fname}|{key}"
     if not (facts.locals.contains(rkey) or facts.mut_roots.contains(rkey))
-        if not self.back_blind(t, self.back_root_name(key), [])
+        if not self.back_blind(t, self.back_root_name(key))
             return false
         known.add("?{self.back_root_name(key)}")
     mut back := -1
@@ -400,7 +404,7 @@ fn Lower.back_local_at(self, n str, known Set[str], place ast.Expr?) bool
         if e := place
             if pt := self.path_ty(e)
                 t = pt
-        if not self.back_blind(t, careful, [])
+        if not self.back_blind(t, careful)
             return false
     if not borrowed.contains(key)
         return true
@@ -473,7 +477,7 @@ fn Lower.back_calm(mut self, e ast.Expr, steps List[str], mut known Set[str]) bo
                 careful := back_careful(known)
                 if careful != ""
                     t := self.path_ty(e) else return false
-                    if not self.back_blind(t, careful, [])
+                    if not self.back_blind(t, careful)
                         return false
             elif not self.back_global(at[0], known) and not self.back_local_at(at[0], known, e)
                 return false
