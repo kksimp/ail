@@ -211,21 +211,21 @@ fn Folder.rewrite(mut self, i Inst, mut vals List[Ty], mut names List[str]) List
         if n := self.int_of(i.arg(0))
             # `-1` is `neg 1`; only the smallest `int` can trap (expr.arith.1).
             if i.op == "neg" and n != MIN
-                r = konst(i.dst, 0 - n)
+                r = const_inst(i.dst, 0 - n)
             elif i.op == "not"
-                r = konst(i.dst, 1 - n)
+                r = const_inst(i.dst, 1 - n)
             elif i.op == "bnot"
-                r = konst(i.dst, n.bit_not())
+                r = const_inst(i.dst, n.bit_not())
             elif i.op == "itof"
-                r = fkonst(i.dst, n.to_float())
+                r = fconst_inst(i.dst, n.to_float())
         elif x := self.float_of(i.arg(0))
             if i.op == "fneg"
-                r = fkonst(i.dst, -x)
+                r = fconst_inst(i.dst, -x)
     elif i.argc() == 2
         if n := self.int_value(i)
-            r = konst(i.dst, n)
+            r = const_inst(i.dst, n)
         elif x := self.float_value(i)
-            r = fkonst(i.dst, x)
+            r = fconst_inst(i.dst, x)
         elif i.op == "div" or i.op == "rem"
             # expr.arith.3: a constant divisor other than 0 can't trap,
             # but for `MIN / -1` (expr.arith.1).
@@ -247,7 +247,7 @@ fn Folder.rewrite(mut self, i Inst, mut vals List[Ty], mut names List[str]) List
                     r = r.with_args([masked, i.arg(1)])
                     self.defs.push(-1)
                     self.defs.push(-1)
-                    return [konst(mask, m), band, r]
+                    return [const_inst(mask, m), band, r]
     if r.dst >= 0
         self.defs[r.dst] = self.insts.len()
         self.insts.push(r)
@@ -298,12 +298,12 @@ fn Folder.float_value(self, i Inst) float?
 fn small(n int) bool
     n >= -3037000499 and n <= 3037000499
 
-fn konst(dst int, n int) Inst
+fn const_inst(dst int, n int) Inst
     mut k := inst(dst, "const", [])
     k.imm = n
     k
 
-fn fkonst(dst int, x float) Inst
+fn fconst_inst(dst int, x float) Inst
     mut k := inst(dst, "fconst", [])
     k.fimm = x
     k

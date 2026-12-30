@@ -48,6 +48,9 @@ H_SWNS := 528
 H_SWEND := 529
 ## 1 while collections are far apart (`gc_calm`).
 H_CALM := 530
+## Nanoseconds the last sweep beside the program took for `SW_UNIT` pages of the heap; 0 before the first.
+H_SWPP := 531
+SW_UNIT := 1024
 ## Collections are far apart when `CALM` times the last sweep's work fits between two of them.
 CALM := 2
 
@@ -64,6 +67,20 @@ fn gc_calm(t0 int)
     if b != 0
         store64(b + 8 * GL_SWALL, spent)
         store64(b + 8 * GL_SINCE, since)
+
+## A sweep beside the program ended (the allocation lock held, or the world stopped): what its pages cost.
+fn gc_calm_beside()
+    spent := hs(H_SWNS)
+    if spent != 0
+        hset(H_SWPP, spent * SW_UNIT / ((hs(H_TOP) - hs(H_BASE)) / PAGE).max(1))
+
+## A sweep of `top_i` pages in the stop ended: count what it would have taken beside the program. All threads at
+## once share the memory's speed, so together they take several times that; counted so, one such sweep made the
+## next collection look near too, and a program near the limit never left its stops again.
+fn gc_calm_stop(top_i int)
+    per := hs(H_SWPP)
+    if per != 0
+        hset(H_SWNS, hs(H_SWNS).min(top_i * per / SW_UNIT))
 
 ## Whether this collection's sweep may be left to a worker: a low-pause mark is ending
 ## (`gc_inc_finish_stopped`) that had a quiet pool, or has one now (ADR 1873).

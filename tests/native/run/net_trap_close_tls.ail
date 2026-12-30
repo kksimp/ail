@@ -1,0 +1,148 @@
+# The same over TLS (see net_trap_close.ail): a handler that traps on the connection's task
+# leaves no socket and no TLS session behind, and the client sees the connection end.
+use std.env
+use std.fs
+use std.net
+use std.net.http2
+use std.proc
+
+ROUNDS := 20
+PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+fn frame(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h) + payload
+
+fn h2_request() bytes
+    block := http2.encode([
+        http2.Field(name: ":method", value: "GET"),
+        http2.Field(name: ":scheme", value: "https"),
+        http2.Field(name: ":path", value: "/x"),
+        http2.Field(name: ":authority", value: "a.test"),
+    ])
+    PREFACE + frame(4, 0, 0, b"") + frame(1, 5, 1, block)
+
+## Open sockets of this process, -1 where the system does not say (only Linux does).
+fn open_count() int
+    names := fs.list_dir("/proc/self/fd") else return -1
+    mut n := 0
+    for name in names
+        to := fs.read_link("/proc/self/fd/{name}") else continue
+        if to.starts_with("socket:")
+            n += 1
+    n
+
+fn boom() int
+    empty := List[int]()
+    empty[3]
+
+fn stream_handler(s http2.Stream)
+    print(boom())
+    s.reply(200, [], b"never") else return
+
+fn serve_one(conn net.Conn)
+    http2.serve_streams(conn, stream_handler) else return
+
+fn serve(l net.Listener, traps Atomic[int])
+    while true
+        conn := l.accept() else return
+        t := spawn serve_one(conn)
+        t.wait() else
+            traps.add(1)
+
+fn client(port int) !
+    mut told := 0
+    for _ in 0..ROUNDS
+        conn := net.connect("127.0.0.1", port)?
+        conn.start_tls("a.test")?
+        conn.set_timeout(3000)
+        conn.write_bytes(h2_request())?
+        mut ended := true
+        while true
+            piece := conn.read_bytes(4096) else err
+                ended = err.kind != net.NetKind.TimedOut
+                break
+            if piece.len() == 0
+                break
+        if ended
+            told += 1
+        conn.close()
+    print("{told} of {ROUNDS} clients saw the end")
+
+fn main() !
+    args := env.args()
+    if args.len() == 2 and args[0] == "client"
+        client(args[1].to_int() else 0)?
+        return
+    dir := fs.make_temp_dir("ail-trap-tls-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: a_pem(), key: a_key())], [])?
+    traps := Atomic(0)
+    t := spawn serve(l, traps)
+    before := open_count()
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+    opts.timeout_ms = 80000
+    out := proc.run_with(env.program(), ["client", l.addr().split(":")[1]], opts)?
+    print("{out.out.trim()}{out.err.trim()}")
+    time.sleep_ms(100)
+    after := open_count()
+    held := if before < 0 or after <= before then "none held" else "{after - before} held"
+    print("handlers trapped: {traps.load()}, sockets: {held}")
+    l.close()
+    t.wait()?
+    fs.remove("{dir}/ca.pem")?
+    fs.remove(dir)?
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBmjCCAUGgAwIBAgIUcd5EJACTmbXtQ2xd++iTC8tDz7cwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjAaMRgwFgYDVQQDDA9BSUwgU05JIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT/vno0N73tWxGIepVLdmtS9dszlI+IZAc6Ck5X",
+        "ooV2CHkbuFx2mmkvEOdhjCDzThTUeswWqO27EPlKITzl5ynRo2MwYTAdBgNVHQ4E",
+        "FgQUDhhyiS5nCWLj7lvDiEKWI3LdGCQwHwYDVR0jBBgwFoAUDhhyiS5nCWLj7lvD",
+        "iEKWI3LdGCQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI",
+        "zj0EAwIDRwAwRAIgPi2Ba+EOJJKW0WoJk5yzNjRlrEn8T07lDW8c3PL5mVkCICDr",
+        "yLDhHUh7/ENuyyFXML14JsJATcMivu0PB8JA7Snr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
