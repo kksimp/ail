@@ -171,10 +171,12 @@ docs/
   design/                 non-normative design notes, research, and constraints
 ail                       command-line entry point; builds the native CLI from the published seed (ADR 0855)
 ail.ps1                   the same entry point for Windows
+install.sh, install.ps1   install the ready-built release with one command (ADR 1898)
 compiler/                 the front end, checker and native backend written in AIL (ADR 0022)
 examples/                 example programs; NAME.out holds the expected output
 corpus/                   the public corpus: programs with Python twins and expected output, in sets; the mistakes pairs (ADR 1174)
 tools/
+  release/package.sh       the release's ready-built archives and SHA256SUMS (ADR 1898); test-install.sh and .ps1 test the installers
   gate/mac-gate.sh         the Mac gate; prints only failures (ADR 0842)
   gate/win-gate.ps1        the same gate on Windows (ADR 0925)
   gate/suites.txt          the suites both gates run, one per line
