@@ -149,7 +149,7 @@ Style:
 
 ## Repository layout
 
-This repository is the language only. Every app lives in its own repository and project (AGPL-3.0, private): [garlic](https://github.com/kksimp/garlic) (browser), [garlic-press](https://github.com/kksimp/garlic-press) (PDF viewer), [ail-edit](https://github.com/kksimp/ail-edit) (code editor), [clove](https://github.com/kksimp/clove) (compressor), [Husk](https://github.com/kksimp/Husk) (Mac disk analyzer), [Gridrun](https://github.com/kksimp/Gridrun) (game) and [ail-kernel](https://github.com/kksimp/ail-kernel) (kernel proof of concept). Each pins an ail commit in `.ail-version`. This repo does not test them, and app bugs and features are filed there; a missing language or std feature is filed here.
+This repository is the language only. Every app lives in its own repository and project (AGPL-3.0): [garlic](https://github.com/kksimp/garlic) (browser), [garlic-press](https://github.com/kksimp/garlic-press) (PDF viewer), [ail-edit](https://github.com/kksimp/ail-edit) (code editor), [clove](https://github.com/kksimp/clove) (compressor), [Husk](https://github.com/kksimp/Husk) (Mac disk analyzer) and [ail-kernel](https://github.com/kksimp/ail-kernel) (kernel proof of concept). Each pins an ail commit in `.ail-version`. This repo does not test them, and app bugs and features are filed there; a missing language or std feature is filed here.
 
 ```
 AGENTS.md                 this file
