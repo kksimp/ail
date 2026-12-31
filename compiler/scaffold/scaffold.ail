@@ -1,4 +1,4 @@
-## `ail new [--no-agent] NAME` (spec tool.new.1-4, ADRs 0903, 1046): a new package directory that
+## `ail new [--tool|--web|--app] [--no-agent] NAME` (spec tool.new.1-4 and 7, ADRs 0903, 1046, 1900): a new package directory that
 ## runs and tests at once, with an agent kit (`AGENTS.md`, `.mcp.json`) unless `--no-agent`. NAME starts with a lowercase letter and holds
 ## lowercase letters, digits, `_` and `-`. An existing NAME is never touched.
 ## `ail new .` (tool.new.5) writes only the agent kit into the current project and overwrites nothing.
@@ -87,30 +87,72 @@ fn here(agent bool) int
 ## the clock and random numbers. No `net`, `net.serve`, `proc`, `ui` or `app`.
 NEW_CAPS := "fs=.,fs=@tmp,env,clock,random"
 
+USAGE := "usage: ail new [--tool|--web|--app] [--no-agent] NAME"
+
+## The entries a starter adds to `NEW_CAPS` (tool.new.7).
+fn extra_caps(kind str) str
+    match kind
+        "web" => ",net.serve"
+        "app" => ",app,proc"
+        _ => ""
+
+## The line about what a new project may reach.
+fn reach(name str, kind str) str
+    can := match kind
+        "web" => "it may listen for connections but not make them, and runs no other programs"
+        "app" => "it may open windows and start programs, which the window host needs, with no network"
+        _ => "no network, no other programs"
+    "runs reach only files under {name}/ and the temp directory ({can}); `caps` in {name}/ail.pkg lists more"
+
+## A package name holds no `-` (mod.pkg.2), so the directory `my-app` is the package `my_app`.
+fn package_name(name str) str
+    name.replace("-", "_")
+
+## A windowed app also names what `ail package` builds (mod.pkg.14).
+fn app_line(name str, kind str) str
+    if kind != "app"
+        return ""
+    "app main.ail name \"{name}\" id com.example.{name} version 0.1.0\n"
+
 ## The `ail.pkg` of a new project (tool.new.1, tool.new.6).
-fn manifest_text(name str) str
+fn manifest_text(name str, kind str) str
     [
         "ail 0.2",
-        "# `caps` is what `ail run` lets this program reach: files under this directory and the temp directory,",
-        "# no network, no other programs. A refused call names the entry to add here (`ail explain eff.allow.10`).",
-        "package {name} caps {NEW_CAPS}",
-        "",
+        "# `caps` is what `ail run` lets this program reach, such as files under this directory and the temp",
+        "# directory. A refused call names the entry to add here (`ail explain eff.allow.10`).",
+        "package {package_name(name)} caps {NEW_CAPS}{extra_caps(kind)}",
+        app_line(name, kind),
     ].join("\n")
+
+## The `main.ail` and `README.md` of a kind of project; the first program has no README.
+fn starter(kind str)(str, str)
+    match kind
+        "tool" => (TOOL_MAIN, TOOL_README)
+        "web" => (WEB_MAIN, WEB_README)
+        "app" => (APP_MAIN, APP_README)
+        _ => (FIRST_MAIN, "")
 
 ## The exit status of `ail new ARGS`.
 pub fn command(args List[str]) int
     mut agent := true
     mut names := []
+    mut kinds := []
     for a in args
         if a == "--no-agent"
             agent = false
+        elif a == "--tool" or a == "--web" or a == "--app"
+            kinds.push(a.replace("--", ""))
         else
             names.push(a)
-    if names.len() != 1
-        io.eprint("usage: ail new [--no-agent] NAME")
+    if names.len() != 1 or kinds.len() > 1 or names[0].starts_with("-")
+        io.eprint(USAGE)
         return 2
+    kind := if kinds.len() > 0 then kinds[0] else ""
     name := names[0]
     if name == "."
+        if kind != ""
+            io.eprint("error[tool.new.5]: `ail new .` only writes the agent kit; use `ail new --{kind} NAME` for a new project")
+            return 2
         return here(agent)
     # tool.new.1: the name is a package name and a directory name.
     if not valid(name)
@@ -124,15 +166,21 @@ pub fn command(args List[str]) int
         io.eprint("error: {err.kind}")
         return 1
     # tool.new.6: a run reaches the files of the project and nothing else until the `caps` list says so.
-    fs.write_text("{name}/ail.pkg", manifest_text(name)) else err
+    fs.write_text("{name}/ail.pkg", manifest_text(name, kind)) else err
         io.eprint("error: {err.kind}")
         return 1
-    fs.write_text(
-        "{name}/main.ail",
-        "## {name}: say what this program does.\n\n## The greeting for `who`.\nfn greet(who str) str\n    \"Hello, \{who}!\"\n\nfn main()\n    print(greet(\"world\"))\n\n@test fn greets()\n    assert_eq(greet(\"ail\"), \"Hello, ail!\")\n",
-    ) else err
+    mut files := ["ail.pkg", "main.ail"]
+    # tool.new.1 and 7: the first program, or the chosen starter and its README.
+    main_text, readme := starter(kind)
+    fs.write_text("{name}/main.ail", main_text.replace("@NAME@", name)) else err
         io.eprint("error: {err.kind}")
         return 1
+    # tool.new.7: a starter says how to run it.
+    if readme != ""
+        fs.write_text("{name}/README.md", readme.replace("@NAME@", name)) else err
+            io.eprint("error: {err.kind}")
+            return 1
+        files.push("README.md")
     # tool.new.3: the agent kit, unless `--no-agent` (tool.new.4).
     if agent
         fs.write_text("{name}/AGENTS.md", agents_md()) else err
@@ -141,11 +189,13 @@ pub fn command(args List[str]) int
         fs.write_text("{name}/.mcp.json", mcp_json()) else err
             io.eprint("error: {err.kind}")
             return 1
-        print("created {name}/ (ail.pkg, main.ail, AGENTS.md, .mcp.json)")
-    else
-        print("created {name}/ (ail.pkg, main.ail)")
-    print("next: ail run {name}    ail test {name}/main.ail")
-    print("runs reach only files under {name}/ (no network, no other programs); `caps` in {name}/ail.pkg lists more")
+        files.extend(["AGENTS.md", ".mcp.json"])
+    print("created {name}/ ({files.join(", ")})")
+    match kind
+        "tool" => print("next: ail run {name} {name}/README.md    ail test {name}/main.ail")
+        "app" => print("next: ail test {name}/main.ail    then read {name}/README.md to open the window")
+        _ => print("next: ail run {name}    ail test {name}/main.ail")
+    print(reach(name, kind))
     # tool.path.1: the kit's `.mcp.json` and `AGENTS.md` run a bare `ail`.
     if (proc.which("ail") else "") == ""
         io.eprint("hint: `ail` is not on your PATH, so the kit's commands won't run; `ail doctor --path` prints the line to add")

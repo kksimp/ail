@@ -1848,7 +1848,8 @@ fn main()
 function, a `main` that prints its result and a `@test` that checks it, so
 `ail run NAME` and `ail test NAME/main.ail` work at once, and prints the two
 commands. `NAME` starts with a lowercase letter and holds lowercase letters,
-digits, `_` and `-`; any other name, and any `NAME` that already exists as a
+digits, `_` and `-`; a `-` is written `_` in the `package` line, since a package
+name holds none (`mod.pkg.2`, ADR 1900); any other name, and any `NAME` that already exists as a
 file or directory, is refused with exit status 2, and nothing is created or
 changed. *(ADR 0903)*
 
@@ -1903,6 +1904,21 @@ the entry to add. It is not a sandbox (`eff.allow.9`). A project with no `caps` 
 ```ail tool=new,demo expect=caps rules=tool.new.6
 fn main()
     print("ail new demo")
+```
+
+**tool.new.7** — *(ADR 1900)* `ail new` takes at most one of `--tool`, `--web`
+and `--app`, before or after `NAME`, and then writes that starter's `main.ail`
+and a `README.md` saying how to run it: `--tool` a command-line tool that reads
+its arguments and a file, `--web` an HTTP service with routes on `127.0.0.1`,
+`--app` a to-do list in a `std.app` window. Each passes `ail check`,
+`ail fmt --check` and its `@test`. `--web` adds `net.serve` to the `caps` of
+`tool.new.6`. `--app` adds `app,proc` (the window host is a program that
+`std.app` starts) and an `app` line (`mod.pkg.14`), so `ail package` works. Two
+kinds, an unknown option and a kind with `.` are usage errors (exit status 2).
+
+```ail tool=new,--web,demo expect=README.md rules=tool.new.7
+fn main()
+    print("ail new --web demo")
 ```
 
 ## Help and the toolchain check
