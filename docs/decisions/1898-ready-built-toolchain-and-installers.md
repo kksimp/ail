@@ -9,7 +9,7 @@
 ## Context
 
 A newcomer had to clone the repository and wait about 3 minutes for the first command while the seed built the CLI
-([ADR 0855](0855-native-seed.md), [ADR 1208](1208-checkout-ail-is-stage-2.md)). The release assets were bare compiler seeds,
+([ADR 0855](0855-retire-the-rust-bootstrap.md), [ADR 1208](1208-checkout-ail-is-stage-2.md)). The release assets were bare compiler seeds,
 which don't run without the `compiler/`, `std/` and launcher of a checkout.
 
 ## Options considered
