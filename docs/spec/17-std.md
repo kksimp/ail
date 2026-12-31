@@ -58,7 +58,10 @@ and behaviour may change in a minor release. Each is tested like the others. The
 `std.net.sse`,
 `std.net.web`, `std.net.websocket`, `std.neural`, `std.oauth2`, `std.onnx`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`,
 `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.textdiff`, `std.textwrap`,
-`std.throttle`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm` and `std.xml`. The signing,
+`std.throttle`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.chains`,
+`std.font`, `std.image.avif`, `std.image.jxl`, `std.media.mp4`, `std.net.dns`, `std.net.psl`, `std.pick`,
+`std.plist`, `std.safetensors`, `std.sched`, `std.video.h264`, `std.gfx3d`, `std.kit` and every module under these
+two, and the modules under `std.audio` other than `std.audio.device` and `std.audio.opus`. The signing,
 key exchange and authenticated encryption of `std.crypto` (`std.crypto.5` to `std.crypto.11`) and the TLS
 server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and unaudited ([ADR
 1305](../decisions/1305-experimental-std-modules.md)).
