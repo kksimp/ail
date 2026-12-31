@@ -143,7 +143,7 @@ Current release: v0.2.0. v0.1.0 (2026-11-15) was the first public tag; its list 
 
 ## Toward 0.3
 
-Each item is a plan, not a promise; status.md says what exists. The changelog's "Unreleased (0.3)" entry is the
+Each item is a plan, not a promise; status.md says what exists. The changelog's "v0.3.0" entry is the
 user-facing list of what has landed.
 
 Landed since 0.2.0:
