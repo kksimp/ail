@@ -5280,6 +5280,7 @@ fn Gate.agent_tools(mut self, tmp str)
     if fs.exists("{base}/new/bare/AGENTS.md") or fs.exists("{base}/new/bare/.mcp.json")
         self.red("new --no-agent", "the kit was written")
     self.tool("new refuses an existing name", "{base}/new", ["new", "kit"], 2, ["tool.new.1"])
+    self.starters(base)
     # tool.new.6 (ADR 1195): a new project's `caps` line keeps its runs to its own files and has no network.
     self.want(
         "new caps",
@@ -5311,6 +5312,7 @@ fn Gate.agent_tools(mut self, tmp str)
         2,
         ["eff.cap.5", "`net`"],
     )
+    self.app_host_named(base)
     # tool.new.5: `ail new .` writes only the kit, into a project that already has `.ail` files, and overwrites nothing.
     sh_run("mkdir -p {base}/here {base}/empty")
     self.tool("new . outside a project", "{base}/empty", ["new", "."], 2, ["tool.new.5"])
@@ -5438,6 +5440,52 @@ fn Gate.agent_tools(mut self, tmp str)
         "built as a struct object",
     ])
     sh_run("rm -rf {base}")
+
+## std.app.10 (ADR 1900): `ail run` names the window host, so a project kept to its own files can open a window.
+fn Gate.app_host_named(mut self, base str)
+    fs.write_text(
+        "{base}/new/bare/main.ail",
+        "fn main()\n    print(env.get(\"AIL_APP_HOST\") else \"unset\")\n",
+    ) else return
+    got := proc.run(
+        "sh",
+        [
+            "-c",
+            "cd \"$0\" && unset AIL_APP_HOST && exec \"$1\" run bare",
+            "{base}/new",
+            "{repo_root()}/ail",
+        ],
+        "",
+    ) else proc.Output(status: 127, out: "", err: "could not start sh")
+    self.want("ail run names the app host", "{got.out}{got.err}", ["tools/app-host/"])
+
+## tool.new.7 (ADR 1900): each starter checks, is formatted and passes its test; `tools/starter/` is the `--tool` one.
+fn Gate.starters(mut self, base str)
+    for kind in ["tool", "web", "app"]
+        name := "my-{kind}"
+        self.tool("new --{kind}", "{base}/new", ["new", "--{kind}", name], 0, ["README.md"])
+        self.tool("new --{kind} check", "{base}/new", ["check", name], 0, ["ok {name}"])
+        self.tool("new --{kind} fmt", "{base}/new", ["fmt", "--check", "{name}/main.ail"], 0, [])
+        self.tool("new --{kind} test", "{base}/new", ["test", "{name}/main.ail"], 0, ["1 passed"])
+        self.want(
+            "new --{kind} package",
+            slurp("{base}/new/{name}/ail.pkg"),
+            ["package my_{kind} caps "],
+        )
+    self.tool(
+        "new two kinds",
+        "{base}/new",
+        ["new", "--web", "--app", "two"],
+        2,
+        ["usage: ail new"],
+    )
+    self.tool("new starter", "{base}/new", ["new", "--tool", "starter"], 0, ["created starter/"])
+    for file in ["ail.pkg", "main.ail", "AGENTS.md", ".mcp.json"]
+        if slurp("{base}/new/starter/{file}") != slurp("{repo_root()}/tools/starter/{file}")
+            self.red(
+                "tools/starter",
+                "{file} differs from `ail new --tool starter`; copy it from there",
+            )
 
 ## The `crypto` suite (docs/design/crypto-assurance.md): the native TLS primitives against the published and
 ## OpenSSL vectors, a short mutation fuzz of the X.509 and ServerHello parsers, and the client against a server

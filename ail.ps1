@@ -536,6 +536,8 @@ if ($route) {
                 # `env.program()` is the source path as given (std.env.4): ./ail sets argv[0], here an environment variable.
                 $env:AIL_RUN_FILE = $runFile
                 # eff.allow.1: the scoped capabilities reach the program only, not the compiler that ran before it.
+                # std.app.10: name the host, so a program limited by `caps` need not look for it outside its files.
+                if (-not $env:AIL_APP_HOST) { $env:AIL_APP_HOST = "$(Fwd $root)/tools/app-host/windows/build/AILAppHost.exe" }
                 if ($allowList) { $env:AIL_ALLOW = $allowList }
                 $progExe = [string]($prep | Select-Object -Last 1)
                 $progArgsRaw = @(if ($null -ne $replayArgs) { $replayArgs } else { $rawRest | Select-Object -Skip $runSkip })
