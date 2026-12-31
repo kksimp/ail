@@ -113,6 +113,7 @@ Seeds keep their dated tags (`seed-YYYY.MM.DD[a-z]`) and are not releases.
 - A TLS client could stop with a false "out of memory" when a server asked for a second hello.
 
 **Fixed since 0.2.0: other faults.**
+- `ail lsp` answered each message only when the next one arrived; it answers at once now ([#3692](https://github.com/kksimp/ail/pull/3692)).
 - Windows x86-64: an automatically parallel loop of the `collatz` shape ran about 18 times slower with the default thread count than on one thread. Waiting workers polled on timer ticks; fixed ([docs/design/benchmark-gaps.md](docs/design/benchmark-gaps.md)).
 - A deadlock in the collector when a worker thread started on macOS, and two runtime hangs found by the network interoperability checks ([ADR 1313](docs/decisions/1313-network-interop-and-two-hang-fixes.md)); `Listener.close` now wakes a waiting `accept`.
 - `p.write(if c then a else b)` through a pointer was lowered as the pointer's type and not the pointee's; an inline `if` or a literal argument now works like a bound value ([#1720](https://github.com/kksimp/ail/issues/1720)).
