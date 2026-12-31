@@ -40,18 +40,21 @@ fn main() ! net.NetError | Trapped
     port := (l.addr().split(":")[1].to_int()) else 0
     a := spawn accept_loop(l)
     mut ok := 0
-    mut early := 0
-    for i in 0..20000
-        if i == 1000
-            early = live_now()
+    # 6000: each connection holds its local port for a while after it closed (TIME_WAIT, two minutes on Windows),
+    # and Windows and macOS have 16384 of them for all programs. 20000 ran out on a fast Windows PC.
+    for _ in 0..6000
         c := net.connect("127.0.0.1", port)?
         c.write("hi\n")?
         if (c.read_line()? else "") == "hi"
             ok += 1
         c.close()
-    # Kept, 40000 connections with 16 KiB buffers would be 640 MiB.
+    # Kept, 12000 sockets with 16 KiB buffers would be over 150 MiB.
     print("answers: {ok}, released: {(gc.stats().get("live_bytes") else -1) < 64 * 1024 * 1024}")
-    # 40000 sockets: a word kept for each is a table of 512 KiB, against 16 KiB at `early`.
+    # Listeners have slots in the same table, and a closed one gives its port back at once.
+    # 40000 more sockets: a word kept for each is a table of 512 KiB.
+    early := live_now()
+    for _ in 0..40000
+        net.listen("127.0.0.1:0")?.close()
     grown := live_now() - early
     print("table stays small: {grown < 200 * 1024}")
     if grown >= 200 * 1024
