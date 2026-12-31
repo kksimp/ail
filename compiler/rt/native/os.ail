@@ -626,10 +626,7 @@ fn os_read_dir(path str, walk bool) List[int]
                     # `d_type` (4 a directory, 0 unknown) sits before the name.
                     full := path_join(path, s)
                     t := load8(e + (if mac then 20 else 18))
-                    # On Windows a junction reports a directory too.
-                    mut sub := t == 4
-                    if t == 0 or (sub and target() == 3)
-                        sub = os_is_real_dir(full)
+                    sub := t == 4 or t == 0 and os_is_real_dir(full)
                     if sub
                         out.push(str_addr(str_cat(full, "/")))
                     else
@@ -1683,7 +1680,8 @@ fn fs_walk(dir str, at str) List[int]
                 p := str_addr(d)
                 n := load64(p) - 1
                 d = os_str_from(p + 16, n)
-                if n > OS_PATH_MAX
+                # Windows takes 247 characters for a directory (`MAX_PATH`) and calls a longer one not found.
+                if n > (if target() == 3 then 247 else OS_PATH_MAX)
                     kind = K_OTHER
             os_error(d, kind, at)
             return List[int]()
@@ -2430,14 +2428,25 @@ fn fs_drop(b str, at int, n int)
 
 ## `fs.lock(b, at, n)` and `fs.unlock(b, at, n)` (std.fs.43, ADR 1331): `mlock` and `munlock` over the pages of
 ## the range. A lock the system refuses (the limit on locked memory, or no permission) fails with the kind of
-## its error; Windows fails with `other` (`VirtualLock` is not wired to a view yet). An empty range succeeds.
+## its error; on Windows (`VirtualLock`, `VirtualUnlock`) that kind is `other`. An empty range succeeds.
 fn fs_lock(b str, at int, n int, on bool, where str)
-    if target() == 3
-        os_fail_kind(K_OTHER)
-        os_error("", K_OTHER, where)
-        return
-    first := fs_page_span(b, at, n, 0)
+    first := fs_pages(b, at, n, 0)
     if first == 0
+        os_succeed()
+        return
+    if target() == 3
+        size := fs_pages(b, at, n, 1)
+        ok := if on then import_call("VirtualLock", first, size, 0, 0) else import_call(
+            "VirtualUnlock",
+            first,
+            size,
+            0,
+            0,
+        )
+        if ok.bit_and(4294967295) == 0
+            os_fail_kind(K_OTHER)
+            os_error("", K_OTHER, where)
+            return
         os_succeed()
         return
     k := if on then os_pick(149, 228, 203) else os_pick(150, 229, 204)

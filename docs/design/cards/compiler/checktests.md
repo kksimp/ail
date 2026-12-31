@@ -2,7 +2,7 @@
 
 ## checktests
 ```
-checktests.LAST_LINE := 1073741824  ## Lines from here on are the prelude's, not the program's.
+checktests.LAST_LINE := ...  ## Lines from here on are the prelude's, not the program's.
 checktests.MAX_LINES := 10000  ## A program with more lines of its own than this is not built for its tests by a check (check.tests.5).
 checktests.KEEP_KEYS := 4096  ## How many keys one program's cache file keeps: the newest first, so undoing an edit is a hit.
 checktests.OUTSIDE := ...  ## The capabilities whose answers come from outside the program (check.tests.3).

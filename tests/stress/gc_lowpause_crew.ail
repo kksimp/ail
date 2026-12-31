@@ -2,7 +2,7 @@
 # (`gc_pool_quiet`, `gc_calm`, ADR 1873). While collections are far apart such a pool counts as quiet, so the
 # idle workers sweep while three tasks and the main thread all allocate; each checks what it keeps. The gate
 # also builds this program low-pause and runs it under `AIL_GC_VERIFY=snapshot-poison`.
-# Then the program runs itself with `AIL_GC_LOG=1` and reads the lines: if every low-pause collection still
+# Then the program runs itself with `AIL_GC_LOG=1` and reads the lines: if nearly every low-pause collection still
 # sweeps in its stop, the helpers' work has cost the main thread the whole sweep again.
 use std.env
 use std.fs
@@ -75,24 +75,42 @@ fn run(ms int) int
     bad += done.sum()
     bad + scene_bad(keep)
 
-# Runs `main` again with the log on. A sweep of this heap in the stop takes milliseconds, a sweep left to a worker none.
+# Other programs that hold the processors take the idle workers' time too, and then a run may rightly sweep in its stops
+# (5 of 50 under a load of 18). A pool that never counts as quiet does so in every run, so one good run of four passes.
+# A wrong value in any of them fails at once.
 fn log_bad() int
+    mut said := ""
+    for _ in 0..4
+        said = log_run()
+        if not said.starts_with("late: ")
+            break
+    if said == ""
+        return 0
+    print(said)
+    1
+
+# Runs `main` again with the log on: "" when all is well, else what is wrong. A sweep of this heap in the stop takes
+# milliseconds, a sweep left to a worker none.
+fn log_run() str
     mut opts := proc.options()
     opts.env["AIL_GC_LOG"] = "1"
     opts.env["AIL_GC_VERIFY"] = ""
     opts.timeout_ms = 100000
-    exe := env.executable() else return 1
+    exe := env.executable() else return "no path of its own"
     # The gate builds this program with no extension, and Windows starts only a file that has one (std.proc.1).
     copied := env.get("OS") == "Windows_NT" and not exe.to_lower().ends_with(".exe")
     start := if copied then "{exe}.exe" else exe
     if copied
-        fs.copy(exe, start) else return 1
-    r := proc.run_with(start, ["child"], opts) else return 1
+        fs.copy(exe, start) else return "no copy of itself"
+    r := proc.run_with(
+        start,
+        ["child"],
+        opts,
+    ) else return "the run with the log did not start or end"
     if copied
-        fs.remove(start) else return 1
+        fs.remove(start) else return "its copy stays"
     if r.out.trim() != "0"
-        print("under the log: {r.out.trim()} values wrong, status {r.status}")
-        return 1
+        return "under the log: {r.out.trim()} values wrong, status {r.status}"
     mut ends := 0
     mut beside := 0
     for line in r.err.lines()
@@ -103,9 +121,8 @@ fn log_bad() int
                 beside += 1
     # The default collector makes no such line.
     if ends < 4 or beside * 2 >= ends
-        return 0
-    print("{ends - beside} of {ends} low-pause collections swept in their stop")
-    1
+        return ""
+    "late: {ends - beside} of {ends} low-pause collections swept in their stop, in each of four runs"
 
 fn main()
     if env.args().len() > 0

@@ -1,5 +1,6 @@
 # Cancelling a task wakes it from a blocked read on a Conn (conc.cancel.1, #2525): the read fails
-# with kind `closed` right away, not after the 30 s read timeout.
+# with kind `closed` right away, not after the 30 s read timeout. A read with a mutex held keeps
+# its thread, as every read does with parking off, and the cancel wakes that one too.
 fn rd(c net.Conn, out Channel[str])
     t0 := time.mono_ns()
     got := c.read_bytes(100) else err
@@ -7,6 +8,11 @@ fn rd(c net.Conn, out Channel[str])
         out.send("read failed: {err.kind}, fast: {fast}")
         return
     out.send("read {got.len()} bytes")
+
+fn rd_held(c net.Conn, m Mutex[int], out Channel[str])
+    with m as mut v
+        v += 1
+        rd(c, out)
 
 fn main() ! net.NetError | Trapped
     l := net.listen("127.0.0.1:0")?
@@ -19,4 +25,12 @@ fn main() ! net.NetError | Trapped
     t.cancel()
     print(out.recv() else "none")
     t.wait()?
+    cl2 := net.connect("127.0.0.1", port)?
+    sc2 := l.accept()?
+    h := spawn rd_held(sc2, Mutex(0), out)
+    time.sleep_ms(200)
+    h.cancel()
+    print(out.recv() else "none")
+    h.wait()?
+    cl2.close()
     cl.close()

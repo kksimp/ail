@@ -1,6 +1,6 @@
 # compiler
 entry: main in main.ail
-tests: 15 (`ail test` lists them)
+tests: 16 (`ail test` lists them)
 
 ## (root) (97 items)
 
@@ -8,7 +8,7 @@ tests: 15 (`ail test` lists them)
 
 ## api (346 items)
 
-## ast (215 items)
+## ast (217 items)
 
 ## attachcli (25 items)
 
@@ -16,7 +16,7 @@ tests: 15 (`ail test` lists them)
 
 ## cheader (55 items)
 
-## check (770 items)
+## check (769 items)
 
 ## checktests (30 items)
 
@@ -40,7 +40,7 @@ tests: 15 (`ail test` lists them)
 
 ## help (14 items)
 
-## load (206 items)
+## load (209 items)
 
 ## mir (1964 items)
 

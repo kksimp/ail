@@ -93,7 +93,7 @@ pub fn estimate_tokens(s str) int
 ## The first line of the file's number-from-`base` position: the module the
 ## declaration at `line` is in (the last file starting before it).
 fn card_module_at(p ast.Program, line int) str
-    if line >= 1073741824
+    if line >= ast.PRELUDE_LINE
         return ""
     mut out := ""
     for f in p.files
@@ -103,7 +103,7 @@ fn card_module_at(p ast.Program, line int) str
 
 ## The file at `line` and the line in it, as `modules::locate`.
 fn card_locate(p ast.Program, line int)(str, int)
-    if line >= 1073741824
+    if line >= ast.PRELUDE_LINE
         return ("", line)
     mut at := -1
     for i in 0..p.files.len()
@@ -198,7 +198,7 @@ fn card_entry_of(prog ast.Program, item Item) Entry
     ps := item.card_params()
     if ps.len() > 0
         bare = card_bare_signature(item.signature, ps)
-    public := item.line >= 1073741824 or prog.public.contains(item.line)
+    public := item.line >= ast.PRELUDE_LINE or prog.public.contains(item.line)
     at := card_locate(prog, item.line)
     mut members := List[Entry]()
     for g in item.members
@@ -296,7 +296,7 @@ fn card_build(target str, std str, json bool) Card ! CardError
     mut test_lines := Set[int]()
     for i in 0..prog.fns.len()
         f := prog.fns[i]
-        if card_has_test(f) and f.pos.line < 1073741824
+        if card_has_test(f) and f.pos.line < ast.PRELUDE_LINE
             tests.push(i)
             test_lines.add(f.pos.line)
     mut modules := List[CardModule]()
@@ -316,10 +316,10 @@ fn card_build(target str, std str, json bool) Card ! CardError
     modules = modules.sorted(by: |m| "{if m.name == "" then "0" else "1"}{m.name}")
     mut main_entry := none
     for f in prog.fns
-        if f.name == "main" and f.owner == none and f.pos.line < 1073741824 and card_module_at(
-            prog,
-            f.pos.line,
-        ) == ""
+        if f.name == "main"
+            and f.owner == none
+            and f.pos.line < ast.PRELUDE_LINE
+            and card_module_at(prog, f.pos.line) == ""
             at := card_locate(prog, f.pos.line)
             main_entry = "main in {card_file_label(root, at.0)}"
             break
