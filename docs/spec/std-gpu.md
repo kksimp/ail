@@ -957,8 +957,9 @@ which gives the weights of a block (256 for 2 to 6, Q2_K to Q6_K; 32 for 8 Q8_0,
 `quant.gemm_x_job_k(p, g, w, up, x, bias, out, res, rows, cols, ntok, hasb, ostride, obase, offs)` is their job, `cols` whole blocks,
 with the epilogues below; with `g.glu` `w` holds the gate's `rows` rows and `up` the up product's, else `up` is not read. On Metal a
 `Prefiller` whose weights' tile is half precision runs its GGUF products of more than 16 tokens this way, the head's too
-(`AIL_GPU_GEMM_KQ=0` or `AIL_GPU_GEMM_KERNEL=u4f` keep `gemm_k_pipeline` and `KQuant.block_at`), in the shapes and with the
-epilogues of the MLX products below (a knob's shape with another `bn * bk` runs as 32 64 32), the SwiGLU where gate and up have
+(`AIL_GPU_GEMM_KQ=0` or `AIL_GPU_GEMM_KERNEL=u4f` keep `gemm_k_pipeline` and `KQuant.block_at`), in 64 64 32 hmma nopf (32 64 32
+hmma nopf up to 32 tokens) or the shape of a knob below (one with another `bn * bk` runs as 32 64 32) and with the epilogues of
+the MLX products, the SwiGLU where gate and up have
 one format; tools/gpu/layer/kxbench.ail times each format against the product it replaces. On Metal (unless
 `AIL_GPU_GEMM_KERNEL=u4f`) a `Prefiller` whose weights' tile is half precision runs its MLX products of more than 16 tokens
 this way, the shape from `AIL_GPU_GEMM_MX` ("BM BN BK" then any of hmma, xf, sgl, db, nopf; `quant.gemm_x_knob()`, named

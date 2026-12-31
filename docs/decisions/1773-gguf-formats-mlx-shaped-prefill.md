@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-23
 - Decided by: AI (delegated, ADR 0076)
+- Amended: 2026-12-31 (shapes without loads ahead)
 
 ## Context
 
@@ -38,3 +39,22 @@ ten formats 3.2 to 3.9x.
 - Copying GGUF weights to one half-precision or 4-bit layout at load: it doubles or more the memory of a mapped model, and ADR 1688
   measured under 6% for Q8_0 weights already unpacked.
 - SIMD-group matrices added to `block_at` with its tile of 8 tokens: a second product to tune for each format, with no epilogues.
+
+## Amendment, 2026-12-31: shapes of their own, with no loads ahead
+
+With no knob set, GGUF products run as 64 64 32 hmma nopf, and as 32 64 32 hmma nopf up to 32 tokens; before they took the MLX
+weights' shapes. `nopf` leaves out the loads of the next step ahead of the products. They help MLX's 4-bit weights, but a GGUF
+thread unpacks 16 weights a step, and there they cost time in every shape tried on the M2.
+
+On the same M2, a 1.5B Q4_K_M, prompt tokens a second (three runs each, the same next 32 tokens in every shape):
+
+| Shape | 442 tokens | 2,350 tokens |
+|---|---|---|
+| `mx_shape`'s (before) | 604-621 | 643-658 |
+| 64 64 32 hmma nopf | 756-782 | 753-758 |
+| 64 64 32 nopf | 763-781 | 757 |
+| 32 64 32 nopf | 721-726 | 707-708 |
+| 32 64 32 hmma sgl nopf | 678-679 | 659-663 |
+
+A 4B hybrid in Q6_K whose own plan makes the same products went from 190 to 247 at 467 tokens; without `nopf`, 64 64 32 gave 212 to 223.
+Half fragments give the sums of float ones, since the tiles are half already (a product of two halves is exact in f32).

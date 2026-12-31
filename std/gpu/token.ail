@@ -2300,8 +2300,16 @@ fn Prefiller.kx_ok(self, fmt int, m QMat, ntok int) bool
         return false
     m.cols % blk == 0 and m.cols % self.kx_shape(fmt, m, ntok).bk == 0
 
-## The shape of the MLX-shaped product of a GGUF part: `mx_shape`'s, or 32 64 32 where a knob's has not 16 weights a thread.
+## The shape of the MLX-shaped product of a GGUF part: a knob's (`mx_shape`), or 32 64 32 where that has not 16 weights a
+## thread. With no knob set 64 64 32 hmma, up to 32 tokens 32 64 32, both with no loads ahead of the products: unpacking 16
+## weights a thread leaves the loads ahead no room on an M2 (a 1.5B Q4_K_M read 442 tokens at 781 a second against 621 with
+## `mx_shape`'s own shapes, 2,350 tokens at 757 against 657).
 fn Prefiller.kx_shape(self, fmt int, m QMat, ntok int) quant.GemmX
+    kind := self.mx_kind(m)
+    own := (env.get("AIL_GPU_GEMM_MX") else "") == ""
+        and (kind == "" or (env.get("AIL_GPU_MX_{kind}") else "") == "")
+    if own
+        return quant.GemmX(bm: if ntok > 32 then 64 else 32, hmma: true, pf: false, fmt: fmt)
     mut g := self.mx_shape(m, ntok)
     if g.bn * g.bk != 2048
         g = quant.GemmX()
