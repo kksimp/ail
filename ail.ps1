@@ -617,11 +617,14 @@ if ($cmd -eq 'version' -or $cmd -eq '--version') {
     $ver = '0.0.0'
     if (Test-Path -LiteralPath $verFile) { $first = Get-Content -LiteralPath $verFile -TotalCount 1; if ($first) { $ver = "$first".Trim() } }
     $desc = 'unknown'
-    try {
+    # A ready-built download is no checkout: tools\release\RELEASE says what it was built from (./ail).
+    $relFile = Join-Path $root 'tools\release\RELEASE'
+    if (Test-Path -LiteralPath $relFile) { $desc = "$(Get-Content -LiteralPath $relFile -TotalCount 1)".Trim() }
+    else { try {
         $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
         $d = & git -C $root describe --tags --always --dirty 2>$null
         if ($LASTEXITCODE -eq 0 -and $d) { $desc = "$d".Trim() }
-    } catch { } finally { $ErrorActionPreference = $prevEap }
+    } catch { } finally { $ErrorActionPreference = $prevEap } }
     # Write-Output, not [Console]::Out: a caller capturing the output in-process (`$v = .\ail.ps1 --version`) sees it.
     Write-Output "ail $ver ($desc, native)"
     exit 0
