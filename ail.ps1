@@ -69,6 +69,8 @@ function Split-Budget($list, [switch]$DropDiff) {
     [pscustomobject]@{ B = $b; C = $c }
 }
 
+# `ail` and `ail.cmd` send a lone `-` as this word, because `powershell -File` refuses a `-` before the script runs.
+$args = @($args | ForEach-Object { if ("$_" -clike '*--ail-lone-dash*') { "$_".Replace('--ail-lone-dash', '-') } else { $_ } })
 $cmd = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
 # A path that exists is handed on with forward slashes (see Fwd).
 $rest = @($args | Select-Object -Skip 1 | ForEach-Object { if ("$_" -and (Test-Path -LiteralPath "$_" -ErrorAction SilentlyContinue)) { Fwd "$_" } else { $_ } })

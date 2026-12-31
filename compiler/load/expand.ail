@@ -80,6 +80,8 @@ fn expand_derives(
         mut diags := first.diags
         diags.extend(errors)
         return Loaded(program: prog, diags: diags, texts: first.texts, parsed: diags.len())
+    if why := too_many(files.len(), jobs.len(), packages.manifests.len())
+        return LoadError(why)
     mut inserts := List[(int, List[syntax.Token])]()
     mut gen_files := List[ast.SourceFile]()
     mut gen_texts := List[str]()
@@ -88,7 +90,7 @@ fn expand_derives(
     mut impl_at := Map[int, int]()
     for i in 0..tokens.len()
         if plain(tokens, i)
-            key := tokens[i].pos.line * 100000 + tokens[i].pos.col
+            key := ast.pos_key(tokens[i].pos)
             if not impl_at.contains(key)
                 impl_at[key] = i
     for job in jobs
@@ -113,7 +115,7 @@ fn expand_derives(
         mut toks := shift(lexed.tokens, base)
         toks.pop()
         parts := split(toks, job, imp.pos, mut errors) else continue
-        key := imp.pos.line * 100000 + imp.pos.col
+        key := ast.pos_key(imp.pos)
         header := impl_at.get(key) else continue
         mut newline := -1
         for k in header..tokens.len()
