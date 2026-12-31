@@ -5252,6 +5252,7 @@ fn Gate.agent_tools(mut self, tmp str)
         2,
         ["eff.cap.5", "`net`"],
     )
+    self.app_host_named(base)
     # tool.new.5: `ail new .` writes only the kit, into a project that already has `.ail` files, and overwrites nothing.
     sh_run("mkdir -p {base}/here {base}/empty")
     self.tool("new . outside a project", "{base}/empty", ["new", "."], 2, ["tool.new.5"])
@@ -5379,6 +5380,24 @@ fn Gate.agent_tools(mut self, tmp str)
         "built as a struct object",
     ])
     sh_run("rm -rf {base}")
+
+## std.app.10 (ADR 1900): `ail run` names the window host, so a project kept to its own files can open a window.
+fn Gate.app_host_named(mut self, base str)
+    fs.write_text(
+        "{base}/new/bare/main.ail",
+        "fn main()\n    print(env.get(\"AIL_APP_HOST\") else \"unset\")\n",
+    ) else return
+    got := proc.run(
+        "sh",
+        [
+            "-c",
+            "cd \"$0\" && unset AIL_APP_HOST && exec \"$1\" run bare",
+            "{base}/new",
+            "{repo_root()}/ail",
+        ],
+        "",
+    ) else proc.Output(status: 127, out: "", err: "could not start sh")
+    self.want("ail run names the app host", "{got.out}{got.err}", ["tools/app-host/"])
 
 ## The `crypto` suite (docs/design/crypto-assurance.md): the native TLS primitives against the published and
 ## OpenSSL vectors, a short mutation fuzz of the X.509 and ServerHello parsers, and the client against a server
