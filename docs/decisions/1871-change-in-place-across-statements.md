@@ -9,7 +9,7 @@
 
 ## Context
 
-```ail fragment
+```ail excerpt
 mut other := self.device
 other.draw(scene)
 self.device = other

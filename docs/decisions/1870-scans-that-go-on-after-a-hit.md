@@ -13,7 +13,7 @@ ADR 1716 runs a search or a compare in vector passes when the loop does nothing 
 its elements are those of a list of integers. A parser does not look like that. It walks over a `bytes`, does something
 at a line end, a comma or a quote, and goes on in the same loop. Allium splits a request into lines this way:
 
-```ail fragment
+```ail excerpt
 while i < head.len()
     c := head[i]
     if c == 10
