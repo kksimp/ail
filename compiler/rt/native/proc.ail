@@ -806,11 +806,13 @@ fn chan_source_send(ch int, s int)
     n := load64(p)
     ps_inlock(ps)
     mut off := 0
+    # Windows: how long the next look waits after a write the full pipe took nothing of.
+    mut nap := 1
     while off < n
         fd := load64(ps + PS_IN)
         if fd < 0
             break
-        w := if target() == 3 then win_write(fd, p + 16 + off, n - off) else syscall(
+        w := if target() == 3 then win_write(fd, p + 16 + off, (n - off).min(32768)) else syscall(
             os_pick(1, 64, 4),
             fd,
             p + 16 + off,
@@ -819,14 +821,20 @@ fn chan_source_send(ch int, s int)
             0,
             0,
         )
+        # A Windows pipe says it is full by taking nothing (`win_pipe_nowait`); a console
+        # input's blocking write never does.
+        full := target() == 3 and w == 0 and load64(ps + PS_PTY) == 0
         if w > 0
             off += w
-        elif w == 0 - os_pick(11, 11, 35)
+            nap = 1
+        elif full or w == 0 - os_pick(11, 11, 35)
             # The task parks while the child takes nothing, the lock still its own. Not once it
             # is cancelled: its wait would end at once, over and over.
             held := if task_cancelled() then 0 else park_unhold()
-            ps_round(ps, true, 100)
+            # No Windows wait reports room in a pipe: look again, soon at first.
+            ps_round(ps, true, if target() == 3 then nap else 100)
             park_hold(held)
+            nap = (2 * nap).min(16)
         elif w != -4
             os_close(fd)
             store64(ps + PS_IN, -1)
@@ -875,6 +883,9 @@ fn proc_start_core(cmd str, args List[int], timeout int, at str, opts int) int
     ) else proc_launch(cmd, args, at, st, opts)
     if pid == 0
         return 0
+    if target() == 3
+        # A write to the child's input then never keeps the thread (conc.task.13).
+        win_pipe_nowait(load64(st + 32))
     proc_child(cmd, pid, st, limit, opts)
 
 ## The time limit of a started child: the boxed integer `timeout`, or -1 for none (0).

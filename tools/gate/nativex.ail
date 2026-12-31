@@ -234,8 +234,11 @@ fn nx_match(
         if b.status != 0
             return "{case}: `ail build` failed:\n{b.err}"
     envs := "AIL_TEST_A={scratch_dir}/a.txt AIL_TEST_B={scratch_dir}/b.txt AIL_TEST_DIR={scratch_dir}/d1 AIL_TEST_MID={scratch_dir}/d1/d2 AIL_TEST_DEEP={scratch_dir}/d1/d2/d3 AIL_TEST_IN={scratch_dir}/d1/f.txt"
+    # What these two tests need parked tasks (conc.task.12, conc.task.13), which are off by default on Windows for now.
+    parked := ["net_cancel_wakes_reader", "park_handoff_pair"].contains(stem) and on_windows()
+    park := if parked then "AIL_PARK=1" else ""
     input := if fs.exists("tests/native/run/{stem}.in") then "tests/native/run/{stem}.in" else "/dev/null"
-    got := sh("{envs} {runner} {exe} < {input}")
+    got := sh("{envs} {park} {runner} {exe} < {input}")
     ## The frozen golden (tools/gate/goldens.ail): stdout and exit status; no interpreter run.
     gold := "tests/native/golden/{stem}"
     if fs.exists("{gold}.out")
@@ -321,16 +324,16 @@ fn cores() int
         return 1
     n
 
-## One chunk of the executables suite as its own process (`--chunk`): it builds the chunk
-## with one `build-many`, and matches each program against its golden (`nx_worker`).
+## One chunk of the executables suite as its own process: `--chunk FILE`, where the file's lines are the target, the
+## runner, the chunk's number, the scratch folder, the root and then the programs. It builds the chunk with one
+## `build-many`, and matches each program against its golden (`nx_worker`).
 fn chunk_main(args List[str])
-    target := if args[1] == "-" then "" else args[1]
-    runner := if args[2] == "-" then "" else args[2]
-    k := args[3].to_int() else 0
-    tmp := args[4]
-    root := args[5]
-    chunk := args[6..]
-    nx_worker(chunk, k, target, runner, root, tmp)
+    f := slurp(args[1]).lines()
+    if f.len() < 6
+        io.eprint("no programs in {args[1]}")
+        io.exit(2)
+    k := f[2].to_int() else 0
+    nx_worker(f[5..], k, f[0], f[1], f[4], f[3])
 
 fn Run.executables(mut self, target str, runner str)
     mut cases := list_ext("tests/native/run", ".ail")
@@ -409,32 +412,33 @@ fn Run.executables(mut self, target str, runner str)
         chunks[i % jobs].push(cases[i])
     mut kids := List[proc.Child]()
     mut given := List[List[str]]()
+    mut errs := List[str]()
     mut k := 0
     for chunk in chunks
         if chunk.len() > 0
-            argv := cat(
-                [
-                    "run",
-                    "tools/gate/nativex.ail",
-                    "--chunk",
-                    if target.is_empty() then "-" else target,
-                    if runner.is_empty() then "-" else runner,
-                    "{k}",
-                    self.tmp,
-                    self.root,
-                ],
-                chunk,
-            )
+            # In a file, not as arguments: a shard's 300 names are too much for the way `./ail` starts on Windows.
+            list := "{self.tmp}/chunk-{target}-{k}.txt"
+            fs.write_text(
+                list,
+                "{cat([target, runner, "{k}", self.tmp, self.root], chunk).join("\n")}\n",
+            ) else
+                self.red("native executables", "can't write {list}")
+                continue
             # Through `sh`: Windows can't start the script `ail` itself.
-            c := proc.start("sh", cat(["-c", "exec {BIN} \"$@\"", "sh"], argv)) else err
+            c := proc.start("sh", [
+                "-c",
+                "exec {BIN} run tools/gate/nativex.ail --chunk {list} 2> {list}.err",
+            ]) else err
                 self.red("native executables", "can't start a chunk: {err}")
                 continue
             kids.push(move c)
             given.push(chunk)
+            errs.push("{list}.err")
         k += 1
     while kids.len() > 0
         kid := kids.pop() else break
         asked := given.pop() else break
+        err_file := errs.pop() else break
         mut ran := Set[str]()
         mut why := List[str]()
         for line in kid.out
@@ -455,7 +459,7 @@ fn Run.executables(mut self, target str, runner str)
         if status != 0 or not missing.is_empty()
             self.red(
                 "native executables",
-                "a chunk ended with exit {status}; {missing.len()} of its {asked.len()} programs did not run: {missing.take(5).join(" ")}",
+                "a chunk ended with exit {status}; {missing.len()} of its {asked.len()} programs did not run: {missing.take(5).join(" ")}{stderr_head(slurp(err_file))}",
             )
 
 ## Each tests/native/stack/NAME.ail against NAME.out and the first line of NAME.err (err.trap.1, ADR 0535).

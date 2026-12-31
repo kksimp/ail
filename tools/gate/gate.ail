@@ -2011,7 +2011,48 @@ fn Gate.budget(mut self, tmp str)
     sh_run("rm -rf {dir}")
 
 ## Run limits and coverage (limits.rs, ported; run.limit.1-4, test.cover.1-3, test.run.5).
+## mod.unit.8: a file and a generated `impl` count alike, and past 1,023 of them together, the old limit, generated
+## code still sees its own module's names (ADR 1897).
+fn Gate.many_files(mut self, tmp str)
+    dir := "{tmp}/many_files"
+    sh_run("rm -rf {dir}; mkdir -p {dir}/atlas")
+    for i in 0..1020
+        fs.write_text("{dir}/atlas/f{i}.ail", "fn filler{i}() int\n    {i}\n") else return
+    fs.write_text(
+        "{dir}/atlas/atlas.ail",
+        "pub enum Rank\n    Low\n    High\n\npub enum Ore\n    Coal\n    Gold\n\nimpl ToJson for Rank\nimpl FromJson for Rank\nimpl ToJson for Ore\nimpl FromJson for Ore\n",
+    ) else return
+    main := "{dir}/main.ail"
+    fs.write_text(
+        main,
+        "use atlas\n\nfn main()\n    o := atlas.Ore.from_json(atlas.Ore.Gold.to_json()) else e\n        print(e)\n        return\n    print(o)\n",
+    ) else return
+    c := ail_run(["check", "--no-fix", main]) else return
+    if c.status != 0
+        self.red("1,026 blocks check", "exit {c.status}\n{c.out}{c.err}")
+    r := ail_run(["run", main]) else return
+    if r.status != 0 or r.out != "atlas.Ore.Gold\n"
+        self.red("1,026 blocks run", "exit {r.status}\n{r.out}{r.err}")
+    # A line past the file's own would be the next file's.
+    long := "{dir}/long.ail"
+    fs.write_text(long, "fn main()\n    print(1)\n{"\n".repeat(1048576)}") else return
+    l := ail_run(["check", "--no-fix", long]) else return
+    if l.status != 2 or not l.err.contains("has more than 1048575 lines")
+        self.red("a file of 1,048,578 lines", "exit {l.status}\n{l.err}")
+    # mod.unit.8: the `v` at column 65,558 of a line is not the narrowed `v` at column 22 of the next one.
+    wide := "{dir}/wide.ail"
+    pad := "x".repeat(65545)
+    fs.write_text(
+        wide,
+        "fn say(a str, v int?)\n    print(v)\n\nfn two(v int?)\n    say(\"{pad}\", v)\n    if v != none and v + 1 > 3\n        print(\"big\")\n\nfn main()\n    two(none)\n    two(4)\n",
+    ) else return
+    w := ail_run(["run", wide]) else return
+    if w.status != 0 or w.out != "none\n4\nbig\n"
+        self.red("a line of 65,559 columns", "exit {w.status}\n{w.out}{w.err}")
+    sh_run("rm -rf {dir}")
+
 fn Gate.limits(mut self, tmp str)
+    self.many_files(tmp)
     case := "tests/limits"
     r := ail_run(["run", "--timeout", "200", "{case}/limit_endless.ail"]) else return
     if r.status != 1 or not r.err.contains("trap[run.limit.1]") or not r.err.contains("in main(")

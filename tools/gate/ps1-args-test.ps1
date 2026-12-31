@@ -26,5 +26,14 @@ foreach ($c in $cases) {
     Remove-Item -Force $o, $e
     if ($got -ne $want) { $fails++; "RED args: $($c -join ' | ')`n  want: $($want -replace "`n",' ')`n  got:  $($got -replace "`n",' ')" }
 }
+# A lone `-` (standard input, for many programs) through the two wrappers that start ail.ps1 with `powershell -File`.
+Push-Location $root
+$ways = @{ 'ail.cmd' = { & .\ail.cmd run $prog - 'a - b' - - 'c!d' } }
+if (Get-Command sh -ErrorAction SilentlyContinue) { $ways['sh ./ail'] = { & sh ./ail run $prog - 'a - b' - - 'c!d' } }
+foreach ($w in $ways.Keys) {
+    $got = (@(& $ways[$w] 2>&1) | ForEach-Object { "$_" }) -join ' '
+    if ($got.Trim() -ne '[-] [a - b] [-] [-] [c!d]') { $fails++; "RED args: a lone - through ${w}: $got" }
+}
+Pop-Location
 if ($fails -eq 0) { 'PS1-ARGS GREEN' } else { "PS1-ARGS RED ($fails)" }
 exit ([int]($fails -gt 0))

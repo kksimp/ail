@@ -93,6 +93,11 @@ method are taken. *(ADR 1868)*
 ```ail pkg=one_answer_errors tool=check,DIR status=2 expect=ct.derive.4 rules=mod.unit.7
 ```
 
+**mod.unit.8** — A program has at most 65,535 files, code that a derive
+generator wrote for an `impl` (`ct.derive.2`) and package manifests together,
+the standard modules it uses included. A file has at most 1,048,575 lines and
+67,108,863 bytes. Past any of these the error says so, and nothing is built. *(ADR 1897)*
+
 ```ail pkg=one_answer_items tool=check,DIR status=2 expect=MyDrop rules=mod.unit.1,mod.unit.7
 ```
 

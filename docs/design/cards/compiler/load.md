@@ -1,4 +1,5 @@
 # compiler: load
+tests: 1 (`ail test` lists them)
 
 ## load
 ```
@@ -18,7 +19,7 @@ pub fn load.repair(str, str) load.Repair [clock env fs io proc]  ## Fixes `path`
 pub fn load.header_command(List[str], str) int [clock env fs io proc]
 pub fn load.c_header(ast.Program, str) str  ## The header text for the exported functions of `prog`, in source order.
 pub load.FILE_LINES := 1048576  ## Each file's lines are numbered from a multiple of this (modules.rs).
-pub load.PRELUDE_LINE := 1073741824  ## Lines from here on belong to the prelude and the standard types.
+pub load.PRELUDE_LINE := ...  ## Lines from here on belong to the prelude and the standard types.
 pub error struct load.LoadError  ## Why a program can't be loaded: a file that can't be read, or no files.
 pub struct load.Loaded  ## A loaded program with the diagnostics its loading found.
 pub fn load.load(str, str) load.Loaded ! load.LoadError [clock env fail fs io proc]  ## Read the program at `arg`, a file or a package directory, with every module
@@ -45,4 +46,4 @@ pub fn load.unimported(load.Loaded, str) List[str] [clock env fs io proc]  ## Th
 pub fn load.load_whole(str, str, Map[str, str], List[str]) load.Loaded ! load.LoadError [clock env fail fs io proc]  ## `load_derived` of the package at `arg` with the modules `extra` (`unimported`) and what they import.
 ```
 
-trimmed to fit 2000 tokens (~1760); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence)
+trimmed to fit 2000 tokens (~1773); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence)
