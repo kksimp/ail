@@ -42,9 +42,10 @@ ten formats 3.2 to 3.9x.
 
 ## Amendment, 2026-12-31: shapes of their own, with no loads ahead
 
-With no knob set, GGUF products run as 64 64 32 hmma nopf, and as 32 64 32 hmma nopf up to 32 tokens; before they took the MLX
-weights' shapes. `nopf` leaves out the loads of the next step ahead of the products. They help MLX's 4-bit weights, but a GGUF
-thread unpacks 16 weights a step, and there they cost time in every shape tried on the M2.
+With no knob set, products of more than 32 tokens run as 64 64 32 hmma nopf, for GGUF and MLX weights. `nopf` leaves out the
+loads of the next step ahead of the products, which cost time in every shape tried with and without them. Up to 32 tokens
+GGUF weights take 32 64 32 hmma nopf (not timed by itself) and MLX weights keep their shapes. `AIL_GPU_MX_WIDE` is gone:
+one shape now serves every wide batch.
 
 On the same M2, a 1.5B Q4_K_M, prompt tokens a second (three runs each, the same next 32 tokens in every shape):
 
@@ -56,5 +57,6 @@ On the same M2, a 1.5B Q4_K_M, prompt tokens a second (three runs each, the same
 | 32 64 32 nopf | 721-726 | 707-708 |
 | 32 64 32 hmma sgl nopf | 678-679 | 659-663 |
 
+A 1.5B in MLX 4-bit went from 761-762 to 822-823 at 442 tokens and from 769-771 to 789 at 2,350, with the same next tokens.
 A 4B hybrid in Q6_K whose own plan makes the same products went from 190 to 247 at 467 tokens; without `nopf`, 64 64 32 gave 212 to 223.
 Half fragments give the sums of float ones, since the tiles are half already (a product of two halves is exact in f32).
