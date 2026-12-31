@@ -39,6 +39,12 @@ try {
         if ($v -notlike "ail $($tag.Substring(1)) ($tag*") { Fail "ail --version says $v" }
         & $ail new hello | Out-Null; if ($LASTEXITCODE -ne 0) { Fail 'ail new hello' }
         $out = "$(& $ail run hello)"; if ($out -ne 'Hello, world!') { Fail "ail run hello printed $out" }
+        # The PATH advice names the installer's bin, which an upgrade keeps, not the version's own folder.
+        $advice = "$(& $ail doctor --path)"
+        if ($advice -notlike '*\inst\bin;*') { Fail "ail doctor --path says $advice" }
+        $p = $env:Path; $env:Path = (Join-Path $t 'inst\bin') + ";$p"
+        $doctor = & $ail doctor | Out-String; $env:Path = $p
+        if ($doctor -notmatch '(?m)^ok\s+path:') { Fail "ail doctor doesn't take the installed ail for its own: $doctor" }
     } finally { Pop-Location }
     $zip = Join-Path $srv $file
     $good = [IO.File]::ReadAllBytes($zip)
