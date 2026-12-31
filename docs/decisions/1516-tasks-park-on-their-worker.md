@@ -416,7 +416,7 @@ went from 43 to 35 microseconds of processor time per request (about 15% more re
 connections; no change with one connection or when requests need no second task).
 
 The gain is the peer's saved wakes, so there is none when the peer never sleeps. A relay that does no work of its own
-between two busy peers did about as many requests as before, for about 8% more processor time each; with 9 to 18
+between two busy peers did about as many requests as before, for about 8% more processor time each; with 7 to 18
 microseconds of work per request it did 20 to 29% more. The second is what a real proxy looks like.
 
 The write itself is unchanged: it still sends, and reports its error, before it returns. The task gives way before the
