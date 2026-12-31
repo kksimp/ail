@@ -2,21 +2,77 @@
 
 **AI-First Language**, by Voltare. Pronounced "ale".
 
-AIL is a native, memory-safe, garbage-collected systems programming language
-designed from the ground up for humans **and** AI agents. It compiles to fast,
-efficient native code, with canonical formatting and AI-first tooling: a compiler that answers
-structured questions about your program and checks an agent's changes.
+AIL is a native, memory-safe systems language for people **and** AI agents. It compiles straight to
+machine code for Linux, macOS and Windows, with a garbage collector and no lifetimes to annotate.
+
+```ail
+enum Order
+    Buy(item str, count int)
+    Refund(item str)
+
+fn parse_order(line str) Order ! str
+    words := line.split(" ")
+    match words[0]
+        "buy" =>
+            count := words[2].to_int() else return "bad count in: {line}"
+            Order.Buy(words[1], count)
+        "refund" => Order.Refund(words[1])
+        _ => return "unknown order: {line}"
+
+fn main()
+    mut stock := Map[str, int]()
+    stock["tea"] = 5
+    for line in ["buy tea 2", "refund tea", "steal tea", "buy tea lots"]
+        order := parse_order(line) else err
+            print("skipped, {err}")
+            continue
+        match order
+            Order.Buy(item, count) => stock[item] -= count
+            Order.Refund(item) => stock[item] += 1
+    print("tea left: {stock["tea"]}")
+```
 
 ```
-main.ail      ail build · ail run · ail test · ail fmt · ail check
+skipped, unknown order: steal tea
+skipped, bad count in: buy tea lots
+tea left: 4
 ```
 
-> **Status:** Stage 2, native self-hosting. The Rust bootstrap is deleted
-> ([ADR 0904](docs/decisions/0904-rust-bootstrap-deleted.md)); `ail` builds itself.
-> See [docs/status.md](docs/status.md). Current release: v0.2.0
-> ([changelog](CHANGELOG.md)).
+## Try it
 
-**What to expect.** AIL is pre-1.0: the language and std still change, and spec
+On macOS or Linux (on Windows, use `.\ail.ps1` in place of `./ail`):
+
+```sh
+git clone --depth 1 https://github.com/kksimp/ail
+cd ail
+./ail run examples/hello.ail
+cd ..
+ail/ail new hello              # your own project, with a test
+ail/ail run hello
+```
+
+The first run takes a few minutes: it downloads a small seed compiler, checks its hash and builds
+`ail` from source. Later runs start at once. Next: the [tutorial](docs/tutorial.md) and the
+[examples](examples/README.md).
+
+## Why AIL
+
+- **Native and safe.** Values are independent copies, safe code has no data races, and the compiler
+  and its back end are written in AIL, with no LLVM.
+- **Errors you can act on.** Each diagnostic names a language rule that `ail explain` describes, and
+  the certain fixes are applied for you.
+- **Built for agents too.** `ail context`, `ail ask` and `ail mcp` answer questions about your code, and
+  `ail new` writes the instructions an agent needs.
+- **One tool.** `ail build`, `run`, `test`, `fmt` and `check`.
+
+## What to expect
+
+**Status:** Stage 2, native self-hosting. The Rust bootstrap is deleted
+([ADR 0904](docs/decisions/0904-rust-bootstrap-deleted.md)); `ail` builds itself.
+See [docs/status.md](docs/status.md). Current release: v0.2.0
+([changelog](CHANGELOG.md)).
+
+AIL is pre-1.0: the language and std still change, and spec
 rule IDs are stable while the behaviour behind them may not be. The compiler,
 the std and the tools are written in AIL by AI agents under the direction of a
 human designer, who makes the serious design calls; every test gate runs
@@ -30,26 +86,6 @@ cryptography are AIL's own and have had **no third-party audit**
 Models have seen little AIL, so an AI agent needs more tries to reach working code in AIL than
 in C today. How much more, what the compiler's diagnostics recover, and where the measured
 runs fell short of the target are in [docs/agent-benchmark.md](docs/agent-benchmark.md).
-
-## Try it
-
-From the repository root on macOS or Linux:
-
-```sh
-./ail run examples/hello.ail
-```
-
-```
-fn main()
-    print("Hello, world!")
-```
-
-The first run downloads the published seed compiler, checks it, and builds the
-native `ail` with it into `.native/`. On Windows use `.\ail.ps1 run examples\hello.ail`.
-Seeds are published for macOS ARM64, Linux x86-64, Linux ARM64 and Windows x86-64.
-Windows notes (PowerShell 5.1 and 7, execution policy, where files go):
-[docs/windows.md](docs/windows.md).
-New to AIL? Start with the [tutorial](docs/tutorial.md).
 
 ## Targets
 
@@ -76,22 +112,10 @@ pass on Windows x86-64 before every release
 
 ## Install
 
-There is no installer: the repository is the toolchain. Clone it (a shallow
-clone is much smaller) and run `./ail` from its root.
-
-```sh
-git clone --depth 1 https://github.com/kksimp/ail
-cd ail
-./ail run examples/hello.ail
-```
-
-On Windows (PowerShell 5.1 or later):
-
-```powershell
-git clone --depth 1 https://github.com/kksimp/ail
-cd ail
-.\ail.ps1 run examples\hello.ail
-```
+There is no installer yet: the repository is the toolchain. Clone it as in [Try it](#try-it) (a shallow
+clone is much smaller) and run `./ail` from its root, or `.\ail.ps1` in PowerShell 5.1 or later.
+Seeds are published for macOS ARM64, Linux x86-64, Linux ARM64 and Windows x86-64. Windows notes
+(PowerShell 5.1 and 7, execution policy, where files go): [docs/windows.md](docs/windows.md).
 
 Put `ail` on your PATH, so a project's agent kit and MCP registration can run a bare `ail`
 ([ADR 1058](docs/decisions/1058-ail-on-path-and-doctor.md)). `ail doctor` checks the toolchain and
@@ -175,7 +199,6 @@ First-party apps, each in its own repository (AGPL-3.0), written in AIL and pinn
 - [ail-edit](https://github.com/kksimp/ail-edit): a code editor
 - [clove](https://github.com/kksimp/clove): a compressor
 - [Husk](https://github.com/kksimp/Husk): a disk analyzer for macOS
-- [Gridrun](https://github.com/kksimp/Gridrun): a game
 - [ail-kernel](https://github.com/kksimp/ail-kernel): a kernel proof of concept
 
 ## Contributing and security
