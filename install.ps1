@@ -7,7 +7,7 @@
 #   $env:AIL_VERSION = 'v0.3.0'   the release to install
 #   $env:AIL_INSTALL_DIR = 'DIR'  where to install
 #   $env:AIL_NO_PATH = '1'        don't add DIR\bin to your user PATH
-#   $env:AIL_BASE_URL = 'URL'     download from URL/VERSION/ (a mirror, or a test)
+#   $env:AIL_BASE_URL = 'URL'     download from URL/VERSION/ (a mirror or a folder)
 # To remove AIL: delete that folder (and the build cache %LOCALAPPDATA%\ail) and its bin entry in your user PATH.
 
 # A script block, so that `irm ... | iex` leaves no variables behind in the caller's session.
@@ -32,8 +32,11 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
     Write-Host "install: downloading $file ..."
-    Invoke-WebRequest -UseBasicParsing "$base/$version/$file" -OutFile (Join-Path $tmp $file)
-    Invoke-WebRequest -UseBasicParsing "$base/$version/SHA256SUMS" -OutFile (Join-Path $tmp 'SHA256SUMS')
+    foreach ($f in $file, 'SHA256SUMS') {
+        # AIL_BASE_URL may also be a folder (an offline install, or a test).
+        if (Test-Path -LiteralPath $base -PathType Container) { Copy-Item (Join-Path $base "$version\$f") (Join-Path $tmp $f) }
+        else { Invoke-WebRequest -UseBasicParsing "$base/$version/$f" -OutFile (Join-Path $tmp $f) }
+    }
     $want = Get-Content (Join-Path $tmp 'SHA256SUMS') | ForEach-Object { $p = -split $_; if ($p.Count -eq 2 -and $p[1] -eq $file) { $p[0] } }
     if (-not $want) { throw "install: SHA256SUMS has no line for $file" }
     $got = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $file)).Hash
