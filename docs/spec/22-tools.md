@@ -49,11 +49,11 @@ writes for an `ast.Program`, so `Program.from_json` reads it back
 ([ADR 0376](../decisions/0376-syntax-tree-in-ail-and-its-json.md)).
 
 **api.ast.3** — `ail api --ast --program FILE|DIR` prints the program the
-checker sees: the prelude (lines from 2^30), every imported module (lines
+checker sees: the prelude (lines from 2^36), every imported module (lines
 from each file's `base`), the derive output and the standard declarations. Its
 `unsafe_allowed` lists the packages whose manifest allows `unsafe` (none
 when the program has no manifest), so a checker reading the dump can report
-unsafe.block.3 ([ADR 0740](../decisions/0740-self-hosted-checker-parity-gate.md)).
+unsafe.block.3 ([ADR 0740](../decisions/0740-self-hosted-checker-parity-gate.md), [ADR 1897](../decisions/1897-a-program-may-have-65535-files.md)).
 
 **api.out.1** — The output is one JSON object with the keys `api` (the
 shape's version, `1`), `file` (the path as given) and `items`, then
@@ -2377,7 +2377,7 @@ fn main()
 fn main()
     print(1)
 ```
-```ail tool=api,--ast,--program,FILE expect=1073741843 rules=api.ast.3
+```ail tool=api,--ast,--program,FILE expect=68719476755 rules=api.ast.3
 fn main()
     print(1)
 ```

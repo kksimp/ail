@@ -29,6 +29,7 @@ gives the count of each. A file with more lines than a block is refused as well:
 ## Consequences
 
 - Checking the compiler takes the same time as before; positions were 64-bit numbers already.
-- Tools that read `ail`'s positions see no change: a message gives the line in its own file.
+- Messages do not change: they give the line in its own file.
 - The gate suite `limits` checks and runs a program of 1,026 blocks.
-- This also closes a gap in the package checks past the limit; details follow once a seed with the repair is out.
+- `ail api --ast --program` gives the prelude lines from 68,719,476,737 on; that number is visible to tools that read it.
+- This change also contains a security fix; details follow once a seed with it is out.
