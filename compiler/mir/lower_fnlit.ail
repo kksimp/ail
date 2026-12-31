@@ -20,9 +20,12 @@ struct FnLitState
     thunks Set[str]
     ## The next literal may hold its captures themselves (lower_fnlend.ail).
     lend bool
+    ## The locals the next literal or local function may read in place, as long as nothing outside this function
+    ## changes them (`note_kept_lit`).
+    kept Set[str]
 
 fn new_fn_lit_state() FnLitState
-    FnLitState(n: 0, thunks: Set[str](), lend: false)
+    FnLitState(n: 0, thunks: Set[str](), lend: false, kept: Set[str]())
 
 ## The state of the function being lowered, put aside while a literal's body
 ## is lowered into a function of its own.
@@ -276,12 +279,14 @@ fn Lower.named_fn_value(mut self, key str, sig Sig, t Ty) Val
 fn Lower.lower_closure_lit(
     mut self,
     params List[ast.ClosureParam],
-    body ast.Expr,
+    written ast.Expr,
     pos ast.Pos,
     want Ty?,
 ) Val?
     lend := fl.lend
     fl.lend = false
+    kept := fl.kept
+    fl.kept = Set[str]()
     mut shape := absent_shape()
     if w := want
         if s := fn_shape(w)
@@ -308,13 +313,19 @@ fn Lower.lower_closure_lit(
         want_ret = s.ret
         err = s.err
     # The values the body copies: the outer locals it names (type.fn.5).
-    mut used := Set[str]()
-    ast.expr_names(body, mut used)
+    cut := self.cut_captures([ast.Stmt.Eval(written)], [q.name for q in params], pos, not lend)
+    body := final_expr(cut.body[0]) else written
+    mut used := cut.names
     self.note_bare_self(mut used)
     mut caps := List[Cap]()
     mut words := List[Val]()
     for n in used.sorted()
         if [q for q in params if q.name == n].len() > 0
+            continue
+        if place := cut.places.get(n)
+            c := self.capture_place(place, kept)?
+            words.push(c)
+            caps.push(Cap(name: n, ty: c.ty))
             continue
         mut t := Ty.Unknown
         mut id := -1
@@ -337,11 +348,12 @@ fn Lower.lower_closure_lit(
             return none
         v := Val(id: id, ty: t)
         # Only a local is lent; a field of `self` is always copied.
-        kept := if lend and lookup(n) != none and not is_uniq(t) then v.id else copy_if_place(
+        held := if lend and lookup(n) != none and not is_uniq(t) then v.id else self.captured(
             ast.Expr.Name(n, pos),
             v,
+            kept,
         )
-        words.push(Val(id: kept, ty: t))
+        words.push(Val(id: held, ty: t))
         caps.push(Cap(name: n, ty: t))
     name := "fnlit#{fl.n}"
     fl.n += 1
@@ -472,7 +484,8 @@ fn Lower.fn_value_err(self, callee ast.Expr) Ty
 
 # ---- list methods that take a function (type.coll.21-26) ----
 
-## A bare field or method name in a literal's body is `self`'s (type.method.4), so the body reads `self` too.
+## A bare field or method name a literal takes from outside is `self`'s (type.method.4), so the body reads `self` too:
+## one it calls, or gives a constructor. Every other bare field is `self.x` by now (`cut_captures`).
 fn Lower.note_bare_self(self, mut used Set[str])
     if self_ty == "" or lookup("self") == none
         return
@@ -718,16 +731,25 @@ fn Lower.lower_local_fn(mut self, d ast.FnDecl)
         rty = rt
         err = self.fn_err_type(r)
         infers = errs_inferred(r)
-    body := d.body else []
+    kept := fl.kept
+    fl.kept = Set[str]()
+    cut := self.cut_captures(d.body else [], [p.name for p in d.params], d.pos, true)
+    body := cut.body
     # The values the body copies: the outer locals it names (type.fn.5).
-    mut used := Set[str]()
-    for s in body
-        ast.stmt_names(s, mut used)
+    mut used := cut.names
     self.note_bare_self(mut used)
     mut caps := List[Cap]()
     mut words := List[Val]()
     for n in used.sorted()
         if n == d.name or [p for p in d.params if p.name == n].len() > 0
+            continue
+        if place := cut.places.get(n)
+            c := self.capture_place(place, kept) else
+                fn_failed = true
+                declare(d.name, Ty.Unknown, -1)
+                return
+            words.push(c)
+            caps.push(Cap(name: n, ty: c.ty))
             continue
         key := lookup(n) else continue
         t := var_ty[key]
@@ -736,7 +758,7 @@ fn Lower.lower_local_fn(mut self, d ast.FnDecl)
             declare(d.name, Ty.Unknown, -1)
             return
         v := Val(id: read_var(key, cur), ty: t)
-        words.push(Val(id: copy_if_place(ast.Expr.Name(n, d.pos), v), ty: t))
+        words.push(Val(id: self.captured(ast.Expr.Name(n, d.pos), v, kept), ty: t))
         caps.push(Cap(name: n, ty: t))
     # Traces and trap stacks name it `outer.name`.
     mut name := "{fname}.{d.name}"
