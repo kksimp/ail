@@ -721,6 +721,9 @@ copy is the same cell. *(ADR 1067)*
 
 Note: where no program can tell, there is no copy: a literal passed to a function that only calls it reads
 the locals in place, when the call has no `mut` or moved argument or receiver and no later argument makes a call.
+A literal bound to a name (or a local function) that the rest of its block only calls reads parameters without `mut`,
+`self`, and locals that never change in place too, when nothing the calls reach writes such a value. A copy takes only
+the fields the body reads: `|h| self.lo + h` copies one number, not `self`.
 
 ```ail rules=type.fn.5
 struct Counter
