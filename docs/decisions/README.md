@@ -1633,3 +1633,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1898](1898-ready-built-toolchain-and-installers.md) | Releases carry ready-built toolchains for the four hosts, installed by `install.sh` and `install.ps1` *(delegated)* | Accepted | 2026-12-31 |
 | [1899](1899-language-version-0-3.md) | The language version becomes 0.3: `ail new` writes `ail 0.3`, `ail 0.1` and `ail 0.2` trees stay accepted, `fix --migrate` rewrites the line *(delegated)* | Accepted | 2026-12-31 |
 | [1900](1900-starter-projects.md) | `ail new --tool\|--web\|--app` starters, `-` in a name, and `ail run` naming the window host (tool.new.7, std.app.10) *(delegated)* | Accepted | 2026-12-31 |
+| [1901](1901-build-cache-size-limit.md) | The build cache keeps its 64 most recently used programs up to 1 GiB in all, and clears what killed builds left (native.build.5) *(delegated)* | Accepted | 2026-12-31 |
