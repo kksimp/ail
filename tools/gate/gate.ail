@@ -56,7 +56,7 @@ fn Gate.listing(self, dir str) List[str]
     listed := (fs.list_dir(dir) else []).sorted()
     if self.shard_count <= 1
         return listed
-    r := proc.run("git", ["ls-files", "--", dir]) else return listed
+    r := must_run("git", ["ls-files", "--", dir]) else return listed
     if r.status != 0
         return listed
     mut found := Set[str]()
@@ -78,7 +78,7 @@ fn temp_dir() str
 
 ## Build `src` natively into `exe`; false (with the reason) if it can't.
 fn build(src str, exe str) str?
-    r := proc.run("./ail", ["build", src, "-o", exe]) else return "could not start ail"
+    r := must_run("./ail", ["build", src, "-o", exe]) else return "could not start ail"
     if r.status == 0
         return none
     r.err.lines().first() else "build failed"
@@ -120,6 +120,34 @@ fn Gate.red(mut self, name str, why str)
     self.fails += 1
     print("RED {name}")
     print(first_lines(why, 30))
+
+## The gate can't go on: say what is missing and end red. A suite that only returned here would look green.
+fn stop_red(what str, why str)
+    print("RED the gate stopped: {what}: {why}")
+    io.exit(1)
+
+## `proc.run` for a program the gate needs. One that can't start ends the gate; a run past `timeout_ms` is the caller's.
+fn must_run(
+    name str,
+    args List[str],
+    input str? = none,
+    timeout_ms int? = none,
+) proc.Output ! proc.ProcError
+    proc.run(name, args, input, timeout_ms) else err
+        if err.kind != proc.ProcKind.TimedOut
+            stop_red("can't run `{name}`", "{err.kind}")
+        return err
+
+## `fs.write_text` for the gate's own files: a full disk or a missing folder ends the gate.
+fn must_write(at str, text str) !
+    fs.write_text(at, text) else err
+        stop_red("can't write {at}", "{err.kind}")
+        return err
+
+fn must_dir(at str) !
+    fs.make_dir(at) else err
+        stop_red("can't make {at}", "{err.kind}")
+        return err
 
 fn Gate.examples(mut self, tmp str)
     for name in fs.list_dir("examples") else []
@@ -332,7 +360,7 @@ fn repo_root() str
 fn ail_in(root str, dir str, args List[str]) proc.Output
     script := "r=$0; d=$1; shift; cd \"$d\" && AIL=\"$r/ail\" exec \"$r/ail\" \"$@\""
     run_args := cat([root, dir], args)
-    r := proc.run("sh", cat(["-c", script], run_args)) else return proc.Output(
+    r := must_run("sh", cat(["-c", script], run_args)) else return proc.Output(
         status: 127,
         out: "",
         err: "could not start sh",
@@ -340,7 +368,7 @@ fn ail_in(root str, dir str, args List[str]) proc.Output
     r
 
 fn sh_run(script str) proc.Output
-    r := proc.run("sh", ["-c", script]) else return proc.Output(
+    r := must_run("sh", ["-c", script]) else return proc.Output(
         status: 127,
         out: "",
         err: "could not start sh",
@@ -372,14 +400,14 @@ fn slurp(p str) str
 
 ## `ail ARGS`: programs that start `ail` themselves (std.app hosts) find it through AIL.
 fn ail_run(args List[str]) proc.Output ! proc.ProcError
-    proc.run("sh", cat(
+    must_run("sh", cat(
         ["-c", "exec perl -e 'alarm 120; exec @ARGV' \"$PWD/ail\" \"$@\"", "sh"],
         args,
     ))
 
 ## `ail_run` with an alarm of `secs` seconds, for a step known to take longer than 120 s on a loaded host.
 fn ail_run_for(secs int, args List[str]) proc.Output ! proc.ProcError
-    proc.run("sh", cat(
+    must_run("sh", cat(
         ["-c", "exec perl -e 'alarm {secs}; exec @ARGV' \"$PWD/ail\" \"$@\"", "sh"],
         args,
     ))
@@ -920,14 +948,14 @@ fn Gate.fix(mut self, tmp str)
     work := "{scratch}/x.ail"
     src := "fn main()\n    n := 1\n    n = 2\n    print(n)\n"
     sh_run("rm -rf {scratch}; mkdir -p {scratch}")
-    fs.write_text(work, src) else return
+    must_write(work, src) else return
     d := ail_run(["fix", "--dry-run", work]) else return
     if d.status != 0
         self.red("fix --dry-run", d.out)
     self.want("fix --dry-run", d.out, ["+    mut n := 1", "would apply 1 fix(es)"])
     if slurp(work) != src
         self.red("fix --dry-run", "changed the file")
-    fs.write_text(work, "fn main()\n    print(y)\n") else return
+    must_write(work, "fn main()\n    print(y)\n") else return
     u := ail_run(["fix", "--json", work]) else return
     if u.status != 1 or not u.out.contains("\"applied\":0") or not u.out.contains("\"clean\":false")
         self.red("fix unfixable", "exit {u.status}\n{u.out}")
@@ -936,7 +964,7 @@ fn Gate.fix(mut self, tmp str)
 
 ## `./ail` with certain fixes on (`AIL_FIX=1`): the gate itself runs with them off (fix.auto.3).
 fn ail_run_fixing(args List[str]) proc.Output ! proc.ProcError
-    proc.run("sh", cat(
+    must_run("sh", cat(
         ["-c", "AIL_FIX=1 exec perl -e 'alarm 120; exec @ARGV' \"$PWD/ail\" \"$@\"", "sh"],
         args,
     ))
@@ -948,7 +976,7 @@ fn Gate.auto_fix(mut self, scratch str)
     src := "fn main()\n    m := Map[str, int]()\n    m[\"a\"] = 1\n    eprint(\"x\")\n    if true && false\n        println(\"no\")\n    else if m.contains_key(\"a\")\n        print(m[\"b\"] else 0)\n"
     want := "fn main()\n    mut m := Map[str, int]()\n    m[\"a\"] = 1\n    io.eprint(\"x\")\n    if true and false\n        print(\"no\")\n    elif m.contains(\"a\")\n        print(m.get(\"b\") else 0)\n"
     sh_run("rm -rf {scratch}; mkdir -p {scratch}")
-    fs.write_text(work, src) else return
+    must_write(work, src) else return
     off := ail_run(["check", work]) else return
     if off.status == 0 or slurp(work) != src
         self.red("auto-fix off", "AIL_FIX=0 changed the file or it checked\n{off.err}")
@@ -967,7 +995,7 @@ fn Gate.auto_fix(mut self, scratch str)
     if slurp(work) != want
         self.red("auto-fix text", slurp(work))
     guess := "fn main()\n    count := 1\n    print(cuont)\n"
-    fs.write_text(work, guess) else return
+    must_write(work, guess) else return
     g := ail_run_fixing(["check", work]) else return
     if g.status == 0 or slurp(work) != guess
         self.red("auto-fix guess", "a did-you-mean fix was applied\n{g.err}")
@@ -983,20 +1011,20 @@ fn Gate.auto_fix_names(mut self, scratch str)
     sh_run("rm -rf {root}; mkdir -p {root}/raid")
     act := "pub enum Act\n    Wait\n    Strike\n\npub fn first() Act\n    xs := [Wait]\n    xs[0]\n"
     main_src := "use raid\n\nfn main()\n    print(raid.first())\n"
-    fs.write_text("{root}/raid/raid.ail", act) else return
-    fs.write_text("{root}/main.ail", main_src) else return
+    must_write("{root}/raid/raid.ail", act) else return
+    must_write("{root}/main.ail", main_src) else return
     r := ail_run_fixing(["run", "{root}/main.ail"]) else return
     fixed := slurp("{root}/raid/raid.ail")
     if r.status != 0 or not r.out.trim().ends_with("Wait") or not fixed.contains("xs := [Act.Wait]")
         self.red("auto-fix own module", "exit {r.status}\n{r.out}{r.err}{fixed}")
     make := "fn main()\n    a := make(7)\n    print(a)\n"
-    fs.write_text("{root}/make.ail", make) else return
+    must_write("{root}/make.ail", make) else return
     m := ail_run_fixing(["check", "{root}/make.ail"]) else return
     if m.status == 0 or slurp("{root}/make.ail") != make
         self.red("auto-fix make", "`make(7)` was rewritten\n{m.err}")
     # `std.ui` has a `Cursor.Block`; a file that doesn't import it means something else.
     block := "fn main()\n    b := Block(x: 1)\n    c := Block\n    print(c)\n"
-    fs.write_text("{root}/block.ail", block) else return
+    must_write("{root}/block.ail", block) else return
     b := ail_run_fixing(["check", "{root}/block.ail"]) else return
     if b.status == 0
         or slurp("{root}/block.ail") != block
@@ -1010,8 +1038,8 @@ fn Gate.auto_fix_dep(mut self, scratch str)
     sh_run("rm -rf {root}; mkdir -p {root}/dep")
     main_src := "use dep\n\nfn main()\n    print(dep.hi())\n    print(\"ok\")\n"
     dep_src := "pub fn hi() str\n    x := 1\n    \"a\{id(\\\"b\\\")}\"\n\nfn id(s str) str\n    s\n"
-    fs.write_text("{root}/main.ail", main_src) else return
-    fs.write_text("{root}/dep/dep.ail", dep_src) else return
+    must_write("{root}/main.ail", main_src) else return
+    must_write("{root}/dep/dep.ail", dep_src) else return
     r := ail_run_fixing(["check", "{root}/main.ail"]) else return
     if slurp("{root}/main.ail") != main_src
         self.red(
@@ -1044,12 +1072,12 @@ fn Gate.auto_fix_slips(mut self, work str)
         "    print(xs.join(\", \"))",
         "    print(\"\\\\u00\{n.to_str().pad_left(2, '0')}\")",
     ]
-    fs.write_text(work, "{src.join("\n")}\n") else return
+    must_write(work, "{src.join("\n")}\n") else return
     r := ail_run_fixing(["check", work]) else return
     if r.status != 0 or slurp(work) != "{want.join("\n")}\n"
         self.red("auto-fix string slips", "exit {r.status}\n{slurp(work)}\n{r.err}")
     bare := "fn main()\n    n := 3\n    print(\"\{n\")\n"
-    fs.write_text(work, bare) else return
+    must_write(work, bare) else return
     b := ail_run_fixing(["check", work]) else return
     if b.status == 0 or slurp(work) != bare
         self.red("auto-fix string slips", "a forgotten closer was applied as certain\n{b.err}")
@@ -1093,7 +1121,7 @@ fn Gate.auto_fix_habits(mut self, work str)
         "    t := spawn job()",
         "    t.wait()?",
     ]
-    fs.write_text(work, "{src.join("\n")}\n") else return
+    must_write(work, "{src.join("\n")}\n") else return
     r := ail_run_fixing(["check", work]) else return
     if r.status != 0 or slurp(work) != "{want.join("\n")}\n"
         self.red("auto-fix first-draft habits", "exit {r.status}\n{slurp(work)}\n{r.err}")
@@ -1226,10 +1254,10 @@ fn Gate.cli_help(mut self, tmp str)
     if (env.get("OS") else "") != "Windows_NT"
         link := "{tmp}/ail-link"
         sh_run("rm -f {link}; ln -s \"{repo_root()}/ail\" {link}")
-        l := proc.run(link, ["help", "run"]) else return
+        l := must_run(link, ["help", "run"]) else return
         if l.status != 0 or not l.out.contains("usage: ail run")
             self.red("symlinked ail", "exit {l.status}\n{l.out}{l.err}")
-        d := proc.run(link, ["doctor", "--path"]) else return
+        d := must_run(link, ["doctor", "--path"]) else return
         if d.status != 0 or not d.out.contains(repo_root())
             self.red("symlinked ail doctor --path", "exit {d.status}\n{d.out}{d.err}")
         sh_run("rm -f {link}")
@@ -1249,7 +1277,7 @@ fn Gate.cli_effects(mut self, tmp str)
         self.red("check --deny fs,proc", r2.err)
     # An error at the end of the input (an unclosed `fn broken(`) has a real line, not the next file's base line.
     eof := "{tmp}/eof.ail"
-    fs.write_text(eof, "fn main()\n    print(1)\n\nfn broken(\n") else return
+    must_write(eof, "fn main()\n    print(1)\n\nfn broken(\n") else return
     eo := ail_run(["check", eof]) else return
     if eo.status == 0 or eo.err.contains("1048576") or not eo.err.contains("eof.ail:5:1")
         self.red("error at end of input", "exit {eo.status}\n{eo.err}")
@@ -1287,11 +1315,11 @@ fn Gate.cli_effects(mut self, tmp str)
     dir := "{tmp}/cli"
     sh_run("rm -rf {dir}; mkdir -p {dir}/gone")
     main := "{dir}/main.ail"
-    fs.write_text(main, "fn main()\n    print(1)\n") else return
+    must_write(main, "fn main()\n    print(1)\n") else return
     d := ail_run(["run", "--deny", "io", main]) else return
     if d.status != 2 or not d.err.contains("(eff.cap.3)")
         self.red("--deny io", "exit {d.status}\n{d.err}")
-    fs.write_text(main, "use std.env\n\nfn main()\n    print(env.cwd())\n") else return
+    must_write(main, "use std.env\n\nfn main()\n    print(env.cwd())\n") else return
     root := repo_root()
     # Windows refuses to remove a directory a process is in, so std.env.3 can't be reached there.
     if (env.get("OS") else "") != "Windows_NT"
@@ -1299,11 +1327,11 @@ fn Gate.cli_effects(mut self, tmp str)
         if w.status != 1 or not w.err.contains("trap[std.env.3]")
             self.red("env.cwd removed", "exit {w.status}\n{w.err}")
     for t in [["print(io.read_line())", "std.io.1"], ["print(io.read_all().len())", "std.io.2"]]
-        fs.write_text(main, "use std.io\n\nfn main()\n    {t[0]}\n") else return
+        must_write(main, "use std.io\n\nfn main()\n    {t[0]}\n") else return
         i := sh_run("{bin_path(root)} run {main} < {dir}")
         if i.status != 1 or not i.err.contains("trap[{t[1]}]")
             self.red("stdin a directory {t[1]}", "exit {i.status}\n{i.err}")
-    fs.write_text(
+    must_write(
         main,
         "extern c fn abs(n int) int\n\nfn main()\n    unsafe\n        print(abs(-3))\n",
     ) else return
@@ -1562,8 +1590,8 @@ fn Gate.snapshot(mut self, tmp str)
     # snap.update.1-2, snap.update.4-5: literals, `# =>` lines and `.out` are rewritten.
     sh_run("rm -rf {d}; mkdir -p {d}")
     f := "{d}/p.ail"
-    fs.write_text(f, program) else return
-    fs.write_text("{d}/p.out", "old\n") else return
+    must_write(f, program) else return
+    must_write("{d}/p.out", "old\n") else return
     r := native_run(["test", "--update", f]) else return
     self.want("snapshot update", r.out, [
         "-    assert_eq(greet(\"bo\"), \"hello\")\n",
@@ -1579,7 +1607,7 @@ fn Gate.snapshot(mut self, tmp str)
         self.red("snapshot update again", again.out)
     # snap.update.6: `--dry-run` writes nothing; `--json` lists each change.
     sh_run("rm -rf {d}; mkdir -p {d}")
-    fs.write_text(f, program) else return
+    must_write(f, program) else return
     j := native_run(["test", "--update", "--dry-run", "--json", f]) else return
     if slurp(f) != program
         self.red("snapshot dry-run", "wrote the file")
@@ -1591,7 +1619,7 @@ fn Gate.snapshot(mut self, tmp str)
     # snap.update.3: a literal reached with different values stays, and the test fails.
     sh_run("rm -rf {d}; mkdir -p {d}")
     src := "@test fn loops()\n    for i in 0..3\n        assert_eq(i * 2, 0)\n\n@test fn named()\n    want := 3\n    assert_eq(1 + 1, want)\n"
-    fs.write_text(f, src) else return
+    must_write(f, src) else return
     c := native_run(["test", "--update", f]) else return
     if c.status != 1
         self.red("snapshot conflict", "exit {c.status}\n{c.out}")
@@ -1607,7 +1635,7 @@ fn Gate.snapshot(mut self, tmp str)
 ## Small end-to-end checks of derive_json.rs, ct_limit.rs, deterministic.rs,
 ## test_stderr.rs and schedule.rs, ported.
 fn ail_env(var str, args List[str]) proc.Output ! proc.ProcError
-    proc.run("env", cat([var, bin_path(".")], args))
+    must_run("env", cat([var, bin_path(".")], args))
 
 fn Gate.misc(mut self, tmp str)
     # json.derive.1-3, ADR 0343
@@ -1652,7 +1680,7 @@ fn Gate.misc(mut self, tmp str)
     # test.run.2: `ail test` captures standard error; `ail run` does not.
     dir := "{tmp}/misc"
     sh_run("rm -rf {dir}; mkdir -p {dir}")
-    fs.write_text(
+    must_write(
         "{dir}/captures.ail",
         "use std.io\n@test fn quiet_pass()\n    io.eprint(\"noise from a passing test\")\n\n@test fn loud_fail()\n    io.eprint(\"boom on stderr\")\n    assert(1 == 2)\n",
     ) else return
@@ -1662,7 +1690,7 @@ fn Gate.misc(mut self, tmp str)
         or t.out.contains("noise from a passing test")
         or t.err.contains("noise from a passing test")
         self.red("test stderr capture", "exit {t.status}\n{t.out}{t.err}")
-    fs.write_text("{dir}/run.ail", "use std.io\nfn main()\n    io.eprint(\"direct\")\n") else return
+    must_write("{dir}/run.ail", "use std.io\nfn main()\n    io.eprint(\"direct\")\n") else return
     r := ail_run(["run", "{dir}/run.ail"]) else return
     if r.status != 0 or r.err != "direct\n"
         self.red("run stderr direct", "exit {r.status}\n{r.err}")
@@ -1756,7 +1784,7 @@ fn Gate.docs(mut self)
         ["tools/corpus/corpus.py", "self-test"],
         ["tools/corpus/corpus.py", "check"],
     ]
-        r := proc.run("python3", cat(["-I"], args)) else return
+        r := must_run("python3", cat(["-I"], args)) else return
         if r.status != 0
             self.red("{args.join(" ")}", why_of(r))
 
@@ -1766,7 +1794,7 @@ fn Gate.checkbench(mut self)
     if proc.which("python3") == none
         print("checkbench: python3 not found; skipping")
         return
-    r := proc.run("python3", [
+    r := must_run("python3", [
         "-I",
         "tools/checkbench/checkbench.py",
         "--fast",
@@ -1788,7 +1816,7 @@ fn Gate.golden(mut self)
     if (env.get("OS") else "") == "Windows_NT"
         print("golden: frozen on macOS; skipped on Windows")
         return
-    r := proc.run("python3", [
+    r := must_run("python3", [
         "-I",
         "tools/golden/golden.py",
         "check",
@@ -1828,7 +1856,7 @@ fn Gate.fmt(mut self, tmp str)
             checked += 1
             continue
         copy := "{dir}/{name}"
-        fs.write_text(copy, formatted.out) else continue
+        must_write(copy, formatted.out) else continue
         before := ail_run(["run", f]) else continue
         after := ail_run(["run", copy]) else continue
         if before.status != after.status or before.out != after.out
@@ -1837,10 +1865,7 @@ fn Gate.fmt(mut self, tmp str)
     if checked < 6
         self.red("fmt examples", "only {checked} checked")
     messy := "{dir}/messy.ail"
-    fs.write_text(
-        messy,
-        "fn main()\n    x:=[\n        1,\n        2]\n    print( x )\n",
-    ) else return
+    must_write(messy, "fn main()\n    x:=[\n        1,\n        2]\n    print( x )\n") else return
     ch := ail_run(["fmt", "--check", messy]) else return
     if ch.status != 1
         self.red("fmt --check", "exit {ch.status}, want 1")
@@ -1860,7 +1885,7 @@ fn Gate.fmt(mut self, tmp str)
     if ck.status != 0
         self.red("fmt --check after rewrite", ck.out)
     broken := "{dir}/broken.ail"
-    fs.write_text(broken, "fn main()\n   print(1)\n") else return
+    must_write(broken, "fn main()\n   print(1)\n") else return
     b := ail_run(["fmt", broken]) else return
     if b.status != 2
         or not b.err.contains("lex.block.2")
@@ -1868,9 +1893,9 @@ fn Gate.fmt(mut self, tmp str)
         self.red("fmt broken file", "exit {b.status}\n{b.err}")
     # A directory is checked file by file: one layout diff in a tree is exit 1 and names the file.
     tree := "{dir}/tree"
-    fs.make_dir(tree) else return
-    fs.write_text("{tree}/ok.ail", tidy) else return
-    fs.write_text("{tree}/off.ail", "fn main()\n    print( 1 )\n") else return
+    must_dir(tree) else return
+    must_write("{tree}/ok.ail", tidy) else return
+    must_write("{tree}/off.ail", "fn main()\n    print( 1 )\n") else return
     td := ail_run(["fmt", "--check", tree]) else return
     if td.status != 1 or not td.out.contains("off.ail") or td.out.contains("ok.ail")
         self.red("fmt --check directory", "exit {td.status}\n{td.out}")
@@ -1926,12 +1951,12 @@ fn Gate.fmt(mut self, tmp str)
         # Shorthand fields of one type: named, so they are never positional (type.struct.7).
         .replace("    Pt(x, y)", "    Pt(x: self.x, y: self.y)")
     members := "{dir}/members.ail"
-    fs.write_text(members, bare) else return
+    must_write(members, bare) else return
     sf := ail_run(["fmt", "--stdout", members]) else return
     if sf.status != 0 or sf.out != explicit
         self.red("fmt.self", "exit {sf.status}\n{sf.out}{sf.err}")
     run_bare := ail_run(["run", members]) else return
-    fs.write_text(members, explicit) else return
+    must_write(members, explicit) else return
     again := ail_run(["fmt", "--check", members]) else return
     if again.status != 0
         self.red("fmt.self --check", "exit {again.status}\n{again.out}{again.err}")
@@ -1957,7 +1982,7 @@ fn Gate.budget(mut self, tmp str)
     # Two warnings (holes) before one error, in source order.
     mixed := "fn f() int\n    todo\n\nfn g() int\n    todo\n\nfn main()\n    print(nope)\n"
     f := "{dir}/mixed.ail"
-    fs.write_text(f, mixed) else return
+    must_write(f, mixed) else return
     plain := ail_run(["check", f]) else return
     fits := ail_run(["check", "--budget", "100000", f]) else return
     if plain.err != fits.err or plain.status != 2 or fits.status != 2
@@ -1983,7 +2008,7 @@ fn Gate.budget(mut self, tmp str)
         self.red("budget json note", last)
     # budget.out.3: a test summary is always shown; failures come first.
     t := "{dir}/t.ail"
-    fs.write_text(
+    must_write(
         t,
         "@test fn a()\n    assert(1 == 1)\n\n@test fn b()\n    assert(1 == 2)\n",
     ) else return
@@ -1995,7 +2020,7 @@ fn Gate.budget(mut self, tmp str)
         self.red("budget test summary", "exit {tr.status}\n{tr.out}")
     # budget.out.1, std.env.1: a `--budget` after FILE belongs to the program.
     a := "{dir}/args.ail"
-    fs.write_text(
+    must_write(
         a,
         "use std.env\n\nfn main()\n    for a in env.args()\n        print(a)\n",
     ) else return
@@ -2018,13 +2043,13 @@ fn Gate.many_files(mut self, tmp str)
     dir := "{tmp}/many_files"
     sh_run("rm -rf {dir}; mkdir -p {dir}/atlas")
     for i in 0..1020
-        fs.write_text("{dir}/atlas/f{i}.ail", "fn filler{i}() int\n    {i}\n") else return
-    fs.write_text(
+        must_write("{dir}/atlas/f{i}.ail", "fn filler{i}() int\n    {i}\n") else return
+    must_write(
         "{dir}/atlas/atlas.ail",
         "pub enum Rank\n    Low\n    High\n\npub enum Ore\n    Coal\n    Gold\n\nimpl ToJson for Rank\nimpl FromJson for Rank\nimpl ToJson for Ore\nimpl FromJson for Ore\n",
     ) else return
     main := "{dir}/main.ail"
-    fs.write_text(
+    must_write(
         main,
         "use atlas\n\nfn main()\n    o := atlas.Ore.from_json(atlas.Ore.Gold.to_json()) else e\n        print(e)\n        return\n    print(o)\n",
     ) else return
@@ -2036,14 +2061,14 @@ fn Gate.many_files(mut self, tmp str)
         self.red("1,026 blocks run", "exit {r.status}\n{r.out}{r.err}")
     # A line past the file's own would be the next file's.
     long := "{dir}/long.ail"
-    fs.write_text(long, "fn main()\n    print(1)\n{"\n".repeat(1048576)}") else return
+    must_write(long, "fn main()\n    print(1)\n{"\n".repeat(1048576)}") else return
     l := ail_run(["check", "--no-fix", long]) else return
     if l.status != 2 or not l.err.contains("has more than 1048575 lines")
         self.red("a file of 1,048,578 lines", "exit {l.status}\n{l.err}")
     # mod.unit.8: the `v` at column 65,558 of a line is not the narrowed `v` at column 22 of the next one.
     wide := "{dir}/wide.ail"
     pad := "x".repeat(65545)
-    fs.write_text(
+    must_write(
         wide,
         "fn say(a str, v int?)\n    print(v)\n\nfn two(v int?)\n    say(\"{pad}\", v)\n    if v != none and v + 1 > 3\n        print(\"big\")\n\nfn main()\n    two(none)\n    two(4)\n",
     ) else return
@@ -2134,8 +2159,8 @@ fn Gate.diff(mut self, tmp str)
     sh_run("rm -rf {d}; mkdir -p {d}/old {d}/new")
     old := "{d}/old/p.ail"
     new := "{d}/new/p.ail"
-    fs.write_text(old, old_src) else return
-    fs.write_text(new, new_src) else return
+    must_write(old, old_src) else return
+    must_write(new, new_src) else return
     t := ail_run(["diff", old, new]) else return
     if t.status != 1
         self.red("diff text", "exit {t.status}\n{t.out}{t.err}")
@@ -2153,25 +2178,25 @@ fn Gate.diff(mut self, tmp str)
     if n.status != 0 or n.out != "0 added, 0 removed, 0 changed; diagnostics +0 -0; tests not run\n"
         self.red("diff no change", "exit {n.status}\n{n.out}")
     # diff.out.2: a comment or a blank line added inside a body is layout, as `ask --affected` reads it (api.impact.1).
-    fs.write_text(old, "fn a() int\n    x := 1\n    x\n") else return
-    fs.write_text(new, "fn a() int\n    # why\n    x := 1\n\n    x\n") else return
+    must_write(old, "fn a() int\n    x := 1\n    x\n") else return
+    must_write(new, "fn a() int\n    # why\n    x := 1\n\n    x\n") else return
     cm := ail_run(["diff", "--no-tests", old, new]) else return
     if cm.status != 0 or not cm.out.starts_with("0 added, 0 removed, 0 changed")
         self.red("diff comment only", "exit {cm.status}\n{cm.out}")
     # An attribute on its own line or on the declaration's line is layout, not a change (api.impact.1):
     # the `@test` above `fn t` was once counted as the body of the function before it.
-    fs.write_text(old, "fn a() int\n    1\n\n@test\nfn t()\n    assert(a() == 1)\n") else return
-    fs.write_text(new, "fn a() int\n    1\n\n@test fn t()\n    assert(a() == 1)\n") else return
+    must_write(old, "fn a() int\n    1\n\n@test\nfn t()\n    assert(a() == 1)\n") else return
+    must_write(new, "fn a() int\n    1\n\n@test fn t()\n    assert(a() == 1)\n") else return
     at := ail_run(["diff", "--no-tests", old, new]) else return
     if at.status != 0
         or at.out != "0 added, 0 removed, 0 changed; diagnostics +0 -0; tests not run\n"
         self.red("diff attribute layout", "exit {at.status}\n{at.out}")
     # diff.out.9: the same function under another name is a rename, not a removal and an addition.
-    fs.write_text(
+    must_write(
         old,
         "fn plus(a int, b int) int\n    a + b\n\nfn main()\n    print(plus(1, 2))\n",
     ) else return
-    fs.write_text(
+    must_write(
         new,
         "fn sum(a int, b int) int\n    a + b\n\nfn main()\n    print(sum(1, 2))\n",
     ) else return
@@ -2181,8 +2206,8 @@ fn Gate.diff(mut self, tmp str)
         "~ fn:main (body changed)\n",
         "0 added, 0 removed, 1 changed, 1 renamed; diagnostics +0 -0; tests not run\n",
     ])
-    fs.write_text(old, old_src) else return
-    fs.write_text(new, new_src) else return
+    must_write(old, old_src) else return
+    must_write(new, new_src) else return
     j := ail_run(["diff", "--json", old, new]) else return
     self.want("diff --json", j.out, [
         "\{\"change\":\"api\",\"op\":\"added\",\"id\":\"fn:fresh\",\"kind\":\"fn\",\"signature\":\"fn fresh() int\"}\n",
@@ -2198,11 +2223,11 @@ fn Gate.diff(mut self, tmp str)
         root := repo_root()
         g := "{d}/rev"
         sh_run("rm -rf {g}; mkdir -p {g}")
-        fs.write_text("{g}/p.ail", old_src) else return
+        must_write("{g}/p.ail", old_src) else return
         s1 := sh_run("cd {g} && git init -q && git add p.ail && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m old")
         if s1.status != 0
             self.red("diff --rev", "git setup failed: {s1.err}")
-        fs.write_text("{g}/p.ail", new_src) else return
+        must_write("{g}/p.ail", new_src) else return
         bin := bin_path(root)
         r := sh_run("cd {g} && {bin} diff --rev HEAD --no-tests p.ail")
         if not r.out.ends_with("1 added, 1 removed, 3 changed; diagnostics +1 -0; tests not run\n")
@@ -2225,7 +2250,7 @@ fn Gate.edit_oracle(mut self, tmp str)
     old_src := "fn fee(amount int, rate int) int\n    amount * rate / 100\n\nfn total(amount int, rate int) int\n    amount + fee(amount, rate)\n\nfn twice(a int) int\n    a + a\n\nfn half(a int) int\n    a / 2\n\n@test fn fee_of_hundred()\n    assert_eq(fee(100, 5), 5)\n"
     new_src := "fn fee(amount int, rate int) int\n    amount * rate / (100 - rate)\n\nfn total(amount int, rate int) int\n    amount + fee(amount, rate)\n\nfn twice(a int) int\n    a * 2\n\nfn half(a int) int\n    a / 3\n\n@test fn fee_of_hundred()\n    assert_eq(fee(100, 5), 5)\n\n@test fn half_is_a_third_now()\n    assert_eq(half(9), 3)\n"
     sh_run("rm -rf {g}; mkdir -p {g}")
-    fs.write_text("{g}/p.ail", old_src) else return
+    must_write("{g}/p.ail", old_src) else return
     s1 := sh_run("cd {g} && git init -q && git add p.ail && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m old")
     if s1.status != 0
         self.red("edit oracle", "git setup failed: {s1.err}")
@@ -2234,7 +2259,7 @@ fn Gate.edit_oracle(mut self, tmp str)
     clean := sh_run("cd {g} && cp p.ail fresh.ail && {bin} test p.ail && {bin} test fresh.ail")
     if clean.status != 0 or clean.out.contains("behaviour")
         self.red("edit oracle: unchanged file", "exit {clean.status}\n{clean.out}{clean.err}")
-    fs.write_text("{g}/p.ail", new_src) else return
+    must_write("{g}/p.ail", new_src) else return
     r := sh_run("cd {g} && AIL_TEST_ORACLE=why {bin} test p.ail")
     if r.status != 0
         self.red("edit oracle", "exit {r.status}\n{r.out}{r.err}")
@@ -2273,12 +2298,12 @@ fn Gate.edit_oracle_modules(mut self, tmp str)
     dot := "pub fn dot(a List[float], b List[float]) float\n    requires a.len() == b.len()\n    requires a.len() % 64 == 0\n    mut s := 0.0\n    for i in 0..a.len()\n        s += a[i] * b[i]\n    s\n"
     old_ops := "pub fn zero(a List[float]) float\n    0.0\n\npub fn twice(x float) float\n    x + x\n"
     sh_run("rm -rf {g}; mkdir -p {g}/llm")
-    fs.write_text(
+    must_write(
         "{g}/main.ail",
         "use llm\n\nfn main()\n    print(llm.dot([1.0], [1.0]))\n",
     ) else return
-    fs.write_text("{g}/llm/dot.ail", dot) else return
-    fs.write_text("{g}/llm/ops.ail", old_ops) else return
+    must_write("{g}/llm/dot.ail", dot) else return
+    must_write("{g}/llm/ops.ail", old_ops) else return
     s1 := sh_run("cd {g} && git init -q && git add -A && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m old")
     if s1.status != 0
         self.red("edit oracle modules", "git setup failed: {s1.err}")
@@ -2289,8 +2314,8 @@ fn Gate.edit_oracle_modules(mut self, tmp str)
     # Two accumulators change the bits of a long sum; `-0.0` and `0.0` are equal numbers and different bits.
     new_dot := "pub fn dot(a List[float], b List[float]) float\n    requires a.len() == b.len()\n    requires a.len() % 64 == 0\n    mut s0 := 0.0\n    mut s1 := 0.0\n    mut i := 0\n    while i < a.len()\n        s0 += a[i] * b[i]\n        s1 += a[i + 1] * b[i + 1]\n        i += 2\n    s0 + s1\n"
     new_ops := "pub fn zero(a List[float]) float\n    -0.0\n\npub fn twice(x float) float\n    2.0 * x\n"
-    fs.write_text("{g}/llm/dot.ail", new_dot) else return
-    fs.write_text("{g}/llm/ops.ail", new_ops) else return
+    must_write("{g}/llm/dot.ail", new_dot) else return
+    must_write("{g}/llm/ops.ail", new_ops) else return
     r := sh_run("cd {g} && AIL_TEST_ORACLE=why {bin} test main.ail")
     mut wants := [
         "changed behaviour: llm.dot(a: ",
@@ -2330,7 +2355,7 @@ fn Gate.build_cache(mut self, tmp str)
     sh_run("cd {root} && cp tools/release/SEED_TAG {own}/tools/release/; for f in ail ail.ps1 ail.cmd; do [ ! -f $f ] || cp -p $f {own}/; done")
     sh_run("cd {root}/.native && for f in ail ail.exe ail.src ail.stage seed.tag; do [ ! -f $f ] || cp -p $f {own}/.native/; done")
     sh_run("find {own}/compiler {own}/std -name '.ail-test-*' -exec rm -f \{} +")
-    fs.write_text(prog, "fn main()\n    print(\"one\")\n") else return
+    must_write(prog, "fn main()\n    print(\"one\")\n") else return
     bin := bin_path(own)
     f := build_with(bin, cache, prog, "{d}/first", "")
     if f.status != 0
@@ -2350,13 +2375,13 @@ fn Gate.build_cache(mut self, tmp str)
     if plain.status != 0
         self.red("build cache", "cached and uncached builds are not the same bytes")
     # A changed program, and a changed file beside it, are new entries.
-    fs.write_text(prog, "fn main()\n    print(\"two\")\n") else return
+    must_write(prog, "fn main()\n    print(\"two\")\n") else return
     build_with(bin, cache, prog, "{d}/fresh", "")
     if cache_entries(cache) != 2
         self.red("build cache", "a changed program is a new entry")
     if sh_run("cmp -s {d}/first {d}/fresh").status == 0
         self.red("build cache", "a changed program gave the same bytes")
-    fs.write_text("{d}/other.ail", "fn unused() int\n    1\n") else return
+    must_write("{d}/other.ail", "fn unused() int\n    1\n") else return
     build_with(bin, cache, prog, "{d}/fresh", "")
     if cache_entries(cache) != 3
         self.red("build cache", "any .ail file of the package is part of the key")
@@ -2364,11 +2389,11 @@ fn Gate.build_cache(mut self, tmp str)
     # entry, not the old executable. Not on Windows, where a link needs a privilege.
     if (env.get("OS") else "") != "Windows_NT"
         sh_run("mkdir -p {d}/linked/a {d}/linked/lib/m; ln -s ../lib/m {d}/linked/a/m")
-        fs.write_text("{d}/linked/lib/m/m.ail", "pub fn word() str\n    \"one\"\n") else return
+        must_write("{d}/linked/lib/m/m.ail", "pub fn word() str\n    \"one\"\n") else return
         lprog := "{d}/linked/a/main.ail"
-        fs.write_text(lprog, "use m\n\nfn main()\n    print(m.word())\n") else return
+        must_write(lprog, "use m\n\nfn main()\n    print(m.word())\n") else return
         build_with(bin, cache, lprog, "{d}/linked/one", "")
-        fs.write_text("{d}/linked/lib/m/m.ail", "pub fn word() str\n    \"two\"\n") else return
+        must_write("{d}/linked/lib/m/m.ail", "pub fn word() str\n    \"two\"\n") else return
         build_with(bin, cache, lprog, "{d}/linked/two", "")
         ran := sh_run("{d}/linked/two")
         if ran.out.trim() != "two"
@@ -2378,13 +2403,13 @@ fn Gate.build_cache(mut self, tmp str)
             )
     # A `path` dependency lies outside the program's tree and is part of the key (#3037).
     sh_run("mkdir -p {d}/dep/app {d}/dep/lib/m")
-    fs.write_text("{d}/dep/lib/ail.pkg", "package lib\n") else return
-    fs.write_text("{d}/dep/app/ail.pkg", "package app\ndep lib path ../lib\n") else return
-    fs.write_text("{d}/dep/lib/m/m.ail", "pub fn word() str\n    \"one\"\n") else return
+    must_write("{d}/dep/lib/ail.pkg", "package lib\n") else return
+    must_write("{d}/dep/app/ail.pkg", "package app\ndep lib path ../lib\n") else return
+    must_write("{d}/dep/lib/m/m.ail", "pub fn word() str\n    \"one\"\n") else return
     dprog := "{d}/dep/app/main.ail"
-    fs.write_text(dprog, "use lib.m\n\nfn main()\n    print(m.word())\n") else return
+    must_write(dprog, "use lib.m\n\nfn main()\n    print(m.word())\n") else return
     build_with(bin, cache, dprog, "{d}/dep/one", "")
-    fs.write_text("{d}/dep/lib/m/m.ail", "pub fn word() str\n    \"two\"\n") else return
+    must_write("{d}/dep/lib/m/m.ail", "pub fn word() str\n    \"two\"\n") else return
     build_with(bin, cache, dprog, "{d}/dep/two", "")
     if sh_run("{d}/dep/two").out.trim() != "two"
         self.red("build cache", "an edit in a `path` dependency gave the old executable")
@@ -2399,7 +2424,7 @@ fn Gate.clock_back(mut self, d str, bin str)
     c := "{d}/ahead"
     cache := "{c}/cache"
     sh_run("mkdir -p {cache}; cd {cache} && for i in $(seq 1 70); do touch -t 203701010000 $(printf %064d $i); done")
-    fs.write_text("{c}/main.ail", "fn main()\n    print(\"kept\")\n") else return
+    must_write("{c}/main.ail", "fn main()\n    print(\"kept\")\n") else return
     b := build_with(bin, cache, "{c}/main.ail", "{c}/out", "")
     if b.status != 0 or sh_run("{c}/out").out.trim() != "kept"
         self.red("build cache", "a full cache dated ahead of the clock lost the new entry: {b.err}")
@@ -2415,14 +2440,14 @@ fn Gate.big_tree(mut self, d str, bin str)
     sh_run("cd {b}/app/.git && seq 1 4100 | xargs touch; cd ../not-a-module && seq 1 4100 | sed 's/$/.ail/' | xargs touch")
     sh_run("cd {b}/huge/sub && seq 1 4100 | xargs touch")
     prog := "fn main()\n    print(\"big\")\n"
-    fs.write_text("{b}/app/main.ail", prog) else return
-    fs.write_text("{b}/huge/main.ail", prog) else return
+    must_write("{b}/app/main.ail", prog) else return
+    must_write("{b}/huge/main.ail", prog) else return
     one := build_with(bin, cache, "{b}/app/main.ail", "{b}/app-one", "")
     if one.status != 0 or sh_run("{b}/app-one").out.trim() != "big"
         self.red("build cache big tree", "a program beside skipped directories: {one.err}")
     if cache_entries(cache) != 1
         self.red("build cache big tree", "directories no module can be in don't stop the cache")
-    fs.write_text("{b}/app/not-a-module/1.ail", "x") else return
+    must_write("{b}/app/not-a-module/1.ail", "x") else return
     build_with(bin, cache, "{b}/app/main.ail", "{b}/app-two", "")
     if cache_entries(cache) != 1
         self.red(
@@ -2441,9 +2466,9 @@ fn Gate.gc_pick(mut self, d str, bin str)
     g := "{d}/gc"
     cache := "{g}/cache"
     sh_run("mkdir -p {g}/app")
-    fs.write_text("{g}/batch.ail", "fn main()\n    print(\"one\")\n") else return
+    must_write("{g}/batch.ail", "fn main()\n    print(\"one\")\n") else return
     serve := "fn main()\n    l := net.listen(\"127.0.0.1:0\") else e\n        return\n    print(\"\{l.addr()}\" != \"\")\n"
-    fs.write_text("{g}/serve.ail", serve) else return
+    must_write("{g}/serve.ail", serve) else return
     for prog in ["batch", "serve"]
         for mode in ["", "default", "low-pause"]
             flag := if mode == "" then "" else "--gc {mode}"
@@ -2463,13 +2488,13 @@ fn Gate.gc_pick(mut self, d str, bin str)
             "gc choice",
             "a program that listens builds with the low-pause collector started at its first listen, unlike `--gc default` and `--gc low-pause`",
         )
-    fs.write_text("{g}/app/main.ail", serve) else return
-    fs.write_text("{g}/app/ail.pkg", "package app gc default\n") else return
+    must_write("{g}/app/main.ail", serve) else return
+    must_write("{g}/app/ail.pkg", "package app gc default\n") else return
     # The key, the flag over it, and the key taken away: a changed `ail.pkg` is a new cache entry.
     build_with(bin, cache, "{g}/app", "{g}/app-key", "")
     build_with(bin, cache, "{g}/app", "{g}/app-default", "--gc default")
     build_with(bin, cache, "{g}/app", "{g}/app-flag", "--gc low-pause")
-    fs.write_text("{g}/app/ail.pkg", "package app\n") else return
+    must_write("{g}/app/ail.pkg", "package app\n") else return
     build_with(bin, cache, "{g}/app", "{g}/app-auto", "")
     build_with(bin, cache, "{g}/app", "{g}/app-low", "--gc low-pause")
     if not gc_same(g, "app-key", "app-default") or gc_same(g, "app-key", "app-auto")
@@ -2493,12 +2518,12 @@ fn build_with(bin str, cache str, prog str, out str, extra str) proc.Output
 fn Gate.api_queries(mut self, tmp str)
     d := "{tmp}/api_queries"
     sh_run("rm -rf {d}; mkdir -p {d}/geo")
-    fs.write_text(
+    must_write(
         "{d}/geo/shapes.ail",
         "pub struct P\n    pub x int\n\npub fn origin() P\n    P(x: 0)\n",
     ) else return
     main := "{d}/main.ail"
-    fs.write_text(
+    must_write(
         main,
         "use geo\n\nfn main()\n    p := geo.origin()\n    print(\"\{p.x}\")\n",
     ) else return
@@ -2521,7 +2546,7 @@ fn Gate.api_queries(mut self, tmp str)
     m := ail_run(["api", "--locals", main]) else return
     if m.status != 2
         self.red("api --locals no position", "exit {m.status}, want 2")
-    fs.write_text("{d}/bad.ail", "fn main()\n    x\n") else return
+    must_write("{d}/bad.ail", "fn main()\n    x\n") else return
     b := ail_run(["api", "--locals", "--json", "{d}/bad.ail", "2", "5"]) else return
     if b.status != 2 or not b.err.contains("\"rule\":")
         self.red("api --locals rejected", "exit {b.status}\n{b.err}")
@@ -2534,12 +2559,12 @@ fn Gate.api_queries(mut self, tmp str)
             if e.status != 0
                 self.red("api --locals examples/{name}", e.err)
     # api.pkg.1: a package directory is outlined whole.
-    fs.write_text(
+    must_write(
         main,
         "use geo\n\nfn main()\n    p := geo.origin()\n    print(\"\{p.x} \{far()}\")\n",
     ) else return
     util := "{d}/util.ail"
-    fs.write_text(util, "use geo\n\npub fn far() int\n    geo.origin().x\n") else return
+    must_write(util, "use geo\n\npub fn far() int\n    geo.origin().x\n") else return
     o := ail_run(["api", "--outline", d]) else return
     if o.status != 0 or not o.out.starts_with("\{\"api\":1,\"package\":")
         self.red("api --outline", "exit {o.status}\n{o.err}{o.out}")
@@ -2566,7 +2591,7 @@ fn Gate.api_queries(mut self, tmp str)
     # api.pkg.4: the single-file form keeps working; a file outside the package is an error.
     single := "{tmp}/api_queries_single"
     sh_run("rm -rf {single}; mkdir -p {single}/geo; cp {d}/geo/shapes.ail {single}/geo/")
-    fs.write_text(
+    must_write(
         "{single}/main.ail",
         "use geo\n\nfn main()\n    p := geo.origin()\n    print(\"\{p.x}\")\n",
     ) else return
@@ -2574,17 +2599,17 @@ fn Gate.api_queries(mut self, tmp str)
     if sf.status != 0
         self.red("api --refs single file", sf.err)
     stray := "{tmp}/stray.ail"
-    fs.write_text(stray, "fn main()\n    print(\"x\")\n") else return
+    must_write(stray, "fn main()\n    print(\"x\")\n") else return
     st := ail_run(["api", "--refs", d, stray, "1", "4"]) else return
     if st.status != 2 or not st.err.contains("api.pkg.2")
         self.red("api --refs stray", "exit {st.status}\n{st.err}")
     sh_run("rm -rf {d} {single} {stray}")
     # `ail api --text` prints the outline of every standard-library file (std/ui/ui.ail once failed to compile).
     root := repo_root()
-    listed := proc.run(
+    listed := must_run(
         "sh",
         ["-c", "cd \"$0/std\" && find . -name '*.ail' | sort", root],
-        "",
+        input: "",
     ) else return
     for rel in listed.out.lines()
         if rel.trim() == ""
@@ -2599,10 +2624,10 @@ fn Gate.api_queries(mut self, tmp str)
 fn rpl(dir str, input str, args List[str]) proc.Output
     root := repo_root()
     script := "d=$0; bin=$1; shift; cd \"$d\" && REPLAY_NAME=first exec \"$bin\" \"$@\""
-    r := proc.run(
+    r := must_run(
         "sh",
         cat(["-c", script, dir, "{root}/ail"], args),
-        input,
+        input: input,
     ) else return proc.Output(status: 127, out: "", err: "could not start sh")
     r
 
@@ -2613,8 +2638,8 @@ fn Gate.replay(mut self, tmp str)
     program := "fn main() !\n    t := time.now_ms()\n    n := random.int(1, 1000000)\n    data := fs.read_text(\"input.txt\")?\n    name := env.get(\"REPLAY_NAME\") else \"nobody\"\n    line := io.read_line() else \"eof\"\n    gone := fs.read_text(\"missing.txt\") else e\n        \"\{e.kind}\"\n    print(\"\{t} \{n} \{name} \{line} \{data.lines().len()} \{gone}\")\n    xs := [1, 2]\n    print(xs[data.lines().len()])\n"
     # replay.rec.1-2, replay.run.1-2: a replay prints what the recorded run printed.
     d := "{base}/repeat"
-    fs.write_text("{d}/prog.ail", program) else return
-    fs.write_text("{d}/input.txt", "a\nb\nc\n") else return
+    must_write("{d}/prog.ail", program) else return
+    must_write("{d}/input.txt", "a\nb\nc\n") else return
     first := rpl(d, "hello\n", ["run", "--record", "r.json", "prog.ail"])
     if first.status != 1
         or not first.out.contains(" first hello 3 fs.IoKind.NotFound")
@@ -2624,7 +2649,7 @@ fn Gate.replay(mut self, tmp str)
     if not rec.starts_with("\{\"ail_record\":1,\"program\":\"prog.ail\"")
         or not rec.contains("\{\"call\":\"io.read_line\",\"line\":6,\"col\":16,\"result\":\"hello\"}")
         self.red("replay recording", rec)
-    fs.write_text("{d}/input.txt", "x\n") else return
+    must_write("{d}/input.txt", "x\n") else return
     again := rpl(d, "", ["run", "--replay", "r.json"])
     if again.out != first.out or again.err != first.err or again.status != 1
         self.red("replay repeats the run", "exit {again.status}\n{again.out}{again.err}")
@@ -2634,13 +2659,13 @@ fn Gate.replay(mut self, tmp str)
         self.red("replay with a file", "{rf.out}{rf.err}|{again.out}{again.err}")
     # replay.run.3: a program that changed since the recording traps at the first call that differs.
     d2 := "{base}/diverge"
-    fs.write_text(
+    must_write(
         "{d2}/prog.ail",
         "fn main()\n    print(env.get(\"REPLAY_NAME\") else \"\")\n",
     ) else return
     if rpl(d2, "", ["run", "--record", "r.json", "prog.ail"]).status != 0
         self.red("replay diverge", "recording failed")
-    fs.write_text("{d2}/prog.ail", "fn main()\n    print(fs.exists(\"x\"))\n") else return
+    must_write("{d2}/prog.ail", "fn main()\n    print(fs.exists(\"x\"))\n") else return
     dv := rpl(d2, "", ["run", "--replay", "r.json", "prog.ail"])
     self.want("replay diverges", dv.err, [
         "prog.ail:2:14: trap[replay.run.3]",
@@ -2649,7 +2674,7 @@ fn Gate.replay(mut self, tmp str)
     # replay.nat.1: a child process is recorded with its streams, and a replay answers it.
     d3 := "{base}/handles"
     exe := "{root}/ail"
-    fs.write_text(
+    must_write(
         "{d3}/start.ail",
         "fn main() !\n    print(\"a\")\n    p := proc.start(\"{exe}\", [\"version\"])?\n",
     ) else return
@@ -2662,7 +2687,7 @@ fn Gate.replay(mut self, tmp str)
     # replay.nat.1: lists, structs, maps, a child's streams and the HTTP client replay without the world.
     d6 := "{base}/world"
     sh_run("rm -rf {d6}; mkdir -p {d6}/dir; echo hello > {d6}/dir/a.txt; touch {d6}/dir/b.txt")
-    fs.write_text(
+    must_write(
         "{d6}/w.ail",
         "fn main() !\n    print(\"\{fs.list_dir(\"dir\")?}\")\n    m := fs.metadata(\"dir/a.txt\")?\n    print(\"\{m.size} \{m.is_dir}\")\n    print(\"\{env.vars().get(\"REPLAY_NAME\") else \"none\"}\")\n    o := proc.run(\"echo\", [\"hi\", \"there\"])?\n    print(\"\{o.status} \{o.out.trim()}\")\n    c := proc.start(\"sh\", [\"-c\", \"read x; echo got $x; echo oops >&2\"])?\n    c.stdin.send(\"in\\n\")\n    c.stdin.close()\n    for l in c.out\n        print(\"out \{l}\")\n    for l in c.err\n        print(\"err \{l}\")\n    print(\"\{proc.wait(move c)?}\")\n",
     ) else return
@@ -2671,14 +2696,14 @@ fn Gate.replay(mut self, tmp str)
     w2 := rpl(d6, "", ["run", "--replay", "w.json"])
     if w1.status != 0 or w2.out != w1.out or w2.status != 0 or not w1.out.contains("out got in")
         self.red("replay world", "{w1.out}{w1.err}|{w2.out}{w2.err}")
-    fs.write_text("{d3}/sleep.ail", "fn main()\n    time.sleep_ms(-1)\n") else return
+    must_write("{d3}/sleep.ail", "fn main()\n    time.sleep_ms(-1)\n") else return
     sf := rpl(d3, "", ["run", "--record", "t.json", "sleep.ail"])
     sa := rpl(d3, "", ["run", "--replay", "t.json"])
     if not sf.err.contains("trap[std.time.2]") or sa.err != sf.err
         self.red("replay trap in a call", "{sf.err}|{sa.err}")
     # replay.rec.1, replay.rec.5, replay.run.1: `ail test --record` keeps the failed tests' effects.
     d4 := "{base}/tests"
-    fs.write_text(
+    must_write(
         "{d4}/t.ail",
         "fn greeting() str\n    \"hi \{env.get(\"REPLAY_NAME\") else \"x\"} \{random.int(1, 1000000)}\"\n\n@test\nfn passes()\n    assert_eq(1 + 1, 2)\n\n@test\nfn flaky()\n    assert_eq(greeting(), \"hi first 0\")\n",
     ) else return
@@ -2714,19 +2739,19 @@ fn Gate.replay(mut self, tmp str)
 fn card_pkg(tmp str, name str) str
     dir := "{tmp}/api_card/{name}/notes"
     sh_run("rm -rf {dir}; mkdir -p {dir}/geo {dir}/examples {dir}/../textkit")
-    fs.write_text(
+    must_write(
         "{dir}/ail.pkg",
         "# manifest\npackage notes\ndep textkit path ../textkit caps fs\n",
     ) else return dir
-    fs.write_text(
+    must_write(
         "{dir}/geo/shapes.ail",
         "## A point on the plane.\npub struct P\n    pub x int\n    pub y int\n\n## The origin.\npub fn origin() P\n    P(x: 0, y: 0)\n\nfn hidden() int\n    1\n\nfn hidden_two(a int, b int) int\n    a + b\n\nfn hidden_three(a int, b int) int\n    a * b\n\nfn hidden_four(a int, b int) int\n    a - b\n\nfn hidden_five(a int, b int) int\n    a / b\n",
     ) else return dir
-    fs.write_text(
+    must_write(
         "{dir}/main.ail",
         "use geo\n\n## Shows the origin.\npub fn show(p geo.P, n int) str\n    requires n > 0\n    \"\{p.x}\"\n\n@test fn shows_origin()\n    assert(show(geo.origin(), 1) == \"0\")\n\nfn main()\n    print(show(geo.origin(), 1))\n",
     ) else return dir
-    fs.write_text(
+    must_write(
         "{dir}/examples/hello.ail",
         "## Prints a greeting.\nfn main()\n    print(\"hi\")\n",
     ) else return dir
@@ -2792,11 +2817,11 @@ fn Gate.api_card(mut self, tmp str)
     # api.card.3 (ADR 0703): the middle level keeps each public signature and the first sentence of its doc.
     mid := "{tmp}/api_card/middle/pkg"
     sh_run("rm -rf {mid}; mkdir -p {mid}")
-    fs.write_text("{mid}/ail.pkg", "package middle\n") else return
+    must_write("{mid}/ail.pkg", "package middle\n") else return
     mut src := "fn main()\n    print(1)\n"
     for i in 0..60
         src = "{src}\n## Step {i} of the walk. It is long and says more.\npub fn step{i}(x int) int\n    x + {i}\n"
-    fs.write_text("{mid}/main.ail", src) else return
+    must_write("{mid}/main.ail", src) else return
     mut middle := ""
     mut b2 := 8000
     while b2 >= 1 and middle.is_empty()
@@ -2823,7 +2848,7 @@ fn Gate.api_card(mut self, tmp str)
     # api.card.4: a program the checker rejects has no card; a bad option is a usage error.
     bad := "{tmp}/api_card/bad"
     sh_run("rm -rf {bad}; mkdir -p {bad}")
-    fs.write_text("{bad}/main.ail", "fn main()\n    x := nope()\n") else return
+    must_write("{bad}/main.ail", "fn main()\n    x := nope()\n") else return
     r1 := ail_run(["api", "--card", bad]) else return
     if r1.status != 2 or not r1.out.is_empty()
         self.red("card rejected program", "exit {r1.status}\n{r1.out}")
@@ -2900,10 +2925,10 @@ fn Gate.api_card(mut self, tmp str)
 
 ## `ail edit PATH < EDITS` (edit.rs, ported; edit.in, edit.id, edit.op, edit.out, ADRs 0397, 0399).
 fn edit_run(path str, flags List[str], edits str) proc.Output
-    r := proc.run(
+    r := must_run(
         bin_path("."),
         cat(cat(["edit"], flags), [path]),
-        edits,
+        input: edits,
     ) else return proc.Output(status: 127, out: "", err: "could not start ail")
     r
 
@@ -2912,14 +2937,14 @@ fn Gate.edit(mut self, tmp str)
     d := "{tmp}/edit"
     sh_run("rm -rf {d}; mkdir -p {d}")
     f := "{d}/p.ail"
-    fs.write_text(f, src) else return
+    must_write(f, src) else return
     ops := "[\n\{\"op\":\"rename\",\"id\":\"fn:add\",\"to\":\"plus\"},\n\{\"op\":\"replace_body\",\"id\":\"fn:plus\",\"body\":\"a+b+0\"},\n\{\"op\":\"insert\",\"after\":\"fn:plus\",\"text\":\"## Twice.\\nfn twice(n int) int\\n    plus(n, n)\"},\n\{\"op\":\"delete\",\"id\":\"fn:old\"},\n\{\"op\":\"import\",\"module\":\"std.fs\"},\n\{\"op\":\"rename\",\"id\":\"type:Point\",\"to\":\"Pt\"},\n\{\"op\":\"rename\",\"id\":\"field:Pt.x\",\"to\":\"xx\"},\n\{\"op\":\"replace\",\"id\":\"fn:main\",\"text\":\"fn main()\\n    mut p := Pt(xx: twice(2))\\n    p.shift(plus(3, 4))\\n    print(p)\"}\n]"
     o := edit_run(f, [], ops)
     want_text := "use std.fs\n\nstruct Pt\n    xx int\n\nfn Pt.shift(mut self, d int)\n    self.xx += d\n\n## Adds.\nfn plus(a int, b int) int\n    requires a >= 0\n    a + b + 0\n\n## Twice.\nfn twice(n int) int\n    plus(n, n)\n\nfn main()\n    mut p := Pt(xx: twice(2))\n    p.shift(plus(3, 4))\n    print(p)\n"
     if o.status != 0 or o.out != "edited 1 file; 0 errors\n" or slurp(f) != want_text
         self.red("edit every op", "exit {o.status}\n{o.out}{o.err}\n{slurp(f)}")
     # edit.in.2: a failing edit stops the run and nothing is written.
-    fs.write_text(f, src) else return
+    must_write(f, src) else return
     a := edit_run(
         f,
         [],
@@ -2949,8 +2974,8 @@ fn Gate.edit(mut self, tmp str)
     # edit.id.2, edit.op.5: in a package, ids carry the module and a rename reaches every file.
     pkg := "{d}/app"
     sh_run("mkdir -p {pkg}/geo")
-    fs.write_text("{pkg}/geo/shapes.ail", "pub fn origin() int\n    0\n") else return
-    fs.write_text("{pkg}/main.ail", "use geo\n\nfn main()\n    print(geo.origin())\n") else return
+    must_write("{pkg}/geo/shapes.ail", "pub fn origin() int\n    0\n") else return
+    must_write("{pkg}/main.ail", "use geo\n\nfn main()\n    print(geo.origin())\n") else return
     p := edit_run(pkg, [], "[\{\"op\":\"rename\",\"id\":\"fn:geo.origin\",\"to\":\"zero\"}]")
     if p.status != 0
         or slurp("{pkg}/geo/shapes.ail") != "pub fn zero() int\n    0\n"
@@ -2959,7 +2984,7 @@ fn Gate.edit(mut self, tmp str)
     # edit.in.3, edit.id.3, edit.op.7, edit.out.4: compact hunks.
     avg := "fn average(xs List[int]) int\n    mut total := 0\n    for x in xs\n        total += x\n    total / xs.len()\n\n@test fn empty_is_zero()\n    assert_eq(average([]), 0)\n"
     g := "{d}/avg.ail"
-    fs.write_text(g, avg) else return
+    must_write(g, avg) else return
     h := edit_run(g, ["--test"], "average\n+if xs.len() == 0\n+    return 0\n mut total := 0\n")
     if h.status != 0
         or h.out != "edited 1 file; 0 errors\nok empty_is_zero\n1 passed, 0 failed\n"
@@ -2975,7 +3000,7 @@ fn Gate.edit(mut self, tmp str)
     h4 := edit_run(g, [], "average\n-nothing here\n+x\n")
     self.want("edit not found", h4.err, ["`nothing here` is not found"])
     # edit.in.3: `rename OLD NEW` and lines that are neither.
-    fs.write_text(g, avg) else return
+    must_write(g, avg) else return
     r1 := edit_run(g, [], "rename average mean\n")
     if r1.status != 0 or not slurp(g).contains("assert_eq(mean([]), 0)")
         self.red("edit rename", "exit {r1.status}\n{r1.err}")
@@ -2983,7 +3008,7 @@ fn Gate.edit(mut self, tmp str)
     if r2.status != 2 or not r2.err.contains("line 1: expected an id")
         self.red("edit bad line", "exit {r2.status}\n{r2.err}")
     # edit.out.3: a preview or a refused edit never writes the file, even for a moment.
-    fs.write_text(f, src) else return
+    must_write(f, src) else return
     before := sh_run("stat -c %Y {f} 2>/dev/null || stat -f %m {f}").out
     nope := "[\{\"op\":\"replace_body\",\"id\":\"fn:old\",\"body\":\"nope\"}]"
     m1 := edit_run(f, ["--dry-run"], nope)
@@ -3001,8 +3026,8 @@ fn git_in(dir str, cmd str) str
 
 fn gd_commit(dir str, url str, body str, tag str) str
     work := "{dir}/work"
-    fs.write_text("{work}/ail.pkg", "package geo\n") else return ""
-    fs.write_text(
+    must_write("{work}/ail.pkg", "package geo\n") else return ""
+    must_write(
         "{work}/geo.ail",
         "use std.fs\n\npub fn area(w int, h int) int\n    {body}\n\npub fn cached() bool\n    fs.exists(\"no-such-file\")\n",
     ) else return ""
@@ -3013,7 +3038,7 @@ fn gd_commit(dir str, url str, body str, tag str) str
     git_in(work, "rev-parse HEAD")
 
 fn gd_manifest(dir str, url str, rest str)
-    fs.write_text("{dir}/app/ail.pkg", "package app\ndep geo git \"{url}\" {rest}\n") else return
+    must_write("{dir}/app/ail.pkg", "package app\ndep geo git \"{url}\" {rest}\n") else return
 
 ## `ail ARGS` in `dir` with AIL_HOME set (and an optional PATH override).
 fn gd_ail(dir str, cwd str, path str, args str) proc.Output
@@ -3034,7 +3059,7 @@ fn gd_setup(tmp str, name str) str
     git_in("{dir}/work", "init -q")
     url := file_url("{dir}/remote.git")
     gd_commit(dir, url, "w * h", "v1")
-    fs.write_text(
+    must_write(
         "{dir}/app/main.ail",
         "use geo\n\nfn main()\n    print(geo.area(3, 4))\n    print(geo.cached())\n",
     ) else return dir
@@ -3104,7 +3129,7 @@ fn Gate.git_deps(mut self, tmp str)
     self.want("git dep unknown tag", t.err, ["dependency `geo`", "has no tag `v9`"])
     if fs.exists("{dir2}/app/ail.lock")
         self.red("git dep unknown tag", "a failed fetch wrote a lock")
-    fs.write_text(
+    must_write(
         "{dir2}/app/ail.pkg",
         "package app\ndep geo git \"file:///no/such/repo.git\" tag v1\n",
     ) else return
@@ -3126,7 +3151,7 @@ fn Gate.git_deps(mut self, tmp str)
     # mod.pkg.7: a pin or URL that `git` would read as an option is refused before `git` runs
     # (`git rev-list --output=FILE` empties FILE).
     victim := "{dir2}/victim.txt"
-    fs.write_text(victim, "keep") else return
+    must_write(victim, "keep") else return
     gd_manifest(dir2, url2, "rev \"--output={victim}\"")
     op := gd_ail(dir2, dir2, "", "check app")
     self.want("git dep option pin", op.err, [
@@ -3143,7 +3168,7 @@ fn Gate.git_deps(mut self, tmp str)
     ])
     # mod.pkg.8: a lock line whose commit is not a commit id is no line, so the pin is resolved again.
     gd_manifest(dir2, url2, "tag v1 caps fs")
-    fs.write_text(
+    must_write(
         "{dir2}/app/ail.lock",
         "dep geo git {url2} tag v1 commit --output={victim}\n",
     ) else return
@@ -3172,7 +3197,7 @@ fn net_stop(pid int)
     sh_run("kill {pid} 2>/dev/null; [ -r /proc/{pid}/winpid ] && taskkill //F //PID $(cat /proc/{pid}/winpid) >/dev/null 2>&1; true")
 
 fn net_port(salt int) int
-    r := proc.run("sh", ["-c", "echo $$"]) else return 20000 + salt
+    r := must_run("sh", ["-c", "echo $$"]) else return 20000 + salt
     20000 + ((r.out.trim().to_int() else 0) * 7 + salt * 131) % 10000
 
 fn Gate.net(mut self)
@@ -3196,7 +3221,7 @@ fn Gate.net(mut self)
     sh_run("rm -rf {ad}; mkdir -p {ad}")
     aport := net_port(2)
     apid := net_start("python3 -I tools/gate/attach_server.py {aport} {ad}/req.txt", aport)
-    fs.write_text(
+    must_write(
         "{ad}/ail-attach-{aport}.json",
         "\{\"addr\":\"127.0.0.1:{aport}\",\"token\":\"tok\"}",
     ) else return
@@ -3594,12 +3619,12 @@ fn Gate.std(mut self, tmp str)
             names.add(stem)
             uses = "{uses}use std.{dotted}\n"
     dir := "{tmp}/std"
-    fs.make_dir(dir) else return
-    fs.write_text("{dir}/all_std.ail", "{uses}\nfn main()\n    print(1)\n") else return
-    chk := proc.run("./ail", ["check", "{dir}/all_std.ail"]) else return
+    must_dir(dir) else return
+    must_write("{dir}/all_std.ail", "{uses}\nfn main()\n    print(1)\n") else return
+    chk := must_run("./ail", ["check", "{dir}/all_std.ail"]) else return
     if chk.status != 0 or "{chk.out}{chk.err}".contains("error[")
         self.red("std modules import", "{chk.out}{chk.err}")
-    m := proc.run("./ail", ["fmt", "--check", root]) else return
+    m := must_run("./ail", ["fmt", "--check", root]) else return
     if m.status != 0
         self.red("std layout", "run `./ail fmt {root}`: {m.out}{m.err}")
     # Callers: tests, the token corpus and the examples.
@@ -3668,7 +3693,7 @@ fn Gate.std(mut self, tmp str)
 ## ail run --deterministic, --schedule and --seed on the native runtime (conc.sched.1-3, eff.det.1-3,
 ## ADRs 0186, 0207, 0322, 0873): sched.ail runs tasks one at a time.
 fn native_run(args List[str]) proc.Output ! proc.ProcError
-    proc.run("./ail", args, "", 600000)
+    must_run("./ail", args, input: "", timeout_ms: 600000)
 
 fn Gate.sched(mut self)
     # conc.sched.3: a fixed order that repeats and matches the expected output.
@@ -3786,10 +3811,10 @@ fn lsp_session(d str, uri str, text str, msgs List[str]) proc.Output
     for m in all
         input = "{input}{lsp_frame(m)}"
     script := "cd \"$0\" && AIL=\"$1\" exec \"$1\" lsp"
-    r := proc.run(
+    r := must_run(
         "sh",
         ["-c", script, d, "{repo_root()}/ail"],
-        input,
+        input: input,
     ) else return proc.Output(status: 127, out: "", err: "could not start sh")
     r
 
@@ -3799,10 +3824,10 @@ fn mcp_session(d str, msgs List[str]) proc.Output
     for m in msgs
         input = "{input}{m}\n"
     script := "cd \"$0\" && AIL=\"$1\" exec \"$1\" mcp"
-    r := proc.run(
+    r := must_run(
         "sh",
         ["-c", script, d, "{repo_root()}/ail"],
-        input,
+        input: input,
     ) else return proc.Output(status: 127, out: "", err: "could not start sh")
     r
 
@@ -3822,7 +3847,7 @@ fn Gate.cert(mut self, tmp str)
     base := "{tmp}/cert"
     sh_run("rm -rf {base}; mkdir -p {base}")
     git := "git -c user.name=gate -c user.email=gate@example.com"
-    fs.write_text("{base}/prog.ail", src_of([
+    must_write("{base}/prog.ail", src_of([
         "fn sign(n int) int",
         "    if n > 0",
         "        return 1",
@@ -3835,7 +3860,7 @@ fn Gate.cert(mut self, tmp str)
         "    print(\"x\")",
     ])) else return
     sh_run("cd {base} && git init -q . && git add prog.ail && {git} commit -q -m base")
-    fs.write_text("{base}/prog.ail", src_of([
+    must_write("{base}/prog.ail", src_of([
         "fn sign(n int) int",
         "    if n > 0",
         "        return 1",
@@ -3876,14 +3901,14 @@ fn Gate.cert(mut self, tmp str)
     # verify.cert.3: whatever the certificate was made from changes, the re-run differs in that member.
     good := slurp("{base}/prog.ail")
     # a source file
-    fs.write_text("{base}/prog.ail", good.replace("return -1", "return -2")) else return
+    must_write("{base}/prog.ail", good.replace("return -1", "return -2")) else return
     self.cert_differs("cert: source changed", base, "", "files")
     # a test
-    fs.write_text("{base}/prog.ail", good.replace("sign(5) == 1", "sign(6) == 1")) else return
+    must_write("{base}/prog.ail", good.replace("sign(5) == 1", "sign(6) == 1")) else return
     self.cert_differs("cert: test changed", base, "", "files")
-    fs.write_text("{base}/prog.ail", good) else return
+    must_write("{base}/prog.ail", good) else return
     # a dependency or configuration file, even one git does not track
-    fs.write_text("{base}/ail.lock", "") else return
+    must_write("{base}/ail.lock", "") else return
     self.cert_differs("cert: lock added", base, "", "inputs")
     sh_run("rm -f {base}/ail.lock")
     # the compiler version
@@ -3921,7 +3946,7 @@ fn Gate.cert(mut self, tmp str)
         ["version 1 certificate"],
     )
     # verify.run.2-6: the report names its evidence
-    fs.write_text("{base}/prog.ail", good.replace("sign(5) == 1", "sign(5) == 2")) else return
+    must_write("{base}/prog.ail", good.replace("sign(5) == 1", "sign(5) == 2")) else return
     self.tool(
         "verify: failed test state",
         base,
@@ -3929,7 +3954,7 @@ fn Gate.cert(mut self, tmp str)
         1,
         ["\"verify\":2", "\"static\":\"ok\"", "\"contracts\":", "\"state\":\"failed\""],
     )
-    fs.write_text("{base}/prog.ail", good.replace("fn sign", "fn sign_")) else return
+    must_write("{base}/prog.ail", good.replace("fn sign", "fn sign_")) else return
     self.tool(
         "verify: check errors are not tested",
         base,
@@ -3939,7 +3964,7 @@ fn Gate.cert(mut self, tmp str)
     )
     self.tool("check missing", base, ["verify", "--check", "nosuch.json"], 2, ["can't read"])
     # api.impact.4, verify.run.4: a test that changed together with the function it calls still reaches it.
-    fs.write_text(
+    must_write(
         "{base}/prog.ail",
         good.replace("return -1", "return -3").replace("sign(5) == 1", "sign(6) == 1"),
     ) else return
@@ -4003,17 +4028,17 @@ fn Gate.check_tests(mut self, tmp str)
     d := "{tmp}/check_tests"
     sh_run("rm -rf {d}; mkdir -p {d}")
     stamp := time.now_ms()
-    fs.write_text("{d}/p.ail", check_tests_src(stamp, "n * 2")) else return
+    must_write("{d}/p.ail", check_tests_src(stamp, "n * 2")) else return
     on := ["check", "--tests", "p.ail"]
     # check.tests.1, check.tests.4: every test runs once, and each pass is stored.
     self.tool("first check", d, on, 0, ["ok p.ail: ", "tests: 4 run, 4 pass (0 cached)"])
     # check.tests.2-3: nothing changed, so only the test that reads the clock runs.
     self.tool("unchanged", d, on, 0, ["tests: 1 run, 1 pass (3 cached)"])
     # check.tests.2: an edit to `twice` reaches `doubles` and no other stored test.
-    fs.write_text("{d}/p.ail", check_tests_src(stamp, "n + n")) else return
+    must_write("{d}/p.ail", check_tests_src(stamp, "n + n")) else return
     self.tool("edit of one function", d, on, 0, ["tests: 2 run, 2 pass (2 cached)"])
     # check.tests.5: a failing test is exit status 1, named with the command that shows it in full.
-    fs.write_text("{d}/p.ail", check_tests_src(stamp, "n * 3")) else return
+    must_write("{d}/p.ail", check_tests_src(stamp, "n * 3")) else return
     self.tool("failing test", d, on, 1, [
         "FAIL doubles: ",
         "tests: 2 run, 1 pass, 1 fail (2 cached)",
@@ -4021,10 +4046,10 @@ fn Gate.check_tests(mut self, tmp str)
     ])
     # check.tests.4: a failure is not stored, and undoing the edit finds the earlier pass.
     self.tool("failing test again", d, on, 1, ["tests: 2 run, 1 pass, 1 fail (2 cached)"])
-    fs.write_text("{d}/p.ail", check_tests_src(stamp, "n + n")) else return
+    must_write("{d}/p.ail", check_tests_src(stamp, "n + n")) else return
     self.tool("edit undone", d, on, 0, ["tests: 1 run, 1 pass (3 cached)"])
     # check.tests.6, check.tests.1: `--no-tests`, the gate's own `AIL_CHECK_TESTS=0` and `--json` run no test.
-    fs.write_text("{d}/p.ail", check_tests_src(stamp, "n * 3")) else return
+    must_write("{d}/p.ail", check_tests_src(stamp, "n * 3")) else return
     for off in [["check", "--no-tests", "p.ail"], ["check", "p.ail"], ["check", "--json", "p.ail"]]
         r := self.tool("no tests: {off.join(" ")}", d, off, 0, [])
         if "{r.out}{r.err}".contains("tests:")
@@ -4041,15 +4066,15 @@ fn Gate.try_cmd(mut self, tmp str)
         "fn main()",
         "    print(add(1, 2))",
     ])
-    fs.write_text("{d}/p.ail", prog) else return
+    must_write("{d}/p.ail", prog) else return
     good := "[\{\"op\":\"replace_body\",\"id\":\"fn:add\",\"body\":\"a + b + 0\"}]"
     broken := "[\{\"op\":\"replace_body\",\"id\":\"fn:add\",\"body\":\"a + nope\"}]"
     wrong := "[\{\"op\":\"replace_body\",\"id\":\"fn:add\",\"body\":\"a - b\"}]"
     nowhere := "[\{\"op\":\"delete\",\"id\":\"fn:missing\"}]"
-    fs.write_text("{d}/good.json", good) else return
-    fs.write_text("{d}/broken.json", broken) else return
-    fs.write_text("{d}/wrong.json", wrong) else return
-    fs.write_text("{d}/nowhere.json", nowhere) else return
+    must_write("{d}/good.json", good) else return
+    must_write("{d}/broken.json", broken) else return
+    must_write("{d}/wrong.json", wrong) else return
+    must_write("{d}/nowhere.json", nowhere) else return
     # try.in.1, try.run.1, try.verdict.1-4: one line per set, nothing on disk changes, status 1 when any set is not clean.
     res := self.tool(
         "try sets",
@@ -4089,8 +4114,8 @@ fn Gate.try_cmd(mut self, tmp str)
         self.want("try stdin", one.out, ["set stdin: check ok; tests 1 passed, 0 failed"])
     # try.run.1: `ail try .` from inside a directory program; the copy leaves out the `.ail` scratch.
     sh_run("mkdir -p {d}/pkg")
-    fs.write_text("{d}/pkg/main.ail", prog) else return
-    fs.write_text("{d}/pkg/good.json", good) else return
+    must_write("{d}/pkg/main.ail", prog) else return
+    must_write("{d}/pkg/good.json", good) else return
     self.tool(
         "try directory",
         "{d}/pkg",
@@ -4186,7 +4211,7 @@ fn Gate.agent_tools(mut self, tmp str)
         self.red("task ledger is stable", "two runs differ\n{first}{second}")
     # task.finish.3 (ADR 1046): `finish` writes the change certificate and names it.
     sh_run("mkdir -p {base}/cert")
-    fs.write_text("{base}/cert/main.ail", "fn main()\n    print(1)\n") else return
+    must_write("{base}/cert/main.ail", "fn main()\n    print(1)\n") else return
     sh_run("cd {base}/cert && git init -q && git add -A && git -c user.name=g -c user.email=g@g commit -qm seed")
     self.tool(
         "task start for finish",
@@ -4195,7 +4220,7 @@ fn Gate.agent_tools(mut self, tmp str)
         0,
         ["task open"],
     )
-    fs.write_text("{base}/cert/main.ail", "fn main()\n    print(2)\n") else return
+    must_write("{base}/cert/main.ail", "fn main()\n    print(2)\n") else return
     self.tool("task verify for finish", "{base}/cert", ["task", "verify"], 0, ["green"])
     # task.finish.4: no test ran for the change, so `--strict` refuses and `finish` says it is not complete.
     self.tool(
@@ -4230,7 +4255,7 @@ fn Gate.agent_tools(mut self, tmp str)
         "fn main()",
         "    print(pay(1))",
     ])
-    fs.write_text("{base}/ctx/prog.ail", ctx) else return
+    must_write("{base}/ctx/prog.ail", ctx) else return
     full := self.tool("context", "{base}/ctx", ["context", "prog.ail", "pay"], 0, [
         "signature",
         "callees",
@@ -4283,7 +4308,7 @@ fn Gate.agent_tools(mut self, tmp str)
         "fn main()",
         "    print(pay(1))",
     ])
-    fs.write_text("{base}/infer/prog.ail", infer) else return
+    must_write("{base}/infer/prog.ail", infer) else return
     self.tool(
         "infer proposes",
         "{base}/infer",
@@ -4334,7 +4359,7 @@ fn Gate.agent_tools(mut self, tmp str)
         ["holds"],
     )
     # probe.run.1-4 (ADR 0921): natively, and over a replay
-    fs.write_text("{base}/probe/prog.ail", src_of([
+    must_write("{base}/probe/prog.ail", src_of([
         "fn main()",
         "    mut total := 0",
         "    for n in 1..4",
@@ -4377,7 +4402,7 @@ fn Gate.agent_tools(mut self, tmp str)
         ["probe: prog.ail:4 n = 3, total = 3"],
     )
     # san.sched.1-2 (ADR 0967): a clean program, and a lost update that seed 2 shows (the native scheduler, see `misc`)
-    fs.write_text("{base}/san/prog.ail", "fn main()\n    print(1)\n") else return
+    must_write("{base}/san/prog.ail", "fn main()\n    print(1)\n") else return
     self.tool(
         "sanitize clean",
         "{base}/san",
@@ -4406,7 +4431,7 @@ fn Gate.agent_tools(mut self, tmp str)
         ],
     )
     # san.leak.1-4 (ADR 0969): 48 MiB held by a local that stays live
-    fs.write_text("{base}/leak/prog.ail", src_of([
+    must_write("{base}/leak/prog.ail", src_of([
         "fn main()",
         "    mut keep := List[List[int]]()",
         "    mut i := 0",
@@ -4434,13 +4459,13 @@ fn Gate.agent_tools(mut self, tmp str)
         "\"summary\":true,\"collections\":",
         "\"grew\":true",
     ])
-    fs.write_text("{base}/leak/small.ail", "fn main()\n    print(1)\n") else return
+    must_write("{base}/leak/small.ail", "fn main()\n    print(1)\n") else return
     self.tool("leak quiet", "{base}/leak", ["leak", "small.ail"], 0, ["no growth"])
     # eff.allow.1-9 (ADR 1072): scoped capabilities. Each program runs under `ail run --allow`; a denial is one trap line.
     sh_run("mkdir -p {base}/allow/data {base}/allow/secret")
-    fs.write_text("{base}/allow/data/a.txt", "alpha") else return
-    fs.write_text("{base}/allow/secret/s.txt", "hidden") else return
-    fs.write_text("{base}/allow/inside.ail", src_of([
+    must_write("{base}/allow/data/a.txt", "alpha") else return
+    must_write("{base}/allow/secret/s.txt", "hidden") else return
+    must_write("{base}/allow/inside.ail", src_of([
         "use std.fs",
         "",
         "fn main()",
@@ -4481,7 +4506,7 @@ fn Gate.agent_tools(mut self, tmp str)
         2,
         ["eff.cap.1", "fs"],
     )
-    fs.write_text("{base}/allow/outside.ail", src_of([
+    must_write("{base}/allow/outside.ail", src_of([
         "use std.fs",
         "",
         "fn main()",
@@ -4494,7 +4519,7 @@ fn Gate.agent_tools(mut self, tmp str)
         1,
         ["trap[eff.allow.3]", "secret", "--allow fs.read="],
     )
-    fs.write_text("{base}/allow/dots.ail", src_of([
+    must_write("{base}/allow/dots.ail", src_of([
         "use std.fs",
         "",
         "fn main()",
@@ -4507,7 +4532,7 @@ fn Gate.agent_tools(mut self, tmp str)
         1,
         ["trap[eff.allow.3]", "secret"],
     )
-    fs.write_text("{base}/allow/dots2.ail", src_of([
+    must_write("{base}/allow/dots2.ail", src_of([
         "use std.fs",
         "",
         "fn main()",
@@ -4521,7 +4546,7 @@ fn Gate.agent_tools(mut self, tmp str)
         ["alpha"],
     )
     # An empty path is bad input, not a capability violation (kksimp/ail#2865).
-    fs.write_text("{base}/allow/empty.ail", src_of([
+    must_write("{base}/allow/empty.ail", src_of([
         "use std.fs",
         "",
         "fn main()",
@@ -4537,7 +4562,7 @@ fn Gate.agent_tools(mut self, tmp str)
         0,
         ["failed", "NotFound"],
     )
-    fs.write_text("{base}/allow/prefix.ail", src_of([
+    must_write("{base}/allow/prefix.ail", src_of([
         "use std.fs",
         "",
         "fn main()",
@@ -4550,7 +4575,7 @@ fn Gate.agent_tools(mut self, tmp str)
         1,
         ["trap[eff.allow.3]", "data_extra"],
     )
-    fs.write_text("{base}/allow/writer.ail", src_of([
+    must_write("{base}/allow/writer.ail", src_of([
         "use std.fs",
         "",
         "fn main() !",
@@ -4574,7 +4599,7 @@ fn Gate.agent_tools(mut self, tmp str)
     if slurp("{base}/allow/data/b.txt") != "beta"
         self.red("allow write in scope", "the file was not written")
     # A link made inside the scope that points out of it (skipped where links can't be made, Windows without developer mode).
-    fs.write_text("{base}/allow/linker.ail", src_of([
+    must_write("{base}/allow/linker.ail", src_of([
         "use std.fs",
         "",
         "fn main()",
@@ -4596,7 +4621,7 @@ fn Gate.agent_tools(mut self, tmp str)
             or not link.err.contains("secret")
             self.red("allow link escape", "exit {link.status}\n{link.out}{link.err}")
     sh_run("rm -rf {base}/allow/data/escape")
-    fs.write_text("{base}/allow/net.ail", src_of([
+    must_write("{base}/allow/net.ail", src_of([
         "use std.net",
         "",
         "fn main()",
@@ -4640,7 +4665,7 @@ fn Gate.agent_tools(mut self, tmp str)
         2,
         ["eff.cap.1", "net"],
     )
-    fs.write_text("{base}/allow/proc.ail", src_of([
+    must_write("{base}/allow/proc.ail", src_of([
         "use std.proc",
         "",
         "fn main()",
@@ -4656,7 +4681,7 @@ fn Gate.agent_tools(mut self, tmp str)
         1,
         ["trap[eff.allow.5]", "`echo`", "--allow proc=echo"],
     )
-    fs.write_text("{base}/allow/env.ail", src_of([
+    must_write("{base}/allow/env.ail", src_of([
         "use std.env",
         "",
         "fn main()",
@@ -4670,7 +4695,7 @@ fn Gate.agent_tools(mut self, tmp str)
         1,
         ["trap[eff.allow.6]", "`HOME`", "--allow env=HOME"],
     )
-    fs.write_text("{base}/allow/vars.ail", src_of([
+    must_write("{base}/allow/vars.ail", src_of([
         "use std.env",
         "",
         "fn main()",
@@ -4685,7 +4710,7 @@ fn Gate.agent_tools(mut self, tmp str)
         0,
         ["true\nfalse"],
     )
-    fs.write_text("{base}/allow/unsafe.ail", src_of([
+    must_write("{base}/allow/unsafe.ail", src_of([
         "use std.mem",
         "",
         "fn main()",
@@ -4805,7 +4830,7 @@ fn Gate.agent_tools(mut self, tmp str)
         if fs.exists("{an}/made")
             self.red("allow names: no directory made outside the scope", "made")
     # test.fuzz.1-5 (ADR 1015)
-    fs.write_text("{base}/fuzz/prog.ail", src_of([
+    must_write("{base}/fuzz/prog.ail", src_of([
         "@test fn small(n int)",
         "    assert(n < 100)",
         "",
@@ -4839,7 +4864,7 @@ fn Gate.agent_tools(mut self, tmp str)
         2,
         ["test.fuzz.1"],
     )
-    fs.write_text("{base}/fuzz2/prog.ail", src_of([
+    must_write("{base}/fuzz2/prog.ail", src_of([
         "@test fn small(n int)",
         "    assert(n + 0 == n)",
         "",
@@ -4854,7 +4879,7 @@ fn Gate.agent_tools(mut self, tmp str)
         ["fuzz small: ", " runs, ", " statements reached"],
     )
     # test.mutate.1-5 (ADR 1022)
-    fs.write_text("{base}/mut/prog.ail", src_of([
+    must_write("{base}/mut/prog.ail", src_of([
         "fn sign(n int) int",
         "    if n > 0",
         "        return 1",
@@ -4882,7 +4907,7 @@ fn Gate.agent_tools(mut self, tmp str)
         1,
         ["\"mutant\":true", "\"fn\":\"sign\"", "\"status\":\"survived\"", "\"mutate\":true"],
     )
-    fs.write_text("{base}/mut2/prog.ail", src_of([
+    must_write("{base}/mut2/prog.ail", src_of([
         "fn double(n int) int",
         "    n * 2",
         "",
@@ -4900,7 +4925,7 @@ fn Gate.agent_tools(mut self, tmp str)
         0,
         ["mutants: 2 run, 2 killed, 0 survived, 0 invalid, score 100%"],
     )
-    fs.write_text("{base}/mut2/bad.ail", src_of([
+    must_write("{base}/mut2/bad.ail", src_of([
         "fn five() int",
         "    5",
         "",
@@ -4930,7 +4955,7 @@ fn Gate.agent_tools(mut self, tmp str)
         "    q := Pt(x: 1, y: 2)",
         "    print(norm(q))",
     ])
-    fs.write_text("{base}/lsp1/main.ail", prog1) else return
+    must_write("{base}/lsp1/main.ail", prog1) else return
     u1 := "file://{base}/lsp1/main.ail"
     s1 := lsp_session("{base}/lsp1", u1, prog1, [
         jreq(2, "textDocument/completion", lsp_pos(u1, 9, 12)),
@@ -4977,7 +5002,7 @@ fn Gate.agent_tools(mut self, tmp str)
         "    q := Pt(x: 1, y: 2)",
         "    print(q.",
     ])
-    fs.write_text("{base}/lsp2/main.ail", prog2) else return
+    must_write("{base}/lsp2/main.ail", prog2) else return
     u2 := "file://{base}/lsp2/main.ail"
     s2 := lsp_session("{base}/lsp2", u2, typing, [jreq(
         2,
@@ -4993,7 +5018,7 @@ fn Gate.agent_tools(mut self, tmp str)
         "    b = 4",
         "    print(a + b)",
     ])
-    fs.write_text("{base}/lsp3/main.ail", prog3) else return
+    must_write("{base}/lsp3/main.ail", prog3) else return
     u3 := "file://{base}/lsp3/main.ail"
     s3 := lsp_session("{base}/lsp3", u3, prog3, [jreq(
         2,
@@ -5002,7 +5027,7 @@ fn Gate.agent_tools(mut self, tmp str)
     )])
     self.want("lsp code actions", s3.out, ["\"quickfix\"", "mut ", "source.fixAll.ail"])
     # mcp.tools.1, mcp.call.3, mcp.call.4 (ADR 0918, amended): the tools added to `ail mcp`
-    fs.write_text("{base}/mcp/prog.ail", ctx) else return
+    must_write("{base}/mcp/prog.ail", ctx) else return
     listed := mcp_session("{base}/mcp", [jreq(1, "tools/list", "~^")])
     self.want("mcp tools/list", listed.out, [
         "ail_context",
@@ -5065,7 +5090,7 @@ fn Gate.agent_tools(mut self, tmp str)
     )])
     self.want("mcp review", m3.out, ["\"isError\":false"])
     # mcp.tools.1 (round 2): one real session per added tool.
-    fs.write_text("{base}/mcp/prove.ail", src_of([
+    must_write("{base}/mcp/prove.ail", src_of([
         "fn at(xs List[int], i int) int",
         "    requires i < xs.len()",
         "    xs[i]",
@@ -5075,9 +5100,9 @@ fn Gate.agent_tools(mut self, tmp str)
         "    for i in 0..xs.len()",
         "        print(at(xs, i))",
     ])) else return
-    fs.write_text("{base}/mcp/try.ail", ctx) else return
-    fs.write_text("{base}/mcp/ours.ail", ctx) else return
-    fs.write_text("{base}/mcp/theirs.ail", ctx) else return
+    must_write("{base}/mcp/try.ail", ctx) else return
+    must_write("{base}/mcp/ours.ail", ctx) else return
+    must_write("{base}/mcp/theirs.ail", ctx) else return
     r2 := mcp_session("{base}/mcp", [
         mcp_call(2, "ail_card", "'topic':''"),
         mcp_call(3, "ail_card", "'topic':''"),
@@ -5120,11 +5145,11 @@ fn Gate.agent_tools(mut self, tmp str)
     td := "{base}/attach_mcp"
     sh_run("rm -rf {td}; mkdir -p {td}")
     tport := net_port(3)
-    fs.write_text(
+    must_write(
         "{td}/reply.json",
         jm("~'v':1,'tools':[~'name':'add','doc':'Adds n.','params':[~'name':'n','type':'int'^],'result':'int'^]^"),
     ) else return
-    fs.write_text(
+    must_write(
         "{td}/ail-attach-{tport}.json",
         "\{\"addr\":\"127.0.0.1:{tport}\",\"token\":\"tok\"}",
     ) else return
@@ -5149,7 +5174,7 @@ fn Gate.agent_tools(mut self, tmp str)
     ])
     # mcp.warm.1-4 (E14): a repeated read-only call comes from the memo, a changed file is
     # checked again, and `AIL_MCP_COLD` goes through the launcher.
-    fs.write_text("{base}/mcp/warm.ail", ctx) else return
+    must_write("{base}/mcp/warm.ail", ctx) else return
     w1 := mcp_session("{base}/mcp", [
         mcp_call(2, "ail_check", "'program':'warm.ail'"),
         mcp_call(3, "ail_check", "'program':'warm.ail'"),
@@ -5166,7 +5191,7 @@ fn Gate.agent_tools(mut self, tmp str)
         [jm("'ail/warm':'launcher'")],
     )
     warm_again := mcp_call(3, "ail_check", "'program':'warm.ail'")
-    cold := proc.run(
+    cold := must_run(
         "sh",
         [
             "-c",
@@ -5174,7 +5199,7 @@ fn Gate.agent_tools(mut self, tmp str)
             "{base}/mcp",
             "{repo_root()}/ail",
         ],
-        "{warm_again}\n{warm_again}\n",
+        input: "{warm_again}\n{warm_again}\n",
     ) else proc.Output(status: 127, out: "", err: "could not start sh")
     self.want("mcp cold", reply_of(cold.out, 3), [jm("'ail/warm':'launcher'")])
     # tool.new.1-4 (ADR 1046): the agent kit that `ail new` writes, and `--no-agent`.
@@ -5231,7 +5256,7 @@ fn Gate.agent_tools(mut self, tmp str)
     self.tool("new project runs", "{base}/new", ["run", "bare"], 0, ["Hello, world!"])
     # The gate's directory is itself under the temp directory, which a new project may reach (eff.allow.13), so
     # the file outside is one that is under neither the project nor the temp directories.
-    fs.write_text(
+    must_write(
         "{base}/new/bare/main.ail",
         "use std.fs\n\nfn main() !\n    print(fs.read_text(\"bare/main.ail\")?.len() > 0)\n    print(fs.read_text(\"/etc/hosts\")?)\n",
     ) else return
@@ -5242,7 +5267,7 @@ fn Gate.agent_tools(mut self, tmp str)
         1,
         ["true", "trap[eff.allow.3]", "bare/ail.pkg"],
     )
-    fs.write_text(
+    must_write(
         "{base}/new/bare/main.ail",
         "use std.net\n\nfn main() !\n    print(net.get(\"http://example.com\")?.status)\n",
     ) else return
@@ -5256,10 +5281,10 @@ fn Gate.agent_tools(mut self, tmp str)
     # tool.new.5: `ail new .` writes only the kit, into a project that already has `.ail` files, and overwrites nothing.
     sh_run("mkdir -p {base}/here {base}/empty")
     self.tool("new . outside a project", "{base}/empty", ["new", "."], 2, ["tool.new.5"])
-    fs.write_text("{base}/here/main.ail", "fn main()\n    print(1)\n") else return
+    must_write("{base}/here/main.ail", "fn main()\n    print(1)\n") else return
     self.tool("new .", "{base}/here", ["new", "."], 0, ["wrote AGENTS.md, .mcp.json"])
     self.want("new . kit", slurp("{base}/here/AGENTS.md"), ["ail card", "ail task finish"])
-    fs.write_text("{base}/here/AGENTS.md", "mine\n") else return
+    must_write("{base}/here/AGENTS.md", "mine\n") else return
     fs.remove("{base}/here/.mcp.json") else return
     self.tool(
         "new . keeps AGENTS.md",
@@ -5294,7 +5319,7 @@ fn Gate.agent_tools(mut self, tmp str)
         ["--filter greets"],
     )
     # gram.foreign.1: `assert a == b` names the call form and carries the fix; type.enum.2: `Num(int)` asks for a name.
-    fs.write_text(
+    must_write(
         "{base}/here/payload.ail",
         "enum Tok\n    Num(int)\n\nfn main()\n    print(1)\n",
     ) else return
@@ -5305,7 +5330,7 @@ fn Gate.agent_tools(mut self, tmp str)
         2,
         ["needs a name before its type", "value int"],
     )
-    fs.write_text(
+    must_write(
         "{base}/here/habit.ail",
         "@test fn adds()\n    assert 1 + 1 == 2\n\nfn main()\n    print(1)\n",
     ) else return
@@ -5358,7 +5383,7 @@ fn Gate.agent_tools(mut self, tmp str)
     self.tool("mv result runs", "{base}/mv", ["run", "."], 0, ["total 200"])
     self.tool("mv result tests", "{base}/mv", ["test", "main.ail"], 0, ["passed"])
     # tool.perf.3-5 (ADR 1186): the measured profile of a run, after the program's own output.
-    fs.write_text(
+    must_write(
         "{base}/here/hot.ail",
         "fn work(n int) int\n    mut t := 0\n    for i in 0..n\n        t += i\n    t\n\nfn main()\n    print(work(1000))\n",
     ) else return
@@ -5370,7 +5395,7 @@ fn Gate.agent_tools(mut self, tmp str)
         ["499500", "statements run", "work", "hot.ail:4"],
     )
     # std.lane.13 (ADR 1332): `explain --lanes` names the lane values that stayed structs, and why.
-    fs.write_text(
+    must_write(
         "{base}/here/lanes.ail",
         "fn rec(a lane.U8x32, n int) lane.U8x32\n    if n == 0\n        return a\n    rec(a.bit_xor(a), n - 1)\n\nfn main()\n    print(rec(lane.U8x32.splat(7), 2).get(0))\n",
     ) else return
@@ -5503,7 +5528,7 @@ fn span_op(e Json) str
 ## The error records of `ail check --json PATH` that name `needle`, first one only.
 fn Gate.position_case(mut self, name str, src str, needle str, dir str)
     path := "{dir}/{name}.ail"
-    fs.write_text(path, src) else return
+    must_write(path, src) else return
     r := ail_run(["check", "--json", path]) else return
     r2 := ail_run(["check", "--json", path]) else return
     if r.status != 2
@@ -5551,9 +5576,9 @@ fn Gate.position_case(mut self, name str, src str, needle str, dir str)
 ## The same program with LF and with CRLF must give the same records.
 fn Gate.crlf_case(mut self, name str, lf str, dir str)
     path := "{dir}/{name}.ail"
-    fs.write_text(path, lf) else return
+    must_write(path, lf) else return
     a := ail_run(["check", "--json", path]) else return
-    fs.write_text(path, lf.replace("\n", "\r\n")) else return
+    must_write(path, lf.replace("\n", "\r\n")) else return
     b := ail_run(["check", "--json", path]) else return
     if a.status != b.status or a.err != b.err or a.out != b.out
         self.red("contract crlf {name}", "LF and CRLF differ\n--- LF\n{a.err}\n--- CRLF\n{b.err}")
@@ -5561,7 +5586,7 @@ fn Gate.crlf_case(mut self, name str, lf str, dir str)
 ## A file that ends inside a construct: every position is inside the file and the records follow the schema.
 fn Gate.eof_case(mut self, name str, src str, dir str)
     path := "{dir}/{name}.ail"
-    fs.write_text(path, src) else return
+    must_write(path, src) else return
     r := ail_run(["check", "--json", path]) else return
     if r.status != 0 and r.status != 2
         self.red("contract eof {name}", "exit {r.status}\n{r.err}")
@@ -5650,7 +5675,7 @@ fn Gate.apicontract(mut self, tmp str)
     self.crlf_case("eof_crlf", "fn main()\n    print(1\n", dir)
     # ---- exit statuses
     ok_path := "{dir}/ok.ail"
-    fs.write_text(ok_path, "fn main()\n    print(1)\n") else return
+    must_write(ok_path, "fn main()\n    print(1)\n") else return
     ok := ail_run(["check", ok_path]) else return
     if ok.status != 0 or not ok.out.starts_with("ok ")
         self.red("contract exit check clean", "exit {ok.status}\n{ok.out}{ok.err}")
@@ -5663,7 +5688,7 @@ fn Gate.apicontract(mut self, tmp str)
     # ---- an empty answer is told from "could not determine" (api.query.1, api.refs.4)
     refs_src := "fn twice(n int) int\n    m := n + 1\n    m + n\n\nfn main()\n    print(twice(2))\n"
     refs_path := "{dir}/refs.ail"
-    fs.write_text(refs_path, refs_src) else return
+    must_write(refs_path, refs_src) else return
     blank := ail_run(["api", "--refs", refs_path, "4", "1"]) else return
     if blank.status != 1
         or not blank.err.contains("\"severity\":\"error\"")
@@ -5736,7 +5761,7 @@ fn Gate.apicontract(mut self, tmp str)
     self.mcp_contract(dir)
     # ... and `ail edit` applies them by span, refuses them when the text moved, and is idempotent
     stale := "{dir}/stale.ail"
-    fs.write_text(stale, "fn main()\n    prnt(\"hi\")\n") else return
+    must_write(stale, "fn main()\n    prnt(\"hi\")\n") else return
     sr := ail_run(["check", "--json", stale]) else return
     mut ops := List[str]()
     for l in sr.err.lines()
@@ -5775,7 +5800,7 @@ fn Gate.apicontract(mut self, tmp str)
         or slurp(stale) != after
         self.red("contract edit refuses a stale span", "exit {redo.status}\n{redo.out}{redo.err}")
     # Text that moved under the span (same length, other letters) is refused too.
-    fs.write_text(stale, "fn main()\n    prnx(\"hi\")\n") else return
+    must_write(stale, "fn main()\n    prnx(\"hi\")\n") else return
     moved := edit_run(stale, [], payload)
     if moved.status != 2
         or not "{moved.out}{moved.err}".contains("stale edit")
@@ -5783,7 +5808,7 @@ fn Gate.apicontract(mut self, tmp str)
         self.red("contract edit refuses moved text", "exit {moved.status}\n{moved.out}{moved.err}")
     # A span edit on multibyte text in a CRLF file lands on the right characters.
     mb := "{dir}/mb.ail"
-    fs.write_text(mb, "fn main()\r\n    print(\"日本é😀\", prnt(1))\r\n") else return
+    must_write(mb, "fn main()\r\n    print(\"日本é😀\", prnt(1))\r\n") else return
     mr := ail_run(["check", "--json", mb]) else return
     mut mops := List[str]()
     for l in mr.err.lines()
@@ -5806,7 +5831,7 @@ fn Gate.apicontract(mut self, tmp str)
 fn Gate.mcp_contract(mut self, dir str)
     work := "{dir}/mcp"
     sh_run("mkdir -p {work}")
-    fs.write_text("{work}/prog.ail", "fn main()\n    print(1)\n") else return
+    must_write("{work}/prog.ail", "fn main()\n    print(1)\n") else return
     listed := mcp_session(work, [jreq(1, "tools/list", "~^")])
     listed2 := mcp_session(work, [jreq(1, "tools/list", "~^")])
     if listed.out != listed2.out
