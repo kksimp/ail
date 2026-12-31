@@ -48,12 +48,22 @@ fn writable(dir str) bool
     fs.remove(probe) else return false
     true
 
-## The line for a shell profile (tool.path.1): it adds the toolchain's directory, where `ail` is, to PATH.
+## The installer's `DIR/bin` when `root` is a release it installed, `DIR/versions/vX.Y.Z` (ADR 1898), else "".
+## That folder stays the same across upgrades; the version's own folder does not.
+fn install_bin(root str) str
+    if not fs.exists(path.join(root, "tools/release/RELEASE")) or path.base(path.dir(root)) != "versions"
+        return ""
+    bin := path.join(path.dir(path.dir(root)), "bin")
+    if fs.exists(bin) then bin else ""
+
+## The line for a shell profile (tool.path.1): it adds the folder where `ail` is to PATH.
 fn path_line(root str) str
+    bin := install_bin(root)
+    dir := if bin == "" then root else bin
     if windows()
         # PowerShell reads environment names in any case: `PATH` reads the same as `Path` in every version.
-        return "$env:PATH = \"{root.replace("/", "\\")};\" + $env:PATH"
-    "export PATH=\"{root}:$PATH\""
+        return "$env:PATH = \"{dir.replace("/", "\\")};\" + $env:PATH"
+    "export PATH=\"{dir}:$PATH\""
 
 ## Is `found`, the first `ail` on PATH, this toolchain's? Its directory is `root` (and so is a symlink's
 ## target, which the launcher resolves, tool.path.1) or, off Windows, it prints `root` for `doctor --print-root`.
@@ -61,7 +71,11 @@ fn same_toolchain(found str, root str) bool
     if norm(path.dir(found)) == root
         return true
     if windows()
-        return false
+        # The installer's `bin\ail.cmd` names the version it starts (install.ps1).
+        if norm(path.dir(found)) != install_bin(root)
+            return false
+        shim := fs.read_text(found) else return false
+        return shim.contains("\\versions\\{path.base(root)}\\")
     r := proc.run(found, ["doctor", "--print-root"]) else return false
     r.status == 0 and norm(r.out.trim()) == root
 

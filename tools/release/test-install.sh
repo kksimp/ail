@@ -23,6 +23,9 @@ install >>"$t/log" 2>&1 || { cat "$t/log" >&2; fail "the second install"; }
 [ "$(use ail --version | cut -d' ' -f1-3)" = "ail ${tag#v} ($tag" ] || fail "ail --version says $(use ail --version)"
 use ail new hello >/dev/null || fail "ail new hello"
 [ "$(use ail run hello 2>&1)" = "Hello, world!" ] || fail "ail run hello"
+# The PATH advice names the installer's bin, which an upgrade keeps, not the version's own folder.
+use ail doctor --path | grep -q '/\.ail/bin:' || fail "ail doctor --path says $(use ail doctor --path)"
+use ail doctor | grep -q '^ok    path:' || fail "ail doctor doesn't take the installed ail for its own"
 [ ! -e "$t/home/.ail/versions/.new" ] || fail "a leftover .new folder"
 extra="$(cd "$t/home" && find . -mindepth 1 -maxdepth 1 ! -name .ail ! -name .bashrc ! -name .bash_profile ! -name .cache | tr '\n' ' ')"
 [ -z "$extra" ] || fail "written outside the install folder: $extra"

@@ -2001,7 +2001,8 @@ With `--json` it is one array of objects with `name`, `status`, `detail`, `fix` 
 **tool.doctor.2** — `ail doctor --path` prints one line to add to the shell profile that puts the
 toolchain's directory on PATH (`export PATH="DIR:$PATH"`, or `$env:PATH = "DIR;" + $env:PATH` on
 Windows) and changes nothing. `ail new` prints a hint on standard error when `ail` is not on PATH.
-*(ADR 1058)*
+*(ADR 1058)* In a release that `install.sh` or `install.ps1` installed, the directory is the installer's
+`bin`, which an upgrade keeps ([ADR 1898](../decisions/1898-ready-built-toolchain-and-installers.md)).
 
 ```ail tool=doctor expect=toolchain rules=tool.doctor.1
 fn main()
