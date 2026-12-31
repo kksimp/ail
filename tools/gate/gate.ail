@@ -3818,6 +3818,33 @@ fn lsp_session(d str, uri str, text str, msgs List[str]) proc.Output
     ) else return proc.Output(status: 127, out: "", err: "could not start sh")
     r
 
+## lsp.proto.1: the input stays open until the last request is answered (or 120 s), as under an editor.
+## Returns what the server had sent by then.
+fn lsp_held_session(d str, uri str) proc.Output
+    msgs := [
+        jreq(1, "initialize", "~'processId':null,'rootUri':null,'capabilities':~^^"),
+        jnote(
+            "textDocument/didOpen",
+            "~'textDocument':~'uri':'{uri}','languageId':'ail','version':1,'text':'fn main()\\n    nope\\n'^^",
+        ),
+        jreq(90, "shutdown", "null"),
+    ]
+    mut input := ""
+    for m in msgs
+        input = "{input}{lsp_frame(m)}"
+    fs.write_text("{d}/held.in", input) else return proc.Output(
+        status: 127,
+        out: "",
+        err: "could not write held.in",
+    )
+    script := "cd \"$0\" && : > held.out && \{ cat held.in; i=0; while [ $i -lt 1200 ] && ! grep -q '\"id\":90' held.out; do sleep 0.1; i=$((i+1)); done; cp held.out early.out; } | AIL=\"$1\" \"$1\" lsp > held.out && cat early.out"
+    r := proc.run("sh", ["-c", script, d, "{repo_root()}/ail"]) else return proc.Output(
+        status: 127,
+        out: "",
+        err: "could not start sh",
+    )
+    r
+
 ## One `ail mcp` session in `d`: the requests in order, one per line. Returns the server's lines.
 fn mcp_session(d str, msgs List[str]) proc.Output
     mut input := ""
@@ -4982,6 +5009,12 @@ fn Gate.agent_tools(mut self, tmp str)
     if s1.out.split("\"newText\":\"size\"").len() != 3
         self.red("lsp rename", "want the declaration and the call renamed\n{s1.out}")
     self.want("lsp rename refuses a bad name", s1.out, ["-32602"])
+    held := lsp_held_session("{base}/lsp1", u1)
+    self.want(
+        "lsp answers while input stays open",
+        held.out,
+        ["publishDiagnostics", "expr.name.1", "\"id\":90"],
+    )
     if slurp("{base}/lsp1/main.ail") != prog1
         self.red("lsp rename", "wrote the file")
     prog2 := src_of([
