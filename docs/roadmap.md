@@ -166,7 +166,7 @@ Still planned, not in 0.3 unless a later line of status.md says so:
 - **Toolchain:** debug info (`ail build -g`, DWARF and PDB, ADR 0021) and profile-guided optimisation; one native launcher, so routing leaves `ail` and `ail.ps1` and the scripts only fetch the seed and build.
 - **Gate:** a gate suite for `ail merge`, and a Linux ARM64 and a Windows ARM64 machine in the gate.
 - **Hardware:** Linux ARM64 on hardware, Windows ARM64.
-- **Apps** are in their own repositories and projects, not planned here: Garlic, Garlic Press, ail-edit, Clove, Husk, Gridrun and ail-kernel. What they need from the language and std (video, canvas, a window path) is planned here.
+- **Apps** are in their own repositories and projects, not planned here: Garlic, Garlic Press, ail-edit, Clove, Husk and ail-kernel. What they need from the language and std (video, canvas, a window path) is planned here.
 
 ## Documentation roadmap
 

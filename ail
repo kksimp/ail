@@ -735,7 +735,12 @@ if [ "${1:-}" = merge ]; then
     AIL_NATIVE_CLI= AIL="$root/ail" exec "$root/ail" run "$root/tools/ailmerge/ailmerge.ail" "${@:2}"
 fi
 
-if [ "${1:-}" = version ] || [ "${1:-}" = --version ]; then echo "ail $(head -n 1 "$root/tools/release/VERSION" 2>/dev/null || echo 0.0.0) ($(git -C "$root" describe --tags --always --dirty 2>/dev/null || echo unknown), native)"; exit 0; fi
+# A ready-built download (tools/release/package.sh) is no checkout: tools/release/RELEASE says what it was built from.
+if [ "${1:-}" = version ] || [ "${1:-}" = --version ]; then
+    if [ -f "$root/tools/release/RELEASE" ]; then built="$(head -n 1 "$root/tools/release/RELEASE")"
+    else built="$(git -C "$root" describe --tags --always --dirty 2>/dev/null || echo unknown)"; fi
+    echo "ail $(head -n 1 "$root/tools/release/VERSION" 2>/dev/null || echo 0.0.0) ($built, native)"; exit 0
+fi
 
 # Everything else has no native form. tool.help.4: the native `help` names the command the word most likely means.
 case "${1:-}" in "" | -*) ;; *) "$root/ail" help "$1"; exit 2 ;; esac

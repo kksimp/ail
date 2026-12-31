@@ -95,6 +95,7 @@ Seeds keep their dated tags (`seed-YYYY.MM.DD[a-z]`) and are not releases.
 - C calls take more than six integer arguments ([ADR 1315](docs/decisions/1315-c-calls-more-than-six-integer-arguments.md)).
 
 **Toolchain.**
+- Ready-built toolchains: each release has a package for macOS, Linux (x86-64 and ARM64) and Windows, installed by `install.sh` or `install.ps1` with one line, with no build and no checkout ([ADR 1898](docs/decisions/1898-ready-built-toolchain-and-installers.md)).
 - In a checkout, `./ail` runs the stage-2 compiler ([ADR 1208](docs/decisions/1208-checkout-ail-is-stage-2.md)). Seeds are mirrored on `seeds.voltare.us`; the pinned hashes stay the trust root ([ADR 1210](docs/decisions/1210-seed-mirror-voltare.md)).
 - The VS Code TextMate grammar is complete and tested against every `.ail` file in the tree, and a Sublime syntax is included (`tools/vscode/`).
 - On Windows, `ail.ps1 perf FILE` and a bare build of a directory work as on the other hosts.
