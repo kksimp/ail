@@ -77,6 +77,8 @@ Design notes:
   right one, late frames, and what each effect costs
 - [design/gfx3d-lighting-costs.md](design/gfx3d-lighting-costs.md): what each
   `std.gfx3d` lighting effect costs a frame, and how a GPU's idle clock misleads.
+- [design/gfx3d-setups.md](design/gfx3d-setups.md): which `std.gfx3d` effects to
+  turn on for a 60 fps game: three setups with their costs on an M2 and an RTX 3070.
 - [design/toolchain-constraints.md](design/toolchain-constraints.md): hard
   external limits on a fully custom toolchain.
 - [design/ai-author-wishlist.md](design/ai-author-wishlist.md): what would
