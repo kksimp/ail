@@ -79,13 +79,13 @@ fn net_udp_core(addr str, share bool, at str) int
         pol_serve(addr)
     fd := net_sys_dgram()
     if fd < 0
-        return net_fail(addr, net_errno_kind(-fd), "can't open a UDP socket on {addr}", at)
+        return net_os_fail(addr, -fd, "can't open a UDP socket on {addr}", at)
     if share
         nlo_reuse_port(fd)
     r := net_sys_bind(fd, net_sockaddr(load64(out), port))
     if r < 0
         net_sys_close(fd)
-        return net_fail(addr, net_errno_kind(-r), "can't open a UDP socket on {addr}", at)
+        return net_os_fail(addr, -r, "can't open a UDP socket on {addr}", at)
     net_wrap(net_add(fd, NET_UDP, "", net_name(fd, false)))
 
 ## `u.send_to(addr, data)` (std.net.74): one datagram to `HOST:PORT`.
@@ -110,14 +110,14 @@ fn net_udp_send_to(h int, addr str, data str, at str)
         if r == -4
             continue
         if r != -11 and r != -35
-            net_fail(addr, net_errno_kind(-r), "can't send to {addr}", at)
+            net_os_fail(addr, -r, "can't send to {addr}", at)
             return
         w := net_wait(fd, 4, load64(o + NET_TIMEOUT))
         if w == 0
             net_fail(addr, "timed_out", "can't send to {addr}: timed out", at)
             return
         if w < 0
-            net_fail(addr, net_errno_kind(-w), "can't send to {addr}", at)
+            net_os_fail(addr, -w, "can't send to {addr}", at)
             return
 
 ## `u.recv(timeout_ms)` (std.net.75): the next datagram as a `net.Datagram`
@@ -158,7 +158,7 @@ fn net_udp_recv(h int, ms int, at str) int
         if r == -4 or (r == -104 and target() == 3)
             continue
         if r != -11 and r != -35
-            net_fail(net_addr(h), net_errno_kind(-r), "can't receive a datagram", at)
+            net_os_fail(net_addr(h), -r, "can't receive a datagram", at)
             return 0
         mut left := -1
         if deadline >= 0
@@ -169,7 +169,7 @@ fn net_udp_recv(h int, ms int, at str) int
         if w == 0
             return 0
         if w < 0
-            net_fail(net_addr(h), net_errno_kind(-w), "can't receive a datagram", at)
+            net_os_fail(net_addr(h), -w, "can't receive a datagram", at)
             return 0
     0
 

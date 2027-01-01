@@ -4,14 +4,14 @@
 #   curl -fsSL https://raw.githubusercontent.com/kksimp/ail/main/install.sh | sh
 #
 # It downloads the ready-built release, checks its SHA-256 and unpacks it under ~/.ail. It asks nothing and needs no root.
-#   AIL_VERSION=v0.3.0   the release to install
+#   AIL_VERSION=v0.3.1   the release to install
 #   AIL_INSTALL_DIR=DIR  where to install (default ~/.ail)
 #   AIL_NO_PATH=1        don't add DIR/bin to PATH in your shell profile
 #   AIL_BASE_URL=URL     download from URL/VERSION/ (a mirror, or a test)
 # To remove AIL: delete ~/.ail (and the build cache ~/.cache/ail) and the line the installer added to your profile.
 set -eu
 
-default_version=v0.3.0
+default_version=v0.3.1
 
 fail() { echo "install: $*" >&2; exit 1; }
 
