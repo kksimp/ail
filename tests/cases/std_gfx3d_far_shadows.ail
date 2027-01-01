@@ -25,7 +25,12 @@ fn shaded(mut r render.Renderer, scene gfx3d.Scene) bool ! render.RenderError
     ((shot.pixel(32, 32) >> 24) & 255) < 100
 
 ## What a frame draws of the squares of `scene`, as a GPU renderer asks.
-fn squares(mut keep gfx3d.SquareKeep, mut placed gfx3d.Places, scene gfx3d.Scene, meshes List[gfx3d.Mesh]) List[bool]
+fn squares(
+    mut keep gfx3d.SquareKeep,
+    mut placed gfx3d.Places,
+    scene gfx3d.Scene,
+    meshes List[gfx3d.Mesh],
+) List[bool]
     boxes := [mesh.bounds() for mesh in meshes]
     bent := [false for _ in meshes]
     order := scene.draw_order()
@@ -34,7 +39,9 @@ fn squares(mut keep gfx3d.SquareKeep, mut placed gfx3d.Places, scene gfx3d.Scene
     scene.reach(mut placed, meshes)
     lm := scene.light_matrix(meshes, boxes: boxes, placed: placed, spans: placed.reach)
     all := scene.shadow_squares(lm, meshes, boxes: boxes, placed: placed, spans: placed.reach)
-    casters := scene.casters(order, boxes, bent, placed: placed, spans: placed.reach)
+    # Out of the far square's turn only what casts on the near squares is culled.
+    waits := scene.far_waits(mut keep, lm, all)
+    casters := scene.casters(order, boxes, bent, placed: placed, spans: placed.reach, near: waits)
     _ := scene.turn_squares(mut keep, lm, all, placed, casters, 1)
     keep.draw
 
@@ -66,6 +73,7 @@ fn main() ! render.RenderError
         if now[now.len() - 1]
             drawn += 1
     print("far square drawn {drawn} times in {gfx3d.FAR_TURNS * 2} frames")
+    print("squares kept between frames: {scene_of(400.0).squares_kept()}, {scene_of(0.0).squares_kept()}")
     # With steps, and with lamps: four squares, then three.
     mut scene := scene_of(400.0)
     scene.light.shadow_steps = 4
