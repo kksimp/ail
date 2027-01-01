@@ -27,6 +27,8 @@ $env:AIL_ROOT = (Fwd $root)
 # Windows PowerShell 5.1 doesn't define $IsLinux/$IsMacOS, so they read as false there.
 $onWindows = -not ($IsLinux -or $IsMacOS)
 $exe = if ($onWindows) { '.exe' } else { '' }
+# Not New-TemporaryFile: a 5.1 that `ail.cmd` starts inside PowerShell 7 inherits its module path and can't load that command.
+function New-TempFile { [IO.FileInfo][IO.Path]::GetTempFileName() }
 function Fail([string]$message) {
     [Console]::Error.WriteLine("ail: $message")
     exit 2
@@ -525,17 +527,17 @@ if ($route) {
             }
             # eff.allow.10: with no `--allow`, the scopes of the package's `caps` lines become the run's policy.
             $policyFile = $null
-            if (-not $allowList) { $policyFile = New-TemporaryFile; $checkOpts += @('--policy-out', $policyFile.FullName) }
+            if (-not $allowList) { $policyFile = New-TempFile; $checkOpts += @('--policy-out', $policyFile.FullName) }
             # A warning on standard error is not an error of this script (see 'check').
             $ErrorActionPreference = 'Continue'
             & $native check-program @checkOpts $runFile
             $ErrorActionPreference = 'Stop'
             if ($LASTEXITCODE -ne 0) { if ($policyFile) { Remove-Item -Force $policyFile }; exit $LASTEXITCODE }
             if ($policyFile) { $allowList = "$(Get-Content -Raw $policyFile)".Trim(); Remove-Item -Force $policyFile }
-            $errFile = New-TemporaryFile
+            $errFile = New-TempFile
             # Start-Process with file redirection: PowerShell never wraps the child's stderr in error records,
             # so nothing on it can stop the script under 'Stop' (a `2>` redirection does, even with 'Continue').
-            $outFile = New-TemporaryFile
+            $outFile = New-TempFile
             $q = { param($t) '"' + ("$t" -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }
             $prepArgs = (@('prepare') + @($runOpts) + @($runFile) | ForEach-Object { & $q $_ }) -join ' '
             $pp = Start-Process -FilePath $native -ArgumentList $prepArgs -NoNewWindow -PassThru -RedirectStandardOutput $outFile.FullName -RedirectStandardError $errFile.FullName
