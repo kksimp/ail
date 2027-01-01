@@ -1072,8 +1072,8 @@ may differ from `TokenCfg.ffn`, the widest. `raw`: the router reads the layer's 
 tools/gpu/msl/experts.h) are one thread a number with no SIMD-group operations, for a step and for a batch. On Metal
 `ExpertShape`'s products use SIMD groups instead (ADR 1912): a step's picked experts in the lanes of std.gpu.53
 (`tools/gpu/msl/expertss.h`), the parts of the gate's and the up product's row, or of all the picks' rows of the down product, one
-list for the 32 lanes, so none waits while a short row is made; and a batch's tokens grouped by expert. A step's RMSNorm before the experts, an f32 router's product and the picks are one job (`experts_route`; `AIL_GPU_MOE_ROUTE=0` keeps three). In a batch `experts_pick_g` picks for each token, `experts_count` and
-`experts_tiles` sort the tokens' picks by expert and cut each expert's list into tiles of 64 and of 16 tokens, and `gemm_mx` with `MX_MOE` runs one
+list for the 32 lanes, so none waits while a short row is made; and a batch's tokens grouped by expert. A step's RoPE, its cache write and the attention are one job below position `STEP_SPLIT_FROM` (`attn_rope_hp`; `AIL_GPU_OPT_JOIN=0` keeps two). In a batch `experts_pick_g` picks for each token, `experts_sort`
+sorts the tokens' picks by expert and cuts each expert's list into tiles of 64 and of 16 tokens, and `gemm_mx` with `MX_MOE` runs one
 threadgroup a tile and output block, as many as the picks could ever need, one without picks ending at once: a weight is read once for a
 tile, not once for each token. Gate and up are made together with the activation between them; `experts_sum` adds each token's outputs in pick order. The
 tiles follow the mean picks an expert has in the batch (`Experts.tile`): from 32 an expert's picks fill tiles of 64 and what is left

@@ -1,6 +1,6 @@
 // The mixture-of-experts feed-forward of experts.h with SIMD groups and shared reads (std.gpu.62, Metal), after gemvk.h's and
 // gemvb.h's lanes, gemmb.h and experts.h in one library. For a few tokens `EXPERTS_S` makes each picked expert's products by the
-// SIMD-group lanes of a decode step. For a batch the picks are grouped by expert (`experts_count`, `experts_tiles`) and each
+// SIMD-group lanes of a decode step. For a batch the picks are grouped by expert (`experts_sort`) and each
 // expert's matrices are read once for a tile of its tokens by gemmx.h's `MX_MOE` product; `experts_sum` adds the experts'
 // outputs of each token. A "pick" is a token's expert in a slot, number `token * used + slot`.
 
@@ -72,132 +72,89 @@ kernel void experts_pick_g(
     ex_pick(l, p, w, sel, id, wt + int(gid) * used, n, used, gating, has_sel, norm, as_type<float>(scale_bits), int(lid), 64);
 }
 
-// For one token the RMSNorm before the feed-forward, the product of an f32 router and the picks in one threadgroup of 8 SIMD
-// groups: `y = x * w / rms(x)` (`dim` numbers, at most 4,096), the logits `rw y` of `n` experts (at most 256), then `ex_pick`.
-kernel void experts_route(
-    device const float *x [[buffer(0)]],
-    device const float *nw [[buffer(1)]],
-    device const float *rw [[buffer(2)]],
-    device const float *sel [[buffer(3)]],
-    device float *y [[buffer(4)]],
-    device int *ids [[buffer(5)]],
-    device float *wt [[buffer(6)]],
-    constant int &dim [[buffer(7)]],
-    constant int &eps_bits [[buffer(8)]],
-    constant int &n [[buffer(9)]],
-    constant int &used [[buffer(10)]],
-    constant int &gating [[buffer(11)]],
-    constant int &has_sel [[buffer(12)]],
-    constant int &norm [[buffer(13)]],
-    constant int &scale_bits [[buffer(14)]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
-{
-    threadgroup float v[4096];
-    threadgroup float l[256];
-    threadgroup float p[256];
-    threadgroup float w[256];
-    float ss = 0.0f;
-    for (int j = int(lid); j < dim; j += 256) ss = fma(x[j], x[j], ss);
-    ss = simd_sum(ss);
-    if (lane == 0u) p[sg] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot = 0.0f;
-    for (int i = 0; i < 8; i++) tot = tot + p[i];
-    float k = 1.0f / sqrt(tot / float(dim) + as_type<float>(eps_bits));
-    for (int j = int(lid); j < dim; j += 256) {
-        float a = x[j] * k * nw[j];
-        y[j] = a;
-        v[j] = a;
-    }
-    for (int s = int(lid); s < used; s += 256) {
-        ids[s] = s;
-        w[s] = 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int e = int(sg); e < n; e += 8) {
-        float a = 0.0f;
-        for (int j = int(lane) * 4; j < dim; j += 128) {
-            float4 q = *(device const packed_float4 *)(rw + e * dim + j);
-            a = a + ((q.x * v[j] + q.y * v[j + 1]) + (q.z * v[j + 2] + q.w * v[j + 3]));
-        }
-        a = simd_sum(a);
-        if (lane == 0u) l[e] = a;
-    }
-    ex_pick(l, p, w, sel, ids, wt, n, used, gating, has_sel, norm, as_type<float>(scale_bits), int(lid), 256);
-}
-
-// How many of the `npick` picks are each expert's (`cnt`, `n` numbers), and after them how many each lane found (32 an expert).
-// A SIMD group of 32 an expert, each lane a run of the picks.
-kernel void experts_count(
-    device const int *ids [[buffer(0)]],
-    device int *cnt [[buffer(1)]],
-    constant int &n [[buffer(2)]],
-    constant int &npick [[buffer(3)]],
-    uint e [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]])
-{
-    int run = (npick + 31) / 32, c = 0;
-    for (int i = int(lane) * run; i < npick && i < (int(lane) + 1) * run; i++) c += ids[i] == int(e) ? 1 : 0;
-    cnt[n + int(e) * 32 + int(lane)] = c;
-    int all = simd_sum(c);
-    if (lane == 0u) cnt[e] = all;
-}
-
 // The picks in the order of their experts (`ord`) and the tiles of `gemm_mx` over them, three numbers a tile: the expert, its
 // first place in `ord` and the picks; a tile holds picks of one expert only. `tl` has room for `nbig` tiles of up to `bm` picks
 // and `ts` for `nsmall` of up to `sm`. An expert's picks fill big tiles; of what is left more than `bm - sm` take one more, and
-// fewer take small ones (`sm` of `bm`: big tiles alone). In either list the tiles past the last have no picks. A SIMD group of
-// 32 an expert, its lanes the runs of `experts_count`, and one for the empty tiles.
+// fewer take small ones (`sm` of `bm`: big tiles alone). In either list the tiles past the last have no picks. One threadgroup of
+// `EX_SG` SIMD groups: each takes every `EX_SG`-th expert and looks through all the picks for it, a lane a run of them in order,
+// first to count and then to write; a run is a multiple of 4, so its four-wide loads are aligned. At most 512 experts.
+#define EX_SG 16
 static inline int2 ex_tiles(int c, int bm, int sm) {
     int big = sm >= bm ? (c + bm - 1) / bm : (c + sm - 1) / bm;
     int rest = c - big * bm;
     return int2(big, rest > 0 ? (rest + sm - 1) / sm : 0);
 }
-kernel void experts_tiles(
+kernel void experts_sort(
     device const int *ids [[buffer(0)]],
-    device const int *cnt [[buffer(1)]],
-    device int *ord [[buffer(2)]],
-    device int *tl [[buffer(3)]],
-    device int *ts [[buffer(4)]],
-    constant int &n [[buffer(5)]],
-    constant int &npick [[buffer(6)]],
-    constant int &bm [[buffer(7)]],
-    constant int &sm [[buffer(8)]],
-    constant int &nbig [[buffer(9)]],
-    constant int &nsmall [[buffer(10)]],
-    uint g [[threadgroup_position_in_grid]],
+    device int *ord [[buffer(1)]],
+    device int *tl [[buffer(2)]],
+    device int *ts [[buffer(3)]],
+    constant int &n [[buffer(4)]],
+    constant int &npick [[buffer(5)]],
+    constant int &bm [[buffer(6)]],
+    constant int &sm [[buffer(7)]],
+    constant int &nbig [[buffer(8)]],
+    constant int &nsmall [[buffer(9)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sgi [[simdgroup_index_in_threadgroup]],
     uint lid [[thread_index_in_simdgroup]])
 {
-    int e = int(g), lane = int(lid), at = 0, t = 0, u = 0;
-    for (int j = lane; j < e; j += 32) {
-        int2 k = ex_tiles(cnt[j], bm, sm);
-        at += cnt[j];
+    threadgroup int cnt[512];
+    threadgroup int found[EX_SG * 32];
+    int lane = int(lid), sg = int(sgi);
+    int run = (npick + 127) / 128 * 4, from = lane * run, to = from + run < npick ? from + run : npick;
+    int before[512 / EX_SG];
+    for (int j = 0; j * EX_SG < n; j++) {
+        int e = j * EX_SG + sg, c = 0, i = from;
+        if (e < n) {
+            for (; i + 4 <= to; i += 4) {
+                uint4 v = *(device const uint4 *)(ids + i);
+                c += (v.x == uint(e) ? 1 : 0) + (v.y == uint(e) ? 1 : 0) + (v.z == uint(e) ? 1 : 0) + (v.w == uint(e) ? 1 : 0);
+            }
+            for (; i < to; i++) c += ids[i] == e ? 1 : 0;
+        }
+        found[sg * 32 + lane] = c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int k = 0;
+        for (int l = 0; l < lane; l++) k += found[sg * 32 + l];
+        before[j] = k;
+        if (lane == 31 && e < n) cnt[e] = k + c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int j = 0; j * EX_SG < n; j++) {
+        int e = j * EX_SG + sg, at = 0, t = 0, u = 0;
+        if (e >= n) break;
+        for (int q = lane; q < e; q += 32) {
+            int2 k = ex_tiles(cnt[q], bm, sm);
+            at += cnt[q];
+            t += k.x;
+            u += k.y;
+        }
+        at = simd_sum(at);
+        t = simd_sum(t);
+        u = simd_sum(u);
+        int k = at + before[j], c = cnt[e];
+        for (int i = from; i < to; i++)
+            if (ids[i] == e) ord[k++] = i;
+        int2 m = ex_tiles(c, bm, sm);
+        for (int q = lane; q < m.x + m.y; q += 32) {
+            bool big = q < m.x;
+            int first = big ? q * bm : m.x * bm + (q - m.x) * sm, most = big ? bm : sm;
+            device int *o = big ? tl + 3 * (t + q) : ts + 3 * (u + q - m.x);
+            o[0] = e;
+            o[1] = at + first;
+            o[2] = c - first < most ? c - first : most;
+        }
+    }
+    // the tiles past the last
+    int t = 0, u = 0;
+    for (int e = 0; e < n; e++) {
+        int2 k = ex_tiles(cnt[e], bm, sm);
         t += k.x;
         u += k.y;
     }
-    at = simd_sum(at);
-    t = simd_sum(t);
-    u = simd_sum(u);
-    if (e == n) {
-        for (int k = t + lane; k < nbig; k += 32) tl[3 * k] = tl[3 * k + 1] = tl[3 * k + 2] = 0;
-        for (int k = u + lane; k < nsmall; k += 32) ts[3 * k] = ts[3 * k + 1] = ts[3 * k + 2] = 0;
-        return;
-    }
-    int c = cnt[e], run = (npick + 31) / 32, k = at;
-    for (int l = 0; l < lane; l++) k += cnt[n + e * 32 + l];
-    for (int q = lane * run; q < npick && q < (lane + 1) * run; q++)
-        if (ids[q] == e) ord[k++] = q;
-    int2 m = ex_tiles(c, bm, sm);
-    for (int q = lane; q < m.x + m.y; q += 32) {
-        bool big = q < m.x;
-        int first = big ? q * bm : m.x * bm + (q - m.x) * sm, most = big ? bm : sm;
-        device int *o = big ? tl + 3 * (t + q) : ts + 3 * (u + q - m.x);
-        o[0] = e;
-        o[1] = at + first;
-        o[2] = c - first < most ? c - first : most;
-    }
+    for (int k = t + int(tid); k < nbig; k += EX_SG * 32) tl[3 * k] = tl[3 * k + 1] = tl[3 * k + 2] = 0;
+    for (int k = u + int(tid); k < nsmall; k += EX_SG * 32) ts[3 * k] = ts[3 * k + 1] = ts[3 * k + 2] = 0;
 }
 
 // `out[t * dim + r]`: the outputs `y` of token `t`'s picks (`dim` numbers a pick, halves or f32) times their weights, added in

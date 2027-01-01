@@ -17,7 +17,7 @@ std.gpu.62 is amended, on Metal:
 
 - A step's experts run in the lanes of std.gpu.53. The parts of all the rows a SIMD group makes (gate and up, or the down rows of
   every pick) are one list that the 32 lanes share, as a row of 512 or 1,024 weights is only 8 or 16 parts.
-- A step's norm, f32 router and picks are one job, as are a scaled add and the norm after it, and a batch's RoPE and cache write. A
+- A step's RoPE, cache write and attention are one job, as are a scaled add and the norm after it. One job sorts a batch's picks. A
   step of a model with options can be encoded ahead (`STEP_AHEAD`).
 - A batch's tokens are grouped by expert: picks sorted by a count, cut into tiles of 64 and of 16 tokens, and multiplied by `gemm_mx`
   (`MX_MOE`), which reads each weight once for a tile. The gate, the up product and the activation are one kernel. The tiles follow the
@@ -53,6 +53,7 @@ on average: so both, the large ones first.
   loops still run one after the other, each with half or three quarters of the lanes idle.
 - Counting threadgroups with an indirect dispatch: a tile without picks already ends at its first read, and an indirect dispatch needs
   new device calls and a barrier between the count and the product.
+- One job for a step's norm, f32 router and picks: no gain on the M2, and a second copy of the router's product.
 - Running each expert as its own job from the CPU: the router's picks would have to come back to the host once a layer.
 - Repacking the experts at load: a second copy of most of the model.
 - `simdgroup_matrix` tiles for few picks an expert: a tile of 64 with 3 tokens does 21 times the arithmetic it needs.

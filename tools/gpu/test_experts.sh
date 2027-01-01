@@ -9,7 +9,7 @@ trap 'rm -rf "$out"' EXIT
 # the Metal-only lines and address spaces out; the threadgroup's arrays as static ones its threads share
 for h in gemvk gemmb gemvb exact experts expertss gemmx; do
     sed -e '/^#include/d' -e '/^using namespace metal;/d' -e '/^#pragma METAL/d' -e 's/<thread /</g' -e 's/\bthread float/float/g' \
-        -e 's/^    threadgroup \(MX_XT\|half\|float\) \([a-z]*\)\[/    static \1 \2[/' "tools/gpu/msl/$h.h" > "$out/$h.cpp.h"
+        -e 's/^    threadgroup \(MX_XT\|half\|float\|int\) \([a-z]*\)\[/    static \1 \2[/' "tools/gpu/msl/$h.h" > "$out/$h.cpp.h"
 done
 # FMT FN BN BB LANE PB RPSN, then the tile: BM WM GLU OH XH
 run() {

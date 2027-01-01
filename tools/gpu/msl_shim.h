@@ -83,12 +83,12 @@ struct Barrier {
 typedef std::barrier<> Barrier;
 #endif
 static Barrier *tgbar;
-static Barrier *sgbar[8];
+static Barrier *sgbar[16];
 static float xa[4][64], xb[4][64];
 thread_local int my_sg, my_lane;
 static void threadgroup_barrier(int) { tgbar->arrive_and_wait(); }
 [[maybe_unused]] static void simdgroup_barrier(int) { sgbar[my_sg]->arrive_and_wait(); }
-static float lanes[8][32];
+static float lanes[16][32];
 [[maybe_unused]] static float simd_sum(float v) {
     lanes[my_sg][my_lane] = v;
     sgbar[my_sg]->arrive_and_wait();
@@ -183,10 +183,10 @@ template <class T> [[maybe_unused]] static void coop_store(const Coop<T> &m, T *
 }
 
 #ifdef SHIM_FIBERS
-static ucontext_t fiber_main, fiber_ctx[256];
+static ucontext_t fiber_main, fiber_ctx[512];
 static int fiber_at;
 static std::function<void(int)> *fiber_job;
-static bool fiber_done[256];
+static bool fiber_done[512];
 static void fiber_yield() {
     int me = fiber_at, sg = my_sg, lane = my_lane;
     swapcontext(&fiber_ctx[me], &fiber_main);
@@ -201,15 +201,15 @@ static void fiber_start(int tid) {
 }
 #endif
 
-// Runs `groups` threadgroups of `nt` threads (256 at most) of `f(tg, tid, sg, lane)`.
+// Runs `groups` threadgroups of `nt` threads (512 at most) of `f(tg, tid, sg, lane)`.
 template <class F> [[maybe_unused]] static void run_groups(int groups, F f, int nt = 128) {
     for (int tg = 0; tg < groups; tg++) {
-        Barrier tb(nt), s0(32), s1(32), s2(32), s3(32), s4(32), s5(32), s6(32), s7(32);
+        Barrier tb(nt), s0(32), s1(32), s2(32), s3(32), s4(32), s5(32), s6(32), s7(32), s8(32), s9(32), s10(32), s11(32), s12(32), s13(32), s14(32), s15(32);
         tgbar = &tb;
-        Barrier *all[8] = {&s0, &s1, &s2, &s3, &s4, &s5, &s6, &s7};
-        for (int s = 0; s < 8; s++) sgbar[s] = all[s];
+        Barrier *all[16] = {&s0, &s1, &s2, &s3, &s4, &s5, &s6, &s7, &s8, &s9, &s10, &s11, &s12, &s13, &s14, &s15};
+        for (int s = 0; s < 16; s++) sgbar[s] = all[s];
 #ifdef SHIM_FIBERS
-        static std::vector<char> stacks(256 * 65536);
+        static std::vector<char> stacks(512 * 65536);
         std::function<void(int)> job = [&](int tid) { f(uint(tg), uint(tid), uint(tid / 32), uint(tid % 32)); };
         fiber_job = &job;
         for (int tid = 0; tid < nt; tid++) {
