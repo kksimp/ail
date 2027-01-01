@@ -37,13 +37,7 @@ pub fn inline_module(mut out Module)
     if not opt_off("stack")
         stackify(mut out)
     build_phase("inline: late calls and frames")
-    plan := LoopPlan(
-        reserve: reserve,
-        grow_only: grow_only,
-        fills: fills,
-        bdots: bdots,
-        perf: perf,
-    )
+    plan := LoopPlan(reserve: reserve, grow_only: grow_only, fills: fills, bdots: bdots, perf: perf)
     loop_all(mut out, plan)
     build_phase("loops")
     if not opt_off("pure")
@@ -82,7 +76,14 @@ fn loop_all(mut out Module, plan LoopPlan)
     n := out.funcs.len()
     if plan.perf != "" or task.threads() < 2
         for k in 0..n
-            out.funcs[k] = loop_passes(out.funcs[k], plan, mut out.notes, out.sites, out.files, out.funcs)
+            out.funcs[k] = loop_passes(
+                out.funcs[k],
+                plan,
+                mut out.notes,
+                out.sites,
+                out.files,
+                out.funcs,
+            )
         return
     mut from := 0
     while from < n
@@ -156,17 +157,7 @@ fn loop_passes(
         if not opt_off("bytepush")
             f = byte_pushes(f)
         if want
-            lines := rk_explain(
-                orig.name,
-                orig,
-                xf,
-                sized,
-                f,
-                loop_notes,
-                sites,
-                files,
-                funcs,
-            )
+            lines := rk_explain(orig.name, orig, xf, sized, f, loop_notes, sites, files, funcs)
             notes.extend(lines)
     if not opt_off("fold")
         fold_prim_addresses(mut f)
