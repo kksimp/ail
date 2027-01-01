@@ -23,6 +23,8 @@ attention scratch in `Prefiller`, sized for the four-job attention that such a m
   in memory; its pages are marked empty first.
 - `Prefiller`'s scratch holds only the split attention's parts where `tree_ok`'s attentions take every batch: 17 MB at 4,096
   positions for the shape above.
+- `Prefiller.widen(nmax)`: the activations' buffers (170 MB for batches of 512 on the shape above) are made for the prompts that
+  come, not for the longest batch.
 - `Decoder.only(ls)`: a few layers of a model as a decoder over the same buffers, for a start-up check that does not read a
   whole large file.
 

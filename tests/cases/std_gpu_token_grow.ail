@@ -1,6 +1,6 @@
 ## std.gpu.46, std.gpu.51: a decoder whose q and k rows are in the order of a GGUF file (`TokenCfg.pairs`) gives the logits of
 ## one with the rows put in halves, and caches made longer under way (`Prefiller.grow`) those of caches that long from the
-## start, and `Decoder.only` runs the layers it is given. Prints `gpu token grow ok` on every host: where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it
+## start, `Prefiller.widen` gives a wide prefiller's numbers and `Decoder.only` runs the layers it is given. Prints `gpu token grow ok` on every host: where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it
 ## stops there.
 use std.gpu
 use std.gpu.token
@@ -109,6 +109,19 @@ fn steps(d token.Decoder) List[float] ! gpu.GpuError
         d.step(input(p), p)?
     d.read_logits()
 
+## The logits after a batch of 100 tokens and a step, by a prefiller opened for `first` tokens and widened to 128.
+fn wide(d token.Decoder, first int) List[float] ! gpu.GpuError
+    mut pf := token.open_prefiller(d, first)?
+    if first > 64
+        pf.submit([input(k) for k in 0..100], 0)?
+    else
+        pf.submit([input(k) for k in 0..50], 0)?
+        pf.widen(128)?
+        pf.submit([input(k) for k in 0..100], 0)?
+    pf.finish()?
+    pf.dec.step(input(100), 100)?
+    pf.dec.read_logits()
+
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu token grow ok")
@@ -123,10 +136,11 @@ fn main() ! gpu.GpuError
         rows := run(model(dev, planes, 256, true, true)?, 0)?
         long := run(model(dev, planes, 64, true, true)?, 128)?
         # `Decoder.only`: both layers are the model, one is not
-        d := model(dev, planes, 64, true, true)?
+        d := model(dev, planes, 128, true, true)?
         whole := steps(d)?
         assert(apart(whole, steps(d.only([0, 1]))?) == 0.0, "both layers, planes {planes}")
         assert(apart(whole, steps(d.only([1]))?) > 0.01, "one layer, planes {planes}")
+        assert(apart(wide(d, 128)?, wide(d, 64)?) == 0.0, "widened, planes {planes}")
         for i in 0..want.len()
             assert(
                 apart(want[i], rows[i]) < 0.001,

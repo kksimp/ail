@@ -720,7 +720,8 @@ chooses no token, for the batches of a prompt whose next token is not wanted. Wi
 (`Device.submit_chunks`), so the caller prepares the next batch while the device runs; the pass's inputs (the embedded rows and
 the rotation tables) are in two sets of buffers used in turn, and a pass first waits for the pass submitted two before it.
 `Prefiller.grow(maxn, keep)` is `Decoder.grow` for the prefiller's decoder and its own scratch, after the passes submitted;
-`Prefiller.dec` is then the decoder to step with. `Prefiller.finish()` waits for every submitted pass and reports the first failure; `run`, `run_tree` and `keep` wait for them
+`Prefiller.dec` is then the decoder to step with. `Prefiller.widen(nmax)` makes the buffers
+of a prefiller opened for `PREFILL_SUB` tokens or more, of a model without experts, hold batches of up to `nmax`; the numbers of a pass do not change. `Prefiller.finish()` waits for every submitted pass and reports the first failure; `run`, `run_tree` and `keep` wait for them
 too, and the device runs the passes in the order given. On CUDA and Vulkan `submit` waits for its pass. A batch of more than 8
 tokens is cut into command buffers of two layers (`AIL_GPU_PREFILL_CHUNK=N` layers, for timing). tests/cases/std_gpu_token.ail checks a tree's tokens against its
 branches as chains, a step after `keep` against the step after the chain, and the token after passes that were submitted

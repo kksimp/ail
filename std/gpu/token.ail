@@ -2131,6 +2131,43 @@ pub fn Prefiller.grow(mut self, maxn int, keep int) ! gpu.GpuError
     )?
     self.dec.grow(maxn, keep)?
 
+## Makes the prefiller take batches of `nmax` tokens, more than now (std.gpu.51), after the passes submitted: one opened for
+## `PREFILL_SUB` tokens holds little until a long prompt comes. Not for a model with experts. After a `GpuError` it is good for
+## the batches it took before.
+pub fn Prefiller.widen(mut self, nmax int) ! gpu.GpuError
+    assert(
+        nmax > self.nmax and nmax <= PREFILL_MAX,
+        "std.gpu.51: a prefiller is widened to at most PREFILL_MAX tokens",
+    )
+    assert(
+        self.nmax >= PREFILL_SUB and self.moe.is_empty(),
+        "std.gpu.51: a prefiller of PREFILL_SUB tokens or more, without experts, is widened",
+    )
+    self.finish()?
+    c := self.dec.cfg
+    dev := self.dec.dev
+    self.x = longer(dev, self.x, 4 * nmax * c.dim, 0)?
+    self.h = longer(dev, self.h, 4 * nmax * c.dim, 0)?
+    self.h2 = longer(dev, self.h2, 4 * nmax * c.dim, 0)?
+    self.ov = longer(dev, self.ov, 4 * nmax * c.dim, 0)?
+    self.x2 = longer(dev, self.x2, 4 * nmax * c.dim, 0)?
+    self.dn = longer(dev, self.dn, 4 * nmax * c.dim, 0)?
+    self.x_alt = longer(dev, self.x_alt, 4 * nmax * c.dim, 0)?
+    self.qkv = longer(dev, self.qkv, 4 * nmax * (c.nh * c.hd + 2 * c.nkv * c.hd), 0)?
+    self.att = longer(dev, self.att, 4 * nmax * c.nh * c.hd, 0)?
+    self.gu = longer(dev, self.gu, 8 * nmax * c.ffn, 0)?
+    self.a = longer(dev, self.a, 4 * nmax * c.ffn, 0)?
+    self.cs = longer(dev, self.cs, 2 * nmax * c.hd, 0)?
+    self.sn = longer(dev, self.sn, 2 * nmax * c.hd, 0)?
+    self.cs2 = longer(dev, self.cs2, 2 * nmax * c.hd, 0)?
+    self.sn2 = longer(dev, self.sn2, 2 * nmax * c.hd, 0)?
+    self.cs_alt = longer(dev, self.cs_alt, 2 * nmax * c.hd, 0)?
+    self.sn_alt = longer(dev, self.sn_alt, 2 * nmax * c.hd, 0)?
+    self.cs2_alt = longer(dev, self.cs2_alt, 2 * nmax * c.hd, 0)?
+    self.sn2_alt = longer(dev, self.sn2_alt, 2 * nmax * c.hd, 0)?
+    self.nmax = nmax
+    self.mx_warm()?
+
 ## The `f32` numbers of a pass's attention scratch for each query head: for `sub` tokens the scores and the blocks of
 ## std.gpu.32 to std.gpu.34 over every position, or where every batch takes the attention in parts (`parts_only`) the parts
 ## of the split attention, `hd + 4` numbers each, which the flash attentions' are within.
