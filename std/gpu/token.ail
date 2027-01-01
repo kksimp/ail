@@ -998,6 +998,28 @@ fn Decoder.opt_attn_ok(self) bool
 fn Decoder.opt_ahead_ok(self) bool
     self.opt_attn_ok() and (self.cfg.swa == 0 or not self.layers.any(|l| l.swa))
 
+## The flash-decoding attention (`STEP_DEC`, std.gpu.50) with the scores' scale `sb` into `out`, its parts in the scratch, the
+## positions from `posb`.
+fn Decoder.dec_jobs(self, kc gpu.Buffer, vc gpu.Buffer, out gpu.Buffer, sb int) List[gpu.Job]
+    c := self.cfg
+    d := self.dec[0]
+    [
+        gpu.Job(
+            p: d.part,
+            bufs: [self.qkv, kc, vc, self.scratch, self.posb],
+            consts: [c.nkv, sb],
+            n: c.nkv * d.nc * d.per,
+            tg: d.threads,
+        ),
+        gpu.Job(
+            p: d.merge,
+            bufs: [self.scratch, out, self.posb],
+            consts: [],
+            n: c.nh * (c.hd / 4),
+            tg: c.hd / 4,
+        ),
+    ]
+
 ## That attention of the token at `pos` with the scores' scale `sb`, into `out` as halves; with `ahead` the position is read from
 ## `posb`.
 fn Decoder.opt_attn(
@@ -1203,7 +1225,17 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
         one := short and (not l.swa or c.swa == 0)
         s3 := jobs.len()
         if one
-            jobs.extend(self.opt_attn(kc, vc, o.att, pos, sb, ap))
+            jobs.extend(
+                if opts / STEP_DEC % 2 == 1
+                    and self.dec.len() > 0 then self.dec_jobs(kc, vc, o.att, sb) else self.opt_attn(
+                        kc,
+                        vc,
+                        o.att,
+                        pos,
+                        sb,
+                        ap,
+                    ),
+            )
         rest := if one then List[gpu.Job]() else o.pf.attn(
             self.qkv,
             kc,
@@ -1365,9 +1397,22 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
             jobs = List[gpu.Job]()
     jobs.push(self.opt_norm(self.x, self.lnf, o.lnfb, not c.lnf_b.is_empty(), o.h, 1))
     jobs.extend(self.kjobs(self.head, o.h, self.logits, self.head.bias, self.head.has_bias))
-    jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
+    jobs.push(self.pick_job(opts))
     chunks.push(jobs)
     chunks
+
+## The argmax of the logits into `tok`: with `STEP_ARGMAX` and half-precision activations `argmax_h`.
+fn Decoder.pick_job(self, opts int) gpu.Job
+    c := self.cfg
+    if c.planes < 0 and opts / STEP_ARGMAX % 2 == 1
+        return gpu.Job(
+            p: self.gemv[8],
+            bufs: [self.logits, self.tok],
+            consts: [c.vocab],
+            n: 1024,
+            tg: 1024,
+        )
+    self.o32.argmax(self.logits, self.tok, c.vocab)
 
 ## Whether the option models take the joined norms and RoPE (std.gpu.62): on Metal, `AIL_GPU_OPT_JOIN=0` turns them off.
 fn Decoder.opt_join(self) bool
@@ -1862,23 +1907,6 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         ),
         gpu.Job(p: self.gemv[20], bufs: [self.scratch, xf], consts: [c.hd], n: c.nh * 32, tg: 32),
     ]
-    # std.gpu.50: the flash-decoding attention (`STEP_DEC`), its parts in the scratch, the positions from `posb`
-    decj := |kc gpu.Buffer, vc gpu.Buffer, xf gpu.Buffer| [
-        gpu.Job(
-            p: self.dec[0].part,
-            bufs: [self.qkv, kc, vc, self.scratch, self.posb],
-            consts: [c.nkv, sb],
-            n: c.nkv * self.dec[0].nc * self.dec[0].per,
-            tg: self.dec[0].threads,
-        ),
-        gpu.Job(
-            p: self.dec[0].merge,
-            bufs: [self.scratch, xf, self.posb],
-            consts: [],
-            n: c.nh * (c.hd / 4),
-            tg: c.hd / 4,
-        ),
-    ]
     n := pos + 1
     w := c.nkv * c.hd
     mut chunks := List[List[gpu.Job]]()
@@ -1900,7 +1928,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 n: (c.nh + c.nkv) * (c.hd / 2),
             ))
             if dec
-                jobs.extend(decj(kc, vc, pa.xf))
+                jobs.extend(self.dec_jobs(kc, vc, pa.xf, sb))
             elif at3
                 jobs.extend(split(kc, vc, pa.xf, true))
             else
@@ -1932,7 +1960,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 pairs: c.pairs,
             ))
         if dec and not ap
-            jobs.extend(decj(kc, vc, pa.xf))
+            jobs.extend(self.dec_jobs(kc, vc, pa.xf, sb))
         elif a1 and not ap and at3
             jobs.extend(split(kc, vc, pa.xf, false))
         elif a1 and not ap
@@ -1991,16 +2019,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     pa := self.pa
     jobs.push(self.norm(self.x, self.lnf, pa))
     jobs.extend(self.products(self.head, pa, self.logits, self.logits, false, st))
-    if c.planes < 0 and opts / STEP_ARGMAX % 2 == 1
-        jobs.push(gpu.Job(
-            p: self.gemv[8],
-            bufs: [self.logits, self.tok],
-            consts: [c.vocab],
-            n: 1024,
-            tg: 1024,
-        ))
-    else
-        jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
+    jobs.push(self.pick_job(opts))
     chunks.push(jobs)
     chunks
 
@@ -4408,10 +4427,13 @@ fn Prefiller.pass(
         # std.gpu.51: after the last layer's attention only the last token counts, so a pass that chooses after it alone runs the
         # rest for the last `PREFILL_TAIL` tokens
         mut att := self.att
-        if li == c.layers - 1 and self.tail_ok(ntok, head and not all and not has_opts)
+        mut h1 := self.h
+        if li == c.layers - 1 and self.tail_ok(ntok, head and not all)
             t0 := ntok - PREFILL_TAIL
             att = self.att.from(4 * qd * t0)
             xb = xb.from(4 * c.dim * t0)
+            # a parallel block's feed-forward may read the attention's normed input
+            h1 = self.h.from(4 * c.dim * t0)
             n = PREFILL_TAIL
         rs1 := c.res_scale == 1.0
         mut normed := false
@@ -4450,7 +4472,7 @@ fn Prefiller.pass(
         if l.pre2 and not normed
             jobs.push(self.opt_norm(fin, l.ln2, li, 2, self.h2, n))
             names = tagged(names, jobs.len(), "add+rms+pack")
-        gin := if l.pre2 then self.h2 elif c.parallel and l.pre1 then self.h else fin
+        gin := if l.pre2 then self.h2 elif c.parallel and l.pre1 then h1 else fin
         shared := l.gu.rows > 0
         moe_res := not shared and l.post2.is_empty() and self.moe.any(|b| not b.ks.metal.is_empty())
         for m in l.moe
