@@ -1098,12 +1098,15 @@ static void pointer_ev(const char *kind, GtkWidget *w, GdkEventButton *e) {
 /* The last press, for the `drag` line (std.app.25): GTK moves a window from a press. */
 static struct { guint button, time; gdouble x_root, y_root; gboolean valid; } last_press;
 
+static void hold_press(GtkWidget *w);
+
 static gboolean canvas_press(GtkWidget *w, GdkEventButton *e, gpointer d) {
     (void)d;
     if (e->type != GDK_BUTTON_PRESS) return TRUE;
     last_press.button = e->button; last_press.time = e->time;
     last_press.x_root = e->x_root; last_press.y_root = e->y_root; last_press.valid = TRUE;
     gtk_widget_grab_focus(w);
+    hold_press(w); /* std.app.58 */
     pointer_ev("down", w, e);
     pointer_ev("click", w, e);
     return TRUE;
@@ -1122,6 +1125,7 @@ static gboolean canvas_release(GtkWidget *w, GdkEventButton *e, gpointer d) {
 static gboolean hover_on = FALSE;
 static char *mv_id = NULL;
 static double mv_x, mv_y;
+static double mv_dx = 0, mv_dy = 0; /* std.app.58: a held pointer's movement, not yet sent */
 static guint mv_timer = 0;
 static gint64 mv_last = 0; /* microseconds, monotonic */
 
@@ -1132,6 +1136,11 @@ static void mv_send(void) {
     ev_str(&ev, "id", mv_id);
     ev_num(&ev, "x", mv_x);
     ev_num(&ev, "y", mv_y);
+    if (mv_dx != 0 || mv_dy != 0) {
+        ev_num(&ev, "dx", mv_dx);
+        ev_num(&ev, "dy", mv_dy);
+        mv_dx = mv_dy = 0;
+    }
     ev_send(&ev);
     mv_last = g_get_monotonic_time();
     g_free(mv_id);
@@ -1140,8 +1149,105 @@ static void mv_send(void) {
 
 static gboolean mv_fire(gpointer d) { (void)d; mv_timer = 0; mv_send(); return G_SOURCE_REMOVE; }
 
+/* std.app.58: the held pointer is hidden and grabbed, and goes back to the canvas's middle after each
+ * movement, which is what `move` reports as `dx` and `dy`. Only X11 can put the pointer somewhere. */
+static gboolean hold_want = FALSE;
+static GtkWidget *hold_w = NULL; /* the canvas that holds it, or NULL */
+static gboolean hold_due = FALSE; /* newly asked for and not yet taken */
+static int hold_cx, hold_cy;     /* its middle, in root coordinates */
+static double hold_x, hold_y;    /* where the pointer was when taken, in the canvas */
+
+static void hold_warp(GdkDevice *dev) {
+    gdk_device_warp(dev, gtk_widget_get_screen(hold_w), hold_cx, hold_cy);
+}
+
+static GtkWidget *first_canvas(GtkWidget *w) {
+    if (GTK_IS_DRAWING_AREA(w) && g_object_get_data(G_OBJECT(w), "ail-node")) return w;
+    if (!GTK_IS_CONTAINER(w)) return NULL;
+    GtkWidget *found = NULL;
+    GList *kids = gtk_container_get_children(GTK_CONTAINER(w));
+    for (GList *k = kids; k && !found; k = k->next) found = first_canvas(k->data);
+    g_list_free(kids);
+    return found;
+}
+
+static void hold_end(void) {
+    if (!hold_w) return;
+    GdkSeat *seat = gdk_display_get_default_seat(gdk_display_get_default());
+    gdk_seat_ungrab(seat);
+    GdkWindow *win = gtk_widget_get_window(hold_w);
+    if (win) gdk_window_set_cursor(win, NULL);
+    g_object_remove_weak_pointer(G_OBJECT(hold_w), (gpointer *)&hold_w);
+    hold_w = NULL;
+}
+
+static void hold_begin(GtkWidget *w) {
+    GdkDisplay *display = gdk_display_get_default();
+    GdkWindow *win = w ? gtk_widget_get_window(w) : NULL;
+    if (hold_w || !hold_want || !win || !gtk_window_is_active(GTK_WINDOW(window))) return;
+    if (g_strcmp0(G_OBJECT_TYPE_NAME(display), "GdkX11Display")) return;
+    GdkSeat *seat = gdk_display_get_default_seat(display);
+    GdkDevice *dev = gdk_seat_get_pointer(seat);
+    int ox, oy, px, py;
+    gdk_window_get_origin(win, &ox, &oy);
+    gdk_window_get_device_position(win, dev, &px, &py, NULL);
+    GdkCursor *blank = gdk_cursor_new_for_display(display, GDK_BLANK_CURSOR);
+    GdkGrabStatus got = gdk_seat_grab(seat, win, GDK_SEAT_CAPABILITY_ALL_POINTING, TRUE, blank, NULL, NULL, NULL);
+    if (got == GDK_GRAB_SUCCESS) {
+        gdk_window_set_cursor(win, blank);
+        hold_w = w;
+        g_object_add_weak_pointer(G_OBJECT(w), (gpointer *)&hold_w);
+        hold_due = FALSE;
+        /* `x` and `y` stay where the pointer was, or at the middle when it was elsewhere. */
+        gboolean inside = px >= 0 && py >= 0 && px < gtk_widget_get_allocated_width(w) && py < gtk_widget_get_allocated_height(w);
+        hold_x = inside ? px : gtk_widget_get_allocated_width(w) / 2;
+        hold_y = inside ? py : gtk_widget_get_allocated_height(w) / 2;
+        hold_cx = ox + gtk_widget_get_allocated_width(w) / 2;
+        hold_cy = oy + gtk_widget_get_allocated_height(w) / 2;
+        hold_warp(dev);
+    }
+    g_object_unref(blank);
+}
+
+/* A press takes the pointer again. */
+static void hold_press(GtkWidget *w) { hold_begin(w); }
+
+static gboolean hold_late(gpointer d) {
+    (void)d;
+    if (hold_due) hold_begin(first_canvas(window));
+    return G_SOURCE_REMOVE;
+}
+
+/* After a view: lets go when the app stopped asking, and takes when it has just started (at a
+ * window's opening, once the window has the keyboard). */
+static void hold_asked(gboolean on) {
+    if (on && !hold_want) hold_due = TRUE;
+    hold_want = on;
+    if (!on) { hold_due = FALSE; hold_end(); }
+    else if (hold_due) g_idle_add_full(G_PRIORITY_LOW, hold_late, NULL, NULL); /* once the canvas has its size */
+}
+
+/* Losing the keyboard lets go; only a press takes it again. */
+static void hold_active(GObject *o, GParamSpec *p, gpointer d) {
+    (void)o; (void)p; (void)d;
+    if (!gtk_window_is_active(GTK_WINDOW(window))) hold_end();
+    else if (hold_due) hold_begin(first_canvas(window));
+}
+
 static gboolean canvas_drag(GtkWidget *w, GdkEventMotion *e, gpointer d) {
     (void)d;
+    if (hold_w) {
+        double dx = e->x_root - hold_cx, dy = e->y_root - hold_cy;
+        if (dx == 0 && dy == 0) return TRUE; /* the movement that put it back */
+        hold_warp(e->device);
+        if (g_strcmp0(mv_id, cid(hold_w))) { g_free(mv_id); mv_id = g_strdup(cid(hold_w)); mv_dx = mv_dy = 0; }
+        mv_x = hold_x; mv_y = hold_y;
+        mv_dx += dx; mv_dy += dy;
+        gint64 waited = (g_get_monotonic_time() - mv_last) / 1000;
+        if (waited >= 16) mv_send();
+        else if (!mv_timer) mv_timer = g_timeout_add((guint)(16 - waited), mv_fire, NULL);
+        return TRUE;
+    }
     cursor_at(w, e->x, e->y);
     gboolean held = (e->state & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK | GDK_BUTTON3_MASK)) != 0;
     if (!held && !hover_on) return FALSE;
@@ -1933,6 +2039,8 @@ static GHashTable *surfs;       /* id -> Surf* */
 static GHashTable *surf_texts;  /* id -> JVal* (an array of {x, y, s, size, color}) */
 
 static void pads_poll(void);
+static void pads_asked(gboolean on);
+static void pad_rumble(int i, double low, double high, int ms);
 
 static void surface_draw(cairo_t *cr, GtkWidget *wd) {
     const char *id = cid(wd);
@@ -2433,10 +2541,14 @@ typedef struct {
     int buttons, hatx, haty;
     int ax[6], lo[6], hi[6];   /* ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ: value and range (hi == lo: absent) */
     gboolean trig_l, trig_r;   /* digital triggers (BTN_TL2, BTN_TR2) */
+    gboolean rumbles;          /* opened for writing and has FF_RUMBLE */
+    int effect;                /* the uploaded force-feedback effect, -1 before the first */
     char last[128];
 } Pad;
 static Pad pads[MAX_PADS];
 static gboolean pads_ready = FALSE;
+static gboolean pads_denied = FALSE; /* some /dev/input device could not be opened */
+static guint pads_timer = 0;         /* std.app.59 */
 static gint64 pads_scanned = 0;
 
 #define BITS_LONG (8 * sizeof(unsigned long))
@@ -2463,6 +2575,45 @@ static int pad_bit_of(int code) {
     return 0;
 }
 
+/* Sends the `pad` event of slot `i` with `text`. */
+static void pad_say(int i, const char *text) {
+    char id[8];
+    snprintf(id, sizeof id, "%d", i);
+    Ev ev = ev_new("pad");
+    ev_str(&ev, "id", id);
+    ev_str(&ev, "text", text);
+    ev_send(&ev);
+}
+
+/* std.gfx.17: by the USB or Bluetooth vendor; the name for Xbox-like pads of other makers. */
+static const char *pad_kind_of(int vendor, const char *name) {
+    if (vendor == 0x054c) return "kind,playstation";
+    if (vendor == 0x057e) return "kind,nintendo";
+    if (vendor == 0x045e || strstr(name, "X-Box") || strstr(name, "Xbox")) return "kind,xbox";
+    return "kind,other";
+}
+
+/* std.gfx.17: one uploaded effect a pad, replaced by the next. */
+static void pad_rumble(int i, double low, double high, int ms) {
+    if (!pads_ready || i < 0 || i >= MAX_PADS || pads[i].fd < 0 || !pads[i].rumbles) return;
+    Pad *p = &pads[i];
+    struct ff_effect e;
+    memset(&e, 0, sizeof e);
+    e.type = FF_RUMBLE;
+    e.id = (short)p->effect;
+    e.u.rumble.strong_magnitude = (__u16)(CLAMP(low, 0.0, 1.0) * 0xffff);
+    e.u.rumble.weak_magnitude = (__u16)(CLAMP(high, 0.0, 1.0) * 0xffff);
+    e.replay.length = (__u16)CLAMP(ms, 0, 0x7fff);
+    if (ioctl(p->fd, EVIOCSFF, &e) < 0) return;
+    p->effect = e.id;
+    struct input_event play;
+    memset(&play, 0, sizeof play);
+    play.type = EV_FF;
+    play.code = (__u16)e.id;
+    play.value = ms > 0;
+    if (write(p->fd, &play, sizeof play) < 0) p->rumbles = FALSE;
+}
+
 static void pad_close(int i) {
     if (pads[i].fd < 0) return;
     close(pads[i].fd);
@@ -2480,8 +2631,10 @@ static void pad_close(int i) {
 
 /* Opens `path` as a gamepad if it looks like one (a south button and a left stick); returns whether it did. */
 static gboolean pad_open(const char *path, int slot) {
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return FALSE;
+    gboolean writes = TRUE;
+    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) { writes = FALSE; fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); }
+    if (fd < 0) { if (errno == EACCES) pads_denied = TRUE; return FALSE; }
     unsigned long ev[EV_MAX / BITS_LONG + 1] = { 0 }, key[KEY_MAX / BITS_LONG + 1] = { 0 }, abs_[ABS_MAX / BITS_LONG + 1] = { 0 };
     if (ioctl(fd, EVIOCGBIT(0, sizeof ev), ev) < 0 || !test_bit(ev, EV_KEY) || !test_bit(ev, EV_ABS) ||
         ioctl(fd, EVIOCGBIT(EV_KEY, sizeof key), key) < 0 || !test_bit(key, BTN_SOUTH) ||
@@ -2493,6 +2646,15 @@ static gboolean pad_open(const char *path, int slot) {
     memset(p, 0, sizeof *p);
     p->fd = fd;
     snprintf(p->path, sizeof p->path, "%s", path);
+    p->effect = -1;
+    unsigned long ff[FF_MAX / BITS_LONG + 1] = { 0 };
+    p->rumbles = writes && test_bit(ev, EV_FF) && ioctl(fd, EVIOCGBIT(EV_FF, sizeof ff), ff) >= 0 && test_bit(ff, FF_RUMBLE);
+    /* std.gfx.17: the kind, before the first state. */
+    struct input_id iid = { 0 };
+    char name[128] = "";
+    ioctl(fd, EVIOCGID, &iid);
+    ioctl(fd, EVIOCGNAME(sizeof name - 1), name);
+    pad_say(slot, pad_kind_of(iid.vendor, name));
     for (int a = 0; a < 6; a++) {
         struct input_absinfo ai;
         if (test_bit(abs_, a) && ioctl(fd, EVIOCGABS(a), &ai) == 0) { p->ax[a] = ai.value; p->lo[a] = ai.minimum; p->hi[a] = ai.maximum; }
@@ -2524,6 +2686,14 @@ static void pads_scan(void) {
         pad_open(path, free_slot);
     }
     closedir(d);
+    static gboolean said = FALSE;
+    gboolean any = FALSE;
+    for (int i = 0; i < MAX_PADS; i++) any = any || pads[i].fd >= 0;
+    /* Keyboards and mice are refused too, so this is said only while the app asks for pads. */
+    if (!said && !any && pads_denied && pads_timer) {
+        said = TRUE;
+        fprintf(stderr, "AIL App Host: cannot read /dev/input, so a gamepad would not be seen; add yourself to the `input` group and sign in again\n");
+    }
 }
 
 static double axis_unit(const Pad *p, int a, gboolean signed_) {
@@ -2532,6 +2702,14 @@ static double axis_unit(const Pad *p, int a, gboolean signed_) {
     if (!signed_) return CLAMP(u, 0.0, 1.0);
     double v = CLAMP(u * 2 - 1, -1.0, 1.0);
     return fabs(v) < 0.08 ? 0 : v; /* a small dead zone: sticks rarely rest at exactly zero */
+}
+
+/* std.app.59: while the app asks, pads are read 60 times a second, surface or not. */
+static gboolean pads_tick(gpointer d) { (void)d; pads_poll(); return G_SOURCE_CONTINUE; }
+
+static void pads_asked(gboolean on) {
+    if (on && !pads_timer) pads_timer = g_timeout_add(16, pads_tick, NULL);
+    else if (!on && pads_timer) { g_source_remove(pads_timer); pads_timer = 0; }
 }
 
 static void pads_poll(void) {
@@ -3035,7 +3213,7 @@ static void handle_line(const char *line) {
     JVal *obj = jparse(&p);
     if (!obj || obj->kind != J_OBJ) { jfree(obj); return; }
     const char *t = jstr(obj, "t");
-    if (strcmp(t, "view") && strcmp(t, "measure") && strcmp(t, "menus")) show_window(FALSE);
+    if (strcmp(t, "view") && strcmp(t, "measure") && strcmp(t, "menus") && strcmp(t, "rumble")) show_window(FALSE);
     if (!strcmp(t, "measure")) {
         answer_measure(jget(obj, "runs"));
     } else if (!strcmp(t, "clipboard")) {
@@ -3065,6 +3243,9 @@ static void handle_line(const char *line) {
         show_popup(obj);
     } else if (!strcmp(t, "surface")) {
         surface_attach(obj);
+    } else if (!strcmp(t, "rumble")) {
+        /* std.gfx.17 */
+        pad_rumble((int)jnum(obj, "pad"), jnum(obj, "low"), jnum(obj, "high"), (int)jnum(obj, "ms"));
     } else if (!strcmp(t, "present")) {
         surface_present(obj);
     } else if (!strcmp(t, "text")) {
@@ -3089,6 +3270,8 @@ static void handle_line(const char *line) {
         }
         JVal *title = jget(obj, "title");
         hover_on = jflag(obj, "hover");
+        gboolean hold_now = jflag(obj, "hold"); /* std.app.58 */
+        pads_asked(jflag(obj, "pads")); /* std.app.59 */
         set_drops(jflag(obj, "drops"));
         if (!size_seen) { /* the app's requested size, first view only; AIL_APP_SIZE wins */
             size_seen = TRUE;
@@ -3105,6 +3288,7 @@ static void handle_line(const char *line) {
         Node *tree = decode_node(jget(obj, "tree"));
         show_view(title && title->kind == J_STR && *title->str ? title->str : app_name ? app_name : "AIL", jstr(obj, "focus"), tree, jflag(obj, "edge"));
         arm_presented();
+        hold_asked(hold_now);
         if (!started) {
             started = TRUE;
             { Ev se = ev_new("start"); ev_screen(&se); ev_insets(&se); ev_menu_bar(&se); ev_num(&se, "sans_line", sans_line_height(gtk_widget_get_pango_context(window))); ev_bool(&se, "notify", can_notify()); ev_send(&se); }
@@ -3226,6 +3410,7 @@ int main(int argc, char **argv) {
     GdkGeometry g = { .min_width = 320, .min_height = 200 };
     gtk_window_set_geometry_hints(GTK_WINDOW(window), NULL, &g, GDK_HINT_MIN_SIZE);
     g_signal_connect(window, "delete-event", G_CALLBACK(on_delete), NULL);
+    g_signal_connect(window, "notify::is-active", G_CALLBACK(hold_active), NULL); /* std.app.58 */
     g_signal_connect(window, "notify::scale-factor", G_CALLBACK(scale_changed), NULL);
     g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     build_edge_chrome();

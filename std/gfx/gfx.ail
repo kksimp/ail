@@ -40,6 +40,8 @@ pub struct Frame
     pub w int
     pub h int
     pub cmds List[Cmd]
+    ## The gamepads to shake (`rumble`).
+    pub rumbles List[Rumble] = []
 
 ## What the player did, as of one frame (std.gfx.2). `pressed` and `released`
 ## hold the keys that changed since the previous frame; `down` holds every key
@@ -57,6 +59,9 @@ pub struct Input
     pub pads List[Pad]
     ## The mouse buttons pressed since the previous frame, held still or not.
     pub clicked int = 0
+    ## How far the held pointer moved since the previous frame (std.gfx.18).
+    pub dx float = 0.0
+    pub dy float = 0.0
     ## The platform's code for each key in `down`, 0 if the host gave none.
     codes List[int] = []
 
@@ -74,10 +79,41 @@ pub struct Pad
     pub ry float
     pub lt float
     pub rt float
+    ## Which kind of pad it is, for the names of its buttons (std.gfx.17).
+    pub kind PadKind = PadKind.Other
+
+## What a gamepad is (std.gfx.17): `Other` also where the host cannot tell.
+pub enum PadKind
+    Xbox
+    PlayStation
+    Nintendo
+    Other
+
+## A gamepad's two motors for a while (std.gfx.17): `low` the heavy one and
+## `high` the light one, each 0.0 to 1.0, for `ms` milliseconds.
+pub struct Rumble
+    pub pad int
+    pub low float
+    pub high float
+    pub ms int
+
+## Shakes gamepad `n` once this frame is drawn (std.gfx.17). It ends by itself
+## after `ms`; a later one for the same pad takes its place. Nothing happens
+## where the pad or the host cannot.
+pub fn rumble(mut f Frame, n int, low float, high float, ms int)
+    f.rumbles.push(Rumble(
+        pad: n,
+        low: low.max(0.0).min(1.0),
+        high: high.max(0.0).min(1.0),
+        ms: ms.max(0),
+    ))
 
 pub trait Game
     ## Advances the state by `dt` seconds with this frame's input.
     fn update(mut self, input Input, dt float)
+    ## Whether the pointer is held and hidden over the window (std.gfx.18).
+    fn hold_pointer(self) bool
+        false
     ## Records this frame's draw commands.
     fn draw(self, mut f Frame)
 
@@ -257,6 +293,14 @@ fn pad_from(old Pad, state str) Pad
     if state == ""
         return no_pad()
     parts := state.split(",")
+    if parts.len() == 2 and parts[0] == "kind"
+        mut named := old
+        named.kind = match parts[1]
+            "xbox" => PadKind.Xbox
+            "playstation" => PadKind.PlayStation
+            "nintendo" => PadKind.Nintendo
+            _ => PadKind.Other
+        return named
     if parts.len() != 7
         return old
     buttons := parts[0].to_int() else 0
@@ -271,6 +315,7 @@ fn pad_from(old Pad, state str) Pad
         ry: parts[4].to_float() else 0.0,
         lt: parts[5].to_float() else 0.0,
         rt: parts[6].to_float() else 0.0,
+        kind: old.kind,
     )
 
 ## Whether `key` is held (std.gfx.2).
@@ -319,6 +364,8 @@ pub fn next_input(prev Input, events List[app.Event]) Input
     mut buttons := prev.buttons
     mut clicked := 0
     mut wheel := 0.0
+    mut moved_x := 0.0
+    mut moved_y := 0.0
     # A gamepad's changes last one frame: keep the buttons held, clear the rest.
     mut pads := List[Pad]()
     for old in prev.pads
@@ -332,6 +379,7 @@ pub fn next_input(prev Input, events List[app.Event]) Input
             ry: old.ry,
             lt: old.lt,
             rt: old.rt,
+            kind: old.kind,
         ))
     for ev in events
         if ev.kind == app.EventKind.Key
@@ -350,6 +398,9 @@ pub fn next_input(prev Input, events List[app.Event]) Input
         elif ev.kind == app.EventKind.Click or ev.kind == app.EventKind.Move
             x = ev.x
             y = ev.y
+            if ev.kind == app.EventKind.Move
+                moved_x += ev.dx
+                moved_y += ev.dy
             # A host that sends no `down` says a press by the click alone.
             if ev.kind == app.EventKind.Click
                 clicked = clicked | mouse_bit(ev.text)
@@ -382,6 +433,8 @@ pub fn next_input(prev Input, events List[app.Event]) Input
         pads: pads,
         clicked: clicked,
         codes: codes,
+        dx: moved_x,
+        dy: moved_y,
     )
 
 ## One command as a line of text (std.gfx.4).

@@ -361,6 +361,7 @@ static class Dpi
 {
     public static double Scale = 1;
     public static bool Hover; // std.app.16: the last `view` carried "hover":true
+    public static bool Hold; // std.app.58: the last `view` carried "hold":true
 
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
@@ -1319,6 +1320,7 @@ class CanvasView : Control
         Focus();
         Capture = true;
         Held = this;
+        TakePointer(); // std.app.58: a press takes the pointer again
         heldButton = e.Button;
         Outbox.Send("down", ModArgs("id", CanvasId, "x", e.X / Dpi.Scale, "y", e.Y / Dpi.Scale, "text", ButtonName(e.Button), "clicks", Math.Min(Math.Max(e.Clicks, 1), 3)));
         Outbox.Send("click", ModArgs("id", CanvasId, "x", e.X / Dpi.Scale, "y", e.Y / Dpi.Scale, "text", ButtonName(e.Button), "clicks", Math.Min(Math.Max(e.Clicks, 1), 3)));
@@ -1398,20 +1400,90 @@ class CanvasView : Control
         }
     }
 
+    // std.app.58: the held pointer is hidden, clipped to the canvas and put back in its middle after
+    // each movement, which `move` reports as `dx` and `dy`.
+    public static CanvasView Holder;
+    public static bool Due; // newly asked for and not yet taken
+
+    public static CanvasView First(Control under)
+    {
+        var found = under as CanvasView;
+        if (found != null && found.Visible) return found;
+        foreach (Control c in under.Controls)
+        {
+            found = First(c);
+            if (found != null) return found;
+        }
+        return null;
+    }
+    Point heldAt, middle;
+    int movedX, movedY;
+
+    public void TakePointer()
+    {
+        Form f = FindForm();
+        if (Holder != null || !Dpi.Hold || f == null || Form.ActiveForm != f || Width < 2 || Height < 2) return;
+        Holder = this;
+        Due = false;
+        heldAt = PointToClient(Control.MousePosition);
+        middle = new Point(Width / 2, Height / 2);
+        System.Windows.Forms.Cursor.Hide();
+        System.Windows.Forms.Cursor.Clip = RectangleToScreen(ClientRectangle);
+        System.Windows.Forms.Cursor.Position = PointToScreen(middle);
+    }
+
+    /// At a window's opening the pointer is taken once the window has the keyboard.
+    public static void TakeDue(Control form)
+    {
+        if (!Due) return;
+        CanvasView first = First(form);
+        if (first != null) first.TakePointer();
+    }
+
+    public static void LetPointerGo()
+    {
+        if (Holder == null) return;
+        Holder = null;
+        System.Windows.Forms.Cursor.Clip = Rectangle.Empty;
+        System.Windows.Forms.Cursor.Show();
+    }
+
+    void SendHeld()
+    {
+        lastMove = DateTime.Now;
+        Outbox.Send("move", "id", CanvasId, "x", heldAt.X / Dpi.Scale, "y", heldAt.Y / Dpi.Scale,
+            "dx", movedX / Dpi.Scale, "dy", movedY / Dpi.Scale);
+        movedX = movedY = 0;
+    }
+
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (Holder == this)
+        {
+            if (e.Location == middle) return; // the movement that put it back
+            movedX += e.X - middle.X;
+            movedY += e.Y - middle.Y;
+            System.Windows.Forms.Cursor.Position = PointToScreen(middle);
+            if ((DateTime.Now - lastMove).TotalMilliseconds >= 16) { SendHeld(); return; }
+            if (flush == null) flush = MakeFlush();
+            if (!flush.Enabled) flush.Start();
+            return;
+        }
         UpdatePointer(e.Location);
         if (e.Button == MouseButtons.None && !Dpi.Hover) return;
         if ((DateTime.Now - lastMove).TotalMilliseconds >= 16) { SendMove(e.Location); return; }
         pending = e.Location;
         hasPending = true;
-        if (flush == null)
-        {
-            flush = new System.Windows.Forms.Timer { Interval = 16 };
-            flush.Tick += delegate { flush.Stop(); if (hasPending) SendMove(pending); };
-        }
+        if (flush == null) flush = MakeFlush();
         if (!flush.Enabled) flush.Start();
+    }
+
+    System.Windows.Forms.Timer MakeFlush()
+    {
+        var t = new System.Windows.Forms.Timer { Interval = 16 };
+        t.Tick += delegate { t.Stop(); if (movedX != 0 || movedY != 0) SendHeld(); else if (hasPending) SendMove(pending); };
+        return t;
     }
 
     protected override void OnMouseLeave(EventArgs e)
@@ -1921,9 +1993,150 @@ static class Surfaces
     }
 }
 
+/// The input reports of Sony's pads, which XInput does not show (std.gfx.11). No calls to Windows: pad-check.ps1
+/// reads reports through it with no pad.
+static class SonyPad
+{
+    /// DualShock 4 (both, and its wireless adapter), DualSense and DualSense Edge.
+    public static bool Is(uint vendor, uint product)
+    {
+        return vendor == 0x054C && (product == 0x05C4 || product == 0x09CC || product == 0x0BA0 || product == 0x0CE6 || product == 0x0DF2);
+    }
+
+    /// A report as the state `Pads` sends, or null for one that holds no buttons and sticks.
+    public static string State(uint product, byte[] r)
+    {
+        bool sense = product == 0x0CE6 || product == 0x0DF2;
+        int stick, face, trigger; // where the four stick bytes, the two button bytes and the two trigger bytes start
+        if (sense && r.Length == 64 && r[0] == 0x01) { stick = 1; face = 8; trigger = 5; }  // DualSense, USB
+        else if (sense && r.Length >= 11 && r[0] == 0x31) { stick = 2; face = 9; trigger = 6; }             // DualSense, Bluetooth in full
+        else if (!sense && r.Length >= 12 && r[0] == 0x11) { stick = 3; face = 7; trigger = 10; }           // DualShock 4, Bluetooth in full
+        else if (r.Length >= 10 && r[0] == 0x01) { stick = 1; face = 5; trigger = 8; }                      // DualShock 4, and either in brief over Bluetooth
+        else return null;
+        return string.Format(CultureInfo.InvariantCulture, "{0},{1:0.000},{2:0.000},{3:0.000},{4:0.000},{5:0.000},{6:0.000}",
+            Bits(r[face], r[face + 1]),
+            Pads.Stick(Axis(r[stick], 1), 7849), Pads.Stick(Axis(r[stick + 1], -1), 7849),
+            Pads.Stick(Axis(r[stick + 2], 1), 8689), Pads.Stick(Axis(r[stick + 3], -1), 8689),
+            Pads.Trigger(r[trigger]), Pads.Trigger(r[trigger + 1]));
+    }
+
+    /// A stick byte, 128 at rest, on XInput's scale; `sign` -1 turns down-positive into up-positive.
+    static short Axis(byte b, int sign)
+    {
+        return (short)(sign * Math.Max(-32767, (b - 128) * 32767 / 127));
+    }
+
+    static int Bits(byte first, byte second)
+    {
+        // The directions: 0 is up and they go round by eighths, 8 none.
+        int[] hat = { 1024, 1024 | 8192, 8192, 2048 | 8192, 2048, 2048 | 4096, 4096, 1024 | 4096 };
+        int o = (first & 15) < 8 ? hat[first & 15] : 0;
+        if ((first & 0x20) != 0) o |= 1;    // cross: A
+        if ((first & 0x40) != 0) o |= 2;    // circle: B
+        if ((first & 0x10) != 0) o |= 4;    // square: X
+        if ((first & 0x80) != 0) o |= 8;    // triangle: Y
+        if ((second & 0x01) != 0) o |= 16;  // L1
+        if ((second & 0x02) != 0) o |= 32;  // R1
+        if ((second & 0x10) != 0) o |= 64;  // share or create
+        if ((second & 0x20) != 0) o |= 128; // options
+        if ((second & 0x40) != 0) o |= 256; // L3
+        if ((second & 0x80) != 0) o |= 512; // R3
+        return o;
+    }
+}
+
+/// Sony's pads through raw input: Windows sends this window their reports. Made and used on the window's thread.
+sealed class RawPads : NativeWindow
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct Wanted { public ushort Page, Usage; public uint Flags; public IntPtr Target; }
+
+    [DllImport("user32.dll")] static extern bool RegisterRawInputDevices(Wanted[] wanted, uint count, uint size);
+    [DllImport("user32.dll")] static extern uint GetRawInputData(IntPtr input, uint command, byte[] data, ref uint size, uint header);
+    [DllImport("user32.dll", EntryPoint = "GetRawInputDeviceInfoW")] static extern uint DeviceInfo(IntPtr device, uint command, byte[] data, ref uint size);
+
+    const int WM_INPUT_DEVICE_CHANGE = 0x00FE, WM_INPUT = 0x00FF;
+
+    sealed class Device { public IntPtr Handle; public uint Product; public string State; }
+
+    static readonly List<Device> devices = new List<Device>(); // Sony's pads, in the order they were seen
+    static RawPads window;
+
+    public static void Listen()
+    {
+        if (window != null) return;
+        window = new RawPads();
+        try
+        {
+            window.CreateHandle(new CreateParams { Parent = (IntPtr)(-3) }); // a window of messages only
+            var wanted = new Wanted[2];
+            for (int i = 0; i < 2; i++)
+                // Generic desktop: joystick (4) and gamepad (5); also while in the background, and told of removals.
+                wanted[i] = new Wanted { Page = 1, Usage = (ushort)(4 + i), Flags = 0x100 | 0x2000, Target = window.Handle };
+            RegisterRawInputDevices(wanted, 2, (uint)Marshal.SizeOf(typeof(Wanted)));
+        }
+        catch (Exception) { }
+    }
+
+    /// The state of each pad that has reported.
+    public static void AddStates(List<string> to)
+    {
+        foreach (Device d in devices) if (d.State != null) to.Add(d.State);
+    }
+
+    static Device Find(IntPtr handle)
+    {
+        foreach (Device d in devices) if (d.Handle == handle) return d;
+        var info = new byte[32];
+        uint size = 32;
+        BitConverter.GetBytes(size).CopyTo(info, 0);
+        uint got = DeviceInfo(handle, 0x2000000b, info, ref size);
+        if (got == 0 || got == uint.MaxValue || BitConverter.ToUInt32(info, 4) != 2) return null;
+        uint vendor = BitConverter.ToUInt32(info, 8), product = BitConverter.ToUInt32(info, 12);
+        if (!SonyPad.Is(vendor, product)) return null;
+        var made = new Device { Handle = handle, Product = product };
+        devices.Add(made);
+        return made;
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_INPUT_DEVICE_CHANGE && m.WParam.ToInt64() == 2)
+        {
+            IntPtr gone = m.LParam;
+            devices.RemoveAll(delegate(Device d) { return d.Handle == gone; });
+        }
+        else if (m.Msg == WM_INPUT) Take(m.LParam);
+        base.WndProc(ref m);
+    }
+
+    // RAWINPUT on x64: a header of 24 bytes (type, size, device, wParam), then a HID report's size, count and bytes.
+    static void Take(IntPtr input)
+    {
+        const uint Header = 24;
+        uint size = 0;
+        GetRawInputData(input, 0x10000003, null, ref size, Header);
+        if (size < Header + 8 || size > 65536) return;
+        var data = new byte[size];
+        if (GetRawInputData(input, 0x10000003, data, ref size, Header) != (uint)data.Length) return;
+        if (BitConverter.ToUInt32(data, 0) != 2) return;
+        Device d = Find((IntPtr)BitConverter.ToInt64(data, 8));
+        if (d == null) return;
+        int each = BitConverter.ToInt32(data, 24), count = BitConverter.ToInt32(data, 28);
+        for (int i = 0; i < count && each > 0 && 32 + (i + 1) * each <= data.Length; i++)
+        {
+            var report = new byte[each];
+            Array.Copy(data, 32 + i * each, report, 0, each);
+            string state = SonyPad.State(d.Product, report);
+            if (state != null) d.State = state;
+        }
+    }
+}
+
 /// Gamepads for std.gfx (std.gfx.11): XInput polled with each drawn frame, and a `pad` event when a
 /// pad's state changes. `text` is `buttons,lx,ly,rx,ry,lt,rt` with the bits of `pad_bit`; sticks are
-/// -1..1 (right and up positive), triggers 0..1. Connected pads are numbered from 0 in slot order.
+/// -1..1 (right and up positive), triggers 0..1. Connected pads are numbered from 0: XInput's in slot order,
+/// then Sony's (`RawPads`).
 static class Pads
 {
     [StructLayout(LayoutKind.Sequential)]
@@ -1932,8 +2145,42 @@ static class Pads
     [DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")] static extern uint Get14(uint user, out XState s);
     [DllImport("xinput9_1_0.dll", EntryPoint = "XInputGetState")] static extern uint Get910(uint user, out XState s);
 
+    // std.gfx.17
+    [StructLayout(LayoutKind.Sequential)]
+    struct XVibration { public ushort Low, High; }
+
+    [DllImport("xinput1_4.dll", EntryPoint = "XInputSetState")] static extern uint Set14(uint user, ref XVibration v);
+    [DllImport("xinput9_1_0.dll", EntryPoint = "XInputSetState")] static extern uint Set910(uint user, ref XVibration v);
+
+    static readonly List<uint> slots = new List<uint>(); // the XInput slot of each connected pad
+    static readonly System.Threading.Timer[] stops = new System.Threading.Timer[4];
+
+    static void Shake(uint slot, double low, double high)
+    {
+        var v = new XVibration { Low = (ushort)(Math.Max(0, Math.Min(low, 1)) * 65535), High = (ushort)(Math.Max(0, Math.Min(high, 1)) * 65535) };
+        if (dll == 1) Set14(slot, ref v);
+        else if (dll == 2) Set910(slot, ref v);
+    }
+
+    public static void Rumble(int pad, double low, double high, int ms)
+    {
+        uint slot;
+        lock (slots)
+        {
+            // `slots` is written by Poll on the window's thread.
+            if (pad < 0 || pad >= slots.Count || dll <= 0) return;
+            slot = slots[pad];
+        }
+        if (stops[slot] != null) stops[slot].Dispose();
+        stops[slot] = null;
+        if (ms <= 0) { Shake(slot, 0, 0); return; }
+        Shake(slot, low, high);
+        stops[slot] = new System.Threading.Timer(delegate { Shake(slot, 0, 0); }, null, ms, System.Threading.Timeout.Infinite);
+    }
+
     static int dll = 0; // 0 unknown, 1 xinput1_4, 2 xinput9_1_0, -1 none
     static readonly List<string> last = new List<string>();
+    static readonly List<string> lastKinds = new List<string>();
 
     static bool Read(uint slot, out XState s)
     {
@@ -1954,7 +2201,7 @@ static class Pads
         return (dll == 1 ? Get14(slot, out s) : Get910(slot, out s)) == 0;
     }
 
-    static double Stick(short v, int dead)
+    public static double Stick(short v, int dead)
     {
         double a = Math.Min(Math.Abs((double)v), 32767);
         if (a <= dead) return 0;
@@ -1982,28 +2229,57 @@ static class Pads
         return o;
     }
 
-    static double Trigger(byte t) { return t < 30 ? 0 : (t - 30) / 225.0; }
+    public static double Trigger(byte t) { return t < 30 ? 0 : (t - 30) / 225.0; }
+
+    static System.Windows.Forms.Timer timer;
+
+    /// std.app.59: read 60 times a second while the app asks, surface or not. On the window's thread.
+    public static void Ask(bool on)
+    {
+        if (on && timer == null)
+        {
+            timer = new System.Windows.Forms.Timer { Interval = 16 };
+            timer.Tick += delegate { Poll(); };
+            timer.Start();
+        }
+        else if (!on && timer != null)
+        {
+            timer.Dispose();
+            timer = null;
+        }
+    }
 
     public static void Poll()
     {
         var now = new List<string>();
+        var found = new List<uint>();
         for (uint slot = 0; slot < 4; slot++)
         {
             XState s;
             if (!Read(slot, out s)) continue;
+            found.Add(slot);
             now.Add(string.Format(CultureInfo.InvariantCulture, "{0},{1:0.000},{2:0.000},{3:0.000},{4:0.000},{5:0.000},{6:0.000}",
                 Bits(s.Buttons), Stick(s.LX, 7849), Stick(s.LY, 7849), Stick(s.RX, 8689), Stick(s.RY, 8689), Trigger(s.LT), Trigger(s.RT)));
         }
+        lock (slots) { slots.Clear(); slots.AddRange(found); }
+        int xinput = now.Count;
+        RawPads.Listen();
+        RawPads.AddStates(now);
         for (int i = 0; i < now.Count; i++)
         {
-            if (i < last.Count && last[i] == now[i]) continue;
-            if (i < last.Count) last[i] = now[i]; else last.Add(now[i]);
+            // std.gfx.17: XInput shows only Xbox-style pads; the kind goes before the first state.
+            string kind = i < xinput ? "kind,xbox" : "kind,playstation";
+            bool renamed = i >= lastKinds.Count || lastKinds[i] != kind;
+            if (!renamed && last[i] == now[i]) continue;
+            if (renamed) Outbox.Send("pad", "id", i.ToString(CultureInfo.InvariantCulture), "text", kind);
+            if (i < last.Count) { last[i] = now[i]; lastKinds[i] = kind; } else { last.Add(now[i]); lastKinds.Add(kind); }
             Outbox.Send("pad", "id", i.ToString(CultureInfo.InvariantCulture), "text", now[i]);
         }
         while (last.Count > now.Count)
         {
             int i = last.Count - 1;
             last.RemoveAt(i);
+            lastKinds.RemoveAt(i);
             Outbox.Send("pad", "id", i.ToString(CultureInfo.InvariantCulture), "text", "");
         }
     }
@@ -2268,7 +2544,7 @@ static class Views
     public sealed class Job
     {
         public string Title, Focus;
-        public bool Hover, Edge, Drops;
+        public bool Hover, Edge, Drops, Hold, Pads;
         public List<object> Menus; // a `menus` line from before the first view
         public int W, H, LeastW, LeastH;
         public bool Full;
@@ -2360,7 +2636,14 @@ static class Views
         if (job.Menus != null) form.ShowMenus(job.Menus);
         Backdrop.Set(job.Back);
         form.ApplySize(job.W, job.H);
+        bool starts = job.Hold && !Dpi.Hold;
+        Dpi.Hold = job.Hold;
+        Pads.Ask(job.Pads); // std.app.59
         form.ShowView(job.Title.Length > 0 ? job.Title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", job.Focus, job.Tree, job.Hover, job.Edge, job.Drops);
+        // std.app.58: taken when the app starts asking; a canvas that went away lets go.
+        if (!job.Hold || (CanvasView.Holder != null && CanvasView.Holder.IsDisposed)) CanvasView.LetPointerGo();
+        if (!job.Hold) CanvasView.Due = false;
+        else if (starts) { CanvasView.Due = true; CanvasView.TakeDue(form); }
         form.SetLeast(job.LeastW, job.LeastH); form.SetFullScreen(job.Full);
         // std.app.40: paint what changed now, then tell the app which view line is on screen.
         form.Update();
@@ -2425,6 +2708,8 @@ class HostForm : Form
 
     public HostForm()
     {
+        Deactivate += delegate { CanvasView.LetPointerGo(); }; // std.app.58
+        Activated += delegate { CanvasView.TakeDue(this); };
         Text = AppName.Length > 0 ? AppName : "AIL";
         string envSize = Environment.GetEnvironmentVariable("AIL_APP_SIZE");
         int ew, eh;
@@ -3398,6 +3683,13 @@ static class Program
                     try { if (revealPath.Length > 0) Process.Start("explorer.exe", "/select,\"" + revealPath.Replace('/', '\\') + "\""); } catch (Exception) { }
                     continue;
                 }
+                if (kind == "rumble")
+                {
+                    // std.gfx.17
+                    Pads.Rumble((int)Json.Num(Json.Get(obj, "pad")), Json.Num(Json.Get(obj, "low")),
+                        Json.Num(Json.Get(obj, "high")), (int)Json.Num(Json.Get(obj, "ms")));
+                    continue;
+                }
                 if (kind == "awake")
                 {
                     // std.app.49: no idle sleep while on (SetThreadExecutionState on the form's thread).
@@ -3441,6 +3733,8 @@ static class Program
                 viewSeq++;
                 var job = new Views.Job();
                 job.Title = title; job.Focus = focus; job.Hover = hover; job.Edge = edge; job.Drops = drops;
+                job.Hold = Json.Flag(Json.Get(obj, "hold"));
+                job.Pads = Json.Flag(Json.Get(obj, "pads"));
                 job.Menus = early; job.W = zw; job.H = zh; job.Tree = tree; job.Seq = viewSeq;
                 job.LeastW = lw; job.LeastH = lh; job.Full = full;
                 object back = Json.Get(obj, "background");
