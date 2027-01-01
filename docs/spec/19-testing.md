@@ -217,6 +217,13 @@ use std.time
     time.sleep_ms(100)
 ```
 
+```ail tool=test,--timeout,1000,FILE status=1 expect=1000 rules=test.time.1
+use std.time
+
+@test fn stopped_after_the_limit()
+    time.sleep_ms(8000)
+```
+
 ## Filtering and listing
 
 **test.filter.1** — `ail test --filter PATTERN FILE` runs only the tests whose name matches
