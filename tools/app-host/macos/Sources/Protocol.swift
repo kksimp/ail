@@ -245,8 +245,9 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 return true
             }
             if kind == "viewoff" {
-                // std.gfx3d.35, std.gfx3d.37: take away what lies under the canvas's ops.
-                Surfaces.remove(text(obj, "id"))
+                // std.gfx3d.35, std.gfx3d.37: take away what lies under the canvas's ops. Copied frames that
+                // come back at another size stay until the next `surface` line replaces them (ADR 1902).
+                if !flag(obj, "keep") { Surfaces.remove(text(obj, "id")) }
                 GpuSurfaces.off(obj)
                 return true
             }
