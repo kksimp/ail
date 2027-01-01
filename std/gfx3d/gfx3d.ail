@@ -2263,6 +2263,9 @@ pub struct Particles
     pub points List[Particle]
     pub texture int? = none
     pub add bool = false
+    ## Over how many of the world's units a particle fades out as it comes up
+    ## to the surface behind it (std.gfx3d.156), 0 to cut it off there.
+    pub soft float = 0.0
 
 ## The bytes of one particle's record.
 pub PARTICLE_BYTES := 48
@@ -2275,6 +2278,8 @@ pub struct Sparks
     pub count int
     ## The number of its first record.
     pub first int = 0
+    ## `Particles.soft`.
+    pub soft float = 0.0
 
 ## The particles of one frame for a renderer, in lists it keeps from frame to
 ## frame (`Scene.swarm_into`).
@@ -2359,6 +2364,7 @@ pub fn Scene.swarm_into(self, mut held Swarm)
             add: group.add,
             count: held.keys.len(),
             first: first,
+            soft: group.soft.max(0.0),
         ))
 
 ## `swarm_into` in lists of its own: the records and the groups.
@@ -2366,6 +2372,19 @@ pub fn Scene.sparks(self)(List[u8], List[Sparks])
     mut held := Swarm()
     self.swarm_into(mut held)
     (held.records, held.groups)
+
+## Whether particles are drawn that fade where they meet a surface, so that
+## the frame's depths have to be kept to be read (std.gfx3d.156).
+pub fn Scene.soft_particles(self) bool
+    self.particles.any(|p| p.soft > 0.0 and p.points.len() > 0)
+        and self.camera.depth_curve().0 != 0.0
+
+## The share of a soft particle at the frame's depth `z` that shows before a
+## surface at depth `behind` (std.gfx3d.156): `curve` is the camera's
+## `depth_curve`.
+pub fn soft_share(curve (float, float), behind float, z float, soft float) float
+    gap := curve.0 * behind / (1.0 + curve.1 * behind) - curve.0 * z / (1.0 + curve.1 * z)
+    (gap / soft).max(0.0).min(1.0)
 
 ## The most places in a frame's see-through part where particles are drawn
 ## (std.gfx3d.152), the last of them after everything.
@@ -3144,28 +3163,33 @@ pub ITEMS_EDGE := 128
 ## `lit_extras`, so an effect no item uses costs no pass of its own.
 pub fn Scene.item_uses(self) int
     mut out := 0
-    for i in 0..self.items.len()
-        item := self.items[i]
-        if item.cutoff > 0.0 or item.fade != 0.0
-            out = out | ITEMS_CUT | ITEMS_LIT
-            if item.edge_on > 0.0 and item.edge_step() > 0
-                out = out | ITEMS_EDGE
-        if item.patches > 0.0 and (out & ITEMS_PATCHED) == 0 and item.patched() > 0.0
-            out = out | ITEMS_PATCHED | ITEMS_LIT
-        if (out & ITEMS_MATERIAL) == 0 and item.material()
-            out = out | ITEMS_MATERIAL | ITEMS_LIT
-        if (out & ITEMS_FINISH) == 0 and self.finished(item)
-            # Only the lamps' shaders read a finish.
-            out = out | ITEMS_FINISH | ITEMS_LIT
-        if (out & ITEMS_LIT) == 0
-            and (item.shine > 0.0 or item.normals != none or item.roughness != none or item.emissive != none or item.dye_row != none or item.layers != none or item.shader != none or item.through > 0.0 or item.backdrop or item.veil != none)
-            out = out | ITEMS_LIT
-        if item.relief > 0.0 and item.sunk()
-            out = out | ITEMS_RELIEF
-        if (out & ITEMS_FINE) == 0 and item.fine != none and self.fined(item)
-            out = out | ITEMS_FINE
+    for item in self.items
+        out = self.uses_with(item, out)
         if out == 255
             break
+    out
+
+## `found` with what `item` asks as well.
+fn Scene.uses_with(self, item Instance, found int) int
+    mut out := found
+    if item.cutoff > 0.0 or item.fade != 0.0
+        out = out | ITEMS_CUT | ITEMS_LIT
+        if item.edge_on > 0.0 and item.edge_step() > 0
+            out = out | ITEMS_EDGE
+    if item.patches > 0.0 and (out & ITEMS_PATCHED) == 0 and item.patched() > 0.0
+        out = out | ITEMS_PATCHED | ITEMS_LIT
+    if (out & ITEMS_MATERIAL) == 0 and item.material()
+        out = out | ITEMS_MATERIAL | ITEMS_LIT
+    if (out & ITEMS_FINISH) == 0 and self.finished(item)
+        # Only the lamps' shaders read a finish.
+        out = out | ITEMS_FINISH | ITEMS_LIT
+    if (out & ITEMS_LIT) == 0
+        and (item.shine > 0.0 or item.normals != none or item.roughness != none or item.emissive != none or item.dye_row != none or item.layers != none or item.shader != none or item.through > 0.0 or item.backdrop or item.veil != none)
+        out = out | ITEMS_LIT
+    if item.relief > 0.0 and item.sunk()
+        out = out | ITEMS_RELIEF
+    if (out & ITEMS_FINE) == 0 and item.fine != none and self.fined(item)
+        out = out | ITEMS_FINE
     out
 
 ## Which of those `self` uses, added up. `uses` is `item_uses()`, when the
@@ -6044,6 +6068,24 @@ pub fn Scene.batches(
     map bool = false,
     apart List[int] = [],
 ) List[Batch]
+    mut looks := List[u8]()
+    mut look_at := List[int]()
+    self.batches_with(order, joints, map, apart, mut looks, mut look_at, false)
+
+## `batches`, which with `keep` also writes what `put_look` writes of each item
+## to `looks`, in the order of `order`, and where that starts to `look_at`, by
+## the item's number. An item is some 400 bytes of a large list: reading it once
+## for both is much of what a frame of many items costs.
+fn Scene.batches_with(
+    self,
+    order List[int],
+    joints List[int],
+    map bool,
+    apart List[int],
+    mut looks List[u8],
+    mut look_at List[int],
+    keep bool,
+) List[Batch]
     mut out := List[Batch]()
     # The opaque batches' keys, and the see-through batches after them.
     mut keys := List[int]()
@@ -6052,6 +6094,8 @@ pub fn Scene.batches(
     # Most items have no emissive map, layers or shader: one number tells
     # those apart, and finds their batch faster than five do.
     mut plain := Map[int, int]()
+    mut same_key := -1
+    mut same_at := 0
     mut last := (-1, -1, -1, -1, -1, -1)
     mut last_alpha := 0.0
     mut last_veil := none
@@ -6064,7 +6108,11 @@ pub fn Scene.batches(
         # one that casts by another mesh casts solid (std.gfx3d.103).
         stand := map and item.shadow_mesh != none
         on := if stand then (item.shadow_mesh else item.mesh) else item.mesh
-        bends := item.is_posed() and on >= 0 and on < joints.len() and joints[on] > 0
+        # The pose is asked for last: it lies in lists of its own.
+        bends := on >= 0 and on < joints.len() and joints[on] > 0 and item.is_posed()
+        if keep and not bends
+            look_at[n] = looks.len()
+            self.put_look(n, mut looks, 0)
         # Handles are small: twelve bits each tell them apart.
         key := (on + 1) * 0x10000000000
             + ((item.texture else -1) + 1) * 0x10000000
@@ -6089,10 +6137,17 @@ pub fn Scene.batches(
             and item.weights == none
             and item.shader == none
             and item.fine == none
+            # Many stand next to one of their own batch in the list.
+            if key == same_key
+                out[same_at].items.push(n)
+                continue
+            same_key = key
             if at := plain.get(key)
+                same_at = at
                 out[at].items.push(n)
             else
-                plain[key] = out.len()
+                same_at = out.len()
+                plain[key] = same_at
                 out.push(Batch(item: n, items: [n], bends: bends))
                 keys.push(key)
             continue
@@ -6263,18 +6318,20 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     # From 16 up, `through` in 255ths (std.gfx3d.55); from 4096 up, `patches`
     # in 255ths (std.gfx3d.66); from 1,048,576 up, the veil's slot.
     slot := if item.veil == none then 0 else self.veil_slot(n)
-    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none and item.dye_row == none then 4.0 else 0.0) + (if item.layers != none and slot == 0 then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0 + 4096.0 * (if item.patches > 0.0 then item.patched() else 0.0) * 255.0 + 1048576.0 * slot.to_float())
+    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none and item.dye_row == none then 4.0 else 0.0) + (if item.layers != none and slot == 0 then 8.0 else 0.0) + (if item.through > 0.0 then 16.0 * item.let_through() * 255.0 else 0.0) + (if item.patches > 0.0 then 4096.0 * item.patched() * 255.0 else 0.0) + 1048576.0 * slot.to_float())
     # Under 0 for the sky (std.gfx3d.56). A veil's own `alpha` (std.gfx3d.68).
     # From -8 down, a relief (std.gfx3d.125).
-    out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile elif item.sunk() then item.relief_code() else item.cutoff.max(0.0).min(FADE_STEP - 0.0625) + FADE_STEP * item.fade_code().to_float() + EDGE_STEP * item.edge_step().to_float())
+    out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile elif item.sunk() then item.relief_code() elif item.cutoff <= 0.0 and item.fade == 0.0 then 0.0 else item.cutoff.max(0.0).min(FADE_STEP - 0.0625) + FADE_STEP * item.fade_code().to_float() + EDGE_STEP * item.edge_step().to_float())
     # Where the item's joint matrices start, for a mesh that bends; the colors
     # of the two lights, 24 bits each, which a float holds exactly; and the glow,
     # which neither color tints.
     sun := (self.light.sun_color & 0xffffff).to_float()
     sky := (self.light.ambient_color & 0xffffff).to_float()
     # The joints' start, with `rain_code` as its fraction where that is exact.
-    taken := if bones
-        + item.pose.len().max(item.bones.len() / 64) < RAIN_TAKE_JOINTS then item.rain_code() else 0.0
+    # Asked of the pose last, which lies in lists of its own.
+    mut taken := item.rain_code()
+    if taken != 0.0 and bones + item.pose.len().max(item.bones.len() / 64) >= RAIN_TAKE_JOINTS
+        taken = 0.0
     out.push_f32_le(bones.to_float() + taken)
     out.push_f32_le(sun)
     out.push_f32_le(sky)
@@ -6328,6 +6385,11 @@ pub struct Plan
     ## What is drawn between the see-through runs, and after them
     ## (std.gfx3d.152): `Scene.cuts`, with the records of the soft edges.
     pub cuts List[Cut] = []
+    ## For `Scene.plan_kept_into`, which keeps them from frame to frame: the
+    ## last part of the record of each item it listed, as it listed them, and
+    ## where an item's starts.
+    pub looks List[u8] = []
+    pub look_at List[int] = []
 
 ## The stretches of `run`, whose records are those of `items`, that lie in the
 ## rain's square seen by `matrix`. What casts for the sun lies mostly beside it.
@@ -6534,6 +6596,9 @@ pub fn Scene.plan_kept_into(
             if held.known[n] == 2
                 held.known[n] = 1
     plan.records.clear()
+    plan.looks.clear()
+    if plan.look_at.len() != count
+        plan.look_at = [0 for _ in 0..count]
     plan.joints.clear()
     plan.map.clear()
     plan.main.clear()
@@ -6546,7 +6611,15 @@ pub fn Scene.plan_kept_into(
         # Which cells of items lie beside each nearer square (std.gfx3d.96).
         beside := if rects.len() > 0 then self.cells_outside(held, rects) else List[bool]()
         # By number, so that no batch's list of items is copied.
-        mut drawn := self.batches(casters, joints: joints, map: true)
+        mut drawn := self.batches_with(
+            casters,
+            joints,
+            true,
+            [],
+            mut plan.looks,
+            mut plan.look_at,
+            true,
+        )
         for at in 0..drawn.len()
             mut near0 := -1
             mut near1 := -1
@@ -6569,6 +6642,8 @@ pub fn Scene.plan_kept_into(
                 mut plan.joints,
                 mut starts,
                 mut held,
+                plan.looks,
+                plan.look_at,
             )
             run.near0 = near0
             run.near1 = near1
@@ -6576,7 +6651,6 @@ pub fn Scene.plan_kept_into(
             plan.map.push(run)
             if q := under
                 plan.rain_from(run, drawn[at].items, held, q.matrix)
-        # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`. Of a
         # lamp in `lamps_held` the renderer still has the squares, from a
         # frame in which the same things stood around it: it gets no draws.
@@ -6596,7 +6670,15 @@ pub fn Scene.plan_kept_into(
                     continue
                 near := nears[slot]
                 mut runs := List[Run]()
-                for batch in self.batches(near, joints: joints, map: true)
+                for batch in self.batches_with(
+                    near,
+                    joints,
+                    true,
+                    [],
+                    mut plan.looks,
+                    mut plan.look_at,
+                    true,
+                )
                     # What each side draws of it, or all of it goes to `all`.
                     mut all := 63
                     mut parts := List[(Batch, int)]()
@@ -6610,6 +6692,8 @@ pub fn Scene.plan_kept_into(
                             mut plan.joints,
                             mut starts,
                             mut held,
+                            plan.looks,
+                            plan.look_at,
                         )
                         run.faces = all
                         runs.push(run)
@@ -6621,6 +6705,8 @@ pub fn Scene.plan_kept_into(
                             mut plan.joints,
                             mut starts,
                             mut held,
+                            plan.looks,
+                            plan.look_at,
                         )
                         run.faces = parts[k].1
                         runs.push(run)
@@ -6631,11 +6717,25 @@ pub fn Scene.plan_kept_into(
     # Where the record of an item with a soft edge is, and whether it bends.
     mut edges := Map[int, (int, bool)]()
     softens := cuts.any(|cut| cut.parts.any(|part| part.item >= 0))
-    for batch in self.batches(seen, joints: joints, apart: [
-        cut.before
-        for cut in cuts if cut.before >= 0
-    ])
-        run := self.run_kept(batch, joints, mut plan.records, mut plan.joints, mut starts, mut held)
+    for batch in self.batches_with(
+        seen,
+        joints,
+        false,
+        [cut.before for cut in cuts if cut.before >= 0],
+        mut plan.looks,
+        mut plan.look_at,
+        true,
+    )
+        run := self.run_kept(
+            batch,
+            joints,
+            mut plan.records,
+            mut plan.joints,
+            mut starts,
+            mut held,
+            plan.looks,
+            plan.look_at,
+        )
         plan.main.push(run)
         if softens and self.fringe_of(batch.item) > 0.0
             for k in 0..batch.items.len()
@@ -6812,6 +6912,8 @@ fn Scene.run_kept(
     mut bones List[u8],
     mut starts Map[int, int],
     mut held Places,
+    looks List[u8],
+    look_at List[int],
 ) Run
     if batch.bends
         return self.run_of(batch, joints, mut records, mut bones, mut starts, none)
@@ -6825,7 +6927,8 @@ fn Scene.run_kept(
             # In one copy (the slice is read in place): fourteen pushes
             # took three times as long.
             records.push_i64s_le(held.turned[from..from + TURNED_BYTES / 8])
-            self.put_look(n, mut records, 0)
+            from_look := look_at[n]
+            records.extend(looks[from_look..from_look + INSTANCE_BYTES - TURNED_BYTES])
             continue
         at := records.len()
         k := n * PLACE_FLOATS
@@ -7343,6 +7446,13 @@ pub struct MeshShape
     pub mapped bool
     pub tinted bool
     pub joints int
+    ## Whether the indices, and the triangles at `back`, are 16-bit numbers
+    ## (std.gfx3d.157): a mesh of at most `SHORT_MOST` vertices.
+    pub short bool = false
+
+## The most vertices of a mesh whose indices are 16-bit (std.gfx3d.157). The
+## number 65535 is left unused: some GPUs take it to end a strip.
+pub SHORT_MOST := 65535
 
 pub fn mesh_shape(mesh Mesh) MeshShape
     if held := mesh.made_ready()
@@ -7366,11 +7476,13 @@ fn shape_of(mesh Mesh, reversed bool) MeshShape
     if joints > 0
         at += limit * 32
     starts.push(at)
+    short := limit <= SHORT_MOST
+    indices := mesh.indices.len() * (if short then 2 else 4)
     # A stream that is empty still has four bytes behind its start.
-    at += mesh.indices.len() * 4 + 4
+    at += indices + 4
     back := if reversed then at else 0
     if reversed
-        at += mesh.indices.len() * 4
+        at += indices
     MeshShape(
         starts: starts,
         bytes: (at + 15) / 16 * 16,
@@ -7378,6 +7490,7 @@ fn shape_of(mesh Mesh, reversed bool) MeshShape
         mapped: mesh.uvs.len() == limit * 2,
         tinted: mesh.colors.len() == mesh.positions.len(),
         joints: joints,
+        short: short,
     )
 
 ## A mesh's buffer written whole (std.gfx3d.75): its bytes, their layout, what
@@ -7410,7 +7523,8 @@ fn Mesh.sizes(self) List[int]
 ## was when prepared. With `reversed` the bytes also hold the triangles last to
 ## first, which a renderer needs for a mesh drawn with a cut-off and otherwise
 ## makes in the frame that first draws it so (std.gfx3d.75). They cost 12
-## bytes a triangle on the GPU, and as much again in the program's memory for
+## bytes a triangle on the GPU, 6 for a mesh of at most 65,535 vertices
+## (std.gfx3d.157), and as much again in the program's memory for
 ## as long as it keeps the mesh this returns: a renderer drops its own copy of
 ## the bytes once the GPU has them, so hand the mesh over and let it go.
 pub fn prepared(mesh Mesh, reversed bool = false) Mesh
@@ -7523,7 +7637,10 @@ pub fn feed(mesh Mesh, form MeshShape, mut cur MeshFeed, mut out List[u8], room 
                 v := mesh.indices[i]
                 # A mesh with an index outside its vertices is not drawn
                 # (`MeshFeed.drawable`), so what is written for it does not matter.
-                out.push_u32_le(v & 4294967295)
+                if form.short
+                    out.push_u16_le(v & 65535)
+                else
+                    out.push_u32_le(v & 4294967295)
                 if v < least
                     least = v
                 if v > most
@@ -7540,9 +7657,9 @@ pub fn feed(mesh Mesh, form MeshShape, mut cur MeshFeed, mut out List[u8], room 
                 for t in 0..n / 3
                     first := (n / 3 - 1 - t) * 3
                     for k in first..first + 3
-                        out.push_u32_le(mesh.indices[k] & 4294967295)
+                        push_index(mesh.indices[k], form.short, mut out)
                 for k in n / 3 * 3..n
-                    out.push_u32_le(mesh.indices[k] & 4294967295)
+                    push_index(mesh.indices[k], form.short, mut out)
             # The next mesh starts on a multiple of 16 bytes.
             while (cur.wrote + out.len() - before) % 16 != 0
                 out.push(0)
@@ -7552,6 +7669,13 @@ pub fn feed(mesh Mesh, form MeshShape, mut cur MeshFeed, mut out List[u8], room 
             cur.at = 0
     cur.wrote += out.len() - before
     cur.stream >= 7
+
+## One index as `feed` writes it.
+fn push_index(v int, short bool, mut out List[u8])
+    if short
+        out.push_u16_le(v & 65535)
+    else
+        out.push_u32_le(v & 4294967295)
 
 ## Whether a mesh that `cur` has written whole can be drawn: its normals fit
 ## its positions, and no index is outside its vertices, which would read past
@@ -7654,6 +7778,12 @@ pub struct Places
     ## `Scene.reach`; a program does not set them.
     pub casting List[bool] = []
     pub hollow int = -1
+    ## What a frame asks of every item it draws, one number each, as
+    ## `Instance.mark` has it: `Scene.place` reads every item anyway, and each
+    ## further walk over a large list of items costs as much again.
+    pub marks List[int] = []
+    ## `Scene.item_uses` of that scene, found on the same walk.
+    pub uses int = 0
     ## For `Scene.plan_kept`: the `TURNED_BYTES` of each item's record, eight to
     ## a number (a list of bytes in this struct makes every call that changes
     ## it slow); what is
@@ -7728,6 +7858,16 @@ fn Places.forget_changed(mut self, boxes int)
             self.from[n * PLACE_KEYS] = -1.0e30
     self.renewed.clear()
     self.meshes = boxes
+
+## `Scene.eyed_into` by the `marks` of the last `Scene.place`.
+pub fn Places.eyed_into(self, mut seen List[int])
+    mut kept := 0
+    for q in 0..seen.len()
+        if (self.marks[seen[q]] & MARK_EYED) != 0
+            seen[kept] = seen[q]
+            kept += 1
+    while seen.len() > kept
+        _ := seen.pop()
 
 ## How many items it places.
 pub fn Places.len(self) int
@@ -8205,9 +8345,14 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
             out.casting.push(false)
         for n in 0..count
             out.stale[n] = true
+    if out.marks.len() != count
+        out.marks = [0 for _ in 0..count]
+    mut uses := 0
     mut next := 0
     for item in self.items
         k := next * PLACE_FLOATS
+        out.marks[next] = item.mark()
+        uses = self.uses_with(item, uses)
         f := next * PLACE_KEYS
         next += 1
         sc := item.size()
@@ -8304,6 +8449,7 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         out.at[k + 18] = z.x * wz
         out.at[k + 19] = z.y * wz
         out.at[k + 20] = z.z * wz
+    out.uses = uses
     out.cells_follow()
 
 ## Fills `out.reach` for the light as it is now, after `Scene.place` into the
@@ -9932,17 +10078,30 @@ pub fn LampKeep.settled(self, lamps List[PointLight], casting int) List[PointLig
         out.push(lamps[i])
     out
 
-## What of item `n` decides the shadow it casts, besides where it stands: -1
+## What of an item decides the shadow it casts, besides where it stands: -1
 ## for one that casts none, else its holes (std.gfx3d.25) and their texture.
-fn Scene.lamp_flag(self, n int) int
-    if not self.items[n].shadowed() or self.items[n].alpha < 1.0
+fn Instance.lamp_flag(self) int
+    if not self.shadowed() or self.alpha < 1.0
         return -1
-    if m := self.items[n].shadow_mesh
+    if m := self.shadow_mesh
         return (m + 1) * 0x10000000000
-    if self.items[n].cutoff <= 0.0
+    if self.cutoff <= 0.0
         return 0
-    1 + ((self.items[n].texture else -1) + 1) * 4096 + (self.items[n].cutoff * 4095.0)
-        .to_int()
+    1 + ((self.texture else -1) + 1) * 4096 + (self.cutoff * 4095.0).to_int()
+
+## The bits of `Instance.mark`: the item is `eyed`, it is `clear`, and nothing
+## of it is drawn at all.
+pub MARK_EYED := 1
+pub MARK_CLEAR := 2
+pub MARK_GONE := 4
+
+## What a frame asks of every item, as one number: the `MARK_` bits, and above
+## them 1 more than `lamp_flag`.
+pub fn Instance.mark(self) int
+    (self.lamp_flag() + 1) * 8
+        + (if self.eyed() then MARK_EYED else 0)
+        + (if self.clear() then MARK_CLEAR else 0)
+        + (if self.alpha <= 0.0 then MARK_GONE else 0)
         .min(4095)
         .max(0)
 
@@ -10001,8 +10160,12 @@ pub fn Scene.held_lamps(
     else
         for n in 0..count
             keep.spare[n] = -1
-    for n in drawable
-        keep.spare[n] = self.lamp_flag(n)
+    if placed.marks.len() == count
+        for n in drawable
+            keep.spare[n] = (placed.marks[n] >> 3) - 1
+    else
+        for n in drawable
+            keep.spare[n] = self.items[n].lamp_flag()
     # What changed, as balls; the kind is 1 for an item that moved and 0 for
     # one that casts otherwise.
     mut balls := List[float]()
@@ -10494,6 +10657,16 @@ pub struct Smoothing
     ## (`shake_at`), so that a view that stands still is smoothed too: an edge
     ## and a thin line come to what many samples a pixel would give.
     pub shake bool = true
+    ## How far a pixel's place may move in a frame, as a share of the frame's
+    ## height, until nothing of the frame before is kept; less far, `keep`
+    ## falls evenly. What stands far off or still is smoothed, where flicker
+    ## shows, and what sweeps past stays as sharp as drawn. 0 for no end.
+    pub still_within float = 0.0
+    ## Nothing of the frame before is kept of what stands nearer than this,
+    ## all of `keep` from twice as far on. Only the camera's own moves are
+    ## followed: a figure that walks or waves close by would leave a pale
+    ## copy of itself. 0 smooths at every distance.
+    pub beyond float = 0.0
     ## A frame that takes nothing from the one before: the first after a cut.
     pub cut bool = false
 
@@ -10507,6 +10680,10 @@ pub struct Look
     pub saturation float = 1.0
     ## How far values are pushed from the middle: less than 1 is flatter.
     pub contrast float = 1.0
+    ## Whether `contrast` works on how bright the pixel is, its three colors
+    ## kept in proportion. Without it each color is pushed for itself, and what
+    ## lies in shade shifts in hue: skin, wood and brick turn orange.
+    pub keep_hue bool = false
     ## How much darker the corners are, 0 to 1: a corner keeps `1 - vignette`.
     pub vignette float = 0.0
     ## How much the finished picture is sharpened, 0 for none to 1
@@ -10554,8 +10731,8 @@ pub fn Scene.sharpen_now(self, enlarged bool) float
 ## What colour grading needs for a frame `w` by `h` (std.gfx3d.76), or `none`
 ## when the scene has no look or one that changes nothing: the tint's red,
 ## green and blue, the saturation, the contrast, the vignette, `w` and `h`,
-## then `split`, how far blue is drawn aside in pixels at a corner and two zeros,
-## then the shadows' tint and the highlights', each with a zero.
+## then `split`, how far blue is drawn aside in pixels at a corner, 1 for
+## `keep_hue` and a zero, then the shadows' tint and the highlights', each with a zero.
 pub fn Scene.look_block(self, w int, h int) List[float]?
     how := self.look else return none
     if (how.tint & 0xffffff) == 0xffffff
@@ -10578,7 +10755,7 @@ pub fn Scene.look_block(self, w int, h int) List[float]?
         h.to_float(),
         how.split,
         how.fringe * h.to_float(),
-        0.0,
+        if how.keep_hue then 1.0 else 0.0,
         0.0,
         ((how.shadows_tint >> 16) & 255).to_float() / 255.0,
         ((how.shadows_tint >> 8) & 255).to_float() / 255.0,
@@ -10607,7 +10784,24 @@ pub fn looked(block List[float], r float, g float, b float, x int, y int)(float,
 fn look_part(block List[float], grey float, t float, dim float, way float, k int) float
     toned := block[12 + k] + (block[16 + k] - block[12 + k]) * grey
     colored := (grey + (t - grey) * block[3]) * (1.0 + way * block[8] * (2.0 * grey - 1.0)) * toned
-    (((colored - 0.5) * block[4] + 0.5) * dim).max(0.0).min(1.0)
+    pushed := if block[10] > 0.5 then colored * look_push(
+        grey,
+        block[4],
+    ) else (colored - 0.5) * block[4] + 0.5
+    (pushed * dim).max(0.0).min(1.0)
+
+## How gently `keep_hue` bends the line of the contrast above black. Metal's
+## shader has the number written out.
+pub LOOK_TOE := 0.3
+
+## What `keep_hue` multiplies the colors of a pixel as bright as `grey` by. The
+## line `(grey - 0.5) * contrast + 0.5` falls under 0 for what is dark: bent
+## towards 0 in place of cut off there, it leaves what is dark a little of its
+## color, where cut off a dark door turned wholly black.
+fn look_push(grey float, contrast float) float
+    line := (grey - 0.5) * contrast + 0.5
+    soft := LOOK_TOE * (contrast - 1.0).max(0.0) * grey * (1.0 - grey).max(0.0)
+    0.5 * (line + (line * line + soft).sqrt()) / grey.max(0.0001)
 
 ## Where the red (`share` 0.5) and the blue (1) of the pixel `x`, `y` are read
 ## (`Look.fringe`): nearer the middle, the farther out the pixel is.
@@ -10729,7 +10923,11 @@ pub fn Scene.smooth_block(self, before Mat4?, w int, h int) List[float]?
         return none
     mut out := self.back_to(was, w, h) else return none
     curve := curve_of(was)
-    out.extend([how.keep.min(0.98), w.to_float(), h.to_float(), 0.0, curve.0, curve.1, 0.0, 0.0])
+    # One over the pixels a place may move, 0 for no end.
+    ends := if how.still_within > 0.0 then 1.0 / (how.still_within * h.to_float()) else 0.0
+    out.extend([how.keep.min(0.98), w.to_float(), h.to_float(), ends, curve.0, curve.1])
+    # One over the distance from which a place is smoothed, 0 for every one.
+    out.extend([if how.beyond > 0.0 then 1.0 / how.beyond else 0.0, 0.0])
     out
 
 ## The 16 numbers that take a pixel's middle and depth in this frame to its
@@ -10835,6 +11033,36 @@ pub fn smooth_same(block List[float], found float, expected float) bool
     a := block[20] * found / (1.0 + block[21] * found)
     b := block[20] * expected / (1.0 + block[21] * expected)
     (a - b).abs() <= 0.05 * b.abs() + 0.02
+
+## How much of the frame before a pixel keeps whose place moved by `dx`, `dy`
+## pixels since (std.gfx3d.70), `block` from `Scene.smooth_block`.
+pub fn smooth_keep(block List[float], dx float, dy float) float
+    block[16] * (1.0 - (dx * dx + dy * dy).sqrt() * block[19]).max(0.0)
+
+## How much of `keep` holds for a place at depth `z` of the frame before
+## (std.gfx3d.70), by how far away it is: `Smoothing.beyond`.
+pub fn smooth_far(block List[float], z float) float
+    if block[22] <= 0.0 or z >= 1.0
+        return 1.0
+    (block[20] * z / (1.0 + block[21] * z) * block[22] - 1.0).max(0.0).min(1.0)
+
+## The shares of four pixels in a row at `t`, 0 to 1, of the way from the
+## second to the third, by Catmull and Rom's curve: what is sharp stays so
+## when it is read between pixels frame after frame, which the plain mean of
+## the two nearest blurs.
+pub fn smooth_shares(t float) List[float]
+    [
+        t * (-0.5 + t * (1.0 - 0.5 * t)),
+        1.0 + t * t * (-2.5 + 1.5 * t),
+        t * (0.5 + t * (2.0 - 1.5 * t)),
+        t * t * (-0.5 + 0.5 * t),
+    ]
+
+## What the sixteen pixels under `across` and `down`, each from
+## `smooth_shares`, weigh without the four corners. Without those a GPU has
+## them in five reads, not sixteen.
+pub fn smooth_whole(across List[float], down List[float]) float
+    1.0 - (across[0] + across[3]) * (down[0] + down[3])
 
 ## One color channel smoothed (std.gfx3d.70): `now` with `keep` of `before`
 ## held between `low` and `high`, all in 0 to 1.

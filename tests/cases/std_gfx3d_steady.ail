@@ -1,0 +1,98 @@
+## Smoothing over frames that stays sharp in motion (std.gfx3d.70): the frame
+## before is read by a curve that keeps an edge, and what is near or sweeps
+## past keeps its own pixels.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+SIZE := 96
+
+fn level(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 24) & 255
+
+## How much each pixel differs from the one beside it, over all.
+fn contrast(img image.Image) int
+    mut sum := 0
+    for y in 0..img.height
+        for x in 1..img.width
+            sum += (level(img, x, y) - level(img, x - 1, y)).abs()
+    sum
+
+fn differ(a image.Image, b image.Image, from int, to int) int
+    mut n := 0
+    for y in 0..a.height
+        for x in from..to
+            if a.pixel(x, y) != b.pixel(x, y)
+                n += 1
+    n
+
+fn rounded(v float) float
+    (v * 1000.0).round() / 1000.0
+
+## The view `step` steps to the side.
+fn view(step int) gfx3d.Camera
+    x := step.to_float() * 0.013
+    gfx3d.camera(gfx3d.v3(x, 1.5, 4.0), gfx3d.v3(x, 1.5, 0.0), 50.0, 1.0)
+
+fn main() ! render.RenderError
+    for t in [0.0, 0.25, 0.5]
+        s := gfx3d.smooth_shares(t)
+        print("shares at {t}: {[rounded(v) for v in s]}, together {rounded(s.sum())}")
+    half := gfx3d.smooth_shares(0.5)
+    print("without the corners: {rounded(gfx3d.smooth_whole(half, half))}")
+    mut r := render.software()
+    mut plain := render.software()
+    board := gfx3d.box(0.09, 3.0, 0.05)
+    _ := r.add_mesh(board)
+    _ := plain.add_mesh(board)
+    wall := gfx3d.box(20.0, 20.0, 0.1)
+    _ := r.add_mesh(wall)
+    _ := plain.add_mesh(wall)
+    # Boards on a dark wall 8 m off, and on the left some on a near one.
+    mut items := [
+        gfx3d.Instance(mesh: 1, at: gfx3d.v3(0.0, 1.5, -4.1), color: 0x202020),
+        gfx3d.Instance(mesh: 1, at: gfx3d.v3(-10.3, 1.5, 1.9), color: 0x202020),
+    ]
+    for k in 0..16
+        items.push(gfx3d.Instance(
+            mesh: 0,
+            at: gfx3d.v3(k.to_float() * 0.5 - 2.0, 1.5, -4.0),
+            color: 0xe0e0e0,
+            scale: gfx3d.v3(2.5, 2.0, 1.0),
+        ))
+    for k in 0..4
+        items.push(gfx3d.Instance(
+            mesh: 0,
+            at: gfx3d.v3(k.to_float() * -0.16 - 0.4, 1.5, 2.0),
+            color: 0xe0e0e0,
+        ))
+    mut scene := gfx3d.scene(view(0), items, 0x101418)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 1.0, diffuse: 0.0)
+    for how, name in [
+        (gfx3d.Smoothing(shake: false), "everything"),
+        (gfx3d.Smoothing(shake: false, beyond: 4.0), "beyond 4 m"),
+        (gfx3d.Smoothing(shake: false, still_within: 0.001), "under 0.1 pixels a frame"),
+    ]
+        scene.smoothing = gfx3d.Smoothing(cut: true)
+        scene.camera = view(0)
+        _ := r.render(scene, SIZE, SIZE)?
+        scene.smoothing = how
+        for step in 1..12
+            scene.camera = view(step)
+            _ := r.render(scene, SIZE, SIZE)?
+        scene.camera = view(12)
+        seen := r.render(scene, SIZE, SIZE)?
+        mut bare := scene
+        bare.smoothing = none
+        sharp := plain.render(bare, SIZE, SIZE)?
+        print("{name}: contrast {contrast(seen) * 100 / contrast(sharp)} of 100, changed on the left {differ(seen, sharp, 0, 24)}, elsewhere {differ(seen, sharp, 24, SIZE)}")
+    # The numbers: how far the place moved, and how far away it is.
+    scene.smoothing = gfx3d.Smoothing(keep: 0.8, still_within: 0.1, beyond: 4.0)
+    if block := scene.smooth_block(scene.camera.view_proj, 100, 100)
+        print("moved 0, 5 and 20 pixels: {[rounded(gfx3d.smooth_keep(block, d, 0.0)) for d in [0.0, 5.0, 20.0]]}")
+        depths := [
+            (scene.camera.project(gfx3d.v3(0.156, 1.5, 4.0 - d), 100, 100) else gfx3d.v3(0.0, 0.0, 1.0)).z
+            for d in [3.0, 6.0, 12.0]
+        ]
+        print("at 3, 6 and 12 m: {[rounded(gfx3d.smooth_far(block, z)) for z in depths]}, the sky {gfx3d.smooth_far(block, 1.0)}")

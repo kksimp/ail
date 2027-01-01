@@ -1,0 +1,93 @@
+## What lamp shadows cost a pixel that no casting lamp reaches (kksimp/ail#3697:
+## about 1 ms stayed on an M2 with one read). A still street, drawn off screen in
+## four ways, in turns. `standing` adds two small lamps by the eye, which cast
+## and light nothing seen, so `standing` less `plain` with them is the cost of the
+## shadows' code alone; `reading` less `plain` is the whole effect.
+##
+##     ./ail run tools/job3d/lampcost.ail [ROUNDS] [WIDTH] [HEIGHT]
+##
+## Prints the middle GPU time of a frame for each way, in ms.
+use std.env
+use std.gfx3d
+use std.gfx3d.render
+
+## Frames drawn of one way before the next has its turn, and how many of them are not counted.
+TURN := 30
+SETTLE := 10
+
+fn lamp(x float, y float, z float, reach float) gfx3d.PointLight
+    gfx3d.PointLight(at: gfx3d.v3(x, y, z), color: 0xffc880, strength: 3.0, reach: reach)
+
+## The street, with the two small lamps or not, and `casting` lamps that cast.
+fn street(mesh int, small bool, casting int, wide float) gfx3d.Scene
+    mut items := [gfx3d.Instance(
+        mesh: mesh,
+        at: gfx3d.v3(0.0, -0.1, 0.0),
+        color: 0x6a6460,
+        scale: gfx3d.v3(40.0, 0.2, 60.0),
+    )]
+    for k in 0..40
+        side := if k % 2 == 0 then -1.0 else 1.0
+        items.push(gfx3d.Instance(
+            mesh: mesh,
+            at: gfx3d.v3(
+                side * (2.0 + (k % 5).to_float() * 0.4),
+                0.6,
+                9.0 - (k / 2).to_float() * 1.6,
+            ),
+            color: 0x8a5a30 + k * 0x010203,
+            scale: gfx3d.v3(0.8, 1.2, 0.8),
+        ))
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.7, 14.0), gfx3d.v3(0.0, 0.8, 0.0), 62.0, wide)
+    mut scene := gfx3d.scene(cam, items, 0x05070c)
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.3, -0.8, 0.4),
+        ambient: 0.08,
+        diffuse: 0.06,
+        shadows: true,
+        shadow_reach: 40.0,
+        shadow_steps: 3,
+    )
+    if small
+        for x in [-0.3, 0.3]
+            scene.light.points.push(lamp(x, 3.5, 14.0, 0.5))
+    for k in 0..4
+        scene.light.points.push(lamp(
+            if k % 2 == 0 then -2.3 else 2.3,
+            3.6,
+            8.0 - k.to_float() * 5.0,
+            11.0,
+        ))
+    scene.light.lamp_shadows = casting
+    scene
+
+fn main() ! render.RenderError
+    args := env.args()
+    rounds := if args.len() > 0 then (args[0].to_int() else 8) else 8
+    w := if args.len() > 1 then (args[1].to_int() else 1920) else 1920
+    h := if args.len() > 2 then (args[2].to_int() else 1080) else 1080
+    wide := w.to_float() / h.to_float()
+    names := ["plain, with the small lamps", "standing", "plain", "reading"]
+    mut renderers := List[render.Renderer]()
+    mut scenes := List[gfx3d.Scene]()
+    for way, kind in [(true, 0), (true, 2), (false, 0), (false, 2)].enumerate()
+        small, casting := kind
+        mut r := render.open_gpu()?
+        box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+        scenes.push(street(box, small, casting, wide))
+        renderers.push(r)
+        if way == 0
+            print("lampcost: {renderers[0].backend()}, {w}x{h}")
+    mut times := [List[float]() for _ in 0..4]
+    for _ in 0..rounds
+        for way in 0..4
+            for f in 0..TURN
+                _ := renderers[way].render(scenes[way], w, h)?
+                if f >= SETTLE
+                    if t := renderers[way].timings()
+                        times[way].push(t.gpu_ms else 0.0)
+    for way in 0..4
+        mut list := times[way]
+        list.sort()
+        middle := if list.len() == 0 then 0.0 else list[list.len() / 2]
+        print("lampcost, {names[way]}: GPU {middle:.3} ms")
