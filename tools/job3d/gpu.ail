@@ -6476,6 +6476,59 @@ fn grounds_grown() ! render.RenderError
                         off += 1
         say("a ground replaced in play, shadows {shadows}: {off} pixels of 24 frames differ {off == 0}")
 
+## A flat mirror (std.gfx3d.160): its picture and the frame that shows it are
+## as the processor's, with and without a grade.
+fn flat_mirrored(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    block := gpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    _ := cpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    pane := gpu.add_mesh(gfx3d.box(4.0, 2.0, 0.1))
+    _ := cpu.add_mesh(gfx3d.box(4.0, 2.0, 0.1))
+    floor := gpu.add_mesh(gfx3d.box(20.0, 0.2, 20.0))
+    _ := cpu.add_mesh(gfx3d.box(20.0, 0.2, 20.0))
+    shop := gpu.add_mirror(width: 384, height: 192)
+    _ := cpu.add_mirror(width: 384, height: 192)
+    items := [
+        gfx3d.Instance(
+            mesh: pane,
+            at: gfx3d.v3(0.0, 1.0, -0.05),
+            color: 0xffffff,
+            metal: 1.0,
+            rough: 0.0,
+        ),
+        gfx3d.Instance(mesh: block, at: gfx3d.v3(0.5, 0.5, 8.0), color: 0xff0000),
+        gfx3d.Instance(mesh: block, at: gfx3d.v3(-2.0, 0.5, 2.0), color: 0x00ff00, turn: 0.6),
+        gfx3d.Instance(mesh: block, at: gfx3d.v3(-1.5, 1.0, -3.0), color: 0x0000ff),
+        gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.2, 0.0), color: 0x808060),
+    ]
+    cam := gfx3d.camera(gfx3d.v3(1.0, 1.5, 5.0), gfx3d.v3(0.0, 1.0, 0.0), 60.0, 1.6)
+    mut scene := gfx3d.scene(cam, items, 0x304060)
+    scene.light.dir = gfx3d.v3(0.3, 0.8, 0.6)
+    plain := cpu.render(scene, 320, 200)?
+    scene.mirror = gfx3d.Mirror(
+        picture: shop,
+        at: gfx3d.v3(0.0, 1.0, 0.0),
+        normal: gfx3d.v3(0.0, 0.0, 1.0),
+        wide: 4.0,
+        tall: 2.0,
+    )
+    for graded in [false, true]
+        scene.grade = if graded then gfx3d.Grade(tone: gfx3d.Tone.Filmic) else none
+        gpu.prepare(scene, 320, 200)?
+        _ := gpu.refresh_mirror(scene)?
+        _ := cpu.refresh_mirror(scene)?
+        a := gpu.render(scene, 320, 200)?
+        b := cpu.render(scene, 320, 200)?
+        mut off := 0
+        mut changed := 0
+        for y in 0..200
+            for x in 0..320
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if not near(plain.pixel(x, y), b.pixel(x, y))
+                    changed += 1
+        say("flat mirror (grade {graded}): {off} of 64000 pixels differ {off < 900}, {changed} changed {changed > 3000}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     say(gpu.backend())
@@ -6558,6 +6611,7 @@ fn main() ! render.RenderError
     dyed(mut gpu, mut cpu)?
     sparked(mut gpu, mut cpu)?
     behind_glass(mut gpu, mut cpu)?
+    flat_mirrored(mut gpu, mut cpu)?
     painted(mut gpu, mut cpu)?
     probed(mut gpu, mut cpu)?
     windy(mut gpu, mut cpu)?

@@ -3207,6 +3207,8 @@ draws, one with `cut`, and one whose scene has a grade where the round's had
 none or the other way round, draws all six sides and shows them at once.
 A side holds the items of `scene` that come within `reach` of `at`, by a ball
 around each, without those numbered in `leave_out`: the shiny thing itself.
+It sees 20,000 units far, or `reach` if that is more, and `save_memory`
+(std.gfx3d.138) changes nothing of what it holds.
 It leaves out an item whose ball is less than a pixel of the side wide, unless it
 has a `glow` or an `emissive` map: a lamp stays.
 It has the scene's light, background, fog, veils, wetness, wind, sky, light
@@ -4940,3 +4942,48 @@ task, is the same renderer, with the same meshes, textures, shaders and device. 
 task waits while another task's call runs, a frame included. A method that traps leaves the renderer poisoned, so that
 later calls trap (conc.share.6). A call costs about 100 ns for the lock, so a question asked once for every item
 (`ready`, `texture_ready`, `pick`) does not belong in a loop over many items. A frame copies nothing the renderer holds. *(ADR 1858)*
+
+**std.gfx3d.160** — `Scene.mirror`, a `Mirror`, is a flat mirror or shop window: a
+pane `wide` by `tall` around `at`, facing `normal`, that shows what is really
+there. A wall's pane is `wide` along the level and `tall` up; one whose normal
+is within 25 degrees of straight up or down is `wide` along x and `tall` along z.
+`renderer.add_mirror(width: 768, height: 384)` makes its picture, black at
+first, and returns the handle that `Mirror.picture` names.
+`renderer.refresh_mirror(scene, leave_out: [])`, called once a frame before the
+frame, draws the picture with a camera as far behind the pane as the scene's eye
+is before it (`mirror.camera(eye)`), which looks straight out, sees just the
+pane and starts `MIRROR_CLEAR_PANE` (0.02) before it, and says whether it drew.
+It draws nothing without a mirror, for an eye nearer the pane than
+`MIRROR_NEAREST` (0.05) or behind it, or while no part of the pane is in the
+camera's view; the picture then stays. A handle that is not from `add_mirror`,
+or was removed, is refused, and a scene that names one is drawn without a
+mirror. The picture holds what a side of a live environment holds
+(std.gfx3d.136), with the items within `reach` (30 by default) of `at`, and
+like a side it has no finishes, particles, bloom, occlusion or mirror of its
+own, and under a grade it holds light up to `LIVE_RANGE` times white, graded by
+the frame that mirrors it. A surface shows it where it would mirror its
+surroundings (std.gfx3d.50), so by its own share of mirrored light and for the
+same items, with surroundings or without, when its place is within `PANE_DEPTH`
+(0.15) of the pane's plane and no more than `PANE_EDGE` (a hundredth of the
+pane) past its edges, and its normal's cosine with `normal` is above
+`PANE_FACING` (0.7): there it takes the picture at that place of the pane
+(`mirror.on_pane`), whatever its gloss. `timings().around_ms` has the GPU's
+time for the picture. `prepare` with a scene that has a mirror makes the
+shaders of both. *(ADR 1934)*
+
+```ail rules=std.gfx3d.160
+use std.gfx3d
+
+fn main()
+    shop := gfx3d.Mirror(
+        picture: 0,
+        at: gfx3d.v3(0.0, 1.5, 0.0),
+        normal: gfx3d.v3(0.0, 0.0, 1.0),
+        wide: 4.0,
+        tall: 2.0,
+    )
+    if found := shop.on_pane(gfx3d.v3(1.0, 1.5, 0.0))
+        u, v := found
+        print("{u} {v}")  # 0.25 0.5
+    print(shop.camera(gfx3d.v3(0.0, 1.5, -2.0)) == none)  # true
+```

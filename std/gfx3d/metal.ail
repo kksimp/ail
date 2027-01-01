@@ -67,7 +67,7 @@ pub error struct MetalError "{self.why}"
 SHADERS := """
     #include <metal_stdlib>
     using namespace metal;
-    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[31]; float4 water[8]; float4 now[6]; float4 clouds[3]; float4 bend[12]; float4 street[3]; };
+    struct Frame \{ float4x4 vp; float4x4 lm; float4 eye; float4 flags; float4 fog; float4 haze; float4 knobs; float4 more; float4 steps[12]; float4 sky; float4 extra; float4 shaft[5]; float4 veils[16]; float4 glass[6]; float4 rain[3]; float4 lots; float4 finish[31]; float4 water[8]; float4 now[6]; float4 clouds[3]; float4 bend[12]; float4 street[3]; float4 pane[4]; };
     struct Inst \{ float4x4 model; float4 n0; float4 n1; float4 n2; float4 color; float4 mat; float4 bones; };
     struct Skin \{ float4 joints; float4 weights; };
     struct Bent \{ float4 at; float3 n; };
@@ -147,6 +147,8 @@ SHADERS := """
     // neither its code nor its pictures.
     constant int dyes_worn [[function_constant(2)]];
     constant bool dyed = dyes_worn != 0;
+    // Whether it has a flat mirror's picture (gfx3d.EXTRA_PANE).
+    constant bool paned = (fx_more & 2) != 0;
     // Whether it reads what keeps the rain off (gfx3d.EXTRA_COVER).
     constant bool covers = (fx_set & 16384) != 0;
     static float3 rgb_of(float packed) \{
@@ -1071,7 +1073,8 @@ SHADERS := """
                            texture2d_array<float> dye_far [[texture(14), function_constant(dyed)]],
                            texture2d<float> dye_slots [[texture(15), function_constant(dyed)]],
                            texture2d<float> dye_colors [[texture(16), function_constant(dyed)]],
-                           depth2d<float> cover [[texture(17), function_constant(covers)]]) \{
+                           depth2d<float> cover [[texture(17), function_constant(covers)]],
+                           texture2d<float> pane_pic [[texture(18), function_constant(paned)]]) \{
         float3 n = normalize(in.n);
         float cut = in.mat.w;
         float3 px = dfdx(in.world);
@@ -1964,6 +1967,18 @@ SHADERS := """
                     seen_sky = around.sample(smooth, toward, level(dull * dull * floor(f.sky.z))).rgb;
                     if (f.sky.z - floor(f.sky.z) > 0.4) seen_sky *= 2.5733295;
                     if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
+                }
+                if (paned && f.pane[0].w > 0.5) \{
+                    // gfx3d.Mirror.on_pane: a flat mirror's picture stands in
+                    // on its pane (std.gfx3d.160).
+                    float3 from = in.world - f.pane[0].xyz;
+                    float2 spot = float2(0.5 + dot(from, f.pane[1].xyz), 0.5 - dot(from, f.pane[2].xyz));
+                    if (abs(dot(from, f.pane[3].xyz)) < 0.15 && dot(n, f.pane[3].xyz) > 0.7
+                        && max(abs(spot.x - 0.5), abs(spot.y - 0.5)) <= 0.51) \{
+                        constexpr sampler edged(filter::linear, address::clamp_to_edge);
+                        seen_sky = pane_pic.sample(edged, spot, level(0.0)).rgb * f.pane[1].w;
+                        if (f.haze.w > 0.5) seen_sky = pow(seen_sky, float3(2.2));
+                    }
                 }
                 // Water mirrors it whatever its gloss, and with ripples
                 // nothing under itself (std.gfx3d.120).
@@ -3630,6 +3645,10 @@ SHADERS := """
         float4 now = frame.read(uint2(int(how.x) - 1 - int(pos.x), int(pos.y)));
         return float4(now.zyx, 1.0);
     }
+    // A flat mirror's picture (std.gfx3d.160): the frame as it was drawn.
+    fragment float4 pane_f(float4 pos [[position]], texture2d<float> frame [[texture(0)]]) \{
+        return float4(frame.read(uint2(pos.xy)).zyx, 1.0);
+    }
     // Picture how.x of the twelve, with how much of it counts as its alpha.
     fragment float4 around_f(float4 pos [[position]], constant float4& how [[buffer(0)]],
                              texture2d_array<float> sides [[texture(0)]]) \{
@@ -4293,7 +4312,7 @@ SHADERS := """
     }
     """
 
-FRAME_FLOATS := 488
+FRAME_FLOATS := 504
 
 ## MTLPixelFormatBGRA8Unorm, the order a window surface takes. A frame read back
 ## as RGBA is drawn with red and blue exchanged in its colors, which lighting by
@@ -4805,6 +4824,10 @@ pub struct Metal
     ## that keep a side and fade what is shown, what drawing a side keeps apart
     ## from the game's own frame, and what the last side took the GPU.
     rounds Map[int, int] = Map[int, int]()
+    ## The picture of each mirror by its handle (std.gfx3d.160), and the
+    ## pipeline that keeps a frame in one.
+    panes Map[int, int] = Map[int, int]()
+    pane_pso int = 0
     round_psos List[int] = []
     aside Aside
     pub side_ms float? = 0.0
@@ -7138,6 +7161,9 @@ pub fn Metal.replace_texture(mut self, handle int, tex gfx3d.Texture)
     if pictures := self.rounds.get(handle)
         msg0(pictures, "release")
         self.rounds.remove(handle)
+    if picture := self.panes.get(handle)
+        msg0(picture, "release")
+        self.panes.remove(handle)
     if held := self.dyed.get(at)
         for picture in held
             msg0(picture, "release")
@@ -7223,6 +7249,7 @@ fn frame_values(
     cloudy bool = false,
     walls gfx3d.Walls? = none,
     roof gfx3d.ShadowStep? = none,
+    mirror gfx3d.Mirror? = none,
 ) List[float]
     mut block := List[float]()
     block.extend((vp else scene.camera.view_proj).m)
@@ -7295,6 +7322,13 @@ fn frame_values(
     block.extend(scene.bend_block(vp else scene.camera.view_proj, glass_w, glass_h))
     # The street around a live environment (std.gfx3d.140).
     block.extend(gfx3d.walls_block(walls))
+    # A flat mirror (std.gfx3d.160).
+    block.extend(gfx3d.pane_block(
+        mirror,
+        if scene.grade != none then gfx3d.LIVE_SCALE else 1.0,
+        1,
+        1,
+    ))
     block
 
 ## Which of `textures` is the picture of the scene's clouds (std.gfx3d.124), 0
@@ -7341,6 +7375,13 @@ fn Metal.shaders_ready(mut self) ! MetalError
     for i in 0..made.len()
         self.paint_libs[from + i] = made[i]
     self.paint_codes.clear()
+
+## The scene's mirror when its picture has been drawn (std.gfx3d.160).
+fn Metal.mirror_of(self, scene gfx3d.Scene) gfx3d.Mirror?
+    m := scene.mirror else return none
+    if not self.panes.contains(m.picture)
+        return none
+    m
 
 ## Where in `lit_sets` the set of `mask` is, added empty when it is new.
 fn Metal.lit_set(mut self, mask int) int
@@ -8759,6 +8800,12 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
     )
     # The clouds' picture (std.gfx3d.124), or anything.
     msg2(enc, "setFragmentTexture:atIndex:", self.textures[self.cloud_at(scene)], 13)
+    # A flat mirror's picture (std.gfx3d.160), or anything.
+    mut pane := self.textures[0]
+    if m := scene.mirror
+        if made := self.panes.get(m.picture)
+            pane = made
+    msg2(enc, "setFragmentTexture:atIndex:", pane, 18)
     values := lamp_values(self.lamps_now)
     unsafe
         lamp_block := pool_take(self.spare, values.len() * 4)
@@ -9362,6 +9409,7 @@ fn Metal.run(
             around = self.textures[t + 1]
             last_copy = textures[t].last_copy()
     walls := scene.walls_in(textures)
+    flat := self.mirror_of(scene)
     # What the sky shows stays `environment` (std.gfx3d.57).
     mut behind := around
     if t := scene.environment
@@ -9809,6 +9857,7 @@ fn Metal.run(
                         slots,
                         last: last_copy,
                         walls: walls,
+                        mirror: flat,
                         roof: self.roof,
                         vp: shaken,
                         eye: self.eye_used,
@@ -9917,6 +9966,7 @@ fn Metal.run(
                     slots,
                     last: last_copy,
                     walls: walls,
+                    mirror: flat,
                     roof: self.roof,
                     vp: (if laying then gfx3d.laid_matrix(shaken, scene.camera.eye()) else shaken),
                     eye: self.eye_used,
@@ -9965,6 +10015,7 @@ fn Metal.run(
                 slots,
                 last: last_copy,
                 walls: walls,
+                mirror: flat,
                 roof: self.roof,
                 vp: shaken,
                 eye: self.eye_used,
@@ -10338,14 +10389,21 @@ pub fn Metal.draw_side(
     self.load_textures(textures)?
     if to.handle + 1 >= self.textures.len()
         return
+    wide := if to.side < 0 then to.wide else size
+    tall := if to.side < 0 then to.tall else size
     unsafe
         frame_pool := objc_autoreleasePoolPush()
-        self.hold_round(to.handle, size) else err
-            objc_autoreleasePoolPop(frame_pool)
-            return err
+        if to.side < 0
+            self.hold_pane(to) else err
+                objc_autoreleasePoolPop(frame_pool)
+                return err
+        else
+            self.hold_round(to.handle, size) else err
+                objc_autoreleasePoolPop(frame_pool)
+                return err
         self.step_aside()
         mut why := ""
-        self.run(meshes, textures, scene, size, size, 0, mem.null(), ahead: true, side: to) else err
+        self.run(meshes, textures, scene, wide, tall, 0, mem.null(), ahead: true, side: to) else err
             why = err.why
         self.side_ms = if t := self.timings then t.gpu_ms else 0.0
         self.step_aside()
@@ -10391,6 +10449,30 @@ fn Metal.hold_pictures(mut self, handle int, size int) ! MetalError
         return MetalError(why: "std.gfx3d.136: cannot make the pictures of a live environment")
     self.rounds[handle] = made
 
+## Makes the picture of the mirror `to` names, and the pipeline that fills it,
+## once.
+fn Metal.hold_pane(mut self, to gfx3d.LiveSide) ! MetalError
+    if self.pane_pso == 0
+        # MTLPixelFormatRGBA8Unorm is 70.
+        self.pane_pso = flat_pipeline(self.device, self.passes, "pane_f", 70, 1, 0)?
+    if _ := self.panes.get(to.handle)
+        return
+    desc := msg4(
+        class_of("MTLTextureDescriptor"),
+        "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+        70,
+        to.wide,
+        to.tall,
+        0,
+    )
+    # Usage: shader read 1, render target 4; MTLStorageModePrivate is 2.
+    msg1(desc, "setUsage:", 5)
+    msg1(desc, "setStorageMode:", 2)
+    made := msg1(self.device, "newTextureWithDescriptor:", desc)
+    if made == 0
+        return MetalError(why: "std.gfx3d.160: cannot make the picture of a mirror")
+    self.panes[to.handle] = made
+
 ## Draws the picture-wide triangle with `pso` into the slice `slice` of
 ## `target`, reading `from`: `load` 1 takes up what is there.
 fn over_slice(
@@ -10424,6 +10506,20 @@ fn over_slice(
 ## right as `cube_camera` asks, as the side `to` names, and fades what is
 ## shown.
 fn Metal.encode_side(self, command int, to gfx3d.LiveSide, drawn int)
+    if to.side < 0
+        # A mirror's picture is kept as it was drawn (std.gfx3d.160).
+        if picture := self.panes.get(to.handle)
+            over_slice(
+                self.spare,
+                command,
+                self.pane_pso,
+                picture,
+                0,
+                0,
+                drawn,
+                [0.0, 0.0, 0.0, 0.0],
+            )
+        return
     pictures := self.rounds.get(to.handle) else return
     shown := self.textures[to.handle + 1]
     size := self.w.to_float()
