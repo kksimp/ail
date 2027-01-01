@@ -57,9 +57,10 @@ subset.
 ail-win's, from now on (Kaleb's decision). The list is the same and every suite must be green on one of the two, on the
 same commit. What runs on ail-win only stays there: the checks that open windows, sound, and the installer.
 
-A release also needs `tools\gate\test-two-shells.ps1 -Pwsh PWSH.EXE -Download` green with both PowerShells on ail-win, at the
+A release also needs `tools\gate\test-two-shells.ps1 -Pwsh PWSH.EXE -Download` green with both PowerShells, at the
 checkout and with `-Ail` at the unpacked Windows package: v0.3.0's `ail` had faults that no suite met, because they start
-it through `sh`. It stays a script on our machine, not a job on GitHub's runners (Kaleb's decision).
+it through `sh`. It runs on ail-win, or on Evas-PC when that is free, and not as a job on GitHub's runners
+(Kaleb's decisions).
 
 ## Rationale
 
