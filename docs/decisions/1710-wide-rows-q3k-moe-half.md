@@ -41,6 +41,17 @@ for MXFP4. llama.cpp is the faster of its AVX-512 and AMX builds. Logits byte-id
 
 Without AMX the 512-bit kernels alone: Q3_K_M 171, IQ4_NL 191, MXFP4 66.
 
+## Amendment, 2027-01-01: `scores32` takes eight heads at a time in 512-bit registers
+
+Half-precision keys are widened as they are loaded, and sixteen of them take both of the ports that make the products.
+Four heads share a key's conversion in the first form; `rt.vec_s32x8hz` and its kin share it between eight, with 24 sums
+in registers. The same call fetches a part of the keys' next slice or chunk early: rows that came from memory were about a
+fifth slower than rows in the cache, now they are level. The same bits. On a cloud machine (4 cores, noisy), a 493-token
+prompt of a 1.5B F16 model is 15% faster on 1 and on 4 threads.
+
+Tried and left out: copying the heads so that no load crosses a cache line (the copy cost what it gave), widening the
+keys to a buffer once for 64 heads (5 to 8% slower than widening as they are loaded), and slices of 512 or 768 numbers.
+
 ## Rejected
 
 - **`vdpbf16ps` and AMX's BF16 tiles** for F16 and BF16: they round and flush subnormals in their own way, so the floats would differ from

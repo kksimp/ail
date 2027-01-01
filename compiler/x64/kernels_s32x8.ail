@@ -1,0 +1,158 @@
+## `rt.vec_s32x8z(blk)`, `rt.vec_s32x8hz` and `rt.vec_s32x8bz` on x86-64 with AVX-512 (type.bytes.77): eight heads
+## against three keys at a time, bit for bit two `rt.vec_s32x4z` calls (kernels_s32z.ail; the words of `blk` at
+## `s32_run8`, compiler/rt/native/nn32.ail). Widening sixteen half-precision numbers takes both of the ports that make
+## the products, so four heads spend a third of their time on it and eight a fifth.
+##
+## rdi `blk`, r8 and r11 the first and fifth head at the position, r9 the bytes from a head to the next, r10 three times
+## that, r12 to r14 the group's keys, r15 the position in them, rcx the bytes from one key to the next, rdx the key
+## bytes of `body`, rax the groups left, rsi the group's offset in the outputs, rbp its partial sums, rbx scratch. zmm4
+## to zmm27 the sums (`3 a + b`: head `a`, key `b`), zmm0 to zmm2 the keys' numbers, zmm3 a head's. xmm8 to xmm13 are
+## kept by the entry (kernels_save.ail).
+use codegen
+
+## Lines of a key a call prefetches: eight calls (64 heads) cover a slice of 1,024 half-precision numbers.
+S32X8_AHEAD := 4
+
+fn is_s32x8_kernel(name str) bool
+    name == "rt.vec_s32x8z" or name == "rt.vec_s32x8hz" or name == "rt.vec_s32x8bz"
+
+fn gen_s32x8_kernel(mut a Asm, name str)
+    # As `s32_key`: 2 singles, 0 half precision, 1 bfloat16.
+    kf := match name
+        "rt.vec_s32x8z" => 2
+        "rt.vec_s32x8hz" => 0
+        _ => 1
+    w := s32_kw(kf)
+    saved := [RBX, RBP, 12, 13, 14, 15]
+    for r in saved
+        a.push(r)
+    a.mov_rm(R9, at(RDI, 128))
+    a.lea(R10, at_index(R9, R9, 2, 0))
+    a.mov_rm(12, at(RDI, 32))
+    a.mov_rm(RCX, at(RDI, 40))
+    a.mov_rm(RAX, at(RDI, 48))
+    a.mov_rm(RDX, at(RDI, 56))
+    a.shift_ri("shl", RDX, if w == 4 then 2 else 1)
+    a.alu_rr("xor", RSI, RSI)
+    a.mov_rm(RBP, at(RDI, 104))
+    l_group := a.label()
+    l_near := a.label()
+    l_kept := a.label()
+    l_go := a.label()
+    l_four := a.label()
+    l_rest := a.label()
+    l_one := a.label()
+    l_done := a.label()
+    l_tree := a.label()
+    l_next := a.label()
+    a.bind(l_group)
+    a.lea(13, at_index(12, RCX, 1, 0))
+    a.lea(14, at_index(13, RCX, 1, 0))
+    a.mov_rm(R8, at(RDI, 0))
+    a.lea(R11, at_index(R8, R9, 4, 0))
+    # Some lines of the same three keys' next slice or chunk come into the second cache.
+    a.mov_rm(RBX, at(RDI, 152))
+    a.test_rr(RBX, RBX)
+    a.jcc(CC_E, l_near)
+    for b in 0..3
+        for l in 0..S32X8_AHEAD
+            a.prefetch(at_index(12 + b, RBX, 1, 64 * l), 2)
+    a.bind(l_near)
+    # The partial sums start at zero, or with `mode` bit 1 from the buffers.
+    a.mov_rm(RBX, at(RDI, 112))
+    a.test_ri(RBX, 1)
+    a.jcc(CC_NE, l_kept)
+    for k in 4..28
+        a.zpxord(k, k, k)
+    a.jmp(l_go)
+    a.bind(l_kept)
+    a.mov_rm(RBX, at(RDI, 144))
+    for k in 0..12
+        a.zload(4 + k, at(RBP, 64 * k))
+        a.zload(16 + k, at_index(RBP, RBX, 1, 64 * k))
+    a.bind(l_go)
+    a.alu_rr("xor", 15, 15)
+    # Two blocks of 16 numbers a turn while two are left, then one.
+    a.lea(RBX, at(RDX, -32 * w))
+    a.alu_rr("cmp", 15, RBX)
+    a.jcc(CC_G, l_rest)
+    a.bind(l_four)
+    for u in 0..2
+        s32x8_block(mut a, 16 * u, kf)
+    a.alu_ri("add", R8, 128)
+    a.alu_ri("add", R11, 128)
+    a.alu_ri("add", 15, 32 * w)
+    a.alu_rr("cmp", 15, RBX)
+    a.jcc(CC_LE, l_four)
+    a.bind(l_rest)
+    a.alu_rr("cmp", 15, RDX)
+    a.jcc(CC_GE, l_done)
+    a.bind(l_one)
+    s32x8_block(mut a, 0, kf)
+    a.alu_ri("add", R8, 64)
+    a.alu_ri("add", R11, 64)
+    a.alu_ri("add", 15, 16 * w)
+    a.alu_rr("cmp", 15, RDX)
+    a.jcc(CC_L, l_one)
+    a.bind(l_done)
+    # `mode` bit 2 keeps the partial sums and writes nothing else.
+    a.mov_rm(RBX, at(RDI, 112))
+    a.test_ri(RBX, 2)
+    a.jcc(CC_E, l_tree)
+    a.mov_rm(RBX, at(RDI, 144))
+    for k in 0..12
+        a.zstore(at(RBP, 64 * k), 4 + k)
+        a.zstore(at_index(RBP, RBX, 1, 64 * k), 16 + k)
+    a.jmp(l_next)
+    a.bind(l_tree)
+    a.mov_rm(RBX, at(RDI, 64))
+    a.alu_rr("add", RBX, RSI)
+    for k in 0..24
+        # `att32_tree`, as `gen_s32z_kernel` has it.
+        a.zmov(0, 4 + k)
+        a.zhigh(1, 4 + k)
+        a.vex256_rr(0, 1, 88, 0, 0, 1)
+        a.vextractf128_hi(1, 0)
+        a.vex_rr(0, 1, 0, 88, 0, 0, 1)
+        a.vex_rr(0, 1, 0, 18, 1, 1, 0)
+        a.vex_rr(0, 1, 0, 88, 0, 0, 1)
+        a.vex_rr(2, 1, 0, 22, 1, 0, 0)
+        a.vss_rrr("fadd", 0, 0, 1)
+        a.vex_rm(2, 1, 0, 89, 0, 0, at(RDI, 96), 0)
+        a.vcvtss2sd(0, 0, 0)
+        a.vmovsd_mr(at(RBX, 8 * (k % 3)), 0)
+        if k % 3 == 2
+            a.alu_rm("add", RBX, at(RDI, 136))
+    a.bind(l_next)
+    a.alu_ri("add", RSI, 24)
+    a.lea(12, at_index(14, RCX, 1, 0))
+    a.alu_ri("add", RBP, 768)
+    a.alu_ri("sub", RAX, 1)
+    a.jcc(CC_NE, l_group)
+    for i in 0..saved.len()
+        a.pop(saved[saved.len() - 1 - i])
+    a.vzeroupper()
+    a.ret()
+
+## Sixteen numbers from `n` past the position: the three keys' widened, then each head's fused into its three sums.
+fn s32x8_block(mut a Asm, n int, kf int)
+    w := s32_kw(kf)
+    for b in 0..3
+        m := at_index(12 + b, 15, 1, w * n)
+        if kf == 2
+            a.zload(b, m)
+        elif kf == 1
+            a.zpmovzxwd_m(b, m)
+            a.zpslld_i(b, b, 16)
+        else
+            a.zcvtph2ps_m(b, m)
+    for i in 0..8
+        h := if i < 4 then R8 else R11
+        m := match i % 4
+            0 => at(h, 4 * n)
+            1 => at_index(h, R9, 1, 4 * n)
+            2 => at_index(h, R9, 2, 4 * n)
+            _ => at_index(h, R10, 1, 4 * n)
+        a.zload(3, m)
+        for b in 0..3
+            a.zfmadd231ps(4 + 3 * i + b, 3, b)
