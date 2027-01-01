@@ -28,7 +28,7 @@ shared memory, zeroed, that the CPU and GPU both see; a non-positive size is a
 is whether two `Buffer` values are the same device buffer. `b.discard()` is
 `b.release()` that also gives the memory back where a prepared command buffer
 that will not run (`Device.prepare`) still names `b`.
-*(ADR 1319, ADR 1904)*
+*(ADR 1319, ADR 1913)*
 
 **std.gpu.4** — `Device.pipeline(source, entry) Pipeline ! GpuError` compiles
 the MSL `source` and makes a pipeline of its kernel `entry`. A compile error,
@@ -627,7 +627,7 @@ files of the Llama family, else `i` and `i + cfg.hd / 2`, so either kind of file
 steps and passes after it give the numbers of a decoder opened with `maxn`. It makes one buffer at a time and gives the old one
 back, and after a `GpuError` the decoder is good for the positions it had. Copies of the decoder made before it are not used
 afterwards (`Prefiller.grow`, std.gpu.51, grows both). `Decoder.only(ls)` is the decoder of the layers `ls` alone with the same
-norm and head, over the same buffers: it checks a model's kernels at the cost of a few layers. *(ADR 1438, ADR 1904)*
+norm and head, over the same buffers: it checks a model's kernels at the cost of a few layers. *(ADR 1438, ADR 1913)*
 
 **std.gpu.47** — *(experimental)* The products of a token are the fused product of `Kernels32.product` (std.gpu.21, std.gpu.37)
 in the layout measured best on the M2 (ADR 1369): 4 threads a row and 8 rows a threadgroup for a row of at most 32 groups; a longer
@@ -726,7 +726,7 @@ too, and the device runs the passes in the order given. On CUDA and Vulkan `subm
 tokens is cut into command buffers of two layers (`AIL_GPU_PREFILL_CHUNK=N` layers, for timing). tests/cases/std_gpu_token.ail checks a tree's tokens against its
 branches as chains, a step after `keep` against the step after the chain, and the token after passes that were submitted
 against the same passes run; tests/cases/std_gpu_token_grow.ail checks grown caches, `pairs` and `Decoder.only`. *(ADR 1438,
-ADR 1487, ADR 1552, ADR 1904)*
+ADR 1487, ADR 1552, ADR 1913)*
 
 **std.gpu.52** — *(experimental)* The fast float mode: `TokenCfg.planes` 0 makes `Decoder.step` run each 4-bit product with
 `quant.gemv_u4f_job` (`tools/gpu/msl/gemv.h`), which dequantises the weights in registers (`scale * nibble + bias`, half or
