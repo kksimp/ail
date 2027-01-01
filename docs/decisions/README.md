@@ -1635,3 +1635,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1900](1900-starter-projects.md) | `ail new --tool\|--web\|--app` starters, `-` in a name, and `ail run` naming the window host (tool.new.7, std.app.10) *(delegated)* | Accepted | 2026-12-31 |
 | [1901](1901-build-cache-size-limit.md) | The build cache keeps its 64 most recently used programs up to 1 GiB in all, and clears what killed builds left (native.build.5) *(delegated)* | Accepted | 2026-12-31 |
 | [1902](1902-gfx3d-picture-stays-while-resized.md) | A 3-D view that is resized keeps its old picture on screen until the first one of the new size is there: `viewoff` with `"keep":true` (std.gfx3d.35) *(delegated)* | Accepted | 2027-01-01 |
+| [1903](1903-a-quarter-of-the-pool-marks.md) | Native low-pause: beside a quiet pool the first quarter of the workers mark, at least three, and every idle one once the mark falls behind (amends 1764) *(delegated)* | Accepted | 2027-01-01 |
