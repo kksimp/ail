@@ -11116,6 +11116,450 @@ pub fn occlusion_blend_half_fragment_words() List[int]
     m.op(56, [])
     finish(m)
 
+# ---- The light of what is near (std.gfx3d.93) ----
+
+## The color of the picture's texel `x`, `y`, of one sample.
+fn crease_color(mut m Module, c Crease, of int, x int, y int) int
+    held := emit(mut m, 61, c.sampled_t, [of])
+    image := emit(mut m, 100, c.image_t, [held])
+    texel := emit(mut m, 95, c.v4, [image, emit(mut m, 80, c.iv2, [x, y]), 0x2, c.c0])
+    emit(mut m, 79, c.v3, [texel, texel, 0, 1, 2])
+
+## `crease_fetch` of the red of another picture of one sample.
+fn crease_depth(mut m Module, c Crease, of int, x int, y int) int
+    held := emit(mut m, 61, c.sampled_t, [of])
+    image := emit(mut m, 100, c.image_t, [held])
+    texel := emit(mut m, 95, c.v4, [image, emit(mut m, 80, c.iv2, [x, y]), 0x2, c.c0])
+    emit(mut m, 81, c.float_t, [texel, 0])
+
+## The fragment shader that writes, for every second pixel each way, how much
+## brighter it comes out by what is near it (std.gfx3d.93), as
+## `std.gfx3d.soft` computes `near_gain`. The depths
+## `occlusion_depth_fragment_words` wrote are at set 0 and the picture's colors
+## at set 1, each at binding 0. The push constants are `Scene.near_block`.
+pub fn near_gather_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    colors := m.id()
+    c := crease_start(mut m, entry, false, marks: [[71, colors, 34, 1], [71, colors, 33, 0]])
+    m.op(59, [c.sampled_ptr, colors, 0])
+    half := crease_float(mut m, c, 0x3F000000)
+    two := crease_float(mut m, c, 0x40000000)
+    four := crease_float(mut m, c, 0x40800000)
+    quarter := crease_float(mut m, c, 0x3E800000)
+    sixteenth := crease_float(mut m, c, 0x3D800000)
+    tiny := crease_float(mut m, c, 0x1E3CE508)
+    turning := crease_float(mut m, c, 0x3FC90FDB)
+    widest := crease_float(mut m, c, float_bits32(gfx3d.NEAR_REACH))
+    fall := crease_float(mut m, c, float_bits32(gfx3d.HORIZON_FALL))
+    least := crease_float(mut m, c, float_bits32(gfx3d.HORIZON_LEAST))
+    level := crease_float(mut m, c, float_bits32(gfx3d.NEAR_FLAT))
+    c2 := crease_int(mut m, c, 2)
+    c3 := crease_int(mut m, c, 3)
+    c4 := crease_int(mut m, c, 4)
+    c5 := crease_int(mut m, c, 5)
+    c15 := crease_int(mut m, c, 15)
+    places := [crease_float(mut m, c, float_bits32(j.to_float())) for j in 0..gfx3d.NEAR_STEPS]
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    back := emit(mut m, 61, c.mat4, [emit(mut m, 65, c.push_mat4, [c.push, c.c0])])
+    how := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c0])])
+    light := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c1])])
+    radius := emit(mut m, 81, c.float_t, [how, 0])
+    share := emit(mut m, 81, c.float_t, [how, 1])
+    width := emit(mut m, 81, c.float_t, [how, 2])
+    height := emit(mut m, 81, c.float_t, [how, 3])
+    sizes := [emit(mut m, 136, c.float_t, [two, width]), emit(mut m, 136, c.float_t, [two, height])]
+    last_x := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [width]), c.c1])
+    last_y := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [height]), c.c1])
+    gamma := emit(mut m, 81, c.float_t, [light, 1])
+    powers := emit(mut m, 80, c.v3, [gamma, gamma, gamma])
+    bright := emit(mut m, 136, c.float_t, [c.one, emit(mut m, 81, c.float_t, [light, 2])])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    own_x := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])])
+    own_y := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])])
+    # OpSMin is 39, SClamp 45: the pixel this texel stands for.
+    x := emit(mut m, 12, c.int_t, [c.glsl, 39, emit(mut m, 132, c.int_t, [own_x, c2]), last_x])
+    y := emit(mut m, 12, c.int_t, [c.glsl, 39, emit(mut m, 132, c.int_t, [own_y, c2]), last_y])
+    cx := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [x]), half])
+    cy := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [y]), half])
+    d := crease_fetch(mut m, c, false, x, y)
+    p := crease_place(mut m, c, back, sizes, cx, cy, d)
+    beside := crease_place(mut m, c, back, sizes, emit(mut m, 129, c.float_t, [cx, c.one]), cy, d)
+    per := emit(mut m, 12, c.float_t, [c.glsl, 66, emit(mut m, 131, c.v3, [beside, p])])
+    reach := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        37,
+        emit(mut m, 136, c.float_t, [radius, emit(mut m, 12, c.float_t, [c.glsl, 40, per, tiny])]),
+        widest,
+    ])
+    fade := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        43,
+        emit(mut m, 136, c.float_t, [emit(mut m, 131, c.float_t, [reach, two]), four]),
+        c.zero,
+        c.one,
+    ])
+    # The neighbors each way; one past the picture's edge counts as far off.
+    mut near := List[int]()
+    for dx, dy in [(-1, 0), (1, 0), (0, -1), (0, 1)]
+        nx := if dx < 0
+            emit(mut m, 130, c.int_t, [x, c.c1])
+        elif dx > 0
+            emit(mut m, 128, c.int_t, [x, c.c1])
+        else
+            x
+        ny := if dy < 0
+            emit(mut m, 130, c.int_t, [y, c.c1])
+        elif dy > 0
+            emit(mut m, 128, c.int_t, [y, c.c1])
+        else
+            y
+        inside := if dx < 0
+            emit(mut m, 173, c.bool_t, [x, c.c0])
+        elif dx > 0
+            emit(mut m, 177, c.bool_t, [x, last_x])
+        elif dy < 0
+            emit(mut m, 173, c.bool_t, [y, c.c0])
+        else
+            emit(mut m, 177, c.bool_t, [y, last_y])
+        held := crease_fetch(
+            mut m,
+            c,
+            false,
+            emit(mut m, 12, c.int_t, [c.glsl, 45, nx, c.c0, last_x]),
+            emit(mut m, 12, c.int_t, [c.glsl, 45, ny, c.c0, last_y]),
+        )
+        near.push(emit(mut m, 169, c.float_t, [inside, held, two]))
+    mut sides := List[int]()
+    for k in 0..4
+        gap := emit(mut m, 131, c.float_t, [near[k], d])
+        sides.push(emit(mut m, 12, c.float_t, [c.glsl, 4, gap]))
+    across := crease_pick(
+        mut m,
+        c,
+        emit(mut m, 184, c.bool_t, [sides[0], sides[1]]),
+        emit(mut m, 131, c.v3, [p, crease_place(
+            mut m,
+            c,
+            back,
+            sizes,
+            emit(mut m, 131, c.float_t, [cx, c.one]),
+            cy,
+            near[0],
+        )]),
+        emit(mut m, 131, c.v3, [
+            crease_place(
+                mut m,
+                c,
+                back,
+                sizes,
+                emit(mut m, 129, c.float_t, [cx, c.one]),
+                cy,
+                near[1],
+            ),
+            p,
+        ]),
+    )
+    along := crease_pick(
+        mut m,
+        c,
+        emit(mut m, 184, c.bool_t, [sides[2], sides[3]]),
+        emit(mut m, 131, c.v3, [p, crease_place(
+            mut m,
+            c,
+            back,
+            sizes,
+            cx,
+            emit(mut m, 131, c.float_t, [cy, c.one]),
+            near[2],
+        )]),
+        emit(mut m, 131, c.v3, [
+            crease_place(
+                mut m,
+                c,
+                back,
+                sizes,
+                cx,
+                emit(mut m, 129, c.float_t, [cy, c.one]),
+                near[3],
+            ),
+            p,
+        ]),
+    )
+    turned := emit(mut m, 12, c.v3, [c.glsl, 68, along, across])
+    size := emit(mut m, 12, c.float_t, [c.glsl, 66, turned])
+    n := emit(mut m, 142, c.v3, [turned, emit(mut m, 136, c.float_t, [c.one, emit(
+        mut m,
+        12,
+        c.float_t,
+        [c.glsl, 40, size, tiny],
+    )])])
+    # Which of sixteen angles, and `gfx3d.horizon_start`.
+    low_x := emit(mut m, 199, c.int_t, [own_x, c3])
+    low_y := emit(mut m, 199, c.int_t, [own_y, c3])
+    turn_n := emit(mut m, 128, c.int_t, [emit(mut m, 132, c.int_t, [low_x, c4]), low_y])
+    first := emit(mut m, 133, c.float_t, [
+        emit(mut m, 133, c.float_t, [emit(mut m, 111, c.float_t, [turn_n]), sixteenth]),
+        turning,
+    ])
+    start_n := emit(mut m, 199, c.int_t, [emit(mut m, 132, c.int_t, [turn_n, c5]), c15])
+    start := emit(mut m, 133, c.float_t, [
+        emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [start_n]), c.one]),
+        sixteenth,
+    ])
+    span := emit(mut m, 133, c.float_t, [fall, radius])
+    nothing := emit(mut m, 80, c.v3, [c.zero, c.zero, c.zero])
+    mut got := nothing
+    for side in 0..4
+        angle := if side == 0 then first else emit(mut m, 129, c.float_t, [first, emit(
+            mut m,
+            133,
+            c.float_t,
+            [places[side], turning],
+        )])
+        ax := emit(mut m, 12, c.float_t, [c.glsl, 14, angle])
+        ay := emit(mut m, 12, c.float_t, [c.glsl, 13, angle])
+        mut top := c.zero
+        for j in 0..gfx3d.NEAR_STEPS
+            part := emit(mut m, 133, c.float_t, [
+                emit(mut m, 129, c.float_t, [places[j], start]),
+                quarter,
+            ])
+            t := emit(mut m, 12, c.float_t, [
+                c.glsl,
+                40,
+                emit(mut m, 133, c.float_t, [reach, emit(mut m, 133, c.float_t, [part, part])]),
+                least,
+            ])
+            fx := emit(mut m, 129, c.float_t, [cx, emit(mut m, 133, c.float_t, [ax, t])])
+            fy := emit(mut m, 129, c.float_t, [cy, emit(mut m, 133, c.float_t, [ay, t])])
+            tx := emit(mut m, 110, c.int_t, [emit(mut m, 12, c.float_t, [c.glsl, 8, fx])])
+            ty := emit(mut m, 110, c.int_t, [emit(mut m, 12, c.float_t, [c.glsl, 8, fy])])
+            within := emit(mut m, 167, c.bool_t, [
+                emit(mut m, 167, c.bool_t, [
+                    emit(mut m, 175, c.bool_t, [tx, c.c0]),
+                    emit(mut m, 175, c.bool_t, [ty, c.c0]),
+                ]),
+                emit(mut m, 167, c.bool_t, [
+                    emit(mut m, 179, c.bool_t, [tx, last_x]),
+                    emit(mut m, 179, c.bool_t, [ty, last_y]),
+                ]),
+            ])
+            there_x := emit(mut m, 12, c.int_t, [c.glsl, 45, tx, c.c0, last_x])
+            there_y := emit(mut m, 12, c.int_t, [c.glsl, 45, ty, c.c0, last_y])
+            held := crease_fetch(mut m, c, false, there_x, there_y)
+            there := emit(mut m, 169, c.float_t, [within, held, c.one])
+            mid_x := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [tx]), half])
+            mid_y := emit(mut m, 129, c.float_t, [emit(mut m, 111, c.float_t, [ty]), half])
+            seen := emit(mut m, 131, c.v3, [
+                crease_place(mut m, c, back, sizes, mid_x, mid_y, there),
+                p,
+            ])
+            far := emit(mut m, 12, c.float_t, [c.glsl, 66, seen])
+            close := emit(mut m, 12, c.float_t, [
+                c.glsl,
+                43,
+                emit(mut m, 136, c.float_t, [emit(mut m, 131, c.float_t, [radius, far]), span]),
+                c.zero,
+                c.one,
+            ])
+            high := emit(mut m, 133, c.float_t, [
+                emit(mut m, 12, c.float_t, [
+                    c.glsl,
+                    40,
+                    emit(mut m, 131, c.float_t, [
+                        emit(mut m, 136, c.float_t, [
+                            emit(mut m, 148, c.float_t, [seen, n]),
+                            emit(mut m, 12, c.float_t, [c.glsl, 40, far, tiny]),
+                        ]),
+                        level,
+                    ]),
+                    c.zero,
+                ]),
+                close,
+            ])
+            rises := emit(mut m, 167, c.bool_t, [
+                emit(mut m, 167, c.bool_t, [
+                    emit(mut m, 184, c.bool_t, [there, c.one]),
+                    emit(mut m, 186, c.bool_t, [far, c.zero]),
+                ]),
+                emit(mut m, 186, c.bool_t, [high, top]),
+            ])
+            color := emit(mut m, 12, c.v3, [
+                c.glsl,
+                26,
+                crease_color(mut m, c, colors, there_x, there_y),
+                powers,
+            ])
+            gain := emit(mut m, 169, c.float_t, [
+                rises,
+                emit(mut m, 131, c.float_t, [
+                    emit(mut m, 133, c.float_t, [high, high]),
+                    emit(mut m, 133, c.float_t, [top, top]),
+                ]),
+                c.zero,
+            ])
+            got = emit(mut m, 129, c.v3, [got, emit(mut m, 142, c.v3, [color, gain])])
+            top = emit(mut m, 169, c.float_t, [rises, high, top])
+    got = emit(mut m, 142, c.v3, [got, bright])
+    own := emit(mut m, 12, c.v3, [c.glsl, 26, crease_color(mut m, c, colors, x, y), powers])
+    most := emit(mut m, 133, c.float_t, [
+        emit(mut m, 12, c.float_t, [c.glsl, 40, emit(mut m, 81, c.float_t, [own, 0]), emit(
+            mut m,
+            12,
+            c.float_t,
+            [c.glsl, 40, emit(mut m, 81, c.float_t, [own, 1]), emit(mut m, 81, c.float_t, [own, 2])],
+        )]),
+        bright,
+    ])
+    much := emit(mut m, 136, c.float_t, [
+        emit(mut m, 133, c.float_t, [emit(mut m, 133, c.float_t, [share, quarter]), fade]),
+        emit(mut m, 12, c.float_t, [c.glsl, 40, emit(mut m, 81, c.float_t, [light, 0]), most]),
+    ])
+    ones := emit(mut m, 80, c.v3, [c.one, c.one, c.one])
+    undo := emit(mut m, 136, c.float_t, [c.one, gamma])
+    e := emit(mut m, 12, c.v3, [
+        c.glsl,
+        37,
+        emit(mut m, 131, c.v3, [
+            emit(mut m, 12, c.v3, [
+                c.glsl,
+                26,
+                emit(mut m, 129, c.v3, [ones, emit(mut m, 142, c.v3, [got, much])]),
+                emit(mut m, 80, c.v3, [undo, undo, undo]),
+            ]),
+            ones,
+        ]),
+        ones,
+    ])
+    # A surface, a pixel of some width, and a reach of more than two pixels.
+    worth := emit(mut m, 167, c.bool_t, [
+        emit(mut m, 167, c.bool_t, [
+            emit(mut m, 184, c.bool_t, [d, c.one]),
+            emit(mut m, 186, c.bool_t, [per, c.zero]),
+        ]),
+        emit(mut m, 167, c.bool_t, [
+            emit(mut m, 186, c.bool_t, [fade, c.zero]),
+            emit(mut m, 186, c.bool_t, [size, c.zero]),
+        ]),
+    ])
+    out := crease_pick(mut m, c, worth, e, nothing)
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [
+        emit(mut m, 81, c.float_t, [out, 0]),
+        emit(mut m, 81, c.float_t, [out, 1]),
+        emit(mut m, 81, c.float_t, [out, 2]),
+        c.zero,
+    ])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The fragment shader that writes for each pixel the mean of the 4 by 4 gains
+## around it that lie at its distance (std.gfx3d.93), which the pipeline's
+## blending adds to the frame as that share of itself. The gains are at set 0
+## and the depths at set 1, each at binding 0.
+pub fn near_apply_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    depths := m.id()
+    c := crease_start(mut m, entry, false, marks: [[71, depths, 34, 1], [71, depths, 33, 0]])
+    m.op(59, [c.sampled_ptr, depths, 0])
+    c2 := crease_int(mut m, c, 2)
+    minus := crease_int(mut m, c, 0xFFFFFFFF)
+    fiftieth := crease_float(mut m, c, 0x3CA3D70A)
+    tiny := crease_float(mut m, c, 0x1E3CE508)
+    steps := [minus, c.c0, c.c1, c2]
+    m.op(54, [c.void_t, entry, 0, c.fn_t])
+    m.op(248, [m.id()])
+    how := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c.c0])])
+    curve := emit(mut m, 61, c.v4, [emit(mut m, 65, c.push_v4, [c.push, c.c1, c2])])
+    bend_b := emit(mut m, 81, c.float_t, [curve, 2])
+    bend_d := emit(mut m, 81, c.float_t, [curve, 3])
+    at := emit(mut m, 61, c.v4, [c.coord])
+    own_at := [
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])]),
+        emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])]),
+    ]
+    mut places := List[List[int]]()
+    for axis in 0..2
+        # (size - 1) / 2, the last texel of the gains.
+        last := emit(mut m, 135, c.int_t, [
+            emit(mut m, 130, c.int_t, [
+                emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [how, axis + 2])]),
+                c.c1,
+            ]),
+            c2,
+        ])
+        middle := emit(mut m, 135, c.int_t, [own_at[axis], c2])
+        places.push([
+            emit(mut m, 12, c.int_t, [
+                c.glsl,
+                45,
+                emit(mut m, 128, c.int_t, [middle, step]),
+                c.c0,
+                last,
+            ])
+            for step in steps
+        ])
+    deep := crease_depth(mut m, c, depths, own_at[0], own_at[1])
+    own := emit(mut m, 136, c.float_t, [emit(mut m, 133, c.float_t, [bend_b, deep]), emit(
+        mut m,
+        129,
+        c.float_t,
+        [c.one, emit(mut m, 133, c.float_t, [bend_d, deep])],
+    )])
+    mut sum := emit(mut m, 80, c.v3, [c.zero, c.zero, c.zero])
+    mut total := c.zero
+    for row in places[1]
+        for column in places[0]
+            there := crease_depth(
+                mut m,
+                c,
+                depths,
+                emit(mut m, 132, c.int_t, [column, c2]),
+                emit(mut m, 132, c.int_t, [row, c2]),
+            )
+            far := emit(mut m, 136, c.float_t, [emit(mut m, 133, c.float_t, [bend_b, there]), emit(
+                mut m,
+                129,
+                c.float_t,
+                [c.one, emit(mut m, 133, c.float_t, [bend_d, there])],
+            )])
+            # gfx3d.shaft_fit, and nothing for a texel with no surface.
+            fit := emit(mut m, 169, c.float_t, [
+                emit(mut m, 184, c.bool_t, [there, c.one]),
+                emit(mut m, 136, c.float_t, [c.one, emit(mut m, 129, c.float_t, [
+                    emit(mut m, 133, c.float_t, [fiftieth, own]),
+                    emit(mut m, 12, c.float_t, [c.glsl, 4, emit(mut m, 131, c.float_t, [own, far])]),
+                ])]),
+                c.zero,
+            ])
+            sum = emit(mut m, 129, c.v3, [sum, emit(mut m, 142, c.v3, [
+                crease_color(mut m, c, c.picture, column, row),
+                fit,
+            ])])
+            total = emit(mut m, 129, c.float_t, [total, fit])
+    fits := emit(mut m, 167, c.bool_t, [
+        emit(mut m, 184, c.bool_t, [deep, c.one]),
+        emit(mut m, 186, c.bool_t, [total, c.zero]),
+    ])
+    mean := emit(mut m, 142, c.v3, [sum, emit(mut m, 136, c.float_t, [c.one, emit(
+        mut m,
+        12,
+        c.float_t,
+        [c.glsl, 40, total, tiny],
+    )])])
+    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [
+        emit(mut m, 169, c.float_t, [fits, emit(mut m, 81, c.float_t, [mean, 0]), c.zero]),
+        emit(mut m, 169, c.float_t, [fits, emit(mut m, 81, c.float_t, [mean, 1]), c.zero]),
+        emit(mut m, 169, c.float_t, [fits, emit(mut m, 81, c.float_t, [mean, 2]), c.zero]),
+        c.zero,
+    ])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
 # ---- Shafts of light (std.gfx3d.62) ----
 
 ## The fragment shader that writes, for each texel of the small picture, what
