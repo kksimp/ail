@@ -2843,6 +2843,22 @@ SHADERS := """
         if (f.flags.y > 0.5) seen = seen.bgr;
         return float4(seen, c.a);
     }
+    // Soft particles (std.gfx3d.156): `fade` is (soft, the depth curve's
+    // two numbers, 0), `deep` the solid items' depths. gfx3d.soft_share.
+    fragment float4 particle_soft_f(P in [[stage_in]],
+                                    constant Frame& f [[buffer(0)]],
+                                    constant float4& fade [[buffer(1)]],
+                                    texture2d<float> picture [[texture(1)]],
+                                    texture2d<float> deep [[texture(2)]],
+                                    sampler smooth [[sampler(0)]]) \{
+        float4 c = picture.sample(smooth, in.uv) * in.color;
+        float3 seen = c.rgb * in.fog.w + in.fog.rgb;
+        if (f.flags.y > 0.5) seen = seen.bgr;
+        float back = deep.read(uint2(in.pos.xy)).x;
+        float gap = fade.y * back / (1.0 + fade.z * back)
+                    - fade.y * in.pos.z / (1.0 + fade.z * in.pos.z);
+        return float4(seen, c.a * saturate(gap / fade.x));
+    }
     // Rain in the air (std.gfx3d.116): one strip of four points a streak, as
     // gfx3d.rain_drop. b is Scene.rain_block, with 1 at 63 to swap the red
     // and blue channels.
@@ -4320,6 +4336,10 @@ pub struct Metal
     ## buffer of their records, made for the first frame with any (std.gfx3d.40).
     flake_over int
     flake_add int
+    ## The same for particles that fade where they meet a surface, made when
+    ## first needed (std.gfx3d.156).
+    soft_over int = 0
+    soft_add int = 0
     ## The rain's pipeline (std.gfx3d.116), made for the first frame with any,
     ## or by `prepare`.
     shower int
@@ -5198,8 +5218,14 @@ fn rain_pipeline(device int, library int) int ! MetalError
 
 ## The pipeline of particles: blended by their alpha over what is behind, or
 ## added to it; the frame's alpha stays.
-fn particle_pipeline(device int, library int, add bool) int ! MetalError
-    blended_pipeline(device, library, "particle_v", "particle_f", add)
+fn particle_pipeline(device int, library int, add bool, soft bool = false) int ! MetalError
+    blended_pipeline(
+        device,
+        library,
+        "particle_v",
+        if soft then "particle_soft_f" else "particle_f",
+        add,
+    )
 
 ## A pipeline of 4 samples that writes color by its alpha, with the functions
 ## `vertex_name` and `fragment_name`.
@@ -5749,6 +5775,12 @@ fn Metal.sparks_ready(mut self) ! MetalError
     if self.flake_over == 0
         self.flake_over = particle_pipeline(self.device, self.passes, false)?
         self.flake_add = particle_pipeline(self.device, self.passes, true)?
+
+## Makes the soft particles' pipelines when first needed.
+fn Metal.soft_ready(mut self) ! MetalError
+    if self.soft_over == 0
+        self.soft_over = particle_pipeline(self.device, self.passes, false, soft: true)?
+        self.soft_add = particle_pipeline(self.device, self.passes, true, soft: true)?
 
 ## Copies the frame's particle records to a buffer the GPU reads.
 fn Metal.hold_sparks(mut self) ! MetalError
@@ -7292,6 +7324,7 @@ fn Metal.passes_ready(mut self, scene gfx3d.Scene) ! MetalError
         or streaks
         or scene.occlusion_block(w, h) != none
         or scene.veils_meet()
+        or scene.soft_particles()
         or scene.mirror_frame != none
         or scene.light.contact_walk() > 0.0
         self.hold_creases(half: scene.occlusion_half())?
@@ -7350,6 +7383,8 @@ fn Metal.scene_ready(mut self, mut wanted List[(int, int)], scene gfx3d.Scene) !
         self.bent_ready()?
     if scene.particles.len() > 0
         self.sparks_ready()?
+    if scene.soft_particles()
+        self.soft_ready()?
     self.passes_ready(scene)?
     if scene.fallen() > 0 and self.shower == 0
         self.shower = rain_pipeline(self.device, self.passes)?
@@ -8711,11 +8746,19 @@ fn Metal.encode_parts(
                     msg3(enc, "setFragmentBytes:length:atIndex:", ptr, FRAME_FLOATS * 4, 0)
                     pool_give(self.spare, facing, 32)
                 group := self.swarm.groups[part.group]
-                msg1(
-                    enc,
-                    "setRenderPipelineState:",
-                    if group.add then self.flake_add else self.flake_over,
-                )
+                # Their depths are written out before any part is drawn.
+                soft := group.soft > 0.0 and self.soft_over != 0
+                mut pso := if group.add then self.flake_add else self.flake_over
+                if soft
+                    pso = if group.add then self.soft_add else self.soft_over
+                msg1(enc, "setRenderPipelineState:", pso)
+                if soft
+                    curve := scene.camera.depth_curve()
+                    fade := pool_take(self.spare, 16)
+                    put_floats(fade, [group.soft, curve.0, curve.1, 0.0])
+                    msg3(enc, "setFragmentBytes:length:atIndex:", address(fade), 16, 1)
+                    msg2(enc, "setFragmentTexture:atIndex:", self.deep, 2)
+                    pool_give(self.spare, fade, 16)
                 self.bind_texture(enc, group.texture, 1)
                 msg3(
                     enc,
@@ -9096,6 +9139,7 @@ fn Metal.run(
         or hazy
         or self.heaped(scene)
         or scene.veils_meet()
+        or scene.soft_particles()
         or (late and not self.lately)
     depths_after := late and not owed
     # Only the trip itself, for measuring: no pass between reads anything.
@@ -9228,6 +9272,8 @@ fn Metal.run(
     # see-through items (std.gfx3d.152).
     scene.swarm_into(mut self.swarm)
     self.hold_sparks()?
+    if scene.soft_particles()
+        self.soft_ready()?
     plan := scene.plan_kept(
         mut self.places[0],
         self.order,

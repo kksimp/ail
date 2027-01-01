@@ -1,0 +1,41 @@
+## Soft particles (std.gfx3d.156): a particle fades where it comes up to a
+## surface, in the software renderer and on a GPU alike.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.spirv
+
+fn scene(wall int, soft_by float, add bool) gfx3d.Scene
+    camera := gfx3d.orbit(gfx3d.v3(0.0, 0.0, 0.0), 5.0, 0.0, 0.0, 50.0, 1.0)
+    wall_item := gfx3d.Instance(mesh: wall, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x0000ff)
+    mut s := gfx3d.scene(camera, [wall_item], 0x000000)
+    s.light.diffuse = 0.0
+    s.light.ambient = 1.0
+    puff := gfx3d.Particle(at: gfx3d.v3(0.0, 0.0, 0.3), size: 1.0, color: 0xff0000)
+    s.particles = [gfx3d.Particles(points: [puff], soft: soft_by, add: add)]
+    s
+
+## The red and blue of the middle pixel.
+fn middle(mut r render.Renderer, s gfx3d.Scene)(int, int) ! render.RenderError
+    seen := r.render(s, 96, 96)?
+    p := seen.pixel(48, 48)
+    ((p >> 24) & 255, (p >> 8) & 255)
+
+fn main() ! render.RenderError
+    mut cpu := render.software()
+    mut gpu := render.open()
+    wall := cpu.add_mesh(gfx3d.box(4.0, 4.0, 0.2))
+    there := gpu.add_mesh(gfx3d.box(4.0, 4.0, 0.2))
+    print("soft asked for: {scene(wall, 0.4, false).soft_particles()} {scene(wall, 0.0, false).soft_particles()}")
+    # The particle is 0.2 in front of the wall's face: of 0.4, half shows.
+    for add in [false, true]
+        for soft_by in [0.0, 0.1, 0.4, 2.0]
+            r1, b1 := middle(mut cpu, scene(wall, soft_by, add))?
+            r2, b2 := middle(mut gpu, scene(there, soft_by, add))?
+            near := (r1 - r2).abs() <= 3 and (b1 - b2).abs() <= 3
+            print("add {add} soft {soft_by}: red {r1} blue {b1}, the GPU the same {near}")
+    # A scene with none draws as before, after one that had them.
+    r3, _ := middle(mut gpu, scene(there, 0.0, false))?
+    print("hard again: {r3}")
+    words := spirv.particle_soft_fragment_words()
+    print("shader {words[0] == 0x07230203} {words.len() > 200}")

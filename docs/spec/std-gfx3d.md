@@ -398,7 +398,8 @@ the camera, in its `color` and `alpha` times its group's `texture` (color and
 alpha), unlit, hidden by nearer surfaces and hiding none. A group's particles
 are drawn farthest first, laid over what is behind by their alpha, or with `add`
 added to it times their alpha. Fog applies by the particle's center (an adding
-particle fades with it); a `grade` and shadows do not. A particle without size
+particle fades with it); a `grade` and shadows do not. A group's `soft` fades its
+particles where they meet a surface (std.gfx3d.156). A particle without size
 or alpha, or one whose center is outside the camera's near and far, is not
 drawn. *(ADR 1692)*
 
@@ -4801,6 +4802,29 @@ fn main()
         carried = carried.plus(wind.times(0.1))
         scene.blown = carried
     print(scene.blown != none)  # true
+```
+
+**std.gfx3d.156** — `Particles.soft`, 0 as at first, is a length in the world's
+units. With more than 0, at each pixel a particle of the group shows, of its
+alpha, the share that its distance to the solid surface behind is of `soft`: none
+where it meets the surface, all of it from `soft` before it, so a sheet of smoke,
+dust or mist leaves no straight edge where it enters a floor or a wall. Distances
+are along the camera's view. Where no solid surface is behind, the far plane
+counts as one. Surfaces that are see-through do not fade a particle. A negative
+`soft` counts as 0, and with a camera that has no `depth_curve` the particles stay
+hard. `Scene.soft_particles()` says whether a scene draws any; a GPU then keeps
+the frame's depths to read them, which a scene without does not pay for.
+*(ADR 1926)*
+
+```ail rules=std.gfx3d.156
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x101820)
+    dust := gfx3d.Particle(at: gfx3d.v3(0.0, 0.1, 0.0), size: 0.8, color: 0xb0a080, alpha: 0.5)
+    scene.particles = [gfx3d.Particles(points: [dust], soft: 0.3)]
+    print(scene.soft_particles())  # true
 ```
 
 **std.gfx3d.144** — A `render.Renderer` is a handle to one state: a copy of it, held in another variable, a struct or a

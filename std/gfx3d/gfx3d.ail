@@ -2263,6 +2263,9 @@ pub struct Particles
     pub points List[Particle]
     pub texture int? = none
     pub add bool = false
+    ## Over how many of the world's units a particle fades out as it comes up
+    ## to the surface behind it (std.gfx3d.156), 0 to cut it off there.
+    pub soft float = 0.0
 
 ## The bytes of one particle's record.
 pub PARTICLE_BYTES := 48
@@ -2275,6 +2278,8 @@ pub struct Sparks
     pub count int
     ## The number of its first record.
     pub first int = 0
+    ## `Particles.soft`.
+    pub soft float = 0.0
 
 ## The particles of one frame for a renderer, in lists it keeps from frame to
 ## frame (`Scene.swarm_into`).
@@ -2359,6 +2364,7 @@ pub fn Scene.swarm_into(self, mut held Swarm)
             add: group.add,
             count: held.keys.len(),
             first: first,
+            soft: group.soft.max(0.0),
         ))
 
 ## `swarm_into` in lists of its own: the records and the groups.
@@ -2366,6 +2372,19 @@ pub fn Scene.sparks(self)(List[u8], List[Sparks])
     mut held := Swarm()
     self.swarm_into(mut held)
     (held.records, held.groups)
+
+## Whether particles are drawn that fade where they meet a surface, so that
+## the frame's depths have to be kept to be read (std.gfx3d.156).
+pub fn Scene.soft_particles(self) bool
+    self.particles.any(|p| p.soft > 0.0 and p.points.len() > 0)
+        and self.camera.depth_curve().0 != 0.0
+
+## The share of a soft particle at the frame's depth `z` that shows before a
+## surface at depth `behind` (std.gfx3d.156): `curve` is the camera's
+## `depth_curve`.
+pub fn soft_share(curve (float, float), behind float, z float, soft float) float
+    gap := curve.0 * behind / (1.0 + curve.1 * behind) - curve.0 * z / (1.0 + curve.1 * z)
+    (gap / soft).max(0.0).min(1.0)
 
 ## The most places in a frame's see-through part where particles are drawn
 ## (std.gfx3d.152), the last of them after everything.
