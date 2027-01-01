@@ -50,6 +50,8 @@ A first windowed app (`ail new --app demo`, `ail run demo`) failed on a fresh v0
 - macOS: the archive carries the built `AIL App Host.app`, because building it needs Xcode's command line tools. It is
   built, signed and notarized with the rest of the Mac archive, so the released Mac archive is made on a Mac.
 - Windows: `install.ps1` builds it, with the C# compiler that is part of Windows.
+- std.audio's host goes the same way on macOS and Windows; on macOS it is signed with the audio-input entitlement.
+  `package.sh --sign` starts both signed hosts with no window and no sound.
 - Linux: not in the archive. The run's error and `ail doctor` give the command with the installed folder in it; the
   script installs gcc and the GTK 3 headers with `apt-get`.
 

@@ -74,15 +74,18 @@ for platform in $(printf '%s' "$platforms" | tr ',' ' '); do
     mkdir -p "$d/.native"
     cp "$bin" "$d/.native/ail$exe"
     chmod 755 "$d/.native/ail$exe"
-    # The macOS package carries std.app's window host: building it needs Xcode's tools, which a user may not have
-    # (ADR 1898). Only a Mac can build it, so the released macOS archive is made on one.
+    # The macOS package carries the hosts of std.app and std.audio: building them needs Xcode's tools, which a user may
+    # not have (ADR 1898). Only a Mac can build them, so the released macOS archive is made on one.
     app="$d/tools/app-host/macos/build/AIL App Host.app"
+    audio="$d/tools/audio-host/macos/build/ail-audio-host"
     if [ "$platform" = macos-arm64 ]; then
         if [ "$(uname -s)" = Darwin ]; then
             bash "$d/tools/app-host/macos/run.sh"
             [ -x "$app/Contents/MacOS/AILAppHost" ] || die "the app host was not built"
+            bash "$d/tools/audio-host/macos/run.sh"
+            [ -x "$audio" ] || die "the audio host was not built"
         else
-            echo "package: NOT for release: the macOS archive has no app host (build it on a Mac)" >&2
+            echo "package: NOT for release: the macOS archive has no app or audio host (build it on a Mac)" >&2
         fi
     fi
     if [ "$platform" = macos-arm64 ] && [ -n "$sign" ]; then
@@ -93,16 +96,29 @@ for platform in $(printf '%s' "$platforms" | tr ',' ' '); do
         codesign --force --options runtime --timestamp --sign "$sign" "$app/Contents/MacOS/ail-app-relay"
         codesign --force --options runtime --timestamp --sign "$sign" "$app"
         codesign --verify --deep --strict "$app"
+        # Recording under the hardened runtime needs its entitlement (std.audio.15).
+        cat >"$work/audio.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.device.audio-input</key><true/></dict></plist>
+PLIST
+        codesign --force --options runtime --timestamp --entitlements "$work/audio.plist" --sign "$sign" "$audio"
+        codesign --verify --strict "$audio"
         if [ -n "${NOTARY_KEY:-}" ]; then
             mkdir -p "$work/notarize"
-            cp "$d/.native/ail" "$work/notarize/"
+            cp "$d/.native/ail" "$audio" "$work/notarize/"
             cp -R "$app" "$work/notarize/"
             ditto -c -k "$work/notarize" "$work/notarize.zip"
             xcrun notarytool submit "$work/notarize.zip" --key "$NOTARY_KEY" --key-id "${NOTARY_KEY_ID:?}" \
                 --issuer "${NOTARY_ISSUER:?}" --wait --timeout 30m | tee "$work/notary.log"
             grep -q "status: Accepted" "$work/notary.log" || die "notarization wasn't accepted"
             xcrun stapler staple "$app"
+            xcrun stapler validate "$app"
+            spctl --assess --type execute -vv "$app"
         fi
+        # Both signed hosts start, with no window and no sound.
+        [ "$("$app/Contents/MacOS/AILAppHost" --check)" = ready ] || die "the signed app host does not start"
+        [ "$("$audio" --null </dev/null)" = ready ] || die "the signed audio host does not start"
     fi
     echo "$tag $commit" > "$d/tools/release/RELEASE"
     # What ./ail and ail.ps1 read to decide that the CLI needs no rebuild (ADR 1208).

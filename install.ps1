@@ -60,12 +60,13 @@ try {
     Move-Item (Join-Path $new $name) $target
     Remove-Item -Recurse -Force $new
 
-    # The window host of std.app is built here with the C# compiler that is part of Windows, so a first app starts
-    # (ADR 1898). AIL works without it; `ail doctor` shows the command to build it later.
-    $hostBuild = Join-Path $target 'tools\app-host\windows\run.ps1'
+    # The hosts of std.app and std.audio are built here with the C# compiler that is part of Windows, so a first app
+    # starts (ADR 1898). AIL works without them; `ail doctor` shows the commands to build them later.
     $ErrorActionPreference = 'Continue'
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $hostBuild
-    if ($LASTEXITCODE -ne 0) { Write-Host 'install: the window host for apps was not built (see ail doctor); everything else works' }
+    foreach ($h in 'app-host', 'audio-host') {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $target "tools\$h\windows\run.ps1")
+        if ($LASTEXITCODE -ne 0) { Write-Host "install: the $h was not built (see ail doctor); everything else works" }
+    }
     $ErrorActionPreference = 'Stop'
 
     # Only a .cmd goes on PATH: PowerShell would pick an ail.ps1 first, and the execution policy may refuse it.

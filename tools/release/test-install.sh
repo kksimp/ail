@@ -27,7 +27,10 @@ use ail new --app demo >/dev/null || fail "ail new --app demo"
 use ail test demo >/dev/null 2>&1 || fail "ail test demo"
 # The macOS archive brings std.app's window host (ADR 1898); elsewhere the message says how to build it from here.
 if [ "$(uname -s)" = Darwin ]; then
-    [ -x "$t/home/.ail/versions/$tag/tools/app-host/macos/build/AIL App Host.app/Contents/MacOS/AILAppHost" ] || fail "no app host in the macOS archive"
+    v="$t/home/.ail/versions/$tag/tools"
+    # Both start with no window and no sound.
+    [ "$("$v/app-host/macos/build/AIL App Host.app/Contents/MacOS/AILAppHost" --check)" = ready ] || fail "the macOS archive's app host does not start"
+    [ "$("$v/audio-host/macos/build/ail-audio-host" --null </dev/null)" = ready ] || fail "the macOS archive's audio host does not start"
 else
     said="$(use ail run demo 2>&1 || true)"
     case "$said" in *"bash \"$t/home/.ail/"*"/tools/app-host/linux/run.sh\""*) ;; *) fail "ail run of an app with no host says: $said" ;; esac

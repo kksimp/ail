@@ -39,8 +39,10 @@ try {
         if ($v -notlike "ail $($tag.Substring(1)) ($tag*") { Fail "ail --version says $v" }
         & $ail new hello | Out-Null; if ($LASTEXITCODE -ne 0) { Fail 'ail new hello' }
         $out = "$(& $ail run hello)"; if ($out -ne 'Hello, world!') { Fail "ail run hello printed $out" }
-        # The installer built std.app's window host, so a first app starts (ADR 1898).
-        if (-not (Test-Path -LiteralPath (Join-Path $t "inst\versions\$tag\tools\app-host\windows\build\AILAppHost.exe"))) { Fail 'no app host after the install' }
+        # The installer built the hosts of std.app and std.audio, so a first app starts (ADR 1898).
+        foreach ($h in 'app-host\windows\build\AILAppHost.exe', 'audio-host\windows\build\ail-audio-host.exe') {
+            if (-not (Test-Path -LiteralPath (Join-Path $t "inst\versions\$tag\tools\$h"))) { Fail "no $h after the install" }
+        }
         # tool.help.1: alone, each means the package here.
         Push-Location hello
         try {
