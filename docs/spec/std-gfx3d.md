@@ -769,8 +769,8 @@ A side of a lamp draws only the items whose box may reach into it:
 bits, never fewer than the box touches. With `faces`, the sides to draw of
 each lamp, `Scene.plan_kept` makes the draws so: `Run.faces` holds the sides
 that draw a run, and alike items that reach into different sides are a run for
-each side. `AIL_3D_SQUARE_CULL=0` (std.gfx3d.96) draws every one of a lamp's
-items into all six. Neither changes a pixel. *(ADR 1725, ADR 1914)*
+each side. With `split` false, as `AIL_3D_SQUARE_CULL=0` (std.gfx3d.96) has it,
+every side draws them all. Neither changes a pixel. *(ADR 1725, ADR 1914)*
 
 **std.gfx3d.59** — `PointLight.halo`, 0 by default, makes the air around a lamp
 glow, for each of the first `MAX_POINT_LIGHTS` lamps and a camera with an eye.

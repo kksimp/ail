@@ -6464,7 +6464,8 @@ pub fn Scene.plan_kept(
     casters List[int],
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
-    faces List[int]? = none,
+    faces List[int] = [],
+    split bool = true,
     rects List[float] = [],
     cuts List[Cut] = [],
 ) Plan
@@ -6479,6 +6480,7 @@ pub fn Scene.plan_kept(
         ordered: ordered,
         lamps_held: lamps_held,
         faces: faces,
+        split: split,
         rects: rects,
         cuts: cuts,
     )
@@ -6490,7 +6492,8 @@ pub fn Scene.plan_kept(
 ##
 ## With `faces`, the sides to draw of each lamp that casts shadows as
 ## `LampKeep.faces` has them, each lamp's draws say which of those draw them
-## (`Run.faces`), and a side draws only the items whose box may reach into it.
+## (`Run.faces`), and a side draws only the items whose box may reach into it;
+## without `split` all of them draw every item that reaches into any.
 pub fn Scene.plan_kept_into(
     self,
     mut plan Plan,
@@ -6501,7 +6504,8 @@ pub fn Scene.plan_kept_into(
     casters List[int],
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
-    faces List[int]? = none,
+    faces List[int] = [],
+    split bool = true,
     rects List[float] = [],
     cuts List[Cut] = [],
 )
@@ -6574,14 +6578,13 @@ pub fn Scene.plan_kept_into(
         # frame in which the same things stood around it: it gets no draws.
         if self.lamp_shadows() > 0
             points := ordered else self.lamps_in_order()
-            sides := faces else List[int]()
             nears := self.near_lamps(
                 order,
                 points,
                 held,
                 veils: true,
                 skip: lamps_held,
-                faces: sides,
+                faces: faces,
             )
             for slot in 0..self.lamp_shadows()
                 if slot < lamps_held.len() and lamps_held[slot]
@@ -6590,17 +6593,32 @@ pub fn Scene.plan_kept_into(
                 near := nears[slot]
                 mut runs := List[Run]()
                 for batch in self.batches(near, joints: joints, map: true)
-                    wanted := if slot < sides.len() then sides[slot] else 63
-                    for part in held.by_side(batch, points[slot].at, wanted, whole: faces == none)
+                    # What each side draws of it, or all of it goes to `all`.
+                    mut all := 63
+                    mut parts := List[(Batch, int)]()
+                    if split and slot < faces.len()
+                        all = held.by_side(batch, points[slot].at, faces[slot], mut parts)
+                    if parts.len() == 0
                         mut run := self.run_kept(
-                            part.0,
+                            batch,
                             joints,
                             mut plan.records,
                             mut plan.joints,
                             mut starts,
                             mut held,
                         )
-                        run.faces = part.1
+                        run.faces = all
+                        runs.push(run)
+                    for k in 0..parts.len()
+                        mut run := self.run_kept(
+                            parts[k].0,
+                            joints,
+                            mut plan.records,
+                            mut plan.joints,
+                            mut starts,
+                            mut held,
+                        )
+                        run.faces = parts[k].1
                         runs.push(run)
                 plan.lamps.push(runs)
     else
@@ -7791,15 +7809,12 @@ pub fn Places.lamp_faces(self, n int, lamp Vec3) int
         + (if z_x and xz_up and z_y and yz_up then 16 else 0)
         + (if x_z and xz_down and y_z and yz_down then 32 else 0)
 
-## `batch`, which casts for the lamp at `lamp`, as the draws of the lamp's
-## sides `wanted`, each with the sides that draw it, as bits: the batch itself
-## when all its items reach into the same of them, as one item alone does, and
-## otherwise a batch for each side with what reaches into it. Many alike things
-## around a lamp, such as a market's lanterns, are one batch, of which a side
-## needs a part. With `whole` the batch goes as it is, into all six.
-fn Places.by_side(self, batch Batch, lamp Vec3, wanted int, whole bool = false) List[(Batch, int)]
-    if whole
-        return [(batch, 63)]
+## The sides of `wanted`, as bits, that draw `batch`, which casts for the lamp
+## at `lamp`, when all its items reach into the same of them, as one item alone
+## does. Otherwise `parts` gets a batch for each side with what reaches into
+## it. Many alike things around a lamp, such as a market's lanterns, are one
+## batch, of which a side needs a part.
+fn Places.by_side(self, batch Batch, lamp Vec3, wanted int, mut parts List[(Batch, int)]) int
     mut reaches := List[int]()
     mut alike := true
     for w in 0..batch.items.len()
@@ -7807,16 +7822,16 @@ fn Places.by_side(self, batch Batch, lamp Vec3, wanted int, whole bool = false) 
         if reaches[w] != reaches[0]
             alike = false
     if alike
-        return [(batch, reaches[0])]
-    mut out := List[(Batch, int)]()
+        return reaches[0]
     for face in 0..6
         mut items := List[int]()
         for w in 0..reaches.len()
             if ((reaches[w] >> face) & 1) != 0
                 items.push(batch.items[w])
         if items.len() > 0
-            out.push((Batch(item: items[0], items: items, bends: batch.bends), 1 << face))
-    out
+            first := items[0]
+            parts.push((Batch(item: first, items: items, bends: batch.bends), 1 << face))
+    wanted
 
 ## The least and the most of `d.dot(p)` over the points `p` of item `n`'s box,
 ## as `Span.along` gives.
