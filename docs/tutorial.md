@@ -5,8 +5,9 @@
 > when something is wrong. The [spec](spec/README.md) is authoritative, and the
 > [quick reference](quick-reference.md) is the one-page cheat sheet.
 
-You need a checkout of this repository. Every command runs from its root. To run `ail` from
-anywhere, link it onto your PATH (`ail doctor` checks the rest, `ail help` lists every command):
+Install AIL with the one line in the [README](../README.md#try-it): then type `ail` wherever this page says
+`./ail`, and create the files it names yourself. From a checkout of this repository, every command runs from its root.
+To run a checkout's `ail` from anywhere, link it onto your PATH (`ail doctor` checks the rest, `ail help` lists every command):
 
 ```sh
 mkdir -p ~/.local/bin && ln -s "$PWD/ail" ~/.local/bin/ail   # macOS and Linux
@@ -28,7 +29,7 @@ Save that as `hello.ail`, or use `examples/hello.ail`, and run it:
 ./ail run examples/hello.ail
 ```
 
-The first run downloads the published seed compiler and builds the native
+From a checkout, the first run downloads the published seed compiler and builds the native
 `ail` into `.native/`; later runs start at once. On Windows use
 `.\ail.ps1 run examples\hello.ail`.
 
