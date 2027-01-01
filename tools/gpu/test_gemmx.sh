@@ -50,8 +50,8 @@ for fmt in 2 3 4 5 6 16 17 40 41 50 51; do
     # tiles with 32 weights a thread, and with 256 threads
     build 64 64 64 1 0 0 0 0 0 0 2 0 0 1 -DMX_FMT=$fmt
     "$out/gemmx"
-    for cfg in "128 64 64 1 0 0 0 0 0 0 4 0 0 1" "128 64 64 1 0 0 0 0 0 0 2 1 0 0" "64 128 32 1 0 0 0 0 0 0 2 1 0 0" \
-        "64 128 64 1 0 0 0 0 0 0 2 0 0 0"; do
+    for cfg in "64 128 32 1 0 0 0 0 0 0 2 1 0 0" "64 128 64 1 0 0 0 0 0 0 2 0 0 0" \
+        "64 128 64 1 0 0 0 0 0 0 2 1 0 0" "64 128 64 1 0 0 0 0 0 0 2 0 0 1"; do
         build $cfg -DMX_FMT=$fmt -DMX_NT=256
         "$out/gemmx"
     done
