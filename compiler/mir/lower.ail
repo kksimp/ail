@@ -1056,6 +1056,7 @@ fn Lower.lower_fn_as(mut self, f ast.FnDecl, name str, key str, owner str)
         note_mut_param(p, self.lookup(p.name) else "", params[k + i])
         note_stable_param(p.name, p.mutable)
         self.borrowed.add(self.lookup(p.name) else "")
+        note_moved_param(p, sig.params[k + i])
     note_mut_roots(f, sig.params)
     body := f.body else
         lower_extern(f, name, params)
@@ -1134,23 +1135,26 @@ fn Lower.end_fn(mut self, name str, pos ast.Pos)
     # After a problem the MIR may be inconsistent; it is never built.
     if self.problems.len() > self.fn_problems or self.fn_failed
         self.facts.moves = []
+        self.facts.pmoves = []
+        self.facts.gives = []
         return
     instr_end()
     self.settle_call_copies()
     self.flat_scan()
-    mut func := elide_moves(
-        Func(
-            name: name,
-            params: self.blocks[0].params,
-            ret: self.ret,
-            blocks: self.blocks,
-            vals: self.vals,
-            names: self.names,
-            notes: self.take_copy_notes(name),
-            reads: self.params_read(),
-        ),
-        self.facts.moves,
-    )
+    raw := self.settle_gives(Func(
+        name: name,
+        params: self.blocks[0].params,
+        ret: self.ret,
+        blocks: self.blocks,
+        vals: self.vals,
+        names: self.names,
+        notes: self.take_copy_notes(name),
+        reads: self.params_read(),
+    ))
+    mut func := elide_moves(raw, self.facts.moves)
+    if self.facts.pmoves.len() > 0
+        self.taking_body(raw, name)
+    self.facts.pmoves = []
     # A variable read where it has no value would become one more parameter, which no caller gives.
     if func.params != [k for k in 0..func.params.len()]
         self.problems.push(Problem(
@@ -1469,7 +1473,7 @@ fn Lower.copy_if_borrowed(mut self, e ast.Expr, v Val) int
                 if local == n and tkey != "" and not self.borrowed.contains(tkey)
                     return v.id
                 return copy_value(v)
-            if self.opt_name_shared(key) then copy_value(v) else v.id
+            if self.opt_name_shared(key) then self.note_return(e, v) else v.id
         If | Match => if (place_tail(e, false) or self.tail_shares(e, v.ty, true)) and not copy_arms(
             e,
             v,
@@ -2241,6 +2245,7 @@ fn Lower.lower_call(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos) 
             check_mut_overlap(args, npos)
             check_requires(key, vs, npos)
             self.parts_end(waiting)
+            give_args(args, mut vs, 0, [])
             instr_watch_cells(cells)
             res := Val(id: self.user_call(contract_key(key), vs, sig.ret, npos, name), ty: sig.ret)
             instr_watch_cells_end(cells)

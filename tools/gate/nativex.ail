@@ -680,6 +680,20 @@ fn Run.limits(mut self, target str, runner str)
     if bad.status != 2
         self.red("a bad AIL_TIMEOUT_MS", "exit {bad.status}, want 2")
 
+## own.move.5: a `move` argument that its caller hands over is not copied. The program's elements fit the limit once.
+fn Run.move_give(mut self, target str, runner str)
+    self.checks += 1
+    tflag := if target.is_empty() then "" else " --target {target}"
+    exe := "{self.tmp}/move-give"
+    src := "tests/native/move/give.ail"
+    b := ail("", "build {src} -o {exe}{tflag}")
+    if b.status != 0
+        self.red(src, "`ail build` failed:\n{b.err}")
+        return
+    got := sh("AIL_MAX_MEMORY_MB=150 {runner} {exe}")
+    if got.status != 0 or got.out != "6000000 6000000\n"
+        self.red("{src} under AIL_MAX_MEMORY_MB=150", "exit {got.status}\n{trap_message(got.err)}")
+
 ## native.task.2: with `AIL_THREADS=1` a task asleep in `accept` must not hold the only worker.
 fn Run.threads_one(mut self, runner str)
     self.checks += 1
@@ -922,12 +936,14 @@ fn main() !
             "limits" =>
                 if native
                     r.limits("", "")
+                    r.move_give("", "")
                     r.threads_one("")
                     r.sleep_gc("")
                     r.clock_threads("")
                     r.task_park("")
                 if q != "" and sh("uname -sm").out.trim() == "Linux x86_64"
                     r.limits("aarch64-linux", q)
+                    r.move_give("aarch64-linux", q)
             "sources" => r.sources()
             "drivers" => if native
                 r.drivers()

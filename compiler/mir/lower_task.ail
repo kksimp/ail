@@ -373,6 +373,8 @@ fn Lower.synth_begin(mut self, name str, params List[Ty]) List[int]
     inv_key = ""
     borrowed = Set[str]()
     facts.moves = []
+    facts.pmoves = []
+    facts.gives = []
     cur = new_block()
     sealed[cur] = true
     mut ps := List[int]()
@@ -384,14 +386,14 @@ fn Lower.synth_begin(mut self, name str, params List[Ty]) List[int]
 
 fn Lower.synth_end(mut self, params List[int])
     self.flat_scan()
-    mut func := Func(
+    mut func := self.settle_gives(Func(
         name: fname,
         params: params,
         ret: Ty.Unit,
         blocks: blocks,
         vals: vals,
         names: names,
-    )
+    ))
     simplify_in(mut func)
     fold_in(mut func)
     simplify_in(mut func)
@@ -402,6 +404,8 @@ fn Lower.synth_end(mut self, params List[int])
             message: "internal error: invalid MIR: {err}",
         ))
     facts.moves = []
+    facts.pmoves = []
+    facts.gives = []
     funcs.push(func)
 
 ## For each `spawn` site a function `task.K(rec)` that loads the arguments

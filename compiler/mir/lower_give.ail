@@ -1,0 +1,189 @@
+## A `move` parameter is the function's own (own.move.1, own.move.5), but not every caller of a function can
+## say so: a function value or a trait call passes arguments as they are. So a function that would copy a
+## `move` parameter at its last use gets a second body, `NAME$give`, which does not, and only a call that
+## hands its `move` arguments over takes it: each is a new value, or a local that owns its object and is not
+## read again. Every other call runs `NAME`, which copies as before.
+##
+## At the call, `move x` is lowered as `b := x` would be, and the same test as for `b := x` says whether the
+## copy is needed (`elide_moves`). The copy itself is never left in: it only asks the question.
+##
+## `AIL_OPT_OFF=give` turns this off.
+
+use ast
+
+## A `move` argument of a call being lowered: the value passed, the local it copies (-1 for a new value) and
+## how many `move` arguments its call has.
+struct Give
+    value int
+    source int
+    count int
+
+## A `move` parameter of the function being lowered, of a type that is copied, is owned in the second body.
+fn Lower.note_moved_param(mut self, p ast.Param, t Ty)
+    if not p.moved or opt_off("give") or self.is_uniq(t) or not (t.is_coll() or needs_copy(t))
+        return
+    key := lookup(p.name) else return
+    facts.moved_params.add("{fname}|{key}")
+    facts.owned.add("{fname}|{key}")
+
+## `return p`, where `p` would be copied: noted, so that the second body of a `move` parameter's function
+## hands it back as it is.
+fn Lower.note_return(mut self, e ast.Expr, v Val) int
+    copied := copy_value(v)
+    match e
+        Name(n, _) =>
+            key := lookup(n) else return copied
+            if facts.moved_params.contains("{fname}|{key}")
+                note_move(e, v, copied)
+        _ => return copied
+    copied
+
+## The values to pass for the `move` arguments of a call, among `vs`, the values of `args`. A local is
+## passed through the copy that `b := x` would make.
+fn Lower.give_args(mut self, args List[ast.Arg], mut vs List[int], first int, rcv List[str])
+    if opt_off("give")
+        return
+    mut count := 0
+    for a in args
+        if a.moved
+            count += 1
+    if count == 0 or vs.len() != first + args.len()
+        return
+    for i in 0..args.len()
+        a := args[i]
+        if not a.moved
+            continue
+        v := Val(id: vs[first + i], ty: vals[vs[first + i]])
+        if v.id < 0 or is_uniq(v.ty) or not (v.ty.is_coll() or needs_copy(v.ty))
+            return
+        match a.value
+            Name(n, _) =>
+                key := lookup(n) else return
+                if not facts.owned.contains("{fname}|{key}")
+                    or borrowed.contains(key)
+                    or opt_object(v.ty)
+                    continue
+                # The same local must not appear in another argument, which would read what is given away.
+                if named_elsewhere(args, i, n) or rcv.contains(n)
+                    continue
+                copied := copy_if_place(a.value, v)
+                if copied == v.id
+                    continue
+                vs[first + i] = copied
+                facts.gives.push(Give(value: copied, source: v.id, count: count))
+            Call | ListLit | MapLit | Comp => facts.gives.push(Give(
+                value: v.id,
+                source: -1,
+                count: count,
+            ))
+            _ => continue
+
+## Whether an argument other than `i` names `n`.
+fn named_elsewhere(args List[ast.Arg], i int, n str) bool
+    mut names := Set[str]()
+    for j in 0..args.len()
+        if j != i
+            ast.expr_names(args[j].value, mut names)
+    names.contains(n)
+
+## `f` with every copy made for a `move` argument taken out again, and each call all of whose `move`
+## arguments may be handed over named `NAME$give` (`give_resolve` settles whether there is such a body).
+fn Lower.settle_gives(mut self, f Func) Func
+    gives := facts.gives
+    facts.gives = []
+    if gives.len() == 0
+        return f
+    noted := Set[int]()
+    mut moves := noted
+    for m in facts.moves
+        moves.add(m)
+    # Where each value passed is a copy: drop it, and see whether its source is read later.
+    mut g := f
+    mut repl := [v for v in 0..f.vals.len()]
+    mut given := Map[int, int]()
+    for gv in gives
+        if gv.source < 0
+            given[gv.value] = gv.count
+            continue
+        for b in 0..g.blocks.len()
+            mut at := -1
+            for k in 0..g.blocks[b].insts.len()
+                i := g.blocks[b].insts[k]
+                if i.dst == gv.value and i.op == "call" and i.argc() > 0 and i.arg(0) == gv.source
+                    at = k
+            if at < 0
+                continue
+            if moves.contains(gv.value) and not read_later_anywhere(g, gv.source, b, at)
+                given[gv.value] = gv.count
+            repl[gv.value] = gv.source
+            g.blocks[b].insts = [
+                g.blocks[b].insts[k]
+                for k in 0..g.blocks[b].insts.len() if k != at
+            ]
+            facts.moves = [m for m in facts.moves if m != gv.value]
+    for b in 0..g.blocks.len()
+        for j in 0..g.blocks[b].insts.len()
+            i := g.blocks[b].insts[j]
+            mut count := 0
+            mut need := 0
+            for a in i.operands()
+                if n := given.get(a)
+                    count += 1
+                    need = n
+            mut next := i.with_args([moved(repl, a) for a in i.operands()])
+            if i.op == "call" and count > 0 and count == need
+                next.name = "{i.name}$give"
+            g.blocks[b].insts[j] = next
+    g
+
+## Whether `x` is read after instruction `at` of block `b`.
+fn read_later_anywhere(f Func, x int, b int, at int) bool
+    mut def := 0
+    mut readers := List[int]()
+    for k in 0..f.blocks.len()
+        if f.blocks[k].params.contains(x)
+            def = k
+        mut reads := f.blocks[k].term.uses().contains(x)
+        for i in f.blocks[k].insts
+            if i.dst == x
+                def = k
+            reads = reads or i.operands().contains(x)
+        for e in f.blocks[k].term.args
+            reads = reads or e.contains(x)
+        if reads
+            readers.push(k)
+    read_later(f, readers, def, x, b, at)
+
+## The second body of the function `name`, whose `move` parameters are its own.
+fn Lower.taking_body(mut self, raw Func, name str)
+    mut moves := facts.moves
+    base := instructions(elide_moves(raw, moves))
+    moves.extend(facts.pmoves)
+    mut func := elide_moves(raw, moves)
+    # Every copy of a parameter is read later: a second body would be the first one.
+    if instructions(func) == base
+        return
+    func.name = "{name}$give"
+    simplify_in(mut func)
+    fold_in(mut func)
+    simplify_in(mut func)
+    funcs.push(func)
+
+fn instructions(f Func) int
+    mut n := 0
+    for b in f.blocks
+        n += b.insts.len()
+    n
+
+## A call of `NAME$give` runs `NAME` where `NAME` has no second body.
+pub fn give_resolve(mut m Module)
+    mut have := Set[str]()
+    for f in m.funcs
+        if f.name.ends_with("$give")
+            have.add(f.name)
+    for q in 0..m.funcs.len()
+        for b in 0..m.funcs[q].blocks.len()
+            for j in 0..m.funcs[q].blocks[b].insts.len()
+                i := m.funcs[q].blocks[b].insts[j]
+                if i.op == "call" and i.name.ends_with("$give") and not have.contains(i.name)
+                    m.funcs[q].blocks[b].insts[j].name = i.name.slice(0, i.name.len() - 5)

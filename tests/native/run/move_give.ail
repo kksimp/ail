@@ -1,0 +1,70 @@
+## A `move` parameter handed over by its caller is not copied again (lower_give.ail, own.move.5). Every
+## shape here where the copy and the original could be told apart prints both.
+struct Tag
+    name str
+    n int
+
+struct Deep
+    marks List[int]
+
+struct Box
+    items List[Deep]
+    tags List[Tag]
+
+fn tags(k int) List[Tag]
+    [Tag(name: "t{i}", n: i) for i in 0..k]
+
+fn deeps(k int) List[Deep]
+    mut out := List[Deep]()
+    for i in 0..k
+        out.push(Deep(marks: [i]))
+    out
+
+fn boxed(move items List[Deep], move more List[Tag]) Box
+    mut b := Box(items: items, tags: more)
+    b.items[0].marks.push(100)
+    b.tags[0].n += 100
+    b
+
+fn returned(move b Box) Box
+    mut c := b
+    c.items[0].marks.push(200)
+    c
+
+fn twice(move items List[Deep]) Box
+    mut out := List[Box]()
+    for _ in 0..2
+        out.push(Box(items: items, tags: []))
+    out[0].items[0].marks.push(300)
+    print("second {out[1].items[0].marks}")
+    out[0]
+
+fn handed_on(move items List[Deep]) Box
+    twice(move items)
+
+fn show(b Box) str
+    "{[d.marks for d in b.items]} {[t.n for t in b.tags]}"
+
+fn main()
+    # Both arguments are made for the call or read by nobody afterwards: nothing is copied.
+    mut made := deeps(2)
+    made.push(Deep(marks: [9]))
+    more := tags(2)
+    print(show(boxed(move made, move more)))
+    print(show(returned(move boxed(move deeps(2), move tags(1)))))
+    # Another holder reads the value later, so it keeps its own.
+    base := deeps(2)
+    mut again := base
+    print(show(boxed(move again, move tags(1))))
+    print(base[0].marks)
+    lent := deeps(2)
+    seen := lent
+    print(show(boxed(move lent, move tags(1))))
+    print(seen[0].marks)
+    first := deeps(2)
+    head := first[0]
+    print(show(boxed(move first, move tags(1))))
+    print(head.marks)
+    for i in 0..2
+        each := deeps(i + 1)
+        print(show(handed_on(move each)))
