@@ -224,6 +224,12 @@ pub struct Light
     ## nearest the camera. It needs `shadows`, takes a quarter of the shadow
     ## map, and leaves the sun three `shadow_steps` (std.gfx3d.58).
     pub lamp_shadows int = 0
+    ## Above 0, what the picture shows lights what stands near it
+    ## (std.gfx3d.93): this share of the light a surface sees come from its
+    ## neighbors is added to its ambient light, so that it needs an `ambient`.
+    pub near_bounce float = 0.0
+    ## How far in world units `near_bounce` looks for that light.
+    pub near_reach float = 1.5
     ## Many lamps (std.gfx3d.87): up to `MAX_MANY_LAMPS` of `points` count
     ## in place of `MAX_POINT_LIGHTS`. With `MANY_FROM` lamps or more a place
     ## looks only at the lamps whose reach touches its cell, with this or
@@ -1769,6 +1775,7 @@ pub fn Scene.live_side(self, items List[Instance], at Vec3, side int, near float
     out.light.far_shadows = 0.0
     out.light.shadow_soft = 0.0
     out.light.contact = 0.0
+    out.light.near_bounce = 0.0
     # Water shows its color but not its bed, which takes a copy of the side.
     for k in 0..out.veils.len()
         out.veils[k].bend = 0.0
@@ -10987,6 +10994,48 @@ pub fn Scene.occlusion_block(self, w int, h int) List[float]?
     out.extend([0.0 for _ in 0..6])
     out
 
+## How many pixels `near_bounce` walks each way at most.
+pub NEAR_REACH := 96.0
+
+## How many places `near_bounce` asks along each of its four walks
+## (std.gfx3d.93).
+pub NEAR_STEPS := 4
+
+## The least sine of a place's height over a surface that lights it: what lies
+## in the surface itself does not.
+pub NEAR_FLAT := 0.05
+
+## What `near_bounce` needs of a `w` by `h` frame, or `none` without it: the
+## matrix back to the world from the eye as `occlusion_block` has it, the
+## reach, the share, `w`, `h`, the ambient light's brightest channel, the power
+## that turns the picture's colors into light, the exposure, and the camera's
+## `depth_curve`. 32 numbers.
+pub fn Scene.near_block(self, w int, h int) List[float]?
+    share := self.light.near_bounce
+    if not (share > 0.0 and self.light.near_reach > 0.0)
+        return none
+    back := self.camera.view_proj.inverse() else return none
+    mut out := back.m
+    if eye := self.camera.eye()
+        from := [eye.x, eye.y, eye.z]
+        for c in 0..4
+            for r in 0..3
+                out[c * 4 + r] -= from[r] * back.m[c * 4 + 3]
+    exposure, tone := self.graded()
+    tint := self.light.ambient_color
+    bright := ((tint >> 16) & 255).max((tint >> 8) & 255).max(tint & 255).to_float() / 255.0
+    out.extend([self.light.near_reach, share, w.to_float(), h.to_float()])
+    out.extend([
+        (self.light.ambient * bright).max(0.01),
+        if tone > 0.0 then 2.2 else 1.0,
+        exposure.max(0.0001),
+        0.0,
+    ])
+    curve := self.camera.depth_curve()
+    out.extend([0.0, 0.0, curve.0, curve.1])
+    out.extend([0.0 for _ in 0..4])
+    out
+
 ## Whether the scene's ambient occlusion is worked out at half size
 ## (std.gfx3d.71).
 pub fn Scene.occlusion_half(self) bool
@@ -14392,6 +14441,8 @@ pub struct Level
     pub far_shadows float = 1.0
     ## Whether shadows grow soft with distance (`Light.shadow_soft`).
     pub soft_shadows bool = true
+    ## Whether what is on screen lights what is near it (`Light.near_bounce`).
+    pub near_bounce bool = true
     ## The most lamps that cast shadows. Every lamp shines at every level.
     pub lamp_shadows int = 4
     ## The shade where surfaces meet, and whether it is worked out for every
@@ -14440,6 +14491,7 @@ pub fn low() Level
         shadow_turns: 3,
         far_shadows: 0.0,
         soft_shadows: false,
+        near_bounce: false,
         lamp_shadows: 0,
         occlusion: false,
         contact: false,
@@ -14466,6 +14518,7 @@ pub fn medium() Level
         shadow_reach: 0.75,
         shadow_turns: 2,
         soft_shadows: false,
+        near_bounce: false,
         lamp_shadows: 1,
         occlusion_half: true,
         contact: false,
@@ -14539,6 +14592,8 @@ pub fn Scene.at_level(mut self, level Level)
     self.light.far_shadows = self.light.far_shadows * level.far_shadows
     if not level.soft_shadows
         self.light.shadow_soft = 0.0
+    if not level.near_bounce
+        self.light.near_bounce = 0.0
     self.light.lamp_shadows = self.light.lamp_shadows.min(level.lamp_shadows)
     if not level.contact
         self.light.contact = 0.0

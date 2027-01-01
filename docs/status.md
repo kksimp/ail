@@ -634,6 +634,7 @@ See [open-questions.md](open-questions.md): 84 entries (IDs OQ-001 to OQ-144 wit
 - `Look.keep_hue` of `std.gfx3d` (ADR 1928, std.gfx3d.76): contrast by the pixel's brightness, its colors kept in proportion. Test: tests/cases/std_gfx3d_keep_hue.ail.
 - A mesh of at most 65,535 vertices has 16-bit indices in `std.gfx3d` (ADR 1930, std.gfx3d.157). Test: tests/cases/std_gfx3d_index16.ail.
 - The sun's shadows reach past the steps with `Light.far_shadows` and grow soft with distance with `Light.shadow_soft` (ADR 1932, std.gfx3d.158, .159; kksimp/ail#3466). Tested on software Vulkan; Metal type-checked only, and timed on no card yet. Tests: tests/cases/std_gfx3d_far_shadows.ail, std_gfx3d_soft_shadows.ail.
+- What the picture shows lights what is near it with `Light.near_bounce` (ADR 1805, std.gfx3d.93; kksimp/ail#3463). Tested on software Vulkan; Metal type-checked only, and timed on no card yet. Test: tests/cases/std_gfx3d_near_bounce.ail.
 - A frame of `std.gfx3d` reads each item once where it read it six times (ADR 1927). Test: tests/cases/std_gfx3d_plan_once.ail.
 - Items added to a `std.gfx3d` scene, taken out or put in another order leave what is kept of the others: only those are placed, and only shadow squares near them drawn again (ADR 1933, std.gfx3d.58, std.gfx3d.104). Test: tests/cases/std_gfx3d_places_follow.ail.
 - A resized 3-D view with copied frames keeps its picture (ADR 1895, std.gfx3d.35): its file goes when the host has shown the second buffer. Tests: tests/cases/std_gfx3d_late_vsync.ail.

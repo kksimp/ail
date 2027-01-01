@@ -3285,6 +3285,105 @@ SHADERS := """
         float share = 1.0 - min(max(shade, 0.0), 1.0);
         return float4(share, share, share, 1.0);
     }
+    // Light from what is near (std.gfx3d.93), as std.gfx3d.soft computes
+    // near_gain. `c` is gfx3d.Scene.near_block: after the matrix, how is the
+    // reach, the share, width and height, and more the ambient light, the
+    // power that turns the colors into light and the exposure.
+    fragment float4 near_f(float4 at [[position]], constant Crease& c [[buffer(0)]],
+                           texture2d<float> deep [[texture(0)]],
+                           texture2d<float> colors [[texture(1)]]) \{
+        int last_x = int(c.how.z) - 1;
+        int last_y = int(c.how.w) - 1;
+        int turn_x = int(at.x);
+        int turn_y = int(at.y);
+        int x = min(turn_x * 2, last_x);
+        int y = min(turn_y * 2, last_y);
+        float d = deep.read(uint2(x, y)).x;
+        if (d >= 1.0) return float4(0.0);
+        float radius = c.how.x;
+        float2 pos = float2(float(x) + 0.5, float(y) + 0.5);
+        float3 p = crease_place(c, pos, d);
+        float per = length(crease_place(c, pos + float2(1.0, 0.0), d) - p);
+        float reach = min(radius / max(per, 1.0e-20), 96.0);
+        float fade = clamp((reach - 2.0) / 4.0, 0.0, 1.0);
+        if (!(per > 0.0) || fade <= 0.0) return float4(0.0);
+        float left = x > 0 ? deep.read(uint2(x - 1, y)).x : 2.0;
+        float right = x < last_x ? deep.read(uint2(x + 1, y)).x : 2.0;
+        float up = y > 0 ? deep.read(uint2(x, y - 1)).x : 2.0;
+        float down = y < last_y ? deep.read(uint2(x, y + 1)).x : 2.0;
+        float3 across = abs(left - d) < abs(right - d)
+            ? p - crease_place(c, pos - float2(1.0, 0.0), left)
+            : crease_place(c, pos + float2(1.0, 0.0), right) - p;
+        float3 along = abs(up - d) < abs(down - d)
+            ? p - crease_place(c, pos - float2(0.0, 1.0), up)
+            : crease_place(c, pos + float2(0.0, 1.0), down) - p;
+        float3 turned = cross(along, across);
+        float size = length(turned);
+        if (!(size > 0.0)) return float4(0.0);
+        float3 n = turned / size;
+        int which = (turn_x & 3) * 4 + (turn_y & 3);
+        float first = float(which) / 16.0 * 1.57079633;
+        float start = float(((which * 5) & 15) + 1) / 16.0;
+        float3 powers = float3(c.more.y);
+        float3 got = float3(0.0);
+        for (int side = 0; side < 4; side++) \{
+            float angle = first + float(side) * 1.57079633;
+            float2 dir = float2(cos(angle), sin(angle));
+            float top = 0.0;
+            for (int j = 0; j < 4; j++) \{
+                float part = (float(j) + start) / float(4);
+                float t = max(reach * part * part, 3.0);
+                int tx = int(floor(pos.x + dir.x * t));
+                int ty = int(floor(pos.y + dir.y * t));
+                if (tx < 0 || ty < 0 || tx > last_x || ty > last_y) continue;
+                float there = deep.read(uint2(tx, ty)).x;
+                if (there >= 1.0) continue;
+                float3 seen = crease_place(c, float2(float(tx) + 0.5, float(ty) + 0.5), there) - p;
+                float far = length(seen);
+                if (!(far > 0.0)) continue;
+                float close = clamp((radius - far) / (0.6 * radius), 0.0, 1.0);
+                float high = max(dot(seen, n) / far - 0.05, 0.0) * close;
+                if (high > top) \{
+                    float3 color = pow(colors.read(uint2(tx, ty)).rgb, powers) / c.more.z;
+                    got += color * (high * high - top * top);
+                    top = high;
+                }
+            }
+        }
+        float3 own = pow(colors.read(uint2(x, y)).rgb, powers) / c.more.z;
+        float most = max(own.r, max(own.g, own.b));
+        float much = c.how.y * 0.25 * fade / max(c.more.x, most);
+        float3 gain = min(pow(1.0 + got * much, float3(1.0 / c.more.y)) - 1.0, float3(1.0));
+        return float4(gain, 0.0);
+    }
+    // The mean of the 4 by 4 gains around the pixel that lie at its distance;
+    // blending adds that share of the frame to it.
+    fragment float4 near_mix_f(float4 pos [[position]], constant Crease& c [[buffer(0)]],
+                               texture2d<float> gains [[texture(0)]],
+                               texture2d<float> deep [[texture(1)]]) \{
+        int x = int(pos.x);
+        int y = int(pos.y);
+        int last_x = (int(c.how.z) - 1) / 2;
+        int last_y = (int(c.how.w) - 1) / 2;
+        float d = deep.read(uint2(x, y)).x;
+        if (d >= 1.0) return float4(0.0);
+        float own = c.curve.z * d / (1.0 + c.curve.w * d);
+        float3 sum = float3(0.0);
+        float total = 0.0;
+        for (int j = -1; j < 3; j++) \{
+            for (int i = -1; i < 3; i++) \{
+                int hx = clamp(x / 2 + i, 0, last_x);
+                int hy = clamp(y / 2 + j, 0, last_y);
+                float there = deep.read(uint2(hx * 2, hy * 2)).x;
+                if (there >= 1.0) continue;
+                float far = c.curve.z * there / (1.0 + c.curve.w * there);
+                float fit = 1.0 / (0.02 * own + abs(own - far));
+                sum += fit * gains.read(uint2(hx, hy)).rgb;
+                total += fit;
+            }
+        }
+        return float4(total > 0.0 ? sum / total : float3(0.0), 0.0);
+    }
     // The mean of the 4 by 4 shares around the pixel; blending multiplies the
     // frame by it.
     fragment float4 crease_mix_f(float4 pos [[position]], constant Crease& c [[buffer(0)]],
@@ -4324,6 +4423,8 @@ struct Sized
     deep int = 0
     shares int = 0
     half_shares int = 0
+    near_color int = 0
+    near_gains int = 0
     air int = 0
     haze int = 0
     heaps int = 0
@@ -4473,6 +4574,11 @@ pub struct Metal
     shares int = 0
     ## The shares at half size (std.gfx3d.71), made when first asked for.
     half_shares int = 0
+    ## For `Light.near_bounce` (std.gfx3d.93): the two pipelines, the colors
+    ## of the solid items and the gains at half size.
+    near_psos List[int] = []
+    near_color int = 0
+    near_gains int = 0
     ## What the shafts of light need (std.gfx3d.62): the small picture and
     ## the two pipelines.
     air int = 0
@@ -6285,6 +6391,8 @@ fn Metal.stowed(self) Sized
         deep: self.deep,
         shares: self.shares,
         half_shares: self.half_shares,
+        near_color: self.near_color,
+        near_gains: self.near_gains,
         air: self.air,
         haze: self.haze,
         heaps: self.heaps,
@@ -6322,6 +6430,8 @@ fn Metal.take_up(mut self, set Sized)
     self.deep = set.deep
     self.shares = set.shares
     self.half_shares = set.half_shares
+    self.near_color = set.near_color
+    self.near_gains = set.near_gains
     self.air = set.air
     self.haze = set.haze
     self.heaps = set.heaps
@@ -6357,6 +6467,8 @@ fn Sized.pictures(self) List[int]
         self.deep,
         self.shares,
         self.half_shares,
+        self.near_color,
+        self.near_gains,
         self.air,
         self.haze,
         self.heaps,
@@ -7875,7 +7987,15 @@ fn flat_pipeline(
     if main
         # Drawn inside the frame's main pass, which has a depth buffer.
         msg1(desc, "setDepthAttachmentPixelFormat:", 252)
-    if blend == 3
+    if blend == 5
+        # The source times the destination (destination color is 6) plus the
+        # destination (one is 1): the frame made brighter by that share.
+        msg1(first, "setBlendingEnabled:", 1)
+        msg1(first, "setSourceRGBBlendFactor:", 6)
+        msg1(first, "setDestinationRGBBlendFactor:", 1)
+        msg1(first, "setSourceAlphaBlendFactor:", 0)
+        msg1(first, "setDestinationAlphaBlendFactor:", 1)
+    elif blend == 3
         # By the alpha the shader writes: source alpha 4, one minus it 5.
         msg1(first, "setBlendingEnabled:", 1)
         msg1(first, "setSourceRGBBlendFactor:", 4)
@@ -7936,6 +8056,74 @@ fn Metal.hold_creases(mut self, half bool = false) ! MetalError
         )
         if self.half_shares == 0
             return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+
+## Makes what `Light.near_bounce` needs (std.gfx3d.93) and the frame does not
+## have yet. It reads the depths of `hold_creases`.
+fn Metal.hold_near(mut self) ! MetalError
+    if self.near_psos.len() == 0
+        self.near_psos = [
+            flat_pipeline(self.device, self.passes, "near_f", PIXEL_FORMAT, 1, 0)?,
+            flat_pipeline(self.device, self.passes, "near_mix_f", PIXEL_FORMAT, 4, 5, main: true)?,
+        ]
+    if self.near_color == 0
+        self.near_color = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
+        self.near_gains = texture(
+            self.device,
+            PIXEL_FORMAT,
+            (self.w + 1) / 2,
+            (self.h + 1) / 2,
+            1,
+            read: true,
+        )
+        if self.near_color == 0 or self.near_gains == 0
+            return MetalError(why: "std.gfx3d.8: cannot make a {self.w}x{self.h} frame")
+
+## The frame's main pass for `Light.near_bounce`: takes the colors and depths
+## up as they were left, multiplies the frame by `creases`' shares, and keeps
+## the colors as the pass ends. Then the gains are written from them and the
+## depths, at half size. `values` is `Scene.near_block`.
+fn Metal.encode_near(
+    self,
+    command int,
+    pass_desc int,
+    scene gfx3d.Scene,
+    creases List[float],
+    values List[float],
+)
+    first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+    # MTLStoreActionStoreAndMultisampleResolve is 3.
+    msg1(first, "setResolveTexture:", self.near_color)
+    msg1(first, "setStoreAction:", 3)
+    zs := msg0(pass_desc, "depthAttachment")
+    msg1(zs, "setResolveTexture:", 0)
+    msg1(zs, "setStoreAction:", 1)
+    enc := staged_encoder(self.stages, command, pass_desc, 3)
+    if creases.len() > 0
+        self.shade_over(enc, creases)
+    msg0(enc, "endEncoding")
+    unsafe
+        desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+        target := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+        msg1(target, "setTexture:", self.near_gains)
+        # Kept (MTLStoreActionStore is 1).
+        msg1(target, "setLoadAction:", 0)
+        msg1(target, "setStoreAction:", 1)
+        small := staged_encoder(self.stages, command, desc, 1)
+        over_frame(self.spare, small, self.near_psos[0], self.deep, self.near_color, values)
+        msg0(small, "endEncoding")
+
+## The frame times the shares of ambient occlusion, inside the main pass.
+fn Metal.shade_over(self, enc int, creases List[float])
+    # At half size (std.gfx3d.71) the shares are a smaller picture.
+    halved := creases.len() > 22 and creases[22] > 0.0
+    over_frame(
+        self.spare,
+        enc,
+        self.crease_psos[2],
+        if halved then self.half_shares else self.shares,
+        self.deep,
+        creases,
+    )
 
 ## Makes what the shafts of light need and the frame does not have yet.
 fn Metal.hold_air(mut self) ! MetalError
@@ -8772,6 +8960,11 @@ fn Metal.resume_main(
     msg1(first, "setLoadAction:", 1)
     zs := msg0(pass_desc, "depthAttachment")
     msg1(zs, "setLoadAction:", 1)
+    # What is near lights each surface (std.gfx3d.93), after the shade: the
+    # frame with its shade is read, so the pass is broken once more.
+    near := if bare then List[float]() else scene.near_block(self.w, self.h) else []
+    if near.len() > 0
+        self.encode_near(command, pass_desc, scene, creases, near)
     # Smoothing has its depths from the part before.
     msg1(zs, "setResolveTexture:", 0)
     # Water that shows what lies under it (std.gfx3d.137) reads the frame with
@@ -8785,17 +8978,10 @@ fn Metal.resume_main(
     mut enc := staged_encoder(self.stages, command, pass_desc, 3)
     # The frame times the shares, then the light of the air and the lamps'
     # halos added to it.
-    if creases.len() > 0
-        # At half size (std.gfx3d.71) the shares are a smaller picture.
-        halved := creases.len() > 22 and creases[22] > 0.0
-        over_frame(
-            self.spare,
-            enc,
-            self.crease_psos[2],
-            if halved then self.half_shares else self.shares,
-            self.deep,
-            creases,
-        )
+    if near.len() > 0
+        over_frame(self.spare, enc, self.near_psos[1], self.near_gains, self.deep, near)
+    elif creases.len() > 0
+        self.shade_over(enc, creases)
     if air
         enc = self.air_over(
             enc,
@@ -9236,7 +9422,9 @@ fn Metal.run(
     # those are the solid items' depths, and they are written out after the
     # pass: the color stays on the chip and nothing is taken up again.
     late := lens != none or streak != none or mirroring or walking
+    bounced := scene.near_block(w, h) != none
     mut owed := scene.occlusion_block(w, h) != none
+        or bounced
         or aired
         or hazy
         or self.heaped(scene)
@@ -9276,6 +9464,8 @@ fn Metal.run(
     if owed
         if not bare or depths_after
             self.hold_creases(half: scene.occlusion_half())?
+        if bounced
+            self.hold_near()?
         msg1(first, "setStoreAction:", 1)
         msg1(zs, "setStoreAction:", 1)
         if looks
@@ -9288,7 +9478,7 @@ fn Metal.run(
             if scene.occlusion_block(
                 w,
                 h,
-            ) == none and not aired and not hazy and not self.heaped(scene)
+            ) == none and not bounced and not aired and not hazy and not self.heaped(scene)
                 msg1(first, "setResolveTexture:", self.solid)
                 msg1(first, "setStoreAction:", 3)
     else

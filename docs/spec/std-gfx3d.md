@@ -3369,6 +3369,35 @@ fn main()
     print(light.softened())
 ```
 
+**std.gfx3d.93** — `Light.near_bounce`, 0 by default, lets what the picture
+shows light what is near it. After the solid items and their ambient occlusion
+(std.gfx3d.45), and before the air's light, the see-through items and bloom,
+every second pixel each way looks along four walks a quarter turn apart, out to
+`Light.near_reach` world units (96 pixels at most). At each of four places a walk
+it takes the color there, as light, in the measure that the place rises above all
+the walk saw before, seen from the pixel's surface: so nothing is lit through
+what stands nearer, and a flat surface lights none of itself. The pixel's color
+is multiplied by `1 + near_bounce * got / max(ambient, own)`, where `got` is the
+mean of the four walks, `ambient` the ambient light times the brightest channel
+of `ambient_color`, and `own` the brightest channel of the pixel's light. A
+surface that shows only ambient light so gains what that light alone would have
+given; a brighter one gains less. The gains of 4 by 4 places at the pixel's
+distance are averaged, and a pixel's share is at most 1 of the color as the
+picture holds it. A surface with no ambient light at all stays black. An item
+with `shade` false takes no such light where `occlusion` is set (std.gfx3d.112).
+Only what is on screen gives light. `Level.near_bounce` is false at `low` and
+`medium`. *(ADR 1805)*
+
+```ail rules=std.gfx3d.93
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.near_bounce = 1.0
+    light.near_reach = 2.0
+    print(light.near_bounce)
+```
+
 **std.gfx3d.94** — `std.gfx3d.probes` holds light that has bounced. `grid(origin,
 spacing, nx, ny, nz)` is a box of evenly spaced probes and `probes(grids)` the
 probes of at most 4 boxes. `inside(lo, hi, spacing)` is the box for the room
