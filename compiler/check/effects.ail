@@ -310,6 +310,8 @@ struct Effects
     direct List[Map[str, str]]
     calls List[List[int]]
     sets List[List[str]]
+    ## Whether each function writes through a `ref` itself.
+    via_ref List[bool]
 
 fn Checker.facts(self) Facts
     mut free := Map[str, int]()
@@ -390,6 +392,7 @@ fn reaches_coreml(f ast.FnDecl) bool
 fn infer_effects(prog ast.Program, fx Facts) Effects
     mut direct := List[Map[str, str]]()
     mut calls := List[List[int]]()
+    mut via_ref := List[bool]()
     for f in prog.fns
         mut w := Walked(direct: signature_effects(f), calls: [], via_ref: false, hidden_ref: false)
         if starts_host(f)
@@ -400,6 +403,7 @@ fn infer_effects(prog ast.Program, fx Facts) Effects
             w.block(prog, fx, body)
         direct.push(w.direct)
         calls.push(w.calls)
+        via_ref.push(w.via_ref)
     # eff.infer.3: the least fixed point.
     mut sets := [d.keys().sorted() for d in direct]
     mut changed := true
@@ -416,7 +420,7 @@ fn infer_effects(prog ast.Program, fx Facts) Effects
                 grown.extend(add)
                 sets[i] = grown.sorted()
                 changed = true
-    Effects(direct: direct, calls: calls, sets: sets)
+    Effects(direct: direct, calls: calls, sets: sets, via_ref: via_ref)
 
 ## The effects that running what `w` walked has, each with its source: its
 ## own operations (`print`), or a chain of calls such as `log -> print`
@@ -428,6 +432,17 @@ fn Effects.of_walk(self, prog ast.Program, w Walked) Map[str, str]
             if impure(e) and not out.contains(e)
                 out[e] = self.chain(prog, j, e)
     out
+
+## Whether one of the functions `from`, or one they call in turn, writes through a `ref` (eff.infer.2).
+fn Effects.writes_ref(self, from List[int]) bool
+    mut seen := Set[int]()
+    mut left := from
+    while i := left.pop()
+        if self.via_ref[i]
+            return true
+        if seen.add(i)
+            left.extend(self.calls[i])
+    false
 
 ## `name` or `Type.name`; a function of an `impl` block is named after the
 ## implementing type, one of a `trait` block after the trait.
