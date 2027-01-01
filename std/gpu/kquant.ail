@@ -76,12 +76,9 @@ fn lane_shape(fmt int, rows int, cols int) LaneShape
         if cols > 4096
             return LaneShape(rps: 1, q: 16, ks: 2, nsg: 4)
         if cols <= 1024
-            # four blocks are 16 parts of 32 weights, half the lanes of a SIMD group
-            v := [
-                w.to_int() else 1
-                for w in (env.get("AIL_GPU_KQ4_SHORT") else "2 16 1 4").split(" ")
-            ]
-            return LaneShape(rps: v[0], q: v[1], ks: v[2], nsg: v[3])
+            # four blocks are 16 parts of 32 weights, half the lanes of a SIMD group: parts of 16. M2, a 1B model's whole token:
+            # 2 rows 8.38 ms, 4 rows 8.41, and 1 row of parts of 32 8.52
+            return LaneShape(rps: 2, q: 16, ks: 1, nsg: 4)
         if rows > 4096 and cols <= 2048 or rows > 2 * cols
             # f32 activations: 75 GB/s, and 73 with 8 rows in 2 SIMD groups, `q4_k_at`'s shape for halves
             return LaneShape(rps: 4, q: 32, ks: 1, nsg: 4)
@@ -559,8 +556,9 @@ pub struct ExpertGroups
 ## The rows of a SIMD group in the experts' products of a few tokens.
 fn expert_rps(fmt int) int
     knob := (env.get("AIL_GPU_MOE_RPS") else "").to_int() else 0
-    # M2, a token's 8 experts of 512 x 1024: Q4_K 0.42 ms with 4, Q6_K 0.43 and Q8_0 0.42 with 2
-    if knob > 0 then knob elif fmt == 4 then 4 else 2
+    # M2, a token's 8 experts of 512 x 1024, ms with 1, 2, 4 and 8 rows: Q4_K 0.154, 0.145, 0.137, 0.186; Q6_K 0.183, 0.183,
+    # 0.176, 0.268; Q8_0 0.193, 0.184, 0.198, 0.219
+    if knob > 0 then knob elif fmt == 4 or fmt == 6 then 4 else 2
 
 EXPERT_NSG := 4
 

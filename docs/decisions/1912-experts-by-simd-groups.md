@@ -15,7 +15,10 @@ own experts' weights, though a batch of 512 tokens uses each expert about 128 ti
 
 std.gpu.62 is amended, on Metal:
 
-- A step's experts run in the lanes of std.gpu.53.
+- A step's experts run in the lanes of std.gpu.53. The parts of all the rows a SIMD group makes (gate and up, or the down rows of
+  every pick) are one list that the 32 lanes share, as a row of 512 or 1,024 weights is only 8 or 16 parts.
+- A step's norm, f32 router and picks are one job, as are a scaled add and the norm after it, and a batch's RoPE and cache write. A
+  step of a model with options can be encoded ahead (`STEP_AHEAD`).
 - A batch's tokens are grouped by expert: picks sorted by a count, cut into tiles of 64 and of 16 tokens, and multiplied by `gemm_mx`
   (`MX_MOE`), which reads each weight once for a tile. The gate, the up product and the activation are one kernel. The tiles follow the
   mean picks of an expert, from the model's shape and the batch alone, so the same prompt takes the same path each time.
@@ -29,14 +32,15 @@ of std.gpu.62 to std.gpu.64 pass through SPIR-V with the new kernels forced on (
 
 On the M2, 32 experts of 512 x 1024 in Q4_K, 8 a token, one layer in a run of 24 (ms):
 
-| tokens | before | tiles of 16 | 32 | 64 |
+| tokens | before | tiles of 16 | 64 | 64 and 16 |
 |---|---|---|---|---|
-| 1 | 0.56 | 0.22 (no tiles) | | |
-| 8 | | 0.86 | 1.83 | 3.67 |
-| 32 | | 1.03 | 2.16 | 4.34 |
-| 128 | | 2.39 | 3.14 | 4.55 |
-| 256 | | 4.39 | 5.39 | 6.91 |
-| 506 | 83 | 8.17 | | 7.52 |
+| 1 | 0.56 | 0.137 (no tiles) | | |
+| 64 | | 1.44 | 2.98 | 1.44 |
+| 128 | | 2.40 | 3.06 | 2.42 |
+| 192 | | 3.41 | 3.14 | 3.10 |
+| 256 | | 4.41 | 4.62 | 3.73 |
+| 384 | | 6.34 | 6.16 | 5.66 |
+| 506 | 83 | 8.19 | 7.53 | 6.78 |
 
 A tile of 64 costs less for each token it holds, a tile of 16 less for each place left empty, and an expert leaves half a tile empty
 on average: so both, the large ones first.
@@ -45,7 +49,8 @@ on average: so both, the large ones first.
 
 - A tile that multiplies only its rows with tokens: 11.4 ms at 506 tokens against 7.5, as the loop is no longer unrolled in full.
 - Tiles of 32: slower than 16 up to 256 tokens and than 64 at 506.
-
+- A lane loop for each matrix, the next one starting at the lane after the last one's parts: 0.224 ms a token against 0.137, as the
+  loops still run one after the other, each with half or three quarters of the lanes idle.
 - Counting threadgroups with an indirect dispatch: a tile without picks already ends at its first read, and an indirect dispatch needs
   new device calls and a barrier between the count and the product.
 - Running each expert as its own job from the CPU: the router's picks would have to come back to the host once a layer.
