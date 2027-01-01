@@ -2589,6 +2589,10 @@ fn ms_f(ns int) float
 
 ## The multi-token pass against the decode step on a model-sized `Decoder` (Qwen 1.5B shapes, random weights): the best of
 ## three of `Decoder.step`, then of `Prefiller.run` for each batch size, at position `pos`. `planes` is 1 or 3 digits.
+# The prompt length `decoder-bench` times: `AIL_BENCH_PROMPT=N`, else 512.
+fn bench_prompt() int
+    (env.get("AIL_BENCH_PROMPT") else "512").to_int() else 512
+
 fn decoder_bench(pos int, layers int, planes int) !
     dev := gpu.open() else
         print("decoder-bench: no Metal")
@@ -2636,7 +2640,7 @@ fn decoder_bench(pos int, layers int, planes int) !
         layers: layers,
         vocab: vocab,
         group: c.group,
-        maxn: (pos + 16) / 16 * 16 + 496,
+        maxn: ((pos + 16) / 16 * 16 + 496).max(bench_prompt()),
         planes: planes,
         sfmt: 0,
         eps: 0.000001,
@@ -2700,10 +2704,10 @@ fn decoder_bench(pos int, layers int, planes int) !
         print("  batch of {n} against {n} steps: {zsame} of {n} tokens the same")
     if small
         return
-    # std.gpu.51: a prompt of up to 512 tokens from position 0 in batches, the inputs made on the CPU before each batch
+    # std.gpu.51: a prompt of `bench_prompt()` tokens from position 0 in batches, the inputs made on the CPU before each batch
     # (as a runner embeds them): every batch run with its head and waited, against the batches before the last submitted with
     # no head and the last run with its head (the CPU makes the next batch while the device runs)
-    np := 512.min(cfg.maxn)
+    np := bench_prompt()
     # `AIL_BENCH_PROMPT_BATCH=N`: batches of N tokens (1 to `token.PREFILL_MAX`)
     bs := (env.get("AIL_BENCH_PROMPT_BATCH") else "64").to_int() else 64
     mut pfp := token.open_prefiller(dc, bs.max(1).min(token.PREFILL_MAX))?

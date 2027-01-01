@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Continue'
 Set-Location (Resolve-Path (Join-Path $PSScriptRoot '..\..\..'))
 $layers = if ($env:LAYERS) { $env:LAYERS } else { '28' }
 $log = 'gpu-issue-times.log'
-$knobs = 'AIL_GPU', 'AIL_BENCH_SMALL', 'AIL_GPU_PREFILL_TIMING', 'AIL_BENCH_KQ'
+$knobs = 'AIL_GPU', 'AIL_BENCH_SMALL', 'AIL_GPU_PREFILL_TIMING', 'AIL_BENCH_KQ', 'AIL_BENCH_PROMPT'
 $was = @{}
 foreach ($k in $knobs) { $was[$k] = [Environment]::GetEnvironmentVariable($k) }
 function Run([hashtable]$set) {
@@ -20,6 +20,8 @@ function Run([hashtable]$set) {
         Run @{ AIL_GPU = $h; AIL_BENCH_SMALL = '1'; AIL_GPU_PREFILL_TIMING = '1' }
         Run @{ AIL_GPU = $h; AIL_BENCH_KQ = '0' }
         Run @{ AIL_GPU = $h; AIL_BENCH_KQ = '1' }
+        Run @{ AIL_GPU = $h; AIL_BENCH_KQ = '0'; AIL_BENCH_PROMPT = '1024' }
+        Run @{ AIL_GPU = $h; AIL_BENCH_KQ = '0'; AIL_BENCH_PROMPT = '2048' }
     }
 } | Tee-Object -FilePath $log
 foreach ($k in $knobs) { [Environment]::SetEnvironmentVariable($k, $was[$k]) }
