@@ -29,7 +29,8 @@ v0.3.1 repairs faults of v0.3.0. No source has to change.
 
 - A resized 3-D view keeps its picture, and a windowed app on Windows starts when its first picture comes early (#3698)
 - Faster prompts on Metal: GGUF 15-26%, MLX 2-8% (#3695)
-- The starter template is licensed under 0BSD (#3703)
+- On Windows a bare `ail check`, `run`, `test` or `build` uses the package here, and both PowerShells can start one AIL (#3704)
+- The starter template is licensed under 0BSD, and its GitHub workflow passes on Windows (#3703)
 - The build cache has a size limit, and a network failure of kind `Other` names the system's error number (#3704)
 
 ## v0.3.0 - 2026-12-31
