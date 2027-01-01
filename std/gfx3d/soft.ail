@@ -604,8 +604,9 @@ fn shade(
     # Cloth (std.gfx3d.102): what its fibres send to the eye of the sun's
     # and the lamps' light is taken from what the surface's own color gets.
     mut kept := 1.0
+    mut loss := 0.0
     if sheen.0 + sheen.1 + sheen.2 > 0.0
-        loss := gfx3d.sheen_loss(nap, n.unit().dot(camera.towards(at)))
+        loss = gfx3d.sheen_loss(nap, n.unit().dot(camera.towards(at)))
         kept = 1.0 - sheen.0.max(sheen.1).max(sheen.2) * loss
     mut lit := gfx3d.v3(
         around_light.x + item.glow + lambert * kept * sun.x,
@@ -850,6 +851,13 @@ fn shade(
             mirrored = mirrored.plus(sun.times(lambert / facing * white))
             added = added.plus(sun.times(lambert / facing * own))
     mirrored = mirrored.plus(gfx3d.v3(head_r * tinted.x, head_g * tinted.y, head_b * tinted.z))
+    # Cloth takes the sky's light too (std.gfx3d.102): all that its fibres
+    # send to the eye of the light from every side.
+    mirrored = mirrored.plus(gfx3d.v3(
+        around_light.x * sheen.0 * loss,
+        around_light.y * sheen.1 * loss,
+        around_light.z * sheen.2 * loss,
+    ))
     # The surroundings' light from where the surface faces (std.gfx3d.60), in
     # linear light under a grade.
     mut bounced := gfx3d.v3(0.0, 0.0, 0.0)

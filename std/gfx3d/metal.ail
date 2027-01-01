@@ -1448,6 +1448,7 @@ SHADERS := """
         // What the surface's own color keeps of its light under cloth's
         // shine (std.gfx3d.102).
         float cloth_kept = 1.0;
+        float cloth_lost = 0.0;
         // The soft edge of a cut-out (std.gfx3d.113, gfx3d.fringe_share): how
         // much of it is drawn, before the picture's alpha counts.
         float fringe = 0.0;
@@ -1571,7 +1572,8 @@ SHADERS := """
         bool sheened = sheen.r + sheen.g + sheen.b > 0.0;
         if (sheened) \{
             float3 towards = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
-            cloth_kept = 1.0 - max(sheen.r, max(sheen.g, sheen.b)) * sheen_loss(nap, dot(n, towards));
+            cloth_lost = sheen_loss(nap, dot(n, towards));
+            cloth_kept = 1.0 - max(sheen.r, max(sheen.g, sheen.b)) * cloth_lost;
         }
         float widest = max(wrap.r, max(wrap.g, wrap.b));
         float sun_strength = length(in.dir);
@@ -1640,6 +1642,8 @@ SHADERS := """
         // The probes' light where their boxes reach (std.gfx3d.94).
         if ((fx_set & 2097152) != 0) spread = probe_light(probed, probe_pic, in.world, n, spread);
         lit = spread + in.glow + in.sun * (lambert * share * cloth_kept);
+        // Cloth takes the light around the place too (std.gfx3d.102).
+        if (sheened) mirrored += spread * sheen * cloth_lost;
         if (wrapped) \{
             // gfx3d.skin_wrap for each channel, in place of the cosine.
             float3 round = skin_wrap(sun_facing / sun_strength, wrap) * sun_strength;
