@@ -10,7 +10,7 @@ a GitHub workflow that runs them on Linux, macOS and Windows.
 ```sh
 ail run . README.md           # count the lines and words of this file
 ail run . --words README.md   # only the words
-ail test                      # the tests
+ail test .                    # the tests
 ail build .                   # make a program you can copy
 ```
 
