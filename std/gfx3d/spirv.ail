@@ -9210,7 +9210,17 @@ fn stepped_at(mut m Module, b Base, d Depth, l Lamps, glsl int, s int, lambert i
             b.one,
             b.zero,
         ])
-    hard := shadow_taps(mut m, b, d, glsl, chosen[0], chosen[1], at, [at[2], at[3], at[4], at[5]], edge)
+    hard := shadow_taps(
+        mut m,
+        b,
+        d,
+        glsl,
+        chosen[0],
+        chosen[1],
+        at,
+        [at[2], at[3], at[4], at[5]],
+        edge,
+    )
     if l.softf.len() == 0
         return hard
     off := emit(mut m, 133, b.float_t, [less, chosen[8]])
@@ -9220,21 +9230,8 @@ fn stepped_at(mut m Module, b Base, d Depth, l Lamps, glsl int, s int, lambert i
 ## 4.0, 24.5, 0.5, 5.0, 0.4 and 25.0, then the five offsets of a row of
 ## samples, -2.0 to 2.0, and 1 / 16 for the turn's share.
 SOFT_BITS := [
-    0x3F800000,
-    0x3FC00000,
-    0x41800000,
-    0x40800000,
-    0x41C40000,
-    0x3F000000,
-    0x40A00000,
-    0x3ECCCCCD,
-    0x41C80000,
-    0xC0000000,
-    0xBF800000,
-    0x00000000,
-    0x3F800000,
-    0x40000000,
-    0x3D800000,
+    0x3F800000, 0x3FC00000, 0x41800000, 0x40800000, 0x41C40000, 0x3F000000, 0x40A00000, 0x3ECCCCCD,
+    0x41C80000, 0xC0000000, 0xBF800000, 0x00000000, 0x3F800000, 0x40000000, 0x3D800000,
 ]
 
 ## And as integers: -16, -8, 0, 8, 16, then 1, 2 and 3.
@@ -9290,7 +9287,12 @@ fn softened(
             held := map_texel(mut m, b, d, emit(mut m, 128, b.int_t, [row, col]))
             # OpFOrdLessThan 184, OpSelect 169.
             casts := emit(mut m, 184, d.bool_t, [held, behind])
-            count = emit(mut m, 129, float_t, [count, emit(mut m, 169, float_t, [casts, f[0], b.zero])])
+            count = emit(mut m, 129, float_t, [count, emit(
+                mut m,
+                169,
+                float_t,
+                [casts, f[0], b.zero],
+            )])
             sum = emit(mut m, 129, float_t, [sum, emit(mut m, 169, float_t, [casts, held, b.zero])])
     # FMax is 40, FMin 37. Nothing found: a width of nothing.
     mean := emit(mut m, 136, float_t, [sum, emit(mut m, 12, float_t, [glsl, 40, count, f[0]])])
@@ -9309,11 +9311,7 @@ fn softened(
     seen := soft_places(mut m, b, d, l, glsl, tx, ty, at, z, off, wide)
     mut share := end_if(mut m, float_t, ahead, spread_out, met, seen, hard)
     # All of what was looked at casts, and the edge is wide: no light.
-    share = emit(mut m, 169, float_t, [
-        emit(mut m, 167, d.bool_t, [widens, every]),
-        b.zero,
-        share,
-    ])
+    share = emit(mut m, 169, float_t, [emit(mut m, 167, d.bool_t, [widens, every]), b.zero, share])
     # The work ended in the block the inner `if` met in.
     end_if(mut m, float_t, before, met, done, share, hard)
 
@@ -9339,10 +9337,12 @@ fn soft_places(
     f := l.softf
     n := l.softi
     float_t := b.float_t
-    less := emit(mut m, 133, float_t, [
-        off,
-        emit(mut m, 12, float_t, [glsl, 40, emit(mut m, 133, float_t, [wide, f[5]]), f[0]]),
-    ])
+    less := emit(mut m, 133, float_t, [off, emit(mut m, 12, float_t, [
+        glsl,
+        40,
+        emit(mut m, 133, float_t, [wide, f[5]]),
+        f[0],
+    ])])
     near := emit(mut m, 131, float_t, [z, less])
     # The pixel's turn among 16, as `gfx3d.shaft_start`. OpConvertFToS 110,
     # OpBitwiseXor 198, OpBitwiseAnd 199, OpBitwiseOr 197,
@@ -9373,11 +9373,16 @@ fn soft_places(
     apart := emit(mut m, 133, float_t, [wide, f[7]])
     mut seen := b.zero
     for j in 0..gfx3d.SOFT_SIDE
-        row_at := emit(mut m, 129, float_t, [
-            ty,
-            emit(mut m, 133, float_t, [emit(mut m, 129, float_t, [f[9 + j], jy]), apart]),
+        row_at := emit(mut m, 129, float_t, [ty, emit(mut m, 133, float_t, [
+            emit(mut m, 129, float_t, [f[9 + j], jy]),
+            apart,
+        ])])
+        py := emit(mut m, 12, float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, float_t, [row_at, f[5]]),
+            b.zero,
         ])
-        py := emit(mut m, 12, float_t, [glsl, 40, emit(mut m, 131, float_t, [row_at, f[5]]), b.zero])
         v := emit(mut m, 110, b.int_t, [py])
         fy := emit(mut m, 131, float_t, [py, emit(mut m, 111, float_t, [v])])
         upper := emit(mut m, 132, b.int_t, [
@@ -9385,20 +9390,14 @@ fn soft_places(
             d.side,
         ])
         lower := emit(mut m, 132, b.int_t, [
-            emit(mut m, 12, b.int_t, [
-                glsl,
-                45,
-                emit(mut m, 128, b.int_t, [v, n[5]]),
-                at[3],
-                at[5],
-            ]),
+            emit(mut m, 12, b.int_t, [glsl, 45, emit(mut m, 128, b.int_t, [v, n[5]]), at[3], at[5]]),
             d.side,
         ])
         for i in 0..gfx3d.SOFT_SIDE
-            col_at := emit(mut m, 129, float_t, [
-                tx,
-                emit(mut m, 133, float_t, [emit(mut m, 129, float_t, [f[9 + i], jx]), apart]),
-            ])
+            col_at := emit(mut m, 129, float_t, [tx, emit(mut m, 133, float_t, [
+                emit(mut m, 129, float_t, [f[9 + i], jx]),
+                apart,
+            ])])
             px := emit(mut m, 12, float_t, [
                 glsl,
                 40,
