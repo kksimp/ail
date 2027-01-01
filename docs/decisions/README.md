@@ -1655,3 +1655,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1930](1930-gfx3d-short-indices.md) | A mesh of at most 65,535 vertices has 16-bit indices (std.gfx3d.157) *(delegated)* | Accepted | 2027-01-01 |
 | [1932](1932-gfx3d-far-and-soft-shadows.md) | Far shadows are one more square of the map; soft edges grow with the caster's distance (std.gfx3d.158, .159) *(delegated)* | Accepted | 2027-01-01 |
 | [1933](1933-gfx3d-items-come-and-go.md) | Items that come and go leave the others as they are: `Scene.place` finds each again, only what changed near a shadow square has it drawn anew (std.gfx3d.58, std.gfx3d.104) *(delegated)* | 2027-01-01 |
+| [1934](1934-gfx3d-flat-mirror.md) | Shop windows and wall mirrors show the scene as it is now: one picture from behind the glass (std.gfx3d.160) *(delegated)* | Accepted | 2027-01-01 |

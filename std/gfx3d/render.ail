@@ -95,6 +95,8 @@ struct Stage
     picking bool = true
     lightened int = 0
     bared int = 0
+    ## The size of each mirror's picture, by its handle (std.gfx3d.160).
+    panes Map[int, (int, int)] = Map[int, (int, int)]()
     ## The live environments by handle (std.gfx3d.136).
     live_ones Map[int, LiveAround] = Map[int, LiveAround]()
     ## For each mesh a live environment asked about, its box and how far from
@@ -259,6 +261,8 @@ fn Stage.settle(mut self)
 ## Lets go of what a GPU has its own copy of by now (std.gfx3d.138).
 fn Stage.lighten(mut self)
     for handle in self.lightened..self.meshes.len()
+        # A husk is one point, so what `span` asks is measured first (kksimp/ail#3731).
+        self.measure(handle)
         self.meshes[handle] = self.kept(self.meshes[handle])
     self.lightened = self.meshes.len()
     for handle in self.bared..self.textures.len()
@@ -327,6 +331,8 @@ fn Stage.update_mesh(mut self, handle int, mesh gfx3d.Mesh) ! RenderError
         self.spans[handle] = -1.0
     # One that was let go of before stays so.
     if handle < self.lightened
+        self.meshes[handle] = mesh
+        self.measure(handle)
         self.meshes[handle] = self.kept(mesh)
     else
         self.meshes[handle] = mesh
@@ -525,6 +531,12 @@ fn Stage.ready_for(
             if held := self.live_ones.get(t)
                 sides.push(held.size)
                 named.push(scene.live_side(scene.items, gfx3d.v3(0.0, 0.0, 0.0), 0, 0.1, 30.0))
+        # So has a mirror's picture (std.gfx3d.160).
+        if m := scene.mirror
+            if held := self.panes.get(m.picture)
+                width, _ := held
+                sides.push(width)
+                named.push(scene.mirror_side(scene.items, scene.camera, 30.0))
     if found := self.vk
         mut other := found
         other.prepare(
@@ -723,6 +735,7 @@ LATE_NAMES := [
     "snow",
     "cards seen edge-on",
     "soft shadows",
+    "a flat mirror",
 ]
 
 ## What of `scene` needs pipelines of its own, in words.
@@ -831,6 +844,75 @@ fn Stage.add_live_environment(mut self, size int = 128) int
         shown_at: gfx3d.v3(0.0, 0.0, 0.0),
     )
     handle
+
+fn Stage.add_mirror(mut self, width int = 768, height int = 384) int
+    requires width >= 4 and width <= gfx3d.TEXTURE_SIZE
+    requires height >= 4 and height <= gfx3d.TEXTURE_SIZE
+    mut px := List[u8]()
+    px.reserve(width * height * 4)
+    for _ in 0..width * height
+        for value in [0, 0, 0, 255]
+            px.push(value.to_u8())
+    handle := self.add_texture(image.Image(
+        width: width,
+        height: height,
+        pixels: bytes.from_list(px),
+    ))
+    self.panes[handle] = (width, height)
+    handle
+
+## Whether `handle` is one of `add_mirror` that is still there.
+fn Stage.paned(self, handle int) bool
+    self.panes.contains(handle) and not self.gone.contains(handle)
+
+fn Stage.refresh_mirror(mut self, scene gfx3d.Scene, leave_out List[int] = []) bool ! RenderError
+    mirror := scene.mirror else return false
+    if not self.paned(mirror.picture)
+        return RenderError(why: "std.gfx3d.160: texture {mirror.picture} is not from add_mirror, or was removed")
+    if not (mirror.wide > 0.0 and mirror.tall > 0.0 and mirror.reach > 0.0)
+        return RenderError(why: "std.gfx3d.160: a mirror's wide, tall and reach are above 0")
+    eye := scene.camera.eye() else return false
+    camera := mirror.camera(eye) else return false
+    # A pane no part of which is in view has no one to show it to.
+    right, up, _ := mirror.axes()
+    mut low := mirror.at
+    mut high := mirror.at
+    for corner in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)]
+        x, y := corner
+        p := mirror.at.plus(right.times(x * mirror.wide)).plus(up.times(y * mirror.tall))
+        low = gfx3d.v3(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z))
+        high = gfx3d.v3(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z))
+    if not scene.camera.sees(gfx3d.identity(), low, high)
+        return false
+    width, height := self.panes.get(mirror.picture) else return false
+    reach := mirror.reach.max(1.0)
+    items := self.items_near(scene, mirror.at, reach, leave_out, width)
+    seen := scene.mirror_side(items, camera, reach)
+    if self.backend() == "software"
+        px := soft.draw(
+            self.meshes,
+            self.live(seen),
+            width,
+            height,
+            textures: self.textures,
+            shaders: self.shaders,
+        )
+        picture := image.Image(width: width, height: height, pixels: bytes.from_list(px))
+        self.put_texture(mirror.picture, gfx3d.texture(picture))?
+        return true
+    to := gfx3d.LiveSide(
+        handle: mirror.picture,
+        side: -1,
+        half: 0,
+        to: 0,
+        much: 0.0,
+        wide: width,
+        tall: height,
+    )
+    # A copy of the side's items only where one of them needs a change.
+    if self.changes(seen)
+        return self.card_side(self.live(seen), width, to)?
+    self.card_side(seen, width, to)?
 
 fn Stage.refresh_environment(
     mut self,
@@ -1055,13 +1137,8 @@ fn Stage.draw_side(mut self, seen gfx3d.Scene, size int) image.Image
     )
     turned(image.Image(width: size, height: size, pixels: bytes.from_list(px)))
 
-## How far from its `at` the farthest part of item `i` can be, or -1 for an
-## item that draws nothing. The item is read where it is: copies of 20,000 of
-## them took longer than drawing the side.
-fn Stage.span(mut self, scene gfx3d.Scene, i int) float
-    n := scene.items[i].mesh
-    if n < 0 or n >= self.meshes.len()
-        return -1.0
+## Keeps the box of mesh `n` and what `span` takes from it, once: after `lighten` the mesh no longer says.
+fn Stage.measure(mut self, n int)
     while self.spans.len() <= n
         self.spans.push(-1.0)
         self.boxes.push((gfx3d.v3(0.0, 0.0, 0.0), gfx3d.v3(0.0, 0.0, 0.0)))
@@ -1071,6 +1148,15 @@ fn Stage.span(mut self, scene gfx3d.Scene, i int) float
         self.boxes[n] = (low, high)
         self.spans[n] = farthest(low, high)
         self.bends[n] = self.meshes[n].skinned()
+
+## How far from its `at` the farthest part of item `i` can be, or -1 for an
+## item that draws nothing. The item is read where it is: copies of 20,000 of
+## them took longer than drawing the side.
+fn Stage.span(mut self, scene gfx3d.Scene, i int) float
+    n := scene.items[i].mesh
+    if n < 0 or n >= self.meshes.len()
+        return -1.0
+    self.measure(n)
     size := scene.items[i].scale else gfx3d.v3(1.0, 1.0, 1.0)
     wide := size.x.abs().max(size.y.abs()).max(size.z.abs())
     # Without joints and wind the rest of the item says nothing, so it is not
@@ -1514,6 +1600,9 @@ fn Stage.clean(self, mut shown gfx3d.Scene)
     if t := shown.reflections
         if not self.surrounds(t)
             shown.reflections = none
+    if m := shown.mirror
+        if not self.paned(m.picture)
+            shown.mirror = none
     layering := shown.items.any(|i| i.layers != none) or self.textures.any(|t| t.more.len() > 0)
     shading := shown.items.any(|i| i.shader != none)
     dyeing := shown.items.any(|i| i.dye_row != none)
@@ -2437,6 +2526,33 @@ pub fn Renderer.refresh_environment(
             cut: cut,
             walls: walls,
         )?
+    unreachable("the block above returns")
+
+## A picture for a flat mirror (std.gfx3d.160), `width` by `height` pixels,
+## black until the first `refresh_mirror`: the handle a `gfx3d.Mirror` names as
+## its `picture`.
+pub fn Renderer.add_mirror(mut self, width int = 768, height int = 384) int
+    with self.core as mut c
+        return c.add_mirror(width: width, height: height)
+    unreachable("the block above returns")
+
+## Draws the picture of `scene.mirror` anew, from `scene` as it is now and its
+## camera (std.gfx3d.160), and says whether it drew: call it once a frame,
+## before the frame. Nothing is drawn without a mirror, for an eye behind its
+## pane, or while the pane is out of view. Items numbered in `leave_out` are
+## not shown in it.
+##
+##     shop := r.add_mirror()
+##     scene.mirror = gfx3d.Mirror(picture: shop, at: middle, normal: out, wide: 4.0, tall: 2.2)
+##     _ := r.refresh_mirror(scene)?
+##     _ := r.show(scene, window)?
+pub fn Renderer.refresh_mirror(
+    mut self,
+    scene gfx3d.Scene,
+    leave_out List[int] = [],
+) bool ! RenderError
+    with self.core as mut c
+        return c.refresh_mirror(scene, leave_out: leave_out)?
     unreachable("the block above returns")
 
 ## Replaces the surroundings `handle` by six new pictures, on the GPU too

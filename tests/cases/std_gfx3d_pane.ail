@@ -1,0 +1,99 @@
+## A flat mirror (std.gfx3d.160): what lies on its pane shows the scene as it
+## is now, from as far behind the pane as the eye is before it.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn pixel(a image.Image, x int, y int) str
+    "{a.pixel(x, y):08x}"
+
+fn wall() gfx3d.Mirror
+    gfx3d.Mirror(
+        picture: 0,
+        at: gfx3d.v3(0.0, 1.0, 0.0),
+        normal: gfx3d.v3(0.0, 0.0, 2.0),
+        wide: 4.0,
+        tall: 2.0,
+    )
+
+fn main() ! render.RenderError
+    m := wall()
+    right, up, out := m.axes()
+    print("right {right.x} {right.y} {right.z}, up {up.y}, out {out.z}")
+    for place in [(0.0, 1.0, 0.0), (1.0, 1.5, 0.0), (1.0, 1.5, 0.5), (2.5, 1.0, 0.0)]
+        x, y, z := place
+        if found := m.on_pane(gfx3d.v3(x, y, z))
+            u, v := found
+            print("on the pane at {u} {v}")
+        else
+            print("off the pane")
+    # The pane's corners are the corners of the mirror's picture.
+    eye := gfx3d.v3(0.0, 1.0, 5.0)
+    if lens := m.camera(eye)
+        for corner in [(-2.0, 2.0), (2.0, 0.0), (0.0, 1.0)]
+            x, y := corner
+            if lens.project(gfx3d.v3(x, y, -0.1), 400, 200) != none
+                print("shown from behind the glass")
+            if at := lens.project(gfx3d.v3(x * 2.0, y * 2.0 - 1.0, 5.0), 400, 200)
+                print("as far before it {at.x.round().to_int()} {at.y.round().to_int()}")
+    print("from behind: {m.camera(gfx3d.v3(0.0, 1.0, -5.0)) == none}")
+    print(gfx3d.pane_block(wall(), 1.0, 400, 200).slice(0, 12))
+
+    mut r := render.software()
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    pane := r.add_mesh(gfx3d.box(4.0, 2.0, 0.1))
+    shop := r.add_mirror(width: 256, height: 128)
+    cam := gfx3d.camera(eye, gfx3d.v3(0.0, 1.0, 0.0), 60.0, 1.6)
+    # A red box behind the eye, to the right, and a blue one behind the mirror.
+    red := gfx3d.Instance(mesh: cube, at: gfx3d.v3(1.5, 1.0, 8.0), color: 0xff0000)
+    blue := gfx3d.Instance(mesh: cube, at: gfx3d.v3(-1.5, 1.0, -3.0), color: 0x0000ff)
+    glass := gfx3d.Instance(
+        mesh: pane,
+        at: gfx3d.v3(0.0, 1.0, -0.05),
+        color: 0xffffff,
+        metal: 1.0,
+        rough: 0.0,
+    )
+    mut world := gfx3d.scene(cam, [glass, red, blue], 0x303030)
+    world.light.ambient = 1.0
+    world.light.dir = gfx3d.v3(0.0, 0.0, 1.0)
+    print("without a mirror: {r.refresh_mirror(world)?}")
+    plain := r.render(world, 320, 200)?
+    mut flat := wall()
+    flat.picture = shop
+    world.mirror = flat
+    print("a pane in the scene: {(world.lit_extras() & gfx3d.EXTRA_PANE) != 0}")
+    print("it has none of its own: {world.mirror_side(world.items, cam, 30.0).mirror == none}")
+    print("drawn: {r.refresh_mirror(world)?}")
+    seen := r.render(world, 320, 200)?
+    # The line from the mirrored eye (0, 1, -5) to the red box crosses the
+    # glass 5/13 of the way, at x 0.58: pixel 160 + 173 * 0.58 / 5 = 180.
+    for x in [140, 180, 220]
+        print("{x}: {pixel(seen, x, 100)}, before {pixel(plain, x, 100)}")
+    print("beside the pane the same: {pixel(seen, 20, 100) == pixel(plain, 20, 100)}")
+    left_out := r.refresh_mirror(world, leave_out: [1])?
+    gone := r.render(world, 320, 200)?
+    print("red left out: {left_out}, {pixel(gone, 180, 100)}")
+
+    world.grade = gfx3d.Grade()
+    print("graded: {r.refresh_mirror(world)?}")
+    graded := r.render(world, 320, 200)?
+    print("the red box {pixel(graded, 180, 100)}")
+    world.grade = none
+
+    world.camera = gfx3d.camera(gfx3d.v3(0.0, 1.0, -5.0), gfx3d.v3(0.0, 1.0, 0.0), 60.0, 1.6)
+    print("an eye behind the pane: {r.refresh_mirror(world)?}")
+    world.camera = gfx3d.camera(eye, gfx3d.v3(0.0, 1.0, 10.0), 60.0, 1.6)
+    print("the pane out of view: {r.refresh_mirror(world)?}")
+    world.camera = cam
+    flat.picture = shop + 7
+    world.mirror = flat
+    _ := r.refresh_mirror(world) else err
+        print(err.why)
+        false
+    flat.picture = shop
+    world.mirror = flat
+    r.remove_texture(shop)?
+    after := r.render(world, 320, 200)?
+    print("taken away: {pixel(after, 180, 100) == pixel(plain, 180, 100)}")

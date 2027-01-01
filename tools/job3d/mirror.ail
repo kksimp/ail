@@ -1,0 +1,73 @@
+## What a flat mirror (std.gfx3d.160) costs: a shop window 4 by 2.2 m seen from
+## 4 m, in a street of 3,000 boxes, at 1920x1080. Off screen. Prints the card's
+## time for the frame without the mirror and with it, and for its picture.
+use std.gfx3d
+use std.gfx3d.render
+use std.io
+
+fn middle(values List[float]) float
+    mut sorted := values
+    sorted.sort()
+    if sorted.len() == 0 then 0.0 else sorted[sorted.len() / 2]
+
+fn main() ! render.RenderError
+    mut r := render.open_gpu()?
+    io.eprint(r.card())
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    pane := r.add_mesh(gfx3d.box(4.0, 2.2, 0.1))
+    shop := r.add_mirror(width: 960, height: 528)
+    mut items := [
+        gfx3d.Instance(
+            mesh: pane,
+            at: gfx3d.v3(0.0, 1.6, -0.05),
+            color: 0x303438,
+            shine: 0.9,
+            metal: 1.0,
+            rough: 0.05,
+        ),
+        gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(0.0, -0.5, 10.0),
+            color: 0x606060,
+            scale: gfx3d.v3(60.0, 1.0, 60.0),
+        ),
+    ]
+    # People and house fronts across the street, some behind the camera.
+    for k in 0..3000
+        x := (k % 60 - 30).to_float() * 0.7
+        z := 5.0 + (k / 60).to_float() * 0.6
+        items.push(gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(x, 0.4 + (k % 7).to_float() * 0.15, z),
+            color: 0x404040 + (k * 2654435 % 0xbfbfbf),
+            scale: gfx3d.v3(0.3, 0.8 + (k % 5).to_float() * 0.25, 0.3),
+        ))
+    cam := gfx3d.camera(gfx3d.v3(1.5, 1.7, 4.0), gfx3d.v3(0.0, 1.5, 0.0), 60.0, 16.0 / 9.0)
+    mut scene := gfx3d.scene(cam, items, 0x8aa0c0)
+    scene.light.dir = gfx3d.v3(0.4, 0.8, 0.5)
+    scene.light.shadows = true
+    scene.grade = gfx3d.Grade(tone: gfx3d.Tone.Filmic)
+    flat := gfx3d.Mirror(
+        picture: shop,
+        at: gfx3d.v3(0.0, 1.6, 0.0),
+        normal: gfx3d.v3(0.0, 0.0, 1.0),
+        wide: 4.0,
+        tall: 2.2,
+    )
+    for round in 0..2
+        for on in [false, true]
+            scene.mirror = if on then flat else none
+            r.prepare(scene, 1920, 1080)?
+            mut frames := List[float]()
+            mut pictures := List[float]()
+            for k in 0..150
+                drew := r.refresh_mirror(scene)?
+                _ := r.render(scene, 1920, 1080)?
+                if k < 30
+                    continue
+                if times := r.timings()
+                    frames.push(times.gpu_ms else 0.0)
+                    if drew
+                        pictures.push(times.around_ms else 0.0)
+            name := if on then "mirror on " else "mirror off"
+            print("round {round}, {name}: frame {middle(frames):.2} ms, picture {middle(pictures):.2} ms")

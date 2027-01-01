@@ -1685,11 +1685,144 @@ fn dimmed(color int) int
         out += ((color / part % 256).to_float() / LIVE_SCALE + 0.5).to_int() * part
     out
 
+## How far a side of a live environment sees at least.
+LIVE_FAR := 20000.0
+
 ## The camera of side `side` of a live environment seen from `at` (std.gfx3d.136).
 pub fn live_camera(at Vec3, side int, near float, reach float) Camera
     requires side >= 0 and side < LIVE_SIDES
     requires near > 0.0 and reach > near
-    cube_camera(at, side, near: near, far: reach.max(1000.0))
+    # Far enough for a sky drawn as a mesh, thousands of units across (kksimp/ail#3731).
+    cube_camera(at, side, near: near, far: reach.max(LIVE_FAR))
+
+# ---- A flat mirror (std.gfx3d.160) ----
+
+## A flat mirror or shop window (std.gfx3d.160): a pane `wide` by `tall`
+## around `at`, facing `normal`, that shows what is really there, drawn into
+## `picture`, a handle from `renderer.add_mirror`. It shows what lies within
+## `reach` of `at`. A wall's pane is `wide` along the level and `tall` up; one
+## that lies flat is `wide` along x and `tall` along z.
+pub struct Mirror
+    pub picture int
+    pub at Vec3
+    pub normal Vec3
+    pub wide float
+    pub tall float
+    pub reach float = 30.0
+
+## How near the pane the eye may come before the mirror is not drawn, and how
+## far in front of the pane what it shows begins, which leaves out the glass
+## and its wall.
+pub MIRROR_NEAREST := 0.05
+pub MIRROR_CLEAR_PANE := 0.02
+
+## How near the pane's plane a surface is to be part of it, and how near its
+## normal the pane's, as a cosine.
+pub PANE_DEPTH := 0.15
+pub PANE_FACING := 0.7
+## How far past the picture's edges, as a share of the pane, a place still
+## counts: a pixel on the pane's edge is colored from its middle, which may
+## lie just outside.
+pub PANE_EDGE := 0.01
+
+## The pane's directions, each of length 1: to the right and up as its picture
+## is drawn, from behind the glass, and out of it.
+pub fn Mirror.axes(self)(Vec3, Vec3, Vec3)
+    out := self.normal.unit()
+    upward := if out.y.abs() > 0.9 then v3(0.0, 0.0, -1.0) else v3(0.0, 1.0, 0.0)
+    right := out.cross(upward).unit()
+    (right, right.cross(out), out)
+
+## The camera that draws the mirror's picture for an eye at `eye`: it stands as
+## far behind the pane as the eye is before it, looks straight out, sees just
+## the pane and starts at the glass. `none` for an eye that is not in front.
+pub fn Mirror.camera(self, eye Vec3) Camera?
+    requires self.wide > 0.0 and self.tall > 0.0 and self.reach > 0.0
+    right, up, out := self.axes()
+    d := eye.minus(self.at).dot(out)
+    if not (d > MIRROR_NEAREST)
+        return none
+    behind := eye.minus(out.times(d * 2.0))
+    near := d + MIRROR_CLEAR_PANE
+    # A sky drawn as a mesh is thousands of units across (kksimp/ail#3731).
+    far := d + self.reach.max(LIVE_FAR)
+    off := self.at.minus(behind)
+    x := off.dot(right)
+    y := off.dot(up)
+    # The pane's edges where the near plane is.
+    share := near / d
+    left := (x - self.wide / 2.0) * share
+    across := self.wide * share
+    low := (y - self.tall / 2.0) * share
+    high := self.tall * share
+    lens := Mat4(m: [
+        2.0 * near / across,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        2.0 * near / high,
+        0.0,
+        0.0,
+        (2.0 * left + across) / across,
+        (2.0 * low + high) / high,
+        far / (near - far),
+        -1.0,
+        0.0,
+        0.0,
+        near * far / (near - far),
+        0.0,
+    ])
+    Camera(view_proj: lens.mul(look_at(behind, behind.plus(out), up)))
+
+## Where on the mirror's picture the place `p` of its pane shows, each from 0
+## to 1 from the top left, or `none` when `p` is not on the pane.
+pub fn Mirror.on_pane(self, p Vec3)(float, float)?
+    right, up, out := self.axes()
+    from := p.minus(self.at)
+    u := from.dot(right) / self.wide + 0.5
+    v := 0.5 - from.dot(up) / self.tall
+    edge := 0.5 + PANE_EDGE
+    if from.dot(out).abs() >= PANE_DEPTH or (u - 0.5).abs() > edge or (v - 0.5).abs() > edge
+        return none
+    (u.max(0.0).min(1.0), v.max(0.0).min(1.0))
+
+## The mirror as a GPU's frame block has it, 16 numbers: the pane's middle and
+## a 1 that says there is one; the way right over `wide` and what a picture of
+## light is times to be it (`range`); the way up over `tall` and half a pixel
+## across; the way out and half a pixel down. All 0 without one.
+pub fn pane_block(mirror Mirror?, range float, w int, h int) List[float]
+    m := mirror else return [0.0 for _ in 0..16]
+    right, up, out := m.axes()
+    a := right.times(1.0 / m.wide)
+    b := up.times(1.0 / m.tall)
+    [
+        m.at.x,
+        m.at.y,
+        m.at.z,
+        1.0,
+        a.x,
+        a.y,
+        a.z,
+        range,
+        b.x,
+        b.y,
+        b.z,
+        0.5 / w.max(1).to_float(),
+        out.x,
+        out.y,
+        out.z,
+        0.5 / h.max(1).to_float(),
+    ]
+
+## The scene as the mirror's picture shows it (std.gfx3d.160): as a side of a
+## live environment (`live_side`) with `items` in place of its own, seen by
+## `camera`. It has no mirror of its own.
+pub fn Scene.mirror_side(self, items List[Instance], camera Camera, reach float) Scene
+    requires reach > 0.1
+    mut out := self.live_side(items, v3(0.0, 0.0, 0.0), 0, 0.1, reach)
+    out.camera = camera
+    out
 
 ## What one side of a live environment can show (std.gfx3d.136): the four
 ## planes from its eye through its edges, and what throws a shadow over them.
@@ -1813,6 +1946,9 @@ pub struct LiveSide
     pub half int
     pub to int
     pub much float
+    ## For a mirror's picture (`side` under 0), its size (std.gfx3d.160).
+    pub wide int = 0
+    pub tall int = 0
 
 ## The box that a live environment's pictures are taken to show, from `low` to
 ## `high`, and the place `at` they were drawn from (std.gfx3d.140).
@@ -2626,6 +2762,9 @@ pub struct Scene
     ## their mirrored line of sight meets it, and `reflections`,
     ## `environment` or the sky elsewhere (std.gfx3d.84).
     pub mirror_frame MirrorFrame? = none
+    ## A flat mirror: what lies on its pane shows the scene as it is now,
+    ## drawn by `renderer.refresh_mirror` (std.gfx3d.160).
+    pub mirror Mirror? = none
     ## Ground under a roof stays dry (std.gfx3d.85): what casts shadows also
     ## keeps the rain off what is below it, within `size` around the camera.
     pub rain_cover RainCover? = none
@@ -3136,6 +3275,9 @@ pub EXTRA_CLOUDS := 67108864
 pub EXTRA_RELIEF := 134217728
 
 ## Every effect: the sum of the bits above, the lowest first.
+## A flat mirror's picture on its pane (std.gfx3d.160).
+pub EXTRA_PANE := 8589934592
+
 pub EXTRA_ALL := EXTRA_LAMP_SHADOWS
     + EXTRA_PATCHES
     + EXTRA_SKY
@@ -3169,6 +3311,7 @@ pub EXTRA_ALL := EXTRA_LAMP_SHADOWS
     + EXTRA_SNOW
     + EXTRA_EDGE
     + EXTRA_SOFT
+    + EXTRA_PANE
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -3281,6 +3424,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
             out += EXTRA_BEADS
     if self.watery()
         out += EXTRA_WATER
+    if self.mirror != none
+        out += EXTRA_PANE
     if self.clouded()
         out += EXTRA_CLOUDS
     if (found & ITEMS_RELIEF) != 0

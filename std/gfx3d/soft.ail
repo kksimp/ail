@@ -412,6 +412,41 @@ fn surroundings(tex gfx3d.Texture, d gfx3d.Vec3, gloss float) gfx3d.Vec3
         out = near.times(1.0 - share).plus(cube_smoothed(tex, below + 1, d).times(share))
     if tex.bright then out.times(gfx3d.LIVE_SCALE) else out
 
+## What the pane of a flat mirror shows at `u`, `v` of its picture, each 0 to 1
+## from the top left, between the four texels nearest (std.gfx3d.160).
+fn pane_texel(tex gfx3d.Texture, u float, v float) gfx3d.Vec3
+    picture := tex.levels[0]
+    w := picture.width
+    h := picture.height
+    x := (u * w.to_float() - 0.5).max(0.0).min((w - 1).to_float())
+    y := (v * h.to_float() - 0.5).max(0.0).min((h - 1).to_float())
+    i := x.to_int()
+    j := y.to_int()
+    fx := x - i.to_float()
+    fy := y - j.to_float()
+    mut sum := gfx3d.v3(0.0, 0.0, 0.0)
+    for corner in 0..4
+        part := (if corner % 2 == 0 then 1.0 - fx else fx) * (if corner < 2 then 1.0 - fy else fy)
+        if part == 0.0
+            continue
+        at := ((j + corner / 2).min(h - 1) * w + (i + corner % 2).min(w - 1)) * 4
+        sum = sum.plus(
+            gfx3d
+                .v3(
+                    picture.pixels[at].to_int().to_float(),
+                    picture.pixels[at + 1].to_int().to_float(),
+                    picture.pixels[at + 2].to_int().to_float(),
+                )
+                .times(part / 255.0),
+        )
+    sum
+
+## The scene's flat mirror and its picture (std.gfx3d.160), when it has both.
+fn pane_of(scene gfx3d.Scene, textures List[gfx3d.Texture])(gfx3d.Mirror, gfx3d.Texture)?
+    mirror := scene.mirror else return none
+    picture := picture_of(textures, mirror.picture) else return none
+    (mirror, picture)
+
 ## The color of a surface with normal `n` (std.gfx3d.4) at `s` of the shadow
 ## map, which is empty when there are no shadows; `tint` is the texture there.
 ## What the lamps add to a surface at `p` with unit normal `n`, seen from the
@@ -604,6 +639,7 @@ fn shade(
     painted gfx3d.Color?,
     wetness float = 0.0,
     around gfx3d.Texture? = none,
+    pane (gfx3d.Mirror, gfx3d.Texture)? = none,
     puddle float = 0.0,
     pool float = 1.0,
     glass List[float] = [],
@@ -836,6 +872,16 @@ fn shade(
             )
             if grade != none
                 seen = gfx3d.v3(seen.x.pow(2.2), seen.y.pow(2.2), seen.z.pow(2.2))
+        if flat := pane
+            # A flat mirror's picture stands in on its pane (std.gfx3d.160).
+            mirror, picture := flat
+            if unit.dot(mirror.normal.unit()) > gfx3d.PANE_FACING
+                if found := mirror.on_pane(at)
+                    u, v := found
+                    seen = pane_texel(picture, u, v)
+                    if grade != none
+                        seen = seen.times(gfx3d.LIVE_SCALE)
+                        seen = gfx3d.v3(seen.x.pow(2.2), seen.y.pow(2.2), seen.z.pow(2.2))
         far_off := if water.len() > 0 then water[16] elif glass.len() > 0 then glass[16] else 0.0
         if glass.len() > 0 and far_off > 0.0 and unit.dot(sight) > 0.0
             # What the frame before showed where the mirrored line of sight
@@ -1498,6 +1544,7 @@ fn fill_triangle(
     knobs List[float],
     wetness float,
     around gfx3d.Texture?,
+    pane (gfx3d.Mirror, gfx3d.Texture)? = none,
     veil gfx3d.Veil? = none,
     curve (float, float) = (0.0, 0.0),
     pools (float, float) = (0.0, 0.0),
@@ -2020,6 +2067,7 @@ fn fill_triangle(
                 painted,
                 wetness: wetness * open,
                 around: around,
+                pane: pane,
                 puddle: puddle,
                 pool: pool,
                 glass: mirrored_by,
@@ -3086,6 +3134,7 @@ pub fn draw_deep(
     if cube := around
         if not cube.cube
             around = none
+    pane := pane_of(scene, textures)
     if cube := picture_of(textures, scene.environment)
         if scene.sky and cube.cube
             paint_sky(mut px, cube, scene, w, h, graded)
@@ -3222,6 +3271,7 @@ pub fn draw_deep(
                     knobs,
                     scene.wetness,
                     around,
+                    pane: pane,
                     veil: soft,
                     curve: curve,
                     pools: scene.puddle_block(),
