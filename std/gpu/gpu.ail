@@ -444,13 +444,17 @@ fn copy_out(vk bool, base int, n int) bytes
         copy_in(vk, gpu_vec_addr(b), base, n)
     b
 
+## Bytes read straight from device memory the CPU does not cache (std.gpu.59): at about 30 MB/s they take less time than the
+## submission and wait of a copy on the device.
+VK_DIRECT_READ := 1024
+
 ## The first `n` bytes of the buffer (std.gpu.10).
 pub fn Buffer.take(self, n int) bytes
     if self.cu != 0 and self.base == 0
         return cu_read(self, n)
     if self.vk_local()
         return self.vk_staged_out(n)
-    if self.rd != 0
+    if self.rd != 0 and n > VK_DIRECT_READ
         return vk_read_back(self.rd, self.obj, n)
     copy_out(self.plain(), self.base, n)
 
@@ -4315,9 +4319,11 @@ fn Device.vk_alloc(self, size int, mode int) Buffer ! GpuError
 fn Buffer.vk_local(self) bool
     self.vk != 0
 
-## A buffer for bytes the host writes once and kernels read, such as weights (std.gpu.59): device memory on a Vulkan
-## device that keeps its weights there (a discrete GPU, or after `Device.force_local`), else `Device.buffer`.
-fn Device.weight_buffer(self, size int) Buffer ! GpuError
+## A zeroed buffer for what only kernels use, or the host writes once: weights, a cache, a kernel's scratch (std.gpu.59).
+## Device memory on a Vulkan device that keeps its weights there (a discrete GPU, or after `Device.force_local`), also
+## where the host could map little of it and `Device.buffer` takes host memory; elsewhere `Device.buffer`. The host's reads
+## and writes of it are copies on the device, a submission each.
+pub fn Device.weight_buffer(self, size int) Buffer ! GpuError
     if self.vk != 0 and vk_st(self.vk, VK_ST_LOCAL) >= 1
         return self.vk_make(size, true)
     self.buffer(size)

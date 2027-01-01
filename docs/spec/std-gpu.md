@@ -1310,7 +1310,9 @@ staging copy too. `dev.buffer(size)` stays host-visible: device memory the host 
 1 GiB, else host memory, and the small mapped window of device memory (256 MiB on a discrete GPU without Resizable
 BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. Where that memory is
 device memory the CPU does not cache (a discrete GPU's mapped window), `Buffer.take` and the `read_*` methods copy it on
-the device into host memory the CPU caches and read that copy, kept and grown between reads. A translated kernel's
+the device into host memory the CPU caches and read that copy, kept and grown between reads. A read of at most 1,024
+bytes is made in place, which costs less than the copy's submission. `dev.weight_buffer(size)` is a zeroed buffer of the kind
+`upload` fills, for weights, caches and scratch that only kernels use: device memory also where `dev.buffer` takes host memory. A translated kernel's
 argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. A `run_all` whose jobs are all
 translated kernels and whose kernels, thread counts, threadgroup widths and argument block sizes match the previous
 such run (in the same order and chunks, with the same argument buffer) writes its argument blocks and submits the command buffers
