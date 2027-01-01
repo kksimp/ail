@@ -416,6 +416,15 @@ pub fn Buffer.release(self)
             return
         msg0(self.obj, "release")
 
+## `release`, and the memory given back at once even where a command buffer encoded and never committed (`Device.prepare`)
+## still names the buffer, which on Metal keeps it alive (std.gpu.3). No work that uses the buffer runs any more.
+pub fn Buffer.discard(self)
+    if self.cu == 0 and self.dev == 0
+        unsafe
+            # MTLPurgeableStateEmpty
+            msg1(self.obj, "setPurgeableState:", 4)
+    self.release()
+
 ## Copies `xs` into the buffer from its start: one copy of the list's bytes.
 fn Buffer.put(self, xs List[u8])
     b := bytes.from_list(xs)

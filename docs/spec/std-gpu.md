@@ -25,8 +25,10 @@ shared memory, zeroed, that the CPU and GPU both see; a non-positive size is a
 `GpuError`. `b.size()`, `b.release()`, `b.write_f32(xs)` and `b.read_f32(n)`
 (single-precision, `xs` rounded as `to_f32` does), `b.write_i32(xs)` and
 `b.read_i32(n)` access the memory from the start of the buffer. `b.same(other)`
-is whether two `Buffer` values are the same device buffer.
-*(ADR 1319)*
+is whether two `Buffer` values are the same device buffer. `b.discard()` is
+`b.release()` that also gives the memory back where a prepared command buffer
+that will not run (`Device.prepare`) still names `b`.
+*(ADR 1319, ADR 1904)*
 
 **std.gpu.4** — `Device.pipeline(source, entry) Pipeline ! GpuError` compiles
 the MSL `source` and makes a pipeline of its kernel `entry`. A compile error,
@@ -619,7 +621,13 @@ final norm, the head and the argmax with one `Device.run_all` (one command buffe
 chosen token. Positions are fed in order from 0; the caches hold what the earlier calls wrote. The rotation of position `pos`
 turns pair `i` by `pos * f(i)`: `f` is `cfg.freqs` when it is not empty (`cfg.hd / 2` numbers, such as Llama 3's `rope_freqs`
 or YaRN's; `cfg.theta` is then unused), else `1 / cfg.theta^(2 i / cfg.hd)`. The prompt pass (`Prefiller`, std.gpu.51) uses the same
-frequencies. *(ADR 1438)*
+frequencies. With `cfg.pairs` the numbers of a q or k head that turn together are `2 i` and `2 i + 1`, the row order of GGUF
+files of the Llama family, else `i` and `i + cfg.hd / 2`, so either kind of file is multiplied from its own pages.
+`Decoder.grow(maxn, keep)` makes the caches hold `maxn` positions, more than before, and keeps what the first `keep` hold; the
+steps and passes after it give the numbers of a decoder opened with `maxn`. It makes one buffer at a time and gives the old one
+back, and after a `GpuError` the decoder is good for the positions it had. Copies of the decoder made before it are not used
+afterwards (`Prefiller.grow`, std.gpu.51, grows both). `Decoder.only(ls)` is the decoder of the layers `ls` alone with the same
+norm and head, over the same buffers: it checks a model's kernels at the cost of a few layers. *(ADR 1438, ADR 1904)*
 
 **std.gpu.47** — *(experimental)* The products of a token are the fused product of `Kernels32.product` (std.gpu.21, std.gpu.37)
 in the layout measured best on the M2 (ADR 1369): 4 threads a row and 8 rows a threadgroup for a row of at most 32 groups; a longer
@@ -679,7 +687,8 @@ ADR 1462, ADR 1491, ADR 1678)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most
 `token.PREFILL_MAX`, 1024) tokens over a `Decoder`'s weights and caches. Its activations' buffers are made for `nmax` tokens; its
-attention's scratch, the integer products' sums and a tree pass's buffers for `nmax.min(token.PREFILL_SUB)` (64) tokens. In a pass
+attention's scratch (in a half-activation model with no options the parts of the split attention alone, `sub * nh * (hd + 4) *
+max(16, ceil(maxn / 256))` numbers), the integer products' sums and a tree pass's buffers for `nmax.min(token.PREFILL_SUB)` (64) tokens. In a pass
 of more than `PREFILL_SUB` tokens in a float mode the products and the elementwise jobs take the whole batch and the attention runs
 in sub-batches of `PREFILL_SUB` tokens (each bound at its first token with `Job.offs`), except std.gpu.55's one-job attention,
 which takes the whole batch; with `all`, or in an integer mode, such a batch is run as passes of `PREFILL_SUB` tokens in order. A
@@ -710,11 +719,13 @@ keys and values (nothing reads it): it writes the caches as `run` does and
 chooses no token, for the batches of a prompt whose next token is not wanted. With Metal it returns once the pass is committed
 (`Device.submit_chunks`), so the caller prepares the next batch while the device runs; the pass's inputs (the embedded rows and
 the rotation tables) are in two sets of buffers used in turn, and a pass first waits for the pass submitted two before it.
-`Prefiller.finish()` waits for every submitted pass and reports the first failure; `run`, `run_tree` and `keep` wait for them
+`Prefiller.grow(maxn, keep)` is `Decoder.grow` for the prefiller's decoder and its own scratch, after the passes submitted;
+`Prefiller.dec` is then the decoder to step with. `Prefiller.finish()` waits for every submitted pass and reports the first failure; `run`, `run_tree` and `keep` wait for them
 too, and the device runs the passes in the order given. On CUDA and Vulkan `submit` waits for its pass. A batch of more than 8
 tokens is cut into command buffers of two layers (`AIL_GPU_PREFILL_CHUNK=N` layers, for timing). tests/cases/std_gpu_token.ail checks a tree's tokens against its
 branches as chains, a step after `keep` against the step after the chain, and the token after passes that were submitted
-against the same passes run. *(ADR 1438, ADR 1487, ADR 1552)*
+against the same passes run; tests/cases/std_gpu_token_grow.ail checks grown caches, `pairs` and `Decoder.only`. *(ADR 1438,
+ADR 1487, ADR 1552, ADR 1904)*
 
 **std.gpu.52** — *(experimental)* The fast float mode: `TokenCfg.planes` 0 makes `Decoder.step` run each 4-bit product with
 `quant.gemv_u4f_job` (`tools/gpu/msl/gemv.h`), which dequantises the weights in registers (`scale * nibble + bias`, half or
