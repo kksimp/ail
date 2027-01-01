@@ -79,6 +79,8 @@ pub fn add_v32(mut img Image, bits int) str
 ## function without copying the list each time.
 pub struct Sites
     pub list List[mir.Site]
+    ## `takes_params` of the program.
+    pub takes Map[str, bool]
 
 ## The sites the late passes (mir/late.ail) added to `m` since the last function.
 pub fn add_sites(sites ref Sites, m mir.Module)
@@ -151,7 +153,7 @@ fn line_at(lines List[str], n int) str
 ## The constant texts a trap stub passes to `rt.trap` (native-abi.md §7):
 ## `PATH:LINE:COL: trap[RULE]: ` as `d:hK`, the source excerpt as `d:tK`,
 ## and the operator as `d:oOP`.
-pub fn add_trap_texts(mut img Image, m mir.Module, k int, op str)
+pub fn add_trap_texts(mut img Image, m mir.Module, takes Map[str, bool], k int, op str)
     site := m.sites[k]
     path := if site.file < m.files.len() then m.files[site.file] else m.path
     # `std.unreachable`: the runtime prints the rule from the message (rt kind 17).
@@ -172,7 +174,7 @@ pub fn add_trap_texts(mut img Image, m mir.Module, k int, op str)
     mut s := site
     mut depth := 0
     while depth < 6
-        frames = "{frames}{frame_line(m, s)}\n"
+        frames = "{frames}{frame_line(m, takes, s)}\n"
         if s.from < 0
             break
         s = m.sites[s.from]
@@ -189,6 +191,7 @@ pub fn add_trap_texts(mut img Image, m mir.Module, k int, op str)
 ## objects (0: none); then the string objects.
 pub fn add_call_table(mut img Image, m mir.Module)
     mut funcs := Map[str, int]()
+    # By the exact name only, unlike `takes_params`.
     mut takes := Map[str, bool]()
     for f in m.funcs
         takes[f.name] = f.params.len() > 0
@@ -238,21 +241,27 @@ fn add_text(mut out List[u8], s str)
     align(mut out, 8)
 
 ## `  at [FILE:]LINE:COL in NAME(..)`: a frame at `site`.
-fn frame_line(m mir.Module, site mir.Site) str
+fn frame_line(m mir.Module, takes Map[str, bool], site mir.Site) str
     root := if site.file == 0 or site.file >= m.files.len() then "" else "{m.files[site.file]}:"
-    dots := if params_of(m, site.func) then ".." else ""
+    dots := if (takes.get(site.func) else false) then ".." else ""
     "  at {root}{site.line}:{site.col} in {mir.frame_label(site.func)}({dots})"
 
-## Whether function `name` takes parameters (its frame prints `(..)`).
-fn params_of(m mir.Module, name str) bool
+## Whether each function of `m` takes parameters, by name: made once, as one walk of the functions for each trap
+## site took time quadratic in the size of a program.
+pub fn takes_params(m mir.Module) Map[str, bool]
+    mut takes := Map[str, bool]()
     for f in m.funcs
-        if f.name == name
-            return f.params.len() > 0
-    # Only a second body of it is left (`NAME$take0`, owntake.ail): the same parameters.
+        takes[f.name] = f.params.len() > 0
+    # A name with only a second body left (`NAME$take0`, owntake.ail) has that body's parameters.
     for f in m.funcs
-        if f.name.starts_with("{name}$")
-            return f.params.len() > 0
-    false
+        parts := f.name.split("$")
+        mut name := parts[0]
+        for k in 1..parts.len()
+            if not takes.contains(name)
+                takes[name] = f.params.len() > 0
+            cut := "{name}$"
+            name = "{cut}{parts[k]}"
+    takes
 
 ## `f` for `f$own0`, `f$take1` or `f$out`: a second body a pass made of `f` is named as `f` in a trap's stack
 ## (trace.frame.1; ownarg.ail, owntake.ail, optret.ail). A name that starts with `$` is the compiler's own.
