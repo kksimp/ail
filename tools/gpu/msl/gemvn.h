@@ -317,6 +317,112 @@ kernel void attn_two_hp(
     attn_two_body(qkv, kc, vc, (device half4 *)out, posb[1], nkv, rep, hd, scale_bits, h, lid, sg, lane, sc, red, acc);
 }
 
+// `attn_two_hp` with the token's RoPE and cache write in it (std.gpu.62): head `h` turns its own query and, from the raw `qkv`, the
+// key it reads, by the tables `cs` and `sn` (pairs as `rope_qkv_body`'s `flags`, which also says whether `bias` is added first);
+// the first head of each key head writes that key and value to the caches. The token's own row is read from the threadgroup, as
+// halves, so the numbers are those of the two jobs. `hd` a multiple of 8, at most 128; else as `attn_two_hp`.
+kernel void attn_rope_hp(
+    device const float *qkv [[buffer(0)]],
+    device half4 *kc [[buffer(1)]],
+    device half4 *vc [[buffer(2)]],
+    device half4 *out [[buffer(3)]],
+    device const int *posb [[buffer(4)]],
+    device const float *cs [[buffer(5)]],
+    device const float *sn [[buffer(6)]],
+    device const float *bias [[buffer(7)]],
+    constant int &nkv [[buffer(8)]],
+    constant int &rep [[buffer(9)]],
+    constant int &hd [[buffer(10)]],
+    constant int &scale_bits [[buffer(11)]],
+    constant int &flags [[buffer(12)]],
+    uint hi [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint li [[thread_index_in_simdgroup]]) {
+    threadgroup float sc[2048];
+    threadgroup float red[16];
+    threadgroup float4 acc[512];
+    threadgroup float row[3 * 128];
+    int h = int(hi), lid = int(tid), lane = int(li), own = posb[0], n = own + 1;
+    int kvh = h / rep, hd4 = hd / 4, half_ = hd / 2, nh = nkv * rep;
+    bool has_bias = (flags & 1) != 0, pairs = (flags & 2) != 0;
+    // a thread a pair of the query (`lid` below hd / 2) or of the key and the value (the next hd / 2)
+    if (lid < hd) {
+        int j = lid % half_, key = lid / half_;
+        int p0 = pairs ? 2 * j : j, p1 = pairs ? 2 * j + 1 : j + half_;
+        int b = key == 0 ? h * hd : (nh + kvh) * hd;
+        float a = qkv[b + p0], c = qkv[b + p1];
+        if (has_bias) {
+            a = a + bias[b + p0];
+            c = c + bias[b + p1];
+        }
+        float r0 = a * cs[j] - c * sn[j], r1 = c * cs[j] + a * sn[j];
+        if (key == 0) {
+            row[p0] = r0;
+            row[p1] = r1;
+        } else {
+            int v = b + nkv * hd;
+            float v0 = qkv[v + p0], v1 = qkv[v + p1];
+            if (has_bias) {
+                v0 = v0 + bias[v + p0];
+                v1 = v1 + bias[v + p1];
+            }
+            row[hd + p0] = float(half(r0));
+            row[hd + p1] = float(half(r1));
+            row[2 * hd + p0] = float(half(v0));
+            row[2 * hd + p1] = float(half(v1));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (h % rep == 0 && lid < hd4) {
+        int at = (own * nkv + kvh) * hd4 + lid;
+        kc[at] = half4(float4(row[hd + 4 * lid], row[hd + 4 * lid + 1], row[hd + 4 * lid + 2], row[hd + 4 * lid + 3]));
+        vc[at] = half4(float4(row[2 * hd + 4 * lid], row[2 * hd + 4 * lid + 1], row[2 * hd + 4 * lid + 2], row[2 * hd + 4 * lid + 3]));
+    }
+    float4 qr = lane < hd4 ? float4(row[4 * lane], row[4 * lane + 1], row[4 * lane + 2], row[4 * lane + 3]) : float4(0.0f);
+    float scale = as_type<float>(scale_bits);
+    float mx = -INFINITY;
+    for (int t = int(sg); t < n; t += 16) {
+        float4 kv = float4(0.0f);
+        if (lane < hd4) {
+            if (t == own) kv = float4(row[hd + 4 * lane], row[hd + 4 * lane + 1], row[hd + 4 * lane + 2], row[hd + 4 * lane + 3]);
+            else kv = float4(kc[(t * nkv + kvh) * hd4 + lane]);
+        }
+        float d = simd_sum(dot(kv, qr)) * scale;
+        if (lane == 0) sc[t] = d;
+        mx = max(mx, d);
+    }
+    if (lane == 0) red[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+    for (int i = 1; i < 16; i++) mx = max(mx, red[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.0f;
+    for (int t = lid; t < n; t += 512) {
+        float e = exp(sc[t] - mx);
+        sc[t] = e;
+        s += e;
+    }
+    s = simd_sum(s);
+    if (lane == 0) red[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int i = 0; i < 16; i++) tot += red[i];
+    int parts = 512 / hd4, d4 = lid % hd4, p = lid / hd4;
+    device const half4 *v4 = vc + kvh * hd4 + d4;
+    float4 o = float4(0.0f);
+    for (int t = p; t < own; t += parts) o = fma(sc[t], float4(v4[t * nkv * hd4]), o);
+    if (own % parts == p)
+        o = fma(sc[own], float4(row[2 * hd + 4 * d4], row[2 * hd + 4 * d4 + 1], row[2 * hd + 4 * d4 + 2], row[2 * hd + 4 * d4 + 3]), o);
+    acc[lid] = o;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < hd4) {
+        float4 r = float4(0.0f);
+        for (int k = 0; k < parts; k++) r += acc[k * hd4 + lid];
+        out[h * hd4 + lid] = half4(r / tot);
+    }
+}
+
 // A head's attention split over `AS_NC` threadgroups (issue 2147, the long-cache step): threadgroup `g` makes head `g / AS_NC` over
 // the positions `c, c + AS_NC, c + 2 * AS_NC, ...` below `n` (`c = g % AS_NC`), so every threadgroup has work at any position and
 // the grid does not depend on it; a SIMD group a position for the scores as `attn_two_body`. It writes its largest score, the sum

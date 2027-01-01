@@ -190,33 +190,32 @@ static void feed(int n, int used, int ntok, int dim, int ffn, bool inter, int ac
     }
 #if MX_MOE
     // a batch: the picks by expert, then the products a tile of one expert's picks at a time
-    std::vector<int> cnt(n * 33, -1), ord(npick, -1);
+    std::vector<int> ord(npick, -1);
     int ntile = (npick + n * (MX_BM - 1)) / MX_BM, bm = MX_BM;
     std::vector<int> tl(size_t(3) * ntile, -1);
-    run_groups(n, [&](uint tg, uint, uint, uint lane) { experts_count(ids.data(), cnt.data(), n, npick, tg, lane); }, 32);
     // the tiles of two sizes (`gemm_mx` does not see them here): every pick in one, no list longer than its room
     for (int sm : {8, 16}) {
         if (sm >= bm) continue;
         int nbig = (npick + n * (sm - 1)) / bm, nsmall = std::min(n * (bm / sm - 1), (npick + n * (sm - 1)) / sm);
         std::vector<int> tb(size_t(3) * nbig, -1), ts(size_t(3) * nsmall, -1), got(npick, 0);
-        run_groups(n + 1, [&](uint tg, uint, uint, uint lane) {
-            experts_tiles(ids.data(), cnt.data(), ord.data(), tb.data(), ts.data(), n, npick, bm, sm, nbig, nsmall, tg, lane);
-        }, 32);
+        run_groups(1, [&](uint, uint tid, uint sg, uint lane) {
+            experts_sort(ids.data(), ord.data(), tb.data(), ts.data(), n, npick, bm, sm, nbig, nsmall, tid, sg, lane);
+        }, EX_SG * 32);
         for (auto *l : {&tb, &ts})
             for (size_t k = 0; k < l->size(); k += 3) {
                 int c = (*l)[k + 2];
-                if (c < 0 || c > (l == &tb ? bm : sm)) { printf("experts_tiles: a tile of %d\n", c); bad++; c = 0; }
+                if (c < 0 || c > (l == &tb ? bm : sm)) { printf("experts_sort: a tile of %d\n", c); bad++; c = 0; }
                 for (int q = 0; q < c; q++) {
                     int p = ord[(*l)[k + 1] + q];
                     if (ids[p] != (*l)[k]) bad++;
                     got[p]++;
                 }
             }
-        for (int v : got) if (v != 1) { printf("experts_tiles %d %d: a pick is in %d tiles\n", bm, sm, v); bad++; break; }
+        for (int v : got) if (v != 1) { printf("experts_sort %d %d: a pick is in %d tiles\n", bm, sm, v); bad++; break; }
     }
-    run_groups(n + 1, [&](uint tg, uint, uint, uint lane) {
-        experts_tiles(ids.data(), cnt.data(), ord.data(), tl.data(), tl.data(), n, npick, bm, bm, ntile, 0, tg, lane);
-    }, 32);
+    run_groups(1, [&](uint, uint tid, uint sg, uint lane) {
+        experts_sort(ids.data(), ord.data(), tl.data(), tl.data(), n, npick, bm, bm, ntile, 0, tid, sg, lane);
+    }, EX_SG * 32);
     std::vector<int> seen(npick, 0);
     for (int k = 0; k < ntile; k++)
         for (int q = 0; q < tl[3 * k + 2]; q++) {
@@ -224,7 +223,7 @@ static void feed(int n, int used, int ntok, int dim, int ffn, bool inter, int ac
             if (ids[p] != tl[3 * k]) bad++;
             seen[p]++;
         }
-    for (int v : seen) if (v != 1) { printf("experts_tiles: a pick is in %d tiles\n", v); bad++; break; }
+    for (int v : seen) if (v != 1) { printf("experts_sort: a pick is in %d tiles\n", v); bad++; break; }
     int one = 1, zero = 0;
 #if MX_GLU
     std::vector<MX_OT> am(na, MX_OT(NAN));

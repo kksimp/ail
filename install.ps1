@@ -4,7 +4,7 @@
 #
 # It downloads the ready-built release, checks its SHA-256 and unpacks it under %LOCALAPPDATA%\Programs\ail. It asks
 # nothing and needs no administrator.
-#   $env:AIL_VERSION = 'v0.3.0'   the release to install
+#   $env:AIL_VERSION = 'v0.3.1'   the release to install
 #   $env:AIL_INSTALL_DIR = 'DIR'  where to install
 #   $env:AIL_NO_PATH = '1'        don't add DIR\bin to your user PATH
 #   $env:AIL_BASE_URL = 'URL'     download from URL/VERSION/ (a mirror or a folder)
@@ -14,7 +14,7 @@
 & {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'  # Windows PowerShell 5.1 downloads many times slower with the progress bar.
-$DefaultVersion = 'v0.3.0'
+$DefaultVersion = 'v0.3.1'
 
 $version = if ($env:AIL_VERSION) { $env:AIL_VERSION } else { $DefaultVersion }
 if (-not $version.StartsWith('v')) { $version = "v$version" }

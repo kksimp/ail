@@ -477,8 +477,7 @@ fn moe_bufs(
         y: dev.buffer(4 * ntok * c.dim)?,
     )]
 
-## The jobs of the experts `m` for `ntok` tokens' inputs `x` after the router's product (logits in `b.lg`), or with `picked` after the
-## picks too: their sum into `out`.
+## The jobs of the experts `m` for `ntok` tokens' inputs `x` after the router's product (logits in `b.lg`): their sum into `out`.
 fn moe_jobs(
     b MoeBufs,
     m TokenMoe,
@@ -488,21 +487,12 @@ fn moe_jobs(
     ntok int,
     res List[gpu.Buffer] = [],
     res_scale float = 1.0,
-    picked bool = false,
 ) List[gpu.Job]
     e := m.shape
     g := m.gate.kparts[0]
     d := m.down.kparts[0]
     bm := b.ks.tile(e, g.fmt, d.fmt, ntok)
-    pick := if picked then List[gpu.Job]() else [b.ks.pick_job(
-        e,
-        b.lg,
-        sel,
-        not m.sel_bias.is_empty(),
-        b.ids,
-        b.wt,
-        ntok,
-    )]
+    pick := [b.ks.pick_job(e, b.lg, sel, not m.sel_bias.is_empty(), b.ids, b.wt, ntok)]
     if bm.0 > 0
         return pick.concat(b.ks.batch_jobs(
             e,
@@ -646,6 +636,8 @@ struct OptDec
     slopes gpu.Buffer
     ## The experts' kernels and buffers (std.gpu.62), one entry; empty where no layer has experts.
     moe List[MoeBufs]
+    ## RoPE, the cache write and the attention of a token in one job (`attn_rope_hp`), one entry; empty where it does not apply.
+    rope List[gpu.Pipeline]
 
 ## The command buffers `STEP_AHEAD` encoded for the next token, one set for each value of the options it was asked with.
 struct Ahead
@@ -940,6 +932,12 @@ fn open_opt(dev gpu.Device, c TokenCfg, layers List[TokenLayer], head QMat) OptD
         lnfb: opt_buf(dev, c.lnf_b)?,
         slopes: opt_buf(dev, c.alibi)?,
         moe: moe_bufs(dev, c, layers, 1)?,
+        rope: if c.planes < 0
+            and c.hd % 8 == 0
+            and c.hd <= 128
+            and (env.get("AIL_GPU_OPT_JOIN") else "") != "0" then [
+                quant.gemv_entry_pipeline(dev, "attn_rope_hp", 1, 1, 1)?,
+            ] else List[gpu.Pipeline](),
     )
 
 ## The K-quant product of `m` by the `f32` input `x` into `out`, plus `res` (the residual, or the bias of `m`) where `has_res`
@@ -1213,18 +1211,46 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
                     tg: 64,
                 ))
         lt := swa_t and l.swa
-        jobs.push(
-            if ap then gpu.Job(
+        # the rotation and the cache write in the attention's job
+        turned := ap
+            and not o.rope.is_empty()
+            and pos < STEP_SPLIT_FROM
+            and opts / STEP_DEC % 2 == 0
+            and not self.flow_ok(l)
+        if turned
+            jobs.push(gpu.Job(
+                p: o.rope[0],
+                bufs: [self.qkv, kc, vc, o.att, self.posb, self.cs, self.sn, l.qkv.bias],
+                consts: [c.nkv, c.nh / c.nkv, c.hd, sb, layer.rope_flags(l.qkv.has_bias, c.pairs)],
+                n: c.nh * 512,
+                tg: 512,
+            ))
+        elif ap
+            jobs.push(gpu.Job(
                 p: self.gemv[14],
                 bufs: [self.qkv, self.cs, self.sn, kc, vc, l.qkv.bias, self.posb],
                 consts: [c.hd, c.nh, c.nkv * c.hd, layer.rope_flags(l.qkv.has_bias, c.pairs)],
                 n: (c.nh + c.nkv) * (c.hd / 2),
-            ) else self.k32.rope_qkv(self.qkv, if lt then o.cs2 else self.cs, if lt then o.sn2 else self.sn, kc, vc, l.qkv.bias, c.nh, c.nkv, c.hd, pos, l.qkv.has_bias, pairs: c.pairs),
-        )
+            ))
+        else
+            jobs.push(self.k32.rope_qkv(
+                self.qkv,
+                if lt then o.cs2 else self.cs,
+                if lt then o.sn2 else self.sn,
+                kc,
+                vc,
+                l.qkv.bias,
+                c.nh,
+                c.nkv,
+                c.hd,
+                pos,
+                l.qkv.has_bias,
+                pairs: c.pairs,
+            ))
         # a layer whose scores are at most scaled takes the plain models' attention, in one job or split (`STEP_ATTN3`)
         one := short and (not l.swa or c.swa == 0)
         s3 := jobs.len()
-        if one
+        if one and not turned
             jobs.extend(
                 if opts / STEP_DEC % 2 == 1
                     and self.dec.len() > 0 then self.dec_jobs(kc, vc, o.att, sb) else self.opt_attn(
@@ -1310,29 +1336,7 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
         # input; else the attention's output added), or without `ln2` that sum, or in a parallel block the attention's
         # normed input (`h`, still there).
         fin := if c.parallel then self.x else self.x2
-        # the norm, the router's product and the picks in one job
-        routed := l.pre2
-            and not c.norm_ln
-            and l.moe.len() == 1
-            and not l.moe[0].raw
-            and not l.moe[0].router.has_bias
-            and l.moe[0].router.kparts.len() == 1
-            and o.moe[0].ks.routes(l.moe[0].shape, l.moe[0].router.kparts[0].fmt)
-        if routed
-            m := l.moe[0]
-            jobs.push(o.moe[0].ks.route_job(
-                m.shape,
-                fin,
-                l.ln2,
-                epsb,
-                m.router.kparts[0].w,
-                lo.sel,
-                not m.sel_bias.is_empty(),
-                o.h,
-                o.moe[0].ids,
-                o.moe[0].wt,
-            ))
-        elif l.pre2
+        if l.pre2
             jobs.push(self.opt_norm(fin, l.ln2, lo.ln2b, not l.ln2b.is_empty(), o.h, 1))
         fx := if l.pre2 or (c.parallel and l.pre1) then o.h else fin
         shared := l.gu.rows > 0
@@ -1341,14 +1345,13 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
         moe_res := not shared and l.post2.is_empty() and o.moe.any(|b| not b.ks.metal.is_empty())
         for m in l.moe
             b := o.moe[0]
-            if not routed
-                jobs.extend(self.kjobs(
-                    m.router,
-                    if m.raw then self.x else fx,
-                    b.lg,
-                    m.router.bias,
-                    m.router.has_bias,
-                ))
+            jobs.extend(self.kjobs(
+                m.router,
+                if m.raw then self.x else fx,
+                b.lg,
+                m.router.bias,
+                m.router.has_bias,
+            ))
             jobs.extend(moe_jobs(
                 b,
                 m,
@@ -1358,7 +1361,6 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
                 1,
                 res: if moe_res then [self.x2] else [],
                 res_scale: c.res_scale,
-                picked: routed,
             ))
         if shared
             jobs.extend(self.kjobs(l.gu, fx, self.gu, l.gu.bias, l.gu.has_bias))
