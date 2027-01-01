@@ -1356,7 +1356,9 @@ fn Tx.scalar(mut self, at int, op int, k int, d str, a str, b str)
     elif op == 114
         self.emit("cvt.s{w}.s{aw} {d}, {a};")
     elif op == 115
-        if w > aw
+        if w == aw
+            self.emit("mov.{btype_of(d)} {d}, {a};")
+        elif w > aw
             self.emit("cvt.{fty}.{afty} {d}, {a};")
         else
             self.emit("cvt.rn.{fty}.{afty} {d}, {a};")
@@ -1463,6 +1465,15 @@ fn Tx.bitcast(mut self, at int, k int, d str)
         self.pack(dst[0], src, self.comps(self.type_of(self.arg(at, 2))))
     elif src.len() == 1
         self.unpack(dst, self.comps(self.arg(at, 0)), src[0])
+    elif dst.len() % src.len() == 0
+        # each component splits into as many of the result's
+        n := dst.len() / src.len()
+        for j in 0..src.len()
+            self.unpack(dst[j * n..j * n + n], self.comps(self.arg(at, 0)), src[j])
+    elif src.len() % dst.len() == 0
+        n := src.len() / dst.len()
+        for j in 0..dst.len()
+            self.pack(dst[j], src[j * n..j * n + n], self.comps(self.type_of(self.arg(at, 2))))
     else
         self.fail("a bitcast of {src.len()} components to {dst.len()}")
 
@@ -1476,7 +1487,7 @@ fn Tx.unpack(mut self, d List[str], cs List[int], s str)
         self.emit("mov.b{rw(s)} \{{d.join(", ")}}, {s};")
         return
     for k in 0..d.len()
-        t := self.tmp(if rw(s) == 64 then "rd" else "r")
+        t := self.tmp(if rw(s) == 64 then "rd" elif rw(s) == 16 then "rs" else "r")
         self.emit("shr.u{rw(s)} {t}, {s}, {8 * k};")
         self.emit("cvt.u16.u{rw(s)} {d[k]}, {t};")
 
@@ -1489,7 +1500,7 @@ fn Tx.pack(mut self, d str, s List[str], cs List[int])
     if cw != 8
         self.emit("mov.b{rw(d)} {d}, \{{s.join(", ")}};")
         return
-    cls := if rw(d) == 64 then "rd" else "r"
+    cls := if rw(d) == 64 then "rd" elif rw(d) == 16 then "rs" else "r"
     for k in 0..s.len()
         t := self.tmp(cls)
         self.emit("cvt.u{rw(d)}.u16 {t}, {s[k]};")

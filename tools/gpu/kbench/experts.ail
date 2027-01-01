@@ -1,0 +1,128 @@
+## Times the kernels of a mixture-of-experts feed-forward (std.gpu.62) for one layer: the pick, the gate and up products, the
+## down products with the weighted sum, and for a batch the grouping and the tiles; against the kernels that other devices run
+## (`plain`), whose numbers each output is checked with. Run from the repository root:
+##     ./ail run tools/gpu/kbench/experts.ail FMT N USED DIM FFN NTOK
+## (Granite 3.1 1B A400M: 4 32 8 1024 512 506; formats 4, 6, 8, 40 and 48, as noise is no fair F16). `AIL_GPU_MOE_RPS`, `AIL_GPU_MOE_TILE` and `AIL_GPU_MOE_MX` set the shapes.
+use std.env
+use std.gpu
+use std.gpu.kquant
+use std.time
+
+## `rows` rows of `cols` weights in format `fmt`: noise with small scales, a run of noise repeated.
+fn blocks(fmt int, rows int, cols int, seed int) bytes
+    bw := if fmt < 8 then 256 else 32
+    bs := kquant.row_bytes(fmt, bw)
+    total := rows * kquant.row_bytes(fmt, cols)
+    mut x := 88172645463325252 + seed * 7919
+    mut run := List[u8]()
+    n := (1048576 / bs * bs).min(total)
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        run.push_u8((x >> 33) & 255)
+    # where a block has its halves: the scale and, for Q4_K, the minimum
+    ds := if fmt == 6 then [208] elif fmt == 4 then [0, 2] else [0]
+    hi := if fmt == 6 then 0x04 elif fmt == 4 then 0x10 else 0x18
+    for b in 0..n / bs
+        if fmt == 48
+            run[b * bs] = (122 + b % 3).to_u8()
+            continue
+        for d in ds
+            run[b * bs + d] = 0
+            run[b * bs + d + 1] = (hi + b % 3).to_u8()
+    chunk := bytes.from_list(run)
+    mut out := List[u8]()
+    while out.len() + chunk.len() <= total
+        out.push_bytes(chunk)
+    out.push_bytes(chunk[0..total - out.len()])
+    bytes.from_list(out)
+
+fn noise(n int, seed int, k float) List[float]
+    mut x := 1234567 + seed * 104729
+    mut out := List[float]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push((((x >> 33) & 1023) - 512).to_float() / 512.0 * k)
+    out
+
+fn worst(got List[float], want List[float]) float
+    mut sq := 0.0
+    mut w := 0.0
+    for i in 0..want.len()
+        sq += want[i] * want[i]
+        w = w.max((got[i] - want[i]).abs())
+    w / (sq / want.len().to_float()).sqrt().max(0.000001)
+
+fn best_ms(dev gpu.Device, jobs List[gpu.Job]) float ! gpu.GpuError
+    mut best := 1000000.0
+    for _t in 0..7
+        t0 := time.mono_ns()
+        dev.run_all(jobs)?
+        best = best.min((time.mono_ns() - t0).to_float() / 1000000.0)
+    best
+
+## A layer's time among 24 in one command buffer: without the buffer's own cost, which a model pays once.
+fn layers_ms(dev gpu.Device, jobs List[gpu.Job]) float ! gpu.GpuError
+    mut all := List[gpu.Job]()
+    for _l in 0..24
+        all.extend(jobs)
+    best_ms(dev, all)? / 24.0
+
+fn main() ! gpu.GpuError
+    a := [v.to_int() else 0 for v in env.args()]
+    if a.len() != 6
+        print("experts FMT N USED DIM FFN NTOK")
+        return
+    fmt, n, used := (a[0], a[1], a[2])
+    dim, ffn, ntok := (a[3], a[4], a[5])
+    dev := gpu.open()?
+    e := kquant.ExpertShape(n: n, used: used, dim: dim, ffn: ffn, norm: true, stride: ffn)
+    ks := kquant.open_experts(dev, [fmt], batch: ntok > 1)?
+    old := kquant.open_experts(dev, [fmt], plain: true)?
+    gate := dev.upload(blocks(fmt, n * ffn, dim, 1))?
+    up := dev.upload(blocks(fmt, n * ffn, dim, 2))?
+    down := dev.upload(blocks(fmt, n * dim, ffn, 3))?
+    x := dev.buffer(4 * ntok * dim)?
+    x.write_f32(noise(ntok * dim, 1, 1.0))
+    lg := dev.buffer(4 * ntok * n)?
+    lg.write_f32(noise(ntok * n, 2, 4.0))
+    ids := dev.buffer(4 * ntok * used)?
+    wt := dev.buffer(4 * ntok * used)?
+    act := dev.buffer(4 * ntok * used * ffn)?
+    act2 := dev.buffer(4 * ntok * used * ffn)?
+    want := dev.buffer(4 * ntok * dim)?
+    out := dev.buffer(4 * ntok * dim)?
+    g := ks.groups(dev, n, used, dim, ntok)?
+    bm := ks.tile(e, fmt, fmt, ntok)
+    print("format {fmt}, {n} experts of {ffn}, {used} a token, dim {dim}, {ntok} tokens: tiles {bm.0} and {bm.1}")
+    slow := [
+        old.pick_job(e, lg, lg, false, ids, wt, ntok),
+        old.gu_job(e, fmt, gate, up, x, ids, act, x, x, false, ntok),
+        old.down_job(e, fmt, down, act, ids, wt, want, x, false, ntok),
+    ]
+    names := ["pick", "gate and up", "down"]
+    mut line := "  plain:"
+    for i in 0..3
+        line = "{line} {names[i]} {best_ms(dev, [slow[i]])?:.3}"
+    print("{line}, all {best_ms(dev, slow)?:.3} ms, in a run of 24 {layers_ms(dev, slow)?:.3} ms each")
+    first := ks.pick_job(e, lg, lg, false, ids, wt, ntok)
+    fast := if bm.0
+        == 0 then [
+            first,
+            ks.gu_job(e, fmt, gate, up, x, ids, act2, x, x, false, ntok),
+            ks.down_job(e, fmt, down, act2, ids, wt, out, x, false, ntok),
+        ] else [first].concat(ks.batch_jobs(e, bm, fmt, gate, up, x, x, false, fmt, down, x, false, x, ids, wt, act2, g, out, ntok))
+    fnames := if bm.0 == 0 then names elif fast.len() == 7 then [
+        "pick",
+        "sort",
+        "gate and up",
+        "small",
+        "down",
+        "small",
+        "sum",
+    ] else ["pick", "sort", "gate and up", "down", "sum"]
+    line = "  new:"
+    for i in 0..fast.len()
+        line = "{line} {fnames[i]} {best_ms(dev, [fast[i]])?:.3}"
+    print("{line}, all {best_ms(dev, fast)?:.3} ms, in a run of 24 {layers_ms(dev, fast)?:.3} ms each")
+    d := worst(out.read_f32(ntok * dim), want.read_f32(ntok * dim))
+    print("  largest difference {d:.5} of the root mean square{if d < 0.05 then "" else " DIFFERS"}")
