@@ -2985,7 +2985,7 @@ fn decoder_bench(pos int, layers int, planes int) !
         # this model on this device carries an error that small, with no second kernel involved
         mut carried := 0.0
         for k in 0..32
-            _ := dc.step([v * 1.000001 for v in ys[k]], k)?
+            _ := dc.step(nudged(ys[k]), k)?
             n := dc.read_logits()?
             mut diff := 0.0
             mut top := 0.0
@@ -3076,6 +3076,10 @@ fn halve_layer(l CpuLayer) CpuLayer
         ln1: l.ln1,
         ln2: l.ln2,
     )
+
+## Each number moved by -1, 0 or 1 part in a million in turn (a plain scale would be undone by the first norm).
+fn nudged(v List[float]) List[float]
+    [v[i] * (1.0 + 0.000001 * (i % 3 - 1).to_float()) for i in 0..v.len()]
 
 fn main() !
     args := env.args()
