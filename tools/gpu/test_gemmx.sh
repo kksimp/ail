@@ -7,7 +7,7 @@ cd "$(dirname "$0")/../.."
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 # the Metal-only lines and address spaces out; the tiles as static arrays shared by the threadgroup's threads
-sed -e '/^#include/d' -e '/^using namespace metal;/d' -e 's/<thread /</g' -e 's/^    threadgroup \(MX_XT\|half\) \([a-z]*\)\[/    static \1 \2[/' \
+sed -e '/^#include/d' -e '/^using namespace metal;/d' -e 's/<thread /</g' -e 's/^            thread //' -e 's/^    threadgroup \(MX_XT\|half\) \([a-z]*\)\[/    static \1 \2[/' \
     tools/gpu/msl/gemmx.h > "$out/gemmx.cpp.h"
 grep -q 'static MX_XT xs\[' "$out/gemmx.cpp.h" && grep -q 'static half ws\[' "$out/gemmx.cpp.h"
 build() { # BM BN BK HMMA XF SGL DB PF XH ORDER WM GLU OH RES [more g++ flags] -> $out/gemmx
@@ -45,6 +45,14 @@ for fmt in 2 3 4 5 6 16 17 40 41 50 51; do
         "64 64 32 1 0 0 0 0 0 0 2 0 0 1" "64 64 32 1 0 0 0 0 0 0 2 1 0 0" "32 64 32 1 0 0 0 0 0 0 2 0 0 1" \
         "16 64 32 1 0 0 0 0 0 0 1 0 0 0" "16 64 32 1 0 0 0 0 0 0 1 0 0 1" "16 64 32 1 0 0 0 0 0 0 1 1 0 0"; do
         build $cfg -DMX_FMT=$fmt
+        "$out/gemmx"
+    done
+    # tiles with 32 weights a thread, and with 256 threads
+    build 64 64 64 1 0 0 0 0 0 0 2 0 0 1 -DMX_FMT=$fmt
+    "$out/gemmx"
+    for cfg in "128 64 64 1 0 0 0 0 0 0 4 0 0 1" "128 64 64 1 0 0 0 0 0 0 2 1 0 0" "64 128 32 1 0 0 0 0 0 0 2 1 0 0" \
+        "64 128 64 1 0 0 0 0 0 0 2 0 0 0"; do
+        build $cfg -DMX_FMT=$fmt -DMX_NT=256
         "$out/gemmx"
     done
     # the tiles of whole 8 x 8 blocks (MX_CB)
