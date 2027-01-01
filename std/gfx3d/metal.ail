@@ -141,6 +141,8 @@ SHADERS := """
     // The effects this copy of the mesh shader is built with, added up as
     // gfx3d.EXTRA_* (Scene.lit_extras): a scene without one runs no code of it.
     constant int fx_set [[function_constant(0)]];
+    // Those from bit 32 on, the first of them bit 0 here.
+    constant int fx_more [[function_constant(3)]];
     // 1 in the copy for dyed cloth (std.gfx3d.142), 0 in every other, which has
     // neither its code nor its pictures.
     constant int dyes_worn [[function_constant(2)]];
@@ -4067,24 +4069,8 @@ struct Coming
 ## draws any frame correctly, and those a set of pipelines is told apart by.
 ## Cut-outs are not among them: a solid item with no cut-off has its own
 ## pipeline already.
-FX_FULL := 131071
-    + gfx3d.EXTRA_FINISH
-    + gfx3d.EXTRA_CONTACT
-    + gfx3d.EXTRA_PROBES
-    + gfx3d.EXTRA_LAWN
-    + gfx3d.EXTRA_CURVES
-    + gfx3d.EXTRA_DITHER
-    + gfx3d.EXTRA_WATER
-    + gfx3d.EXTRA_CLOUDS
-    + gfx3d.EXTRA_STRAND
-    + gfx3d.EXTRA_RELIEF
-    + gfx3d.EXTRA_FINE
-    + gfx3d.EXTRA_BEADS
-    + gfx3d.EXTRA_SNOW
-    + gfx3d.EXTRA_WALLS
-    + gfx3d.EXTRA_EDGE
-
-FX_TOLD := FX_FULL - 256
+FX_FULL := gfx3d.EXTRA_ALL
+FX_TOLD := FX_FULL - gfx3d.EXTRA_CUTOUTS
 
 ## The effects only an item with a finish of its own shows (std.gfx3d.117,
 ## `gfx3d.Scene.finished`): what wears none draws by the set without them.
@@ -5053,6 +5039,8 @@ fn make_pipelines(device int, wants List[Want]) List[int] ! MetalError
     values := [constant_values(wants[i].effects, 0) for i in first_with]
     for k, i in first_with.enumerate()
         set_constant(values[k], if wants[i].dyed then 1 else 0, 2)
+        # Metal reads 32 bits of each: `fx_set` the lower half, `fx_more` the upper.
+        set_constant(values[k], wants[i].effects >> 32, 3)
     name := ns_string("mesh_f")
     shaders := at_once(
         owners,

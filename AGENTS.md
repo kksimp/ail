@@ -9,7 +9,7 @@ discovers it.
 
 **AIL** (AI-First Language, pronounced "ale", by **Voltare**) is a native,
 garbage-collected, memory-safe systems programming language designed so that
-humans and AI agents are both first-class programmers. Source files use `.ail`.
+AI agents and humans are both first-class programmers. Source files use `.ail`.
 The CLI is `ail` (`ail build`, `ail run`, `ail test`, `ail fmt`, `ail check`).
 
 The project is in **Stage 2: native self-hosting**. The Rust bootstrap and its
@@ -171,10 +171,12 @@ docs/
   design/                 non-normative design notes, research, and constraints
 ail                       command-line entry point; builds the native CLI from the published seed (ADR 0855)
 ail.ps1                   the same entry point for Windows
+install.sh, install.ps1   install the ready-built release with one command (ADR 1898)
 compiler/                 the front end, checker and native backend written in AIL (ADR 0022)
 examples/                 example programs; NAME.out holds the expected output
 corpus/                   the public corpus: programs with Python twins and expected output, in sets; the mistakes pairs (ADR 1174)
 tools/
+  release/package.sh       the release's ready-built archives and SHA256SUMS (ADR 1898); test-install.sh and .ps1 test the installers
   gate/mac-gate.sh         the Mac gate; prints only failures (ADR 0842)
   gate/win-gate.ps1        the same gate on Windows (ADR 0925)
   gate/suites.txt          the suites both gates run, one per line
@@ -189,7 +191,7 @@ tools/
   check-doc-links.py      checks that relative links in the Markdown docs resolve
   check-grammar.py        checks docs/spec/grammar.ebnf accepts every .ail file that compiles (ADR 1108)
   guide/                  gen-grammar.py: copies grammar.ebnf into compiler/guide, the stable library a model runner links to ask what may follow (ADR 1472)
-  check-msl.py            type-checks the Metal source of std.gfx3d with clang, for machines with no Metal compiler
+  check-msl.py            type-checks the Metal source of std.gfx3d with clang, for machines with no Metal compiler; checks the lists of effects (ADR 1896)
   check-doc-snippets.py   runs `ail check` on every `ail` and `ail fragment` block in the docs, outside `docs/spec/`
   card-spec-audit.py      audits the std functions against the spec (ADR 0698)
   card-wording-audit.py   checks the language card's calls against the spec (ADR 0698)

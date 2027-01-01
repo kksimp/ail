@@ -2,7 +2,7 @@
 
 **AI-First Language**, by Voltare. Pronounced "ale".
 
-AIL is a native, memory-safe systems language for people **and** AI agents. It compiles straight to
+AIL is a native, memory-safe systems language for AI agents **and** people. It compiles straight to
 machine code for Linux, macOS and Windows, with a garbage collector and no lifetimes to annotate.
 
 ```ail
@@ -40,7 +40,25 @@ tea left: 4
 
 ## Try it
 
-On macOS or Linux (on Windows, use `.\ail.ps1` in place of `./ail`):
+Install the ready-built release on macOS (Apple silicon) or Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kksimp/ail/main/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/kksimp/ail/main/install.ps1 | iex
+```
+
+v0.3.0 on Windows: use the built-in Windows PowerShell, not PowerShell 7, where `ail run` fails, and name the
+folder in `ail test .`. The next version repairs both ([known limits](CHANGELOG.md)).
+
+Then `ail new hello` makes a project with a test, and `ail run hello` runs it. `ail new --tool`, `--web`
+and `--app` start from a working program.
+
+To build AIL from source instead (on Windows, use `.\ail.ps1` in place of `./ail`):
 
 ```sh
 git clone --depth 1 https://github.com/kksimp/ail
@@ -69,7 +87,7 @@ The first run takes a few minutes: it downloads a small seed compiler, checks it
 
 **Status:** Stage 2, native self-hosting. The Rust bootstrap is deleted
 ([ADR 0904](docs/decisions/0904-rust-bootstrap-deleted.md)); `ail` builds itself.
-See [docs/status.md](docs/status.md). Current release: v0.2.0
+See [docs/status.md](docs/status.md). Current release: v0.3.0
 ([changelog](CHANGELOG.md)).
 
 AIL is pre-1.0: the language and std still change, and spec
@@ -112,14 +130,21 @@ pass on Windows x86-64 before every release
 
 ## Install
 
-There is no installer yet: the repository is the toolchain. Clone it as in [Try it](#try-it) (a shallow
-clone is much smaller) and run `./ail` from its root, or `.\ail.ps1` in PowerShell 5.1 or later.
-Seeds are published for macOS ARM64, Linux x86-64, Linux ARM64 and Windows x86-64. Windows notes
-(PowerShell 5.1 and 7, execution policy, where files go): [docs/windows.md](docs/windows.md).
+The one-line install in [Try it](#try-it) downloads the ready-built release, checks its SHA-256, unpacks
+it under `~/.ail` (`%LOCALAPPDATA%\Programs\ail` on Windows) and adds its `bin` to your PATH. It needs no
+compiler build and no root or administrator. To remove AIL, delete that folder, the build cache and the
+PATH entry; [install.sh](install.sh) and [install.ps1](install.ps1) list them and their settings.
 
-Put `ail` on your PATH, so a project's agent kit and MCP registration can run a bare `ail`
-([ADR 1058](docs/decisions/1058-ail-on-path-and-doctor.md)). `ail doctor` checks the toolchain and
-`ail doctor --path` prints the line to add to your shell profile; nothing edits your files for you.
+### From a source checkout
+
+To work on AIL or run the newest `main`, clone the repository (a shallow clone is much smaller) and run
+`./ail` from its root, or `.\ail.ps1` in PowerShell 5.1 or later. Seeds are published for macOS ARM64,
+Linux x86-64, Linux ARM64 and Windows x86-64. Windows notes (PowerShell 5.1 and 7, execution policy,
+where files go): [docs/windows.md](docs/windows.md).
+
+To run the checkout's `ail` from anywhere, put it on your PATH, so a project's agent kit and MCP
+registration can run a bare `ail` ([ADR 1058](docs/decisions/1058-ail-on-path-and-doctor.md)).
+`ail doctor` checks the toolchain and `ail doctor --path` prints the line to add to your shell profile.
 
 ```sh
 mkdir -p ~/.local/bin && ln -s "$PWD/ail" ~/.local/bin/ail   # a symlink works: ail finds its root through it
@@ -153,7 +178,7 @@ Python, no package manager. To remove AIL, delete the clone and the cache.
 
 ## Documentation
 
-Documents are written for people and AI agents, in the usual order:
+Documents are written for AI agents and people, in the usual order:
 
 1. **Getting started:** [Install](#install), [AIL on Windows](docs/windows.md), [tutorial](docs/tutorial.md)
 2. **Tour:** [How-to](docs/how-to.md), [quick reference](docs/quick-reference.md)

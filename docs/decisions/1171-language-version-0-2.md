@@ -6,6 +6,7 @@
 - **Topic:** 13 — Package management; 4 — Versioning
 - **Spec rules:** `mod.pkg.10`, `mod.pkg.11`, `mod.pkg.12`
 - **Amends:** [ADR 1084](1084-language-version-line-in-ail-pkg.md)
+- **Amended by:** [ADR 1899](1899-language-version-0-3.md) (0.3)
 
 ## Context
 
