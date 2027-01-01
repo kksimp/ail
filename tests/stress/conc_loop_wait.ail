@@ -1,0 +1,43 @@
+# conc.task.12 (ADR 1946): a task that waits for its own parallel loop keeps its thread. Given back, the thread took a task
+# that looks again and again until the first ones are done, and those could go on nowhere else: about one round in
+# ten never ended, with two threads idle. 150 rounds, each with a limit of ten seconds.
+use std.io
+use std.time
+
+ROUNDS := 150
+
+fn worker(k int, over Atomic[int]) int
+    mut s := 0
+    for i in 0..1_000_000
+        s += i % (k + 3)
+    _ := over.add(1)
+    s
+
+fn looker(over Atomic[int]) int
+    limit := time.mono_ns() + 10_000_000_000
+    mut s := 0
+    while over.load() < 2
+        row := [[i, s & 7] for i in 0..200]
+        s += row[s & 127][0]
+        if time.mono_ns() > limit
+            print("STRESS RED a task waited ten seconds for the end of its loop")
+            io.exit(1)
+    0
+
+fn main()
+    # The sums of i % 4 and of i % 5.
+    want := 1_500_000 + 2_000_000
+    mut wrong := 0
+    for _ in 0..ROUNDS
+        over := Atomic(0)
+        mut g := TaskGroup[int]()
+        g.add(spawn worker(1, over))
+        g.add(spawn worker(2, over))
+        g.add(spawn looker(over))
+        done := g.wait_all() else [0]
+        if done.sum() != want
+            wrong += 1
+    if wrong > 0
+        print("STRESS RED {wrong} rounds wrong")
+        io.exit(1)
+    print("STRESS GREEN")

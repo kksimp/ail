@@ -321,6 +321,10 @@ fn chan_sleep(ch int, line int, what str) bool
 ## changed for 100 ms it is a deadlock (conc.task.7): with `report` it returns
 ## true after storing the message, else it goes on waiting.
 fn prog_wait(a int, v int, what str, report bool) bool
+    prog_wait_as(a, v, what, report, false)
+
+## `prog_wait`; with `loop` the running task waits for its own parallel loop (`park_region`).
+fn prog_wait_as(a int, v int, what str, report bool, loop bool) bool
     if det_on()
         return det_block(a, v, what, report)
     task_wait_mark(a, v)
@@ -330,7 +334,7 @@ fn prog_wait(a int, v int, what str, report bool) bool
     if worker_index() >= 0
         # A task may park instead (conc.task.12, park.ail); one that keeps its thread
         # counts it as blocked there.
-        park_futex(a, v)
+        if loop then park_region(a, v) else park_futex(a, v)
     else
         mut idle := 0
         # A deadlock needs every task blocked; while one still runs (or reads a
