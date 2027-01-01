@@ -81,7 +81,8 @@ fn main()
 expression statement that is not its block's value) MUST do something
 else: a call whose value is neither unit, `Never` nor `T ! E` (`err.use.1`)
 is an error when its effects (`eff.infer.1–5`) include none of `io`,
-`unsafe`, `hw`, `spawn`, `mutates` or a capability, it changes no place
+`unsafe`, `hw`, `spawn`, `mutates` or a capability, neither the function nor one
+it calls in turn writes through a `ref` (`eff.infer.2`), it changes no place
 passed `mut` or used as a `mut` receiver, and it moves no value (a `move`
 argument or a `move self` receiver). A call through a function value,
 a method of a channel, task, mutex or atomic, a function without a body,

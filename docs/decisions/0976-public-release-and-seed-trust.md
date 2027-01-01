@@ -1,6 +1,6 @@
 # 0976. Public release and seed trust: who builds the seeds, how a user checks one
 
-- **Status:** Accepted (the designer approved the public flip; the repository is public and 0.1.0 shipped 2026-11-15)
+- **Status:** Accepted (the designer approved the public flip; the repository is public and 0.1.0 shipped 2026-11-15; point 6 amended 2027-01-01)
 - **Date:** 2026-11-07
 - **Decided by:** Designer (Kaleb, 2026-11-07: remove the README token section; security contact by the AI's judgement; wait for the polish list before going public, target 2026-11-14 to 2026-11-17); detail by AI (delegated, ADR 0076). The public flip itself needs the designer's own approval.
 - **Topic:** 23 — Compiler architecture
@@ -70,6 +70,13 @@ When the repository is public:
    build. Only releases never pinned on `main` may be deleted.
 7. **The README** links this ADR and states that seeds are binaries built by
    the designer and checked by hash.
+
+**Amendment (2027-01-01).** Point 6 no longer covers dated seeds (Kaleb's decision: they go "when all projects have
+moved"). A dated seed is deleted from the mirror, and an older seed release from GitHub, when every project has moved
+past the commits that pin it. What stays: each release's own seed, the seed its tag pins, and `main`'s pin
+([ADR 1904](1904-a-release-is-its-own-seed.md)). Commits of `main` that pin a deleted seed no longer build from a fresh
+clone. A private copy of the deleted seeds is kept for searches through history, read with `AIL_SEED_HOST`; the hashes in
+each commit still decide.
 
 ## Rationale
 

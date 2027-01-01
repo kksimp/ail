@@ -199,7 +199,6 @@ fn pc_any(m Module, fx Map[str, PcFx]) bool
 
 struct PcWalk
     f Func
-    fx Map[str, PcFx]
     kids List[List[int]]
     preds List[int]
     idom List[int]
@@ -232,7 +231,6 @@ fn pc_cse_calls(f Func, fx Map[str, PcFx]) Func
         kids[idom[b]].push(b)
     mut w := PcWalk(
         f: f,
-        fx: fx,
         kids: kids,
         preds: preds,
         idom: idom,
@@ -244,7 +242,7 @@ fn pc_cse_calls(f Func, fx Map[str, PcFx]) Func
         next_epoch: 1,
         changed: false,
     )
-    pc_walk_block(mut w, 0)
+    pc_walk_block(mut w, fx, 0)
     if not w.changed
         return f
     mut g := f
@@ -267,7 +265,9 @@ fn pc_cse_calls(f Func, fx Map[str, PcFx]) Func
         g.blocks[b].term = t
     g
 
-fn pc_walk_block(mut w PcWalk, b int)
+## `fx` is a parameter and no field of `w`: a field read beside a `mut w` is a copy of the whole map at each
+## instruction, time quadratic in the size of a program.
+fn pc_walk_block(mut w PcWalk, fx Map[str, PcFx], b int)
     # A block entered only from its immediate dominator carries the memory
     # state on; any other starts a new one.
     if w.preds[b] == 1 and b != 0 and w.end_epoch[w.idom[b]] >= 0
@@ -279,7 +279,7 @@ fn pc_walk_block(mut w PcWalk, b int)
     insts := w.f.blocks[b].insts
     for at in 0..insts.len()
         i := insts[at]
-        if e := pc_candidate(i, w.fx)
+        if e := pc_candidate(i, fx)
             args := [resolve_val(w.repl, a) for a in i.operands()]
             key := if e.scalar then "{i.name}|{args}" else "{i.name}|{args}|{w.epoch}"
             if prior := w.seen.get(key)
@@ -291,12 +291,12 @@ fn pc_walk_block(mut w PcWalk, b int)
                 added.push(key)
             # A reader changes nothing, so the memory state goes on.
             continue
-        if pc_may_write(i, w.fx)
+        if pc_may_write(i, fx)
             w.epoch = w.next_epoch
             w.next_epoch += 1
     w.end_epoch[b] = w.epoch
     for c in w.kids[b]
-        pc_walk_block(mut w, c)
+        pc_walk_block(mut w, fx, c)
     for key in added
         w.seen.remove(key)
 

@@ -32,6 +32,30 @@ fn windows() bool
 ## The name every scratch directory of this program starts with (ADR 1059); `remove_scrap` removes no other tree.
 SCRAP_PREFIX := ".ail-test-"
 
+## Part of every name a run makes. Two runs can start in the same millisecond, so the time alone doesn't tell them
+## apart, and neither does `std.random` under a seed.
+fn run_tag() str
+    crypto.random_bytes(8).hex()
+
+## Whether the file `name` of a directory is part of its module (mod.unit.1).
+fn module_file(name str) bool
+    name.ends_with(".ail") and not name.starts_with(".")
+
+## Copy the package directory `from` to `to`, which exists, without what other runs of `ail test` put there: those
+## files go away while this one copies.
+fn copy_package(from str, to str) !
+    for name in fs.list_dir(from)?.sorted()
+        if name.starts_with(SCRAP_PREFIX)
+            continue
+        src := path.join(from, name)
+        out := path.join(to, name)
+        linked := fs.read_link(src) else ""
+        if linked.is_empty() and fs.metadata(src)?.is_dir
+            fs.make_dir(out)?
+            copy_package(src, out)?
+        else
+            fs.copy(src, out)?
+
 ## `rm -f`: a failure is ignored.
 fn rm_file(target str)
     fs.remove(target) else return
@@ -677,7 +701,7 @@ fn package_modules(base str, rel str, depth int) List[str]
         mut has_ail := false
         mut has_main := false
         for f in fs.list_dir("{base}/{sub}") else []
-            if f.ends_with(".ail")
+            if module_file(f)
                 has_ail = true
                 for l in (fs.read_text("{base}/{sub}/{f}") else "").lines()
                     if l.starts_with("fn main(")
@@ -726,7 +750,7 @@ fn module_tests(lines List[str], dir str, whole bool) ModFiles
         mut has_tests := false
         m := label
         for f in (fs.list_dir("{base}/{u.path}") else []).sorted()
-            if not f.ends_with(".ail")
+            if not module_file(f)
                 continue
             src := (fs.read_text("{base}/{u.path}/{f}") else "").lines()
             for n in use_names(src)
@@ -3436,7 +3460,7 @@ fn oracle_dirty(file str) bool
 ## The directory `pkg_dir` as git has it at `HEAD`, unpacked beside it so that relative `dep` paths still
 ## resolve (test.oracle.2); "" when git or tar can't give it.
 fn oracle_old_tree(pkg_dir str) str
-    name := "{SCRAP_PREFIX}old-{time.now_ms()}-{random.int(0, 999999999)}"
+    name := "{SCRAP_PREFIX}old-{time.now_ms()}-{run_tag()}"
     old := "{pkg_dir}/../{name}"
     fs.make_dir(old) else return ""
     # `git -C` reads the output path from `pkg_dir`.
@@ -3913,7 +3937,7 @@ fn file_oracle(
         oracle_why("no changed function to compare")
         return out
     stem := path.stem(file)
-    mark := "{time.now_ms()}-{random.int(0, 999999999)}"
+    mark := "{time.now_ms()}-{run_tag()}"
     new_copy := "{pkg_dir}/.ail-test-{stem}-oracle-{mark}.ail"
     new_exe := "{new_copy}.bin"
     mut dropped := Set[int]()
@@ -4426,7 +4450,7 @@ fn mod_compare(old_exe str, new_exe str, k int, f MFn, cases int, seed int, dead
 ## The file of module `mod` in `pkg_dir` that defines `pub fn name(`, by its name in the directory; "" when none does.
 fn mod_find(pkg_dir str, mod str, name str) str
     for n in (fs.list_dir("{pkg_dir}/{mod}") else []).sorted()
-        if not n.ends_with(".ail")
+        if not module_file(n)
             continue
         text := fs.read_text("{pkg_dir}/{mod}/{n}") else continue
         for l in text.lines()
@@ -4585,7 +4609,7 @@ fn module_oracle(file str, cases int, has_seed bool, seed_given int) OReport
         oracle_why("no changed module function to compare")
         remove_scrap(old_dir)
         return rep
-    mark := "{time.now_ms()}-{random.int(0, 999999999)}"
+    mark := "{time.now_ms()}-{run_tag()}"
     new_copy := "{pkg_dir}/.ail-test-{path.stem(file)}-modules-{mark}.ail"
     new_exe := "{new_copy}.bin"
     old_copy := "{old_dir}/.ail-test-{path.stem(file)}-modules-old-{mark}.ail"
@@ -4721,7 +4745,7 @@ fn main_file_of(given str) str
     start := path.join(given, "main.ail")
     if fs.exists(start)
         return start
-    names := [n for n in (fs.list_dir(given) else []).sorted() if n.ends_with(".ail")]
+    names := [n for n in (fs.list_dir(given) else []).sorted() if module_file(n)]
     if names.len() == 1
         return path.join(given, names[0])
     if names.is_empty()
@@ -4781,7 +4805,7 @@ fn imports_dir(main str, base str, moddir str) bool
             continue
         seen.add(u.path)
         for f in (fs.list_dir("{base}/{u.path}") else []).sorted()
-            if f.ends_with(".ail")
+            if module_file(f)
                 queue.extend(use_names((fs.read_text("{base}/{u.path}/{f}") else "").lines()))
     false
 
@@ -5210,23 +5234,23 @@ fn main() !
     stem := path.stem(file)
     # A name of its own per run (removed at the end), so two runs on one file at once (the gate's shards) don't
     # overwrite each other's copy and executable.
-    copy_name := ".ail-test-{stem}-{time.now_ms()}-{random.int(0, 999999999)}.ail"
+    copy_name := ".ail-test-{stem}-{time.now_ms()}-{run_tag()}.ail"
     mut scratch := ""
     # test.run.1: a directory operand is a whole package unit (mod.unit.1), so the file under test is
     # built with its siblings, from a scratch copy of the directory where its copy takes the file's place (#1790).
     mut unit := false
     if files[0] != file
         for n in fs.list_dir(files[0]) else []
-            if n.ends_with(".ail") and n != path.base(file) and not n.starts_with(".ail-test-")
+            if module_file(n) and n != path.base(file)
                 unit = true
     pkg_dir := if dir.is_empty() then "." else dir
     manifest := test_manifest(pkg_dir)
     if unit or not mf.tests.is_empty() or manifest != none
         # The directory is copied so the modules' tests can be made `pub` without touching the tree.
         # Beside the directory, so its package's relative `dep ... path ../x` lines still find their modules.
-        scratch = "{pkg_dir}/../{SCRAP_PREFIX}{time.now_ms()}-{random.int(0, 999999999)}"
+        scratch = "{pkg_dir}/../{SCRAP_PREFIX}{time.now_ms()}-{run_tag()}"
         fs.make_dir(scratch)? "creating {scratch}"
-        fs.copy(pkg_dir, scratch)? "copying {dir}"
+        copy_package(pkg_dir, scratch)? "copying {dir}"
         if m := manifest
             fs.write_text("{scratch}/ail.pkg", m)? "writing {scratch}/ail.pkg"
     plain_copy := if dir.is_empty() then copy_name else "{dir}/{copy_name}"

@@ -52,9 +52,6 @@ On Windows, in PowerShell:
 irm https://raw.githubusercontent.com/kksimp/ail/main/install.ps1 | iex
 ```
 
-v0.3.0 on Windows: use the built-in Windows PowerShell, not PowerShell 7, where `ail run` fails, and name the
-folder in `ail test .`. The next version repairs both ([known limits](CHANGELOG.md)).
-
 Then `ail new hello` makes a project with a test, and `ail run hello` runs it. `ail new --tool`, `--web`
 and `--app` start from a working program.
 
@@ -87,7 +84,7 @@ The first run takes a few minutes: it downloads a small seed compiler, checks it
 
 **Status:** Stage 2, native self-hosting. The Rust bootstrap is deleted
 ([ADR 0904](docs/decisions/0904-rust-bootstrap-deleted.md)); `ail` builds itself.
-See [docs/status.md](docs/status.md). Current release: v0.3.0
+See [docs/status.md](docs/status.md). Current release: v0.3.1
 ([changelog](CHANGELOG.md)).
 
 AIL is pre-1.0: the language and std still change, and spec

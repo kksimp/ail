@@ -143,6 +143,23 @@ fn rows_xsk(
         if r0 + n < r1
             rows_xsk(ys, w, wo, xt, sx, nb, k, tw0, r0 + n, r1)
         return
+    # Sixteen tokens with AVX2: the run mode takes one run too (rows_xskr.ail).
+    if k == 16 and tw0 == 16 and rq80_a2() and rq80_ok(16)
+        y0 := load64(list_addr(ys))
+        xskr_kernel(
+            ys,
+            str_addr(w) + 16 + wo,
+            str_addr(xt) + 16,
+            load64(list_addr(sx) + 16),
+            nb,
+            16,
+            1,
+            r0,
+            r1 - r0,
+            y0,
+        )
+        store64(list_addr(ys), y0 + (r1 - r0) * 16)
+        return
     tw := tw0.max(4)
     xn := if tw0 == 1 then 1024 * nb else 0
     base := rq80_need(8 * nb, tw)

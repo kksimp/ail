@@ -1,0 +1,89 @@
+## std.gpu.61: the types C and Metal give an expression in a translated kernel. Numbers known while translating are cut to
+## their type, `a ? b : c` has the type of both arms together also when an arm calls a function, vectors of small integers
+## keep their element type, `%` of a negative number has the sign C gives it, and a field is read from the struct a call
+## returns. `round` takes halves away from zero. The expected numbers are those the same lines give in C++ (clang 18, `-fwrapv`, vectors by its extension).
+use std.gpu
+use std.gpu.msl
+use std.gpu.ptx
+
+fn source() str
+    lines := [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "struct Pair \{ int a; uint b; short c; float d; };",
+        "static inline Pair make(int a) \{ Pair p; p.a = a; p.b = uint(a) + 7u; p.c = short(a * 3); p.d = float(a) * 0.5f; return p; }",
+        "static inline uint five(float x) \{ if (x > 100.0f) return 1u; return 5u; }",
+        "kernel void k(device const int *x [[buffer(0)]], device const float *f [[buffer(1)]], device int *o [[buffer(2)]],",
+        "              uint i [[thread_position_in_grid]]) \{",
+        "    uint a = uchar(511);",
+        "    long b = short(70000);",
+        "    ulong c = ushort(-128);",
+        "    o[16 * i] = int(a);",
+        "    o[16 * i + 1] = int(b);",
+        "    o[16 * i + 2] = int(c);",
+        "    o[16 * i + 3] = (7u - 9) > 100 ? 1 : 2;",
+        "    long v = long(x[i]);",
+        "    for (int q = 0; q < 3; q++) v ^= v > 3 ? (5u + five(f[i])) : ~v;",
+        "    o[16 * i + 4] = int(v);",
+        "    o[16 * i + 5] = int((x[i] > 2 ? make(x[i]).a : f[i]) * 4.0f);",
+        "    uchar4 m = uchar4(uchar(x[i]), 1, 2, 3);",
+        "    int4 n = int4(m - uchar4(255, 3, 0, 13));",
+        "    o[16 * i + 6] = n.x;",
+        "    o[16 * i + 7] = n.y;",
+        "    o[16 * i + 8] = n.w;",
+        "    o[16 * i + 9] = (x[i] - 5) % 4;",
+        "    o[16 * i + 10] = int(make(x[i]).b) + make(x[i]).c;",
+        "    o[16 * i + 11] = int(make(x[i]).d * 4.0f);",
+        "    o[16 * i + 12] = int4(x[i], 1, 2, 3).wzyx.zw.y;",
+        "    int turns = 0;",
+        "    for (uint t = 0; t < 3; t++) turns += 1;",
+        "    o[16 * i + 13] = turns;",
+        "    o[16 * i + 14] = int(round(f[i] / 80.0f));",
+        "    o[16 * i + 15] = int(round(half(x[i]) + 0.5h));",
+        "}",
+    ]
+    lines.join("\n")
+
+## Whether the words hold the 32-bit constant `v` (OpConstant, four words).
+fn has_constant(words List[int], v int) bool
+    for i in 5..words.len() - 3
+        if words[i] == 262187 and words[i + 3] == v
+            return true
+    false
+
+fn main() !
+    k := (msl.compile(source())?).kernel("k")?
+    # The CUDA translation takes every operation of it, also where there is no card (std.gpu.58).
+    for cc in [75, 86]
+        _ := ptx.from_spirv_for(k.words, cc)?
+    print("cut to their type: {has_constant(k.words, 255)}, and not as written: {has_constant(k.words, 511)}")
+    want := [
+        [255, 4464, 65408, 1, -1, -480, 254, 254, 246, 0, -5, -6, -3, 3, -2, -3],
+        [255, 4464, 65408, 1, -1, -320, 255, 254, 246, -3, -1, -4, -2, 3, -1, -2],
+        [255, 4464, 65408, 1, -1, -160, 0, 254, 246, -2, 3, -2, -1, 3, -1, -1],
+        [255, 4464, 65408, 1, -1, 0, 1, 254, 246, -1, 7, 0, 0, 3, 0, 1],
+        [255, 4464, 65408, 1, -1, 160, 2, 254, 246, 0, 11, 2, 1, 3, 1, 2],
+        [255, 4464, 65408, 1, -1, 320, 3, 254, 246, -3, 15, 4, 2, 3, 1, 3],
+        [255, 4464, 65408, 1, -1, 12, 4, 254, 246, -2, 19, 6, 3, 3, 2, 4],
+        [255, 4464, 65408, 1, -1, 16, 5, 254, 246, -1, 23, 8, 4, 3, 2, 5],
+    ]
+    dev := gpu.open() else
+        print("gpu msl types ok")
+        return
+    if not dev.msl()
+        print("gpu msl types ok")
+        return
+    n := want.len()
+    x := dev.buffer(4 * n)?
+    x.write_i32([i - 3 for i in 0..n])
+    f := dev.buffer(4 * n)?
+    f.write_f32([(i - 3).to_float() * 40.0 for i in 0..n])
+    o := dev.buffer(64 * n)?
+    dev.run_all([gpu.Job(p: dev.pipeline(source(), "k")?, bufs: [x, f, o], consts: [], n: n)])?
+    got := o.read_i32(16 * n)
+    mut bad := 0
+    for i in 0..n
+        for j in 0..16
+            if got[16 * i + j] != want[i][j]
+                bad += 1
+    print(if bad == 0 then "gpu msl types ok" else "{bad} numbers differ: {got}")

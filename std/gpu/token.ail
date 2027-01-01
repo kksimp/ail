@@ -57,6 +57,9 @@ pub struct TokenCfg
     ## ALiBi: each head's slope, its scores plus the slope times minus the distance to the query, before the cap and the
     ## window; empty for none (std.gpu.65).
     pub alibi List[float] = []
+    ## The numbers of a q or k head that turn together are `2 j` and `2 j + 1`, the row order of GGUF files of the Llama
+    ## family, not `j` and `j + hd / 2` (std.gpu.46): such a file's q and k run from its own pages.
+    pub pairs bool = false
 
 ## Rows of a matrix as the model file holds them: `rows` rows of packed 4-bit weights (`cols / 2` bytes each) with the
 ## scale and bias of each group (`rows * cols / group` two-byte numbers each), and the bias of the output (empty for none).
@@ -634,7 +637,6 @@ pub fn open_decoder(
     for _l in 0..cfg.layers
         kcs.push(dev.buffer(2 * cfg.maxn * w)?)
         vcs.push(dev.buffer(2 * cfg.maxn * w)?)
-    nb := (cfg.maxn + 15) / 16
     half := cfg.hd / 2
     k32 := layer.open32(dev)?
     Decoder(
@@ -650,8 +652,7 @@ pub fn open_decoder(
         x: dev.buffer(4 * cfg.dim)?,
         x2: dev.buffer(4 * cfg.dim)?,
         qkv: dev.buffer(4 * (cfg.dim.max(cfg.nh * cfg.hd) + 2 * w))?,
-        # `attn_split_h`'s 16 parts of `hd + 4` floats a head are more than the scores and blocks of a short cache
-        scratch: dev.buffer(4 * cfg.nh * (cfg.maxn + cfg.hd * nb).max(16 * (cfg.hd + 4)))?,
+        scratch: dev.buffer(step_scratch(cfg))?,
         gu: dev.buffer(8 * cfg.ffn)?,
         logits: dev.buffer(4 * cfg.vocab)?,
         tok: dev.buffer(8)?,
@@ -668,6 +669,60 @@ pub fn open_decoder(
         opt: if plain_of(cfg, layers, head) then [] else [open_opt(dev, cfg, layers, head)?],
         dec: dec_attn(dev, cfg)?,
     )
+
+## Makes the caches hold `maxn` positions, more than now, and keeps what the first `keep` hold (std.gpu.46). The buffers
+## are replaced one at a time, so only one is there twice; where the device has no memory for the next one the decoder stays
+## good for the positions it had. Other copies of this `Decoder` (a `Prefiller`'s, `Prefiller.grow`) are not used afterwards.
+pub fn Decoder.grow(mut self, maxn int, keep int) ! gpu.GpuError
+    c := self.cfg
+    assert(maxn > c.maxn, "std.gpu.46: the caches grow")
+    assert(keep >= 0 and keep <= c.maxn, "std.gpu.46: the positions kept are inside the caches")
+    # the command buffers encoded for the next token name the old buffers
+    self.ahead = ref Ahead(opts: [], preps: [])
+    row := 2 * c.nkv * c.hd
+    for li in 0..self.kcs.len()
+        self.kcs[li] = longer(self.dev, self.kcs[li], maxn * row, keep * row)?
+        self.vcs[li] = longer(self.dev, self.vcs[li], maxn * row, keep * row)?
+    mut big := c
+    big.maxn = maxn
+    self.scratch = longer(self.dev, self.scratch, step_scratch(big), 0)?
+    if dec_room(c) < DEC_PARTS or (env.get("AIL_GPU_DEC_SHAPE") else "") != ""
+        # the kernels name the most parts, which the old scratch held fewer of
+        self.dec = dec_attn(self.dev, big)?
+    self.cfg = big
+
+## The decoder of a model with the layers `ls` alone, in that order, and the same norm and head (std.gpu.46): the same kernels,
+## matrices, scratch and, for those layers, caches, so it makes nothing and its steps write this decoder's caches and logits.
+pub fn Decoder.only(self, ls List[int]) Decoder
+    assert(
+        ls.len() > 0 and ls.all(|l| l >= 0 and l < self.cfg.layers),
+        "std.gpu.46: layers of the decoder",
+    )
+    mut d := self
+    d.cfg.layers = ls.len()
+    d.layers = [self.layers[l] for l in ls]
+    d.kcs = [self.kcs[l] for l in ls]
+    d.vcs = [self.vcs[l] for l in ls]
+    d.ahead = ref Ahead(opts: [], preps: [])
+    if self.opt.len() > 0
+        d.opt[0].lo = [self.opt[0].lo[l] for l in ls]
+    d
+
+## A buffer of at least `size` bytes that starts with the first `keep` of `b`: `b` where it is as large, else a new one, and `b`
+## is given back.
+fn longer(dev gpu.Device, b gpu.Buffer, size int, keep int) gpu.Buffer ! gpu.GpuError
+    if b.size() >= size
+        return b
+    out := dev.buffer(size)?
+    if keep > 0
+        out.put_range(0, b.take(keep), 0, keep)
+    b.discard()
+    out
+
+## The bytes of a step's scratch: the scores and blocks of each head, or `attn_split_h`'s 16 parts of `hd + 4` numbers, which
+## are more with short caches.
+fn step_scratch(c TokenCfg) int
+    4 * c.nh * (c.maxn + c.hd * ((c.maxn + 15) / 16)).max(16 * (c.hd + 4))
 
 ## The position from which `Decoder.step` takes `STEP_DEC` (std.gpu.50); `AIL_GPU_DEC_ATTN=N` sets it, 0 turns it off.
 pub STEP_DEC_FROM := 1024
@@ -687,7 +742,7 @@ fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
     if rep < 1 or rep > 16 or rep * c.nkv != c.nh
         return List[DecAttn]()
     sh := (env.get("AIL_GPU_DEC_SHAPE") else "").split(" ")
-    mut nc := 32
+    mut nc := DEC_PARTS
     mut nsg := 2
     mut u := 4
     mut minr := 16
@@ -696,8 +751,7 @@ fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
         nsg = sh[1].to_int() else nsg
         u = sh[2].to_int() else u
         minr = sh[3].to_int() else minr
-    # the parts, `nh * nc * (hd + 4)` floats, in the scratch of `nh * (maxn + hd * ceil(maxn / 16))`
-    nc = nc.min((c.maxn + c.hd * ((c.maxn + 15) / 16)) / (c.hd + 4)).min(64).max(1)
+    nc = nc.min(dec_room(c)).min(64).max(1)
     nsg = nsg.max(1)
     while nsg > 1 and (rep * nsg > 32 or quant.attn_dec_tg_bytes(c.hd, rep, nsg) > 32768)
         nsg -= 1
@@ -712,6 +766,13 @@ fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
         c.planes < 0,
     )?
     [DecAttn(part: ps[0], merge: ps[1], nc: nc, threads: rep * nsg * 32, from: from)]
+
+## The most parts a KV head of `dec_attn` by default.
+DEC_PARTS := 32
+
+## The parts of `hd + 4` numbers a head that a step's scratch of `maxn + hd * ceil(maxn / 16)` numbers holds.
+fn dec_room(c TokenCfg) int
+    (c.maxn + c.hd * ((c.maxn + 15) / 16)) / (c.hd + 4)
 
 ## Whether the decoder is the plain one `step` runs (std.gpu.46): no model option of std.gpu.62 and `nh * hd` equal to `dim`.
 ## A model that is not runs its tokens through `open_prefiller` and `Prefiller.run`, one or more at a time.
@@ -872,6 +933,7 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
             c.hd,
             pos,
             l.qkv.has_bias,
+            pairs: c.pairs,
         ))
         rest := o.pf.attn(
             self.qkv,
@@ -1470,7 +1532,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
             jobs.push(gpu.Job(
                 p: self.gemv[14],
                 bufs: [self.qkv, self.cs, self.sn, kc, vc, l.qkv.bias, self.posb],
-                consts: [c.hd, c.nh, c.nkv * c.hd, if l.qkv.has_bias then 1 else 0],
+                consts: [c.hd, c.nh, c.nkv * c.hd, layer.rope_flags(l.qkv.has_bias, c.pairs)],
                 n: (c.nh + c.nkv) * (c.hd / 2),
             ))
             if dec
@@ -1503,6 +1565,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 c.hd,
                 pos,
                 l.qkv.has_bias,
+                pairs: c.pairs,
             ))
         if dec and not ap
             jobs.extend(decj(kc, vc, pa.xf))
@@ -1979,7 +2042,6 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
     qd := c.nh * c.hd
     assert(qd % c.group == 0, "std.gpu.62: nh * hd is a multiple of the group")
     stride := qd + 2 * w
-    nb := (c.maxn + 15) / 16
     groups := c.dim / c.group
     fgroups := c.ffn / c.group
     big := c.ffn.max(c.dim).max(qd)
@@ -2015,7 +2077,7 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         h: dev.buffer(4 * nmax * c.dim)?,
         h2: dev.buffer(4 * nmax * c.dim)?,
         qkv: dev.buffer(4 * nmax * stride)?,
-        scratch: dev.buffer(4 * sub * c.nh * (c.maxn + c.hd * nb))?,
+        scratch: dev.buffer(4 * c.nh * pass_room(c, sub, opts.is_empty()))?,
         att: dev.buffer(4 * nmax * qd)?,
         ov: dev.buffer(4 * nmax * c.dim)?,
         x2: dev.buffer(4 * nmax * c.dim)?,
@@ -2053,6 +2115,74 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
     )
     pf.mx_warm()?
     pf
+
+## `Decoder.grow` for the prefiller's decoder and its own scratch (std.gpu.51), after the passes submitted. `self.dec` is then the
+## decoder to step with.
+pub fn Prefiller.grow(mut self, maxn int, keep int) ! gpu.GpuError
+    self.finish()?
+    c := self.dec.cfg
+    mut big := c
+    big.maxn = maxn
+    self.scratch = longer(
+        self.dec.dev,
+        self.scratch,
+        4 * c.nh * pass_room(big, self.sub(), self.opts.is_empty()),
+        0,
+    )?
+    self.dec.grow(maxn, keep)?
+
+## Makes the prefiller take batches of `nmax` tokens, more than now (std.gpu.51), after the passes submitted: one opened for
+## `PREFILL_SUB` tokens holds little until a long prompt comes. Not for a model with experts. After a `GpuError` it is good for
+## the batches it took before.
+pub fn Prefiller.widen(mut self, nmax int) ! gpu.GpuError
+    assert(
+        nmax > self.nmax and nmax <= PREFILL_MAX,
+        "std.gpu.51: a prefiller is widened to at most PREFILL_MAX tokens",
+    )
+    assert(
+        self.nmax >= PREFILL_SUB and self.moe.is_empty(),
+        "std.gpu.51: a prefiller of PREFILL_SUB tokens or more, without experts, is widened",
+    )
+    self.finish()?
+    c := self.dec.cfg
+    dev := self.dec.dev
+    self.x = longer(dev, self.x, 4 * nmax * c.dim, 0)?
+    self.h = longer(dev, self.h, 4 * nmax * c.dim, 0)?
+    self.h2 = longer(dev, self.h2, 4 * nmax * c.dim, 0)?
+    self.ov = longer(dev, self.ov, 4 * nmax * c.dim, 0)?
+    self.x2 = longer(dev, self.x2, 4 * nmax * c.dim, 0)?
+    self.dn = longer(dev, self.dn, 4 * nmax * c.dim, 0)?
+    self.x_alt = longer(dev, self.x_alt, 4 * nmax * c.dim, 0)?
+    self.qkv = longer(dev, self.qkv, 4 * nmax * (c.nh * c.hd + 2 * c.nkv * c.hd), 0)?
+    self.att = longer(dev, self.att, 4 * nmax * c.nh * c.hd, 0)?
+    self.gu = longer(dev, self.gu, 8 * nmax * c.ffn, 0)?
+    self.a = longer(dev, self.a, 4 * nmax * c.ffn, 0)?
+    self.cs = longer(dev, self.cs, 2 * nmax * c.hd, 0)?
+    self.sn = longer(dev, self.sn, 2 * nmax * c.hd, 0)?
+    self.cs2 = longer(dev, self.cs2, 2 * nmax * c.hd, 0)?
+    self.sn2 = longer(dev, self.sn2, 2 * nmax * c.hd, 0)?
+    self.cs_alt = longer(dev, self.cs_alt, 2 * nmax * c.hd, 0)?
+    self.sn_alt = longer(dev, self.sn_alt, 2 * nmax * c.hd, 0)?
+    self.cs2_alt = longer(dev, self.cs2_alt, 2 * nmax * c.hd, 0)?
+    self.sn2_alt = longer(dev, self.sn2_alt, 2 * nmax * c.hd, 0)?
+    self.nmax = nmax
+    self.mx_warm()?
+
+## The `f32` numbers of a pass's attention scratch for each query head: for `sub` tokens the scores and the blocks of
+## std.gpu.32 to std.gpu.34 over every position, or where every batch takes the attention in parts (`parts_only`) the parts
+## of the split attention, `hd + 4` numbers each, which the flash attentions' are within.
+fn pass_room(c TokenCfg, sub int, plain bool) int
+    if plain and parts_only(c)
+        return sub * (c.hd + 4) * ((c.maxn + 255) / 256).max(16)
+    sub * (c.maxn + c.hd * ((c.maxn + 15) / 16))
+
+fn Prefiller.room(self) int
+    pass_room(self.dec.cfg, self.sub(), self.opts.is_empty())
+
+## Whether a model with no options takes `tree_ok`'s attentions at every position.
+fn parts_only(c TokenCfg) bool
+    hd4 := c.hd / 4
+    c.planes < 0 and c.hd % 4 == 0 and hd4 <= 32 and 512 % hd4 == 0
 
 ## Whether the batched products run on the matrix units, and with how many simdgroups a threadgroup: from 4 tokens up (the M2
 ## measured it slower at 1 and 2, equal at 4, 1.5x at 16) over groups of 64, 4 simdgroups. `AIL_GPU_MMA=N` overrides: `0` never,
@@ -2247,8 +2377,8 @@ fn Prefiller.kprods(
         return jobs
     for k in m.kparts
         if self.kx_ok(k.fmt, m, ntok)
-            jobs.push(
-                self.kx_job(k, m, x, out, k.rows, ntok, m.rows, at, [0, 0, 0, 4 * cols * tok0])?,
+            jobs.extend(
+                self.kx_jobs(k, m, x, out, k.rows, ntok, m.rows, at, [0, 0, 0, 4 * cols * tok0])?,
             )
             at += k.rows
             continue
@@ -2298,25 +2428,20 @@ fn Prefiller.kx_ok(self, fmt int, m QMat, ntok int) bool
     if (env.get("AIL_GPU_GEMM_KERNEL") else "") == "u4f"
         or (env.get("AIL_GPU_GEMM_KQ") else "") == "0"
         return false
-    m.cols % blk == 0 and m.cols % self.kx_shape(fmt, m, ntok).bk == 0
+    m.cols % blk == 0 and m.cols % self.kx_shape(fmt, m, MX_TILE).bk == 0
 
-## The shape of the MLX-shaped product of a GGUF part: a knob's (`mx_shape`), or 32 64 32 where that has not 16 weights a
-## thread. With no knob set 64 64 32 hmma, up to 32 tokens 32 64 32 hmma, both with no loads ahead of the products: a 1.5B
-## Q4_K_M read 442 tokens at 781 a second on an M2, against 621 with loads ahead and 32 64 32, and 2,350 at 757 against 657.
-fn Prefiller.kx_shape(self, fmt int, m QMat, ntok int) quant.GemmX
-    kind := self.mx_kind(m)
-    own := (env.get("AIL_GPU_GEMM_MX") else "") == ""
-        and (kind == "" or (env.get("AIL_GPU_MX_{kind}") else "") == "")
-    if own
-        return quant.GemmX(bm: if ntok > 32 then 64 else 32, hmma: true, pf: false, fmt: fmt)
-    mut g := self.mx_shape(m, ntok)
+## The shape of the MLX-shaped product of a GGUF part with tiles of `bm` tokens: a knob's or the default (`mx_shape`), or 32 64
+## 32 where that has not 16 weights a thread.
+fn Prefiller.kx_shape(self, fmt int, m QMat, bm int) quant.GemmX
+    mut g := self.mx_shape(m, bm)
     if g.bn * g.bk != 2048
         g = quant.GemmX()
     g.fmt = fmt
     g
 
-## The MLX-shaped product of `rows` rows of the GGUF part `k` of `m` (std.gpu.55): row `r` of token `t` at `out[t * ostride + obase + r]`.
-fn Prefiller.kx_job(
+## The MLX-shaped product of `rows` rows of the GGUF part `k` of `m` (std.gpu.55), one job for each of `mx_runs`: row `r` of token
+## `t` at `out[t * ostride + obase + r]`.
+fn Prefiller.kx_jobs(
     mut self,
     k KBuf,
     m QMat,
@@ -2327,25 +2452,28 @@ fn Prefiller.kx_job(
     ostride int,
     obase int,
     offs List[int],
-) gpu.Job ! gpu.GpuError
-    g := self.kx_shape(k.fmt, m, ntok)
-    quant.gemm_x_job_k(
-        self.mx_pipe(g)?,
-        g,
-        k.w,
-        k.w,
-        x,
-        m.bias,
-        out,
-        out,
-        rows,
-        m.cols,
-        ntok,
-        m.has_bias,
-        ostride,
-        obase,
-        offs,
-    )
+) List[gpu.Job] ! gpu.GpuError
+    mut jobs := List[gpu.Job]()
+    for run in self.mx_runs(m, ntok)
+        g := self.kx_shape(k.fmt, m, run.bm)
+        jobs.push(quant.gemm_x_job_k(
+            self.mx_pipe(g)?,
+            g,
+            k.w,
+            k.w,
+            x,
+            m.bias,
+            out,
+            out,
+            rows,
+            m.cols,
+            run.n,
+            m.has_bias,
+            ostride,
+            obase,
+            run.offs(offs, 4 * m.cols, 4 * ostride),
+        ))
+    jobs
 
 ## The most tokens whose K-quant products are the decode step's, once a token (`kprods`): none by default (an RTX 3070 ran
 ## passes of 2 to 8 tokens in 334 to 411 ms with 4 or 8, against 151 to 170 ms with the tile of 8: a job a token and part,
@@ -2386,24 +2514,62 @@ fn Prefiller.mx_ok(self, m QMat, ntok int) bool
     # `AIL_GPU_GEMM_KERNEL=u4f` keeps the u4f product
     if (env.get("AIL_GPU_GEMM_KERNEL") else "") == "u4f"
         return false
-    m.cols % self.mx_shape(m, ntok).bk == 0 and self.dec.cfg.group % 32 == 0
+    m.cols % self.mx_shape(m, MX_TILE).bk == 0 and self.dec.cfg.group % 32 == 0
 
-## The `gemm_mx` shape of a product of `m` by `ntok` tokens (std.gpu.55): `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`, `AIL_GPU_MX_GU` or
-## `AIL_GPU_MX_DOWN` (as `AIL_GPU_GEMM_MX`, by the matrix's shape) when set, else `AIL_GPU_GEMM_MX`'s when set. Unset,
-## 64 64 32 hmma with no loads ahead (a 1.5B read 442 tokens at 823 a second on an M2, against 762 with loads ahead and
-## 32 64 32, and 2,350 at 789 against 770); up to 32 tokens gate_up takes 32 64 32 wm1, the rest 32 64 32. Half fragments of the half tiles give the same sums (a product of two halves is exact in f32).
-fn Prefiller.mx_shape(self, m QMat, ntok int) quant.GemmX
+## The tokens of the largest `gemm_mx` tile the Prefiller takes with no knob set.
+MX_TILE := 64
+
+## Tokens `at ..` +`n` of a batch, made with tiles of `bm` tokens (`mx_runs`).
+struct MxRun
+    at int
+    n int
+    bm int
+
+## The job's buffer offsets `offs` (`gemm_x_job_ex`) moved to the run's first token: `xb` bytes a token of `x`, `ob` of `out` and
+## of the residual.
+fn MxRun.offs(self, offs List[int], xb int, ob int) List[int]
+    if self.at == 0
+        return offs
+    mut o := [if i < offs.len() then offs[i] else 0 for i in 0..7]
+    o[3] += self.at * xb
+    o[5] += self.at * ob
+    o[6] += self.at * ob
+    o
+
+## The value of the knob that sets the `gemm_mx` shape of `m`: `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`, `AIL_GPU_MX_GU` or
+## `AIL_GPU_MX_DOWN` by the matrix's shape, else `AIL_GPU_GEMM_MX`; "" when none is set.
+fn Prefiller.mx_knob(self, m QMat) str
     kind := self.mx_kind(m)
-    knob := if kind == "" then "" else env.get("AIL_GPU_MX_{kind}") else ""
+    own := if kind == "" then "" else env.get("AIL_GPU_MX_{kind}") else ""
+    if own != "" then own else env.get("AIL_GPU_GEMM_MX") else ""
+
+## The runs a `gemm_mx` product of `m` by `ntok` tokens is made in (std.gpu.55), each a job. With no knob set (`mx_knob`) whole
+## tiles of 64 tokens, then what is left: more than 32 tokens in a tile of 64 too, more than 16 in one of 32, else one of 16, so a
+## tile multiplies few tokens that are not there (a 1.5B Q4_K_M on an M2 read 75 tokens at 408 a second in two tiles of 64, at 500
+## so). 33 to 48 tokens in a tile of 32 and one of 16 were 3 to 10% slower than one of 64. `AIL_GPU_MX_SPLIT=32` never takes the
+## tile of 16, `AIL_GPU_MX_SPLIT=0` one run alone, as a knob does: 32 tokens a tile up to 32, else 64.
+fn Prefiller.mx_runs(self, m QMat, ntok int) List[MxRun]
+    split := env.get("AIL_GPU_MX_SPLIT") else ""
+    if split == "0" or self.mx_knob(m) != ""
+        return [MxRun(at: 0, n: ntok, bm: if ntok > 32 then MX_TILE else 32)]
+    left := ntok % MX_TILE
+    if left == 0 or left > 32
+        return [MxRun(at: 0, n: ntok, bm: MX_TILE)]
+    last := MxRun(at: ntok - left, n: left, bm: if left <= 16 and split != "32" then 16 else 32)
+    if last.at == 0
+        return [last]
+    [MxRun(at: 0, n: last.at, bm: MX_TILE), last]
+
+## The `gemm_mx` shape of a product of `m` with tiles of `bm` tokens (std.gpu.55): the knob's (`mx_knob`) when one is set. Unset,
+## `bm` 64 32 hmma with no loads ahead of the products, for 16 tokens with the SIMD groups side by side along the rows (wm1): a
+## 1.5B Q4_K_M read 442 tokens at 781 a second on an M2 in tiles of 64, against 621 with loads ahead and 32 64 32, and 2,350 at
+## 757 against 657; its MLX 4-bit copy 823 against 762 and 789 against 770. Half fragments of the half tiles give the same sums
+## (a product of two halves is exact in f32).
+fn Prefiller.mx_shape(self, m QMat, bm int) quant.GemmX
+    knob := self.mx_knob(m)
     if knob != ""
         return quant.gemm_x_parse(knob)
-    if (env.get("AIL_GPU_GEMM_MX") else "") != ""
-        return quant.gemm_x_knob()
-    if ntok > 32
-        return quant.GemmX(bm: 64, hmma: true, pf: false)
-    if kind == "GU"
-        return quant.GemmX(wm: 1)
-    quant.GemmX()
+    quant.GemmX(bm: bm, hmma: true, pf: false, wm: if bm == 16 then 1 else 2)
 
 ## The `gemm_mx` pipeline of `g`, made once (std.gpu.55).
 fn Prefiller.mx_pipe(mut self, g quant.GemmX) gpu.Pipeline ! gpu.GpuError
@@ -2425,7 +2591,7 @@ fn Prefiller.mx_plan(self, l TokenLayer, ntok int)(bool, bool, bool, bool)
     ah := glu and down_res and (env.get("AIL_GPU_MX_OH") else "") == "1"
     (o_res, glu, ah, down_res)
 
-## Makes the `gemm_mx` pipelines a pass of `nmax` tokens and of 64 take (std.gpu.55, `mx_plan`) when the Prefiller opens, so
+## Makes the `gemm_mx` pipelines passes of up to `nmax` tokens take (std.gpu.55, `mx_plan`, `mx_runs`) when the Prefiller opens, so
 ## a prompt does not wait for Metal's compiler; `AIL_GPU_MX_WARM=0` makes each at its first use.
 fn Prefiller.mx_warm(mut self) ! gpu.GpuError
     if (env.get("AIL_GPU_MX_WARM") else "") == "0"
@@ -2433,30 +2599,22 @@ fn Prefiller.mx_warm(mut self) ! gpu.GpuError
         or self.moe.len() > 0
         return
     l := self.dec.layers[0]
-    for ntok in [self.nmax, self.nmax.min(64)]
-        if ntok <= 16
-            continue
-        plan := self.mx_plan(l, ntok)
-        self.mx_warm_mat(l.qkv, ntok, false, false, false, false)?
-        self.mx_warm_mat(l.o, ntok, false, false, false, plan.0)?
-        self.mx_warm_mat(l.gu, ntok, false, plan.1, plan.2, false)?
-        self.mx_warm_mat(l.down, ntok, plan.2, false, false, plan.3)?
+    if self.nmax <= 16
+        return
+    plan := self.mx_plan(l, self.nmax)
+    self.mx_warm_mat(l.qkv, false, false, false, false)?
+    self.mx_warm_mat(l.o, false, false, false, plan.0)?
+    self.mx_warm_mat(l.gu, false, plan.1, plan.2, false)?
+    self.mx_warm_mat(l.down, plan.2, false, false, plan.3)?
 
 ## `mx_warm` for one matrix, with its epilogue's options (`mx_with`): a pipeline for each GGUF format of its parts.
-fn Prefiller.mx_warm_mat(
-    mut self,
-    m QMat,
-    ntok int,
-    xh bool,
-    glu bool,
-    oh bool,
-    res bool,
-) ! gpu.GpuError
-    for k in m.kparts
-        if self.kx_ok(k.fmt, m, ntok)
-            _ := self.mx_pipe(mx_with(self.kx_shape(k.fmt, m, ntok), xh, glu, oh, res))?
-    if m.kparts.is_empty() and self.mx_ok(m, ntok)
-        _ := self.mx_pipe(mx_with(self.mx_shape(m, ntok), xh, glu, oh, res))?
+fn Prefiller.mx_warm_mat(mut self, m QMat, xh bool, glu bool, oh bool, res bool) ! gpu.GpuError
+    for bm in [MX_TILE, 32, 16]
+        for k in m.kparts
+            if self.kx_ok(k.fmt, m, self.nmax)
+                _ := self.mx_pipe(mx_with(self.kx_shape(k.fmt, m, bm), xh, glu, oh, res))?
+        if m.kparts.is_empty() and self.mx_ok(m, self.nmax)
+            _ := self.mx_pipe(mx_with(self.mx_shape(m, bm), xh, glu, oh, res))?
 
 ## `g` with the options of an epilogue (`xh`, `glu`, `oh`, `res`).
 fn mx_with(g quant.GemmX, xh bool, glu bool, oh bool, res bool) quant.GemmX
@@ -2511,9 +2669,9 @@ fn Prefiller.mx_glu_ok(self, l TokenLayer, ntok int) bool
         and c.act == 0
         and l.gu.rows == 2 * c.ffn
         and self.mx_epi_ok(l.gu, ntok, true)
-        and (self.mx_shape(l.gu, ntok).bn * self.mx_shape(l.gu, ntok).wm / 32) % 2 == 0
+        and (self.mx_shape(l.gu, MX_TILE).bn * self.mx_shape(l.gu, MX_TILE).wm / 32) % 2 == 0
 
-## The `gemm_mx` job of `m` by `ntok` tokens of `x` (token-major, `m.cols` numbers each; half precision with `xh`) into `out`
+## The `gemm_mx` jobs (`mx_runs`) of `m` by `ntok` tokens of `x` (token-major, `m.cols` numbers each; half precision with `xh`) into `out`
 ## (`ostride` numbers a token) with an epilogue (std.gpu.55): `glu` the SwiGLU of the gated product (`ostride` the output's
 ## rows; `oh` written as half precision), else with `res` the residual `res` added.
 fn Prefiller.mx_epi(
@@ -2527,51 +2685,60 @@ fn Prefiller.mx_epi(
     glu bool,
     oh bool,
     has_res bool,
-) gpu.Job ! gpu.GpuError
+) List[gpu.Job] ! gpu.GpuError
     c := self.dec.cfg
     rows := if glu then m.rows / 2 else m.rows
-    if m.kparts.len() > 0
-        k := m.kparts[0]
-        gk := mx_with(self.kx_shape(k.fmt, m, ntok), xh, glu, oh, has_res)
-        return quant.gemm_x_job_k(
-            self.mx_pipe(gk)?,
-            gk,
-            k.w,
-            m.kparts[m.kparts.len() - 1].w,
+    xb := (if xh then 2 else 4) * m.cols
+    ob := (if oh then 2 else 4) * rows
+    mut jobs := List[gpu.Job]()
+    for run in self.mx_runs(m, ntok)
+        if m.kparts.len() > 0
+            k := m.kparts[0]
+            gk := mx_with(self.kx_shape(k.fmt, m, run.bm), xh, glu, oh, has_res)
+            up := if glu and m.kparts.len() == 1 then [
+                0,
+                rows * kquant.row_bytes(k.fmt, m.cols),
+            ] else []
+            jobs.push(quant.gemm_x_job_k(
+                self.mx_pipe(gk)?,
+                gk,
+                k.w,
+                m.kparts[m.kparts.len() - 1].w,
+                x,
+                m.bias,
+                out,
+                res,
+                rows,
+                m.cols,
+                run.n,
+                m.has_bias,
+                rows,
+                0,
+                run.offs(up, xb, ob),
+            ))
+            continue
+        g := mx_with(self.mx_shape(m, run.bm), xh, glu, oh, has_res)
+        jobs.push(quant.gemm_x_job_ex(
+            self.mx_pipe(g)?,
+            g,
+            m.w,
+            m.sc,
+            m.bi,
             x,
             m.bias,
             out,
             res,
             rows,
             m.cols,
-            ntok,
+            run.n,
+            c.group,
+            c.sfmt,
             m.has_bias,
             rows,
             0,
-            if glu and m.kparts.len() == 1 then [0, rows * kquant.row_bytes(k.fmt, m.cols)] else [],
-        )
-    g := mx_with(self.mx_shape(m, ntok), xh, glu, oh, has_res)
-    p := self.mx_pipe(g)?
-    quant.gemm_x_job_ex(
-        p,
-        g,
-        m.w,
-        m.sc,
-        m.bi,
-        x,
-        m.bias,
-        out,
-        res,
-        rows,
-        m.cols,
-        ntok,
-        c.group,
-        c.sfmt,
-        m.has_bias,
-        rows,
-        0,
-        [],
-    )
+            run.offs([], xb, ob),
+        ))
+    jobs
 
 ## The float batched product's tile: 8 tokens for a batch of up to 8, 16 up to 16, else 32 (`AIL_GPU_GEMM_TILE` sets 8, 16, 32 or 64; 64 measured
 ## 3.7 times slower than 32 for a batch of 64 on the M2).
@@ -2618,6 +2785,45 @@ fn Prefiller.gemm_threads(self, bt int, bk int) int
         and self.dec.kqs.len() == 0
         return 256
     128
+
+## `fprod` as jobs: one, or the `gemm_mx` product's for each of `mx_runs` where the batch takes it (`mx_ok`).
+fn Prefiller.fprods(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    rows int,
+    ntok int,
+    ostride int,
+    obase int,
+    offs List[int],
+) List[gpu.Job] ! gpu.GpuError
+    c := self.dec.cfg
+    if self.st_ok(m, ntok) or not self.mx_ok(m, ntok)
+        return [self.fprod(m, x, out, rows, ntok, ostride, obase, offs)?]
+    mut jobs := List[gpu.Job]()
+    for run in self.mx_runs(m, ntok)
+        g := self.mx_shape(m, run.bm)
+        jobs.push(quant.gemm_x_job(
+            self.mx_pipe(g)?,
+            g,
+            m.w,
+            m.sc,
+            m.bi,
+            x,
+            m.bias,
+            out,
+            rows,
+            m.cols,
+            run.n,
+            c.group,
+            c.sfmt,
+            m.has_bias,
+            ostride,
+            obase,
+            run.offs(offs, 4 * m.cols, 4 * ostride),
+        ))
+    jobs
 
 ## The float product of rows of `m` (`rows` of them, the slice `offs` binds) by `ntok` tokens of `x` into `out` (std.gpu.55): the
 ## small-batch product for 1 or 2 tokens (M2: 14.8 and 25.2 ms a batch against 32.5 and 32.8 with the tile of 8, but 45.8 at 4;
@@ -2681,30 +2887,6 @@ fn Prefiller.fprod(
             m.has_bias,
             ct,
             64,
-            ostride,
-            obase,
-            offs,
-        )
-    if self.mx_ok(m, ntok)
-        g := self.mx_shape(m, ntok)
-        key := "gemmx {g.name()}"
-        if not self.pipes.m.contains(key)
-            self.pipes.m[key] = quant.gemm_x_pipeline(self.dec.dev, g)?
-        return quant.gemm_x_job(
-            self.pipes.m[key],
-            g,
-            m.w,
-            m.sc,
-            m.bi,
-            x,
-            m.bias,
-            out,
-            rows,
-            m.cols,
-            ntok,
-            c.group,
-            c.sfmt,
-            m.has_bias,
             ostride,
             obase,
             offs,
@@ -2891,8 +3073,8 @@ fn Prefiller.apply(
                     bias: m.bias,
                     has_bias: m.has_bias,
                 )
-                pj.push(
-                    self.fprod(
+                pj.extend(
+                    self.fprods(
                         sub,
                         x,
                         out,
@@ -2905,7 +3087,7 @@ fn Prefiller.apply(
                 )
                 at += part.rows
             return pj
-        return [self.fprod(m, x, out, m.rows, ntok, m.rows, 0, [0, 0, 0, 4 * cols * tok0])?]
+        return self.fprods(m, x, out, m.rows, ntok, m.rows, 0, [0, 0, 0, 4 * cols * tok0])
     mut jobs := [self.pack(x, cols, ntok, tok0)]
     jobs.extend(self.product(m, out, ntok, tok0)?)
     jobs
@@ -3030,7 +3212,7 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
             rbytes := kquant.row_bytes(k.fmt, m.cols)
             if self.kx_ok(k.fmt, m, ntok)
                 offs := [r0 * rbytes, 0, 0, 0, (if m.has_bias then 4 * r0 else 0)]
-                jobs.push(self.kx_job(k, m, self.h, self.hsb, rn, ntok, rn, 0, offs)?)
+                jobs.extend(self.kx_jobs(k, m, self.h, self.hsb, rn, ntok, rn, 0, offs)?)
                 jobs.push(self.pf.argmax_part(self.hsb, self.cand, rn, r0, sl, ns, ntok))
                 continue
             if k.fmt != 4 and k.fmt != 6
@@ -3071,7 +3253,7 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
             ))
         else
             offs := [r0 * (m.cols / 2), sco, sco, 0, (if m.has_bias then 4 * r0 else 0)]
-            jobs.push(self.fprod(m, self.h, self.hsb, rn, ntok, rn, 0, offs)?)
+            jobs.extend(self.fprods(m, self.h, self.hsb, rn, ntok, rn, 0, offs)?)
         jobs.push(self.pf.argmax_part(self.hsb, self.cand, rn, r0, sl, ns, ntok))
     jobs.push(self.pf.argmax_merge(self.cand, self.btoks, ns, ntok))
     jobs
@@ -3171,8 +3353,8 @@ fn Prefiller.attn_flash_jobs(
     tgs := c.nkv * ntg
     knob := (env.get("AIL_GPU_FLASH_PARTS") else "0").to_int() else 0
     mut want := if knob > 0 then knob else ((FLASH_TGS + tgs - 1) / tgs).min((n + FLASH_PART - 1) / FLASH_PART)
-    # the parts fit the scratch (`ntok * nh` heads of `nc * (hd + 4)` floats) and hold one block at least
-    room := self.nmax * (c.maxn + c.hd * ((c.maxn + 15) / 16)) / (ntok * (c.hd + 4))
+    # the parts fit the scratch (`room`: `ntok` tokens' `nc * (hd + 4)` floats a head) and hold one block at least
+    room := self.room() / (ntok * (c.hd + 4))
     want = want.min(room).min((n + bk - 1) / bk).max(1)
     span := ((n + want - 1) / want + bk - 1) / bk * bk
     nc := (n + span - 1) / span
@@ -3235,8 +3417,8 @@ fn Prefiller.attn_fmx_jobs(
     tgs := quant.attn_flash_mx_tgs(f, ntok, c.nkv, rep, 1)
     knob := (env.get("AIL_GPU_FLASH_PARTS") else "0").to_int() else 0
     mut want := if knob > 0 then knob else ((FLASH_TGS + tgs - 1) / tgs).min((n + FLASH_PART - 1) / FLASH_PART)
-    # the parts fit the scratch (`sub()` tokens of `nh` heads of `maxn + hd * ceil(maxn / 16)` floats)
-    room := self.sub() * (c.maxn + c.hd * ((c.maxn + 15) / 16)) / (ntok * (c.hd + 4))
+    # the parts fit the scratch (`room`)
+    room := self.room() / (ntok * (c.hd + 4))
     want = want.min(room).min((n + bk - 1) / bk).max(1)
     span := ((n + want - 1) / want + bk - 1) / bk * bk
     nc := (n + span - 1) / span
@@ -3296,7 +3478,7 @@ fn Prefiller.attn_split_jobs(
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
     nc := ((pos0 + ntok + 255) / 256).max(16)
     assert(
-        ntok * nc * (c.hd + 4) <= self.sub() * (c.maxn + c.hd * ((c.maxn + 15) / 16)),
+        ntok * nc * (c.hd + 4) <= self.room(),
         "std.gpu.55: the split attention's parts fit the scratch",
     )
     entry := if tree then "attn_split_tree_tok" else "attn_split_tok"
@@ -3464,13 +3646,7 @@ pub fn Prefiller.read_logits(self) List[float] ! gpu.GpuError
 ## `hd / 4` at most 32 and dividing 512 (and so 256), no model options.
 pub fn Prefiller.tree_ok(self, pos0 int, ntok int) bool
     c := self.dec.cfg
-    hd4 := c.hd / 4
-    c.planes < 0
-        and pos0 + ntok <= c.maxn
-        and c.hd % 4 == 0
-        and hd4 <= 32
-        and 512 % hd4 == 0
-        and self.opts.is_empty()
+    parts_only(c) and pos0 + ntok <= c.maxn and self.opts.is_empty()
 
 ## `names` padded to `n` entries with `label`: the kind of every job a stage pushed (for `AIL_GPU_PREFILL_TIMING`).
 fn tagged(names List[str], n int, label str) List[str]
@@ -3720,6 +3896,7 @@ fn Prefiller.pass(
             stride,
             c.nh + c.nkv,
             ntok,
+            pairs: c.pairs,
         ))
         jobs.push(self.pf.kv_append(self.qkv, kc, vc, pos0, w, qd, stride, ntok))
         names = tagged(names, jobs.len(), "rope+kv")
@@ -3735,7 +3912,7 @@ fn Prefiller.pass(
             names = tagged(names, jobs.len(), "pack+product o")
         elif self.mx_plan(l, ntok).0
             # std.gpu.55: the residual added in gemm_mx's epilogue
-            jobs.push(self.mx_epi(l.o, self.att, self.x2, xb, ntok, false, false, false, true)?)
+            jobs.extend(self.mx_epi(l.o, self.att, self.x2, xb, ntok, false, false, false, true)?)
             names = tagged(names, jobs.len(), "pack+product o")
         else
             jobs.extend(self.apply(l.o, self.att, qd, self.ov, ntok, 0)?)
@@ -3780,7 +3957,7 @@ fn Prefiller.pass(
         ah := plan.2
         down_res := plan.3
         if glu
-            jobs.push(self.mx_epi(l.gu, gin, self.a, self.a, ntok, false, true, ah, false)?)
+            jobs.extend(self.mx_epi(l.gu, gin, self.a, self.a, ntok, false, true, ah, false)?)
             names = tagged(names, jobs.len(), "product gu")
         elif shared
             jobs.extend(self.apply(l.gu, gin, c.dim, self.gu, ntok, 0)?)
@@ -3811,7 +3988,7 @@ fn Prefiller.pass(
             jobs.extend(self.st_res(l.down, self.a, self.x, self.x2, ntok)?)
             names = tagged(names, jobs.len(), "product down")
         elif down_res
-            jobs.push(self.mx_epi(l.down, self.a, self.x, self.x2, ntok, ah, false, false, true)?)
+            jobs.extend(self.mx_epi(l.down, self.a, self.x, self.x2, ntok, ah, false, false, true)?)
             names = tagged(names, jobs.len(), "product down")
         else
             if shared

@@ -416,6 +416,15 @@ pub fn Buffer.release(self)
             return
         msg0(self.obj, "release")
 
+## `release`, and the memory given back at once even where a command buffer encoded and never committed (`Device.prepare`)
+## still names the buffer, which on Metal keeps it alive (std.gpu.3). No work that uses the buffer runs any more.
+pub fn Buffer.discard(self)
+    if self.cu == 0 and self.dev == 0
+        unsafe
+            # MTLPurgeableStateEmpty
+            msg1(self.obj, "setPurgeableState:", 4)
+    self.release()
+
 ## Copies `xs` into the buffer from its start: one copy of the list's bytes.
 fn Buffer.put(self, xs List[u8])
     b := bytes.from_list(xs)
@@ -444,13 +453,17 @@ fn copy_out(vk bool, base int, n int) bytes
         copy_in(vk, gpu_vec_addr(b), base, n)
     b
 
+## Bytes read straight from device memory the CPU does not cache (std.gpu.59): at about 30 MB/s they take less time than the
+## submission and wait of a copy on the device.
+VK_DIRECT_READ := 1024
+
 ## The first `n` bytes of the buffer (std.gpu.10).
 pub fn Buffer.take(self, n int) bytes
     if self.cu != 0 and self.base == 0
         return cu_read(self, n)
     if self.vk_local()
         return self.vk_staged_out(n)
-    if self.rd != 0
+    if self.rd != 0 and n > VK_DIRECT_READ
         return vk_read_back(self.rd, self.obj, n)
     copy_out(self.plain(), self.base, n)
 
@@ -3476,6 +3489,12 @@ pub fn Device.coop_matrix(self) bool
     sized := vk_st(self.vk, VK_ST_MSL).bit_and(VK_MSL_SIZES) != 0
     if sized then lo <= 32 and hi >= 32 else vk_st(self.vk, VK_ST_SUB) == 32
 
+## True where the accumulator of a cooperative product can also be half (`coop_half16x16_acc`, std.gpu.72): every CUDA device
+## with `coop_matrix()`, and NVIDIA's Vulkan driver, whose shapes are assumed from the vendor as for the `float` sums; not a
+## device that only `AIL_GPU_VK_COOP=1` let in.
+pub fn Device.coop_half_sums(self) bool
+    self.coop_matrix() and (self.cu != 0 or (env.get("AIL_GPU_VK_COOP") else "") != "1")
+
 ## A pipeline of the SPIR-V `code` over `nbufs` buffers, `nconsts` constants and `local` threads a group, on Vulkan or CUDA.
 fn Device.spv_pipeline(self, code List[int], nbufs int, nconsts int, local int) Pipeline ! GpuError
     if self.cu != 0
@@ -4309,9 +4328,11 @@ fn Device.vk_alloc(self, size int, mode int) Buffer ! GpuError
 fn Buffer.vk_local(self) bool
     self.vk != 0
 
-## A buffer for bytes the host writes once and kernels read, such as weights (std.gpu.59): device memory on a Vulkan
-## device that keeps its weights there (a discrete GPU, or after `Device.force_local`), else `Device.buffer`.
-fn Device.weight_buffer(self, size int) Buffer ! GpuError
+## A zeroed buffer for what only kernels use, or the host writes once: weights, a cache, a kernel's scratch (std.gpu.59).
+## Device memory on a Vulkan device that keeps its weights there (a discrete GPU, or after `Device.force_local`), also
+## where the host could map little of it and `Device.buffer` takes host memory; elsewhere `Device.buffer`. The host's reads
+## and writes of it are copies on the device, a submission each.
+pub fn Device.weight_buffer(self, size int) Buffer ! GpuError
     if self.vk != 0 and vk_st(self.vk, VK_ST_LOCAL) >= 1
         return self.vk_make(size, true)
     self.buffer(size)
@@ -4621,6 +4642,24 @@ fn Device.vk_msl_pso(self, p Pipeline, width int) int ! GpuError
         for i in 0..n
             if blk.offset(4 + 2 * i).read() == width
                 return blk.offset(5 + 2 * i).read()
+    pso := vk_make_pso(self.dev, self.vk, p.msl, width)?
+    self.vk_keep_pso(p, width, pso)
+    pso
+
+## Keeps `pso` as the pipeline of `p` for threadgroups of `width` threads.
+fn Device.vk_keep_pso(self, p Pipeline, width int, pso int)
+    unsafe
+        blk := vk_words(p.msl)
+        n := blk.offset(3).read()
+        if n < (VK_MSL_WORDS - 4) / 2
+            blk.offset(4 + 2 * n).write(width)
+            blk.offset(5 + 2 * n).write(pso)
+            blk.offset(3).write(n + 1)
+
+## The driver's compilation of `p` for threadgroups of `width` threads.
+fn vk_make_pso(dev int, vk int, msl int, width int) int ! GpuError
+    unsafe
+        blk := vk_words(msl)
         flags := blk.offset(2).read()
         data := vk_rec(1)
         data.write(width)
@@ -4638,9 +4677,9 @@ fn Device.vk_msl_pso(self, p Pipeline, width int) int ! GpuError
         if flags.bit_and(4) != 0 and width % 32 != 0
             return GpuError(why: "std.gpu.61: a threadgroup of {width} threads is not whole SIMD groups")
         if flags.bit_and(2) != 0
-            bits := vk_st(self.vk, VK_ST_MSL)
-            lo := vk_st(self.vk, VK_ST_SUBMIN)
-            hi := vk_st(self.vk, VK_ST_SUBMAX)
+            bits := vk_st(vk, VK_ST_MSL)
+            lo := vk_st(vk, VK_ST_SUBMIN)
+            hi := vk_st(vk, VK_ST_SUBMAX)
             if bits.bit_and(VK_MSL_SIZES) != 0
                 want := if lo <= 32 and hi >= 32 then 32 else 64
                 if width % want != 0
@@ -4657,15 +4696,74 @@ fn Device.vk_msl_pso(self, p Pipeline, width int) int ! GpuError
         cpci.offset(9).write(blk.offset(1).read())
         cell := vk_rec(1)
         vk_check(
-            vkCreateComputePipelines(self.dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
+            vkCreateComputePipelines(dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
             "vkCreateComputePipelines",
         )?
-        pso := cell.read()
-        if n < (VK_MSL_WORDS - 4) / 2
-            blk.offset(4 + 2 * n).write(width)
-            blk.offset(5 + 2 * n).write(pso)
-            blk.offset(3).write(n + 1)
-        pso
+        cell.read()
+
+## A pipeline to make ready and the threadgroup width its jobs will have (`Job.tg`, 0 for the default).
+pub struct Ready
+    pub p Pipeline
+    pub tg int = 0
+
+## The most tasks that ask the driver for pipelines at once.
+PSO_TASKS := 8
+
+struct MadePso
+    at int
+    pso int
+    why str
+
+## Makes those of the kernels `ks` (`Pipeline.msl` and the width) no other task took, `next` the first not taken.
+fn vk_make_some(dev int, vk int, ks List[(int, int)], next Atomic[int]) List[MadePso]
+    mut made := List[MadePso]()
+    while true
+        at := next.add(1)
+        if at >= ks.len()
+            break
+        pso := vk_make_pso(dev, vk, ks[at].0, ks[at].1) else e
+            made.push(MadePso(at: at, pso: 0, why: e.why))
+            continue
+        made.push(MadePso(at: at, pso: pso, why: ""))
+    made
+
+## Compiles the pipelines `rs` now, on several cores (std.gpu.73). Vulkan compiles a translated kernel for each threadgroup
+## width, at its first run, one after the other; a program that runs many kernels calls this after making them. Where a
+## pipeline is ready as soon as it is made (Metal, CUDA) nothing happens.
+pub fn Device.make_ready(self, rs List[Ready]) ! GpuError
+    if self.vk == 0
+        return
+    mut left := List[Ready]()
+    for r in rs
+        width := if r.tg > 0 then r.tg else 64
+        msl := r.p.msl
+        if msl == 0 or self.vk_has_pso(r.p, width) or left.any(|t| t.p.msl == msl and t.tg == width)
+            continue
+        left.push(Ready(p: r.p, tg: width))
+    ks := [(r.p.msl, r.tg) for r in left]
+    next := Atomic(0)
+    group := TaskGroup[List[MadePso]]()
+    for _ in 0..left.len().min(PSO_TASKS)
+        group.add(spawn vk_make_some(self.dev, self.vk, ks, next))
+    done := group.wait_all() else e
+        return GpuError(why: "std.gpu.73: {e.message}")
+    mut why := ""
+    for some in done
+        for m in some
+            if m.why != ""
+                why = m.why
+            else
+                self.vk_keep_pso(left[m.at].p, left[m.at].tg, m.pso)
+    if why != ""
+        return GpuError(why: why)
+
+fn Device.vk_has_pso(self, p Pipeline, width int) bool
+    unsafe
+        blk := vk_words(p.msl)
+        for i in 0..blk.offset(3).read()
+            if blk.offset(4 + 2 * i).read() == width
+                return true
+    false
 
 ## Runs the jobs in one command buffer, with a barrier between dispatches, and waits for the queue.
 fn Device.vk_run(self, jobs List[Job]) ! GpuError
@@ -5545,8 +5643,17 @@ fn cu_stage(pin int) int
             mem.free(cell)
         st.offset(2).read()
 
+## Held while a task uses the staging memory of any device: two tasks that read the same "used" word would be given
+## the same place, and one copy would overwrite the other's bytes before the device took them (kksimp/ail#3730).
+CU_STAGE_LOCK := Mutex(0)
+
 ## The device finished every copy started before: the staging memory is free again.
 fn cu_stage_done(pin int)
+    with CU_STAGE_LOCK as mut _
+        cu_stage_free(pin)
+
+## `cu_stage_done` for a task that holds `CU_STAGE_LOCK`.
+fn cu_stage_free(pin int)
     if pin != 0
         unsafe
             vk_words(pin).offset(1).write(0)
@@ -5554,17 +5661,24 @@ fn cu_stage_done(pin int)
 ## Work the program did not wait for is on the device: the next small copy must not wait for it either.
 fn cu_stage_busy(pin int)
     if pin != 0
-        unsafe
-            used := vk_words(pin).offset(1)
-            used.write(used.read().max(64))
+        with CU_STAGE_LOCK as mut _
+            unsafe
+                used := vk_words(pin).offset(1)
+                used.write(used.read().max(64))
 
 ## Copies `n` bytes at the host address `src` to the device address `dst`, 0 or the `CUresult` of the failure: into the
 ## staging memory, and from there by `cuMemcpyHtoDAsync` on the legacy stream, so the call returns once the bytes are
 ## staged, `src` may change, and kernels launched later see them (std.gpu.7). A `cuMemcpyHtoD` of pageable memory waits
 ## for the device first, which kept it idle between the runs of a program that uploads as it goes (kksimp/ail#2881).
 ## When the staging memory is full it waits for the device. A small copy with nothing in flight has nothing to wait for and
-## is left to the driver, which starts it sooner. One task at a time copies on a device.
+## is left to the driver, which starts it sooner. Tasks that copy at once take turns (`CU_STAGE_LOCK`).
 fn cu_put(pin int, dst int, src int, n int) int
+    with CU_STAGE_LOCK as mut _
+        return cu_put_held(pin, dst, src, n)
+    0
+
+## `cu_put` for a task that holds `CU_STAGE_LOCK`.
+fn cu_put_held(pin int, dst int, src int, n int) int
     cap := cu_stage(pin)
     unsafe
         if cap <= 0
@@ -5596,23 +5710,24 @@ fn cu_read(b Buffer, n int) bytes
     if n <= 0
         return bytes.from_list(List[u8]())
     out := bytes.zeros(n)
-    unsafe
-        cuCtxSetCurrent(b.cu)
-        cap := cu_stage(b.pin)
-        mut r := 0
-        if cap <= 0
-            r = cuMemcpyDtoH_v2(gpu_vec_addr(out), b.obj, n).to_int()
-        else
-            r = cuCtxSynchronize().to_int()
-            cu_stage_done(b.pin)
-            stage := vk_words(b.pin).read()
-            mut done := 0
-            while done < n and r == 0
-                k := (n - done).min(cap)
-                r = cuMemcpyDtoH_v2(stage, b.obj + done, k).to_int()
-                vk_copy(gpu_vec_addr(out) + done, stage, k)
-                done += k
-        assert(r == 0, "std.gpu.58: a copy from the device failed (CUresult {r})")
+    with CU_STAGE_LOCK as mut _
+        unsafe
+            cuCtxSetCurrent(b.cu)
+            cap := cu_stage(b.pin)
+            mut r := 0
+            if cap <= 0
+                r = cuMemcpyDtoH_v2(gpu_vec_addr(out), b.obj, n).to_int()
+            else
+                r = cuCtxSynchronize().to_int()
+                cu_stage_free(b.pin)
+                stage := vk_words(b.pin).read()
+                mut done := 0
+                while done < n and r == 0
+                    k := (n - done).min(cap)
+                    r = cuMemcpyDtoH_v2(stage, b.obj + done, k).to_int()
+                    vk_copy(gpu_vec_addr(out) + done, stage, k)
+                    done += k
+            assert(r == 0, "std.gpu.58: a copy from the device failed (CUresult {r})")
     out
 
 ## Workgroups of one row of a CUDA grid, as the SPIR-V kernels read their thread number (`spv_begin`).

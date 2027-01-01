@@ -32,6 +32,19 @@ gc stop: end at 8123501.700 took 5.420 ms: wait 0.018, caches 0.006, mark 0.110,
 - `by all A in B`: what all threads together swept for the last collection, and the time since it. In a program with threads, `A` below
   half of `B` means collections are far apart (ADR 1873).
 - `at its limit` means the allocation reached the mark's hard limit, so the stop marked what was left.
+- `last to stop` ends the line of a stop that waited a tenth of a millisecond or more: the thread it waited for last (the
+  main thread, or a worker by its number) and the place where that thread stopped, with up to two of the calls that led there:
+
+  `; last to stop: thread 1, a loop of the function called at game.ail:50:33 in land(..), called at game.ail:91:9 in build(..)`
+
+  The place is the first one *after* the wait where the thread could stop, so what held up the stop ran just before it. A
+  loop has no entry in the program's call table, so its function is named by the call that led to it, or, in a task's own
+  function, by the closest call in the machine code (`a loop near`, which can be in a neighbouring function).
+
+  After half a millisecond of waiting for a thread the line also says how long that thread was on a core, as in `; on a core 0.210 of the
+  last 19.480 ms` (Linux and Windows). Little of it means that the thread waited in a call that does not count as parked (the
+  place names it) or that the system ran other threads on its core; all of it means that it computed with no stop point. An
+  idle worker in a step of its own says `marking or sweeping beside the program`.
 
 **Who writes.** In a program with threads the thread that stopped the others still holds the allocation lock when it
 makes the line, so it only puts the line into a ring of 256 KiB, and an idle worker writes it, holding no lock and
@@ -42,7 +55,8 @@ made the line write itself, under the lock. A program with one thread writes at 
 under the allocation lock: a game on Windows then had frames of 14 to 700 ms with the log on and none over 12.5 ms in three
 walks without it. `tests/stress/gc_log_slow_reader.ail` holds the log's reader back and checks the longest step.)
 
-Off, a stop costs a load and a branch for each phase, and an allocation's own slice of marking or sweeping one more.
+Off, a stop costs a load and a branch for each phase, and an allocation's own slice of marking or sweeping one more, as does a
+thread that stops for the collector or goes to sleep.
 No code the compiler emits changes.
 
 The line is an aid for people, not an interface: its words may change with the collector.
@@ -51,6 +65,8 @@ The line is an aid for people, not an interface: its words may change with the c
 
 - **More keys in `gc.stats()`:** sums and maxima do not say which stop was long, and reading them often changes the sweep.
 - **A table at the program's end:** a game is often closed by its window, and a line at the time of the stop can be matched with a frame.
+- **Asking the system where a late thread is while the stop waits:** the exact place, but it needs a signal on Linux and a
+  suspended thread on macOS and Windows, which changes the wait it reports.
 - **Writing inside the stop:** the write would be part of what it measures.
 - **Writing under the allocation lock, after the stop:** a write that waits holds up the next allocation of every thread and
   the end of the mark, so the log makes the pauses it is there to find.

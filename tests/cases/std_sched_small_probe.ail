@@ -1,0 +1,13 @@
+## std.sched.5: a job too small to be split does not end the search. The second job, of 4 rows cut
+## in steps of 8, runs on one unit while the split waits to be measured; a later job measures it.
+## Each unit alone takes 400 and 450 ns a row, so the two beside each other are nearly twice as fast.
+use std.sched
+
+fn main()
+    s := sched.split([sched.unit("a", Cpu, 4, Shared), sched.unit("b", Cpu, 4, Shared)], [1.0, 0.0])
+    s.tune(1.0, 0.02)
+    for k in 0..40
+        r := s.plan(if k == 1 then 4 else 1000, 8)
+        s.done(r, [r[0] * 400, r[1] * 450])
+    print(s.placement())
+    print(s.shares().map(|x| "{x:.2}"))

@@ -134,6 +134,13 @@ fn gen_rq80_kernel(mut a Asm, name str)
     a.mov_mr(at(RSP, 64), RAX)
     a.mov_rm(RAX, at(RDI, 72))
     a.mov_mr(at(RSP, 72), RAX)
+    if (kind == 9 or kind == 1) and a2 and sf
+        # IQ4_NL's and Q8_0's four rows a load (`rq8n4_run`, compiler/x64/kernels_rq8n4.ail).
+        by4 := a.label()
+        a.alu_mi("cmp", at(RDI, 56), 32)
+        a.jcc(CC_NE, by4)
+        rq8n4_run(mut a, kind)
+        a.bind(by4)
     if a2 and kind != 12 and not rq80_ub(kind)
         # No activation of -128: the byte form (`rq80_signs`), else the words' below.
         words := a.label()
@@ -143,11 +150,14 @@ fn gen_rq80_kernel(mut a Asm, name str)
         a.bind(words)
     a.mov_rm(RAX, at(RDI, 56))
     if kind == 12
-        # IQ4_XS-K's run mode (`rxsk_runs`, compiler/x64/kernels_rxsk.ail).
+        # IQ4_XS-K's run mode (`rxsk_runs`, compiler/x64/kernels_rxsk.ail; AVX2's `rxsk_runs3`, kernels_rxsk3.ail).
         lr := a.label()
         a.alu_ri("cmp", RAX, RXSK_RUNMODE)
         a.jcc(CC_NE, lr)
-        rxsk_runs(mut a, a2)
+        if a2
+            rxsk_runs3(mut a)
+        else
+            rxsk_runs(mut a)
         a.bind(lr)
     rq80_bodies(mut a, kind, a2, sf, false)
 

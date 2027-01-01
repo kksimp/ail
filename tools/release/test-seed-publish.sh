@@ -19,7 +19,7 @@ class H(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         if "list-type" in u.query:
             pre = urllib.parse.parse_qs(u.query)["prefix"][0]
-            tags = sorted({k[len(pre) - 5:].split("/")[0] for k in store if k.startswith(pre)})
+            tags = sorted({k[4:].split("/")[0] for k in store if k.startswith(pre) and "/" in k[4:]})
             x = "".join("<CommonPrefixes><Prefix>ail/%s/</Prefix></CommonPrefixes>" % t for t in tags)
             d = ("<ListBucketResult>%s</ListBucketResult>" % x).encode()
         else:
@@ -89,4 +89,17 @@ get index.json | grep -q '"complete":true' || fail "index.json not refreshed"
 mk "$tmp/f" $mac $lin $la $win; "$pub" seed-2026.11.30a "$tmp/f" 2>/dev/null || fail "full publish"
 get latest.json | grep -q '"tag":"seed-2026.11.30a"' || fail "full publish didn't move latest.json"
 get seed-2026.11.30a/manifest.json | grep -q '"complete":true' || fail "full manifest not complete:true"
+# 8. a release's seed has the release's name; the index has the releases first, newest first, then the dated ones
+for v in v0.9.0 v0.10.0 v0.3.1; do "$pub" $v "$tmp/f" 2>/dev/null || fail "publish $v"; done
+get latest.json | grep -q '"tag":"v0.3.1"' || fail "a release's seed didn't move latest.json"
+[ "$(get index.json | grep -o '"tag":"[^"]*"' | cut -d'"' -f4 | tr '\n' ' ')" = "v0.10.0 v0.9.0 v0.3.1 seed-2026.11.30a $t " ] || fail "index order: $(get index.json | grep -o '"tag":"[^"]*"' | tr '\n' ' ')"
+for b in v0.3 v0.3.1x "v0.3.1 " seed- ../x 0.3.1 "v0.3.1
+v0.3.2"; do out="$("$pub" "$b" "$tmp/f" 2>&1)" && fail "bad tag '$b' published"; case "$out" in *"bad tag"*) ;; *) fail "'$b' refused for another reason: $out" ;; esac; done
+# 9. prune: refuses a release's seed, and what a release pins; deletes nothing in a dry run
+"$here/seed-prune.sh" v0.9.0 2>/dev/null && fail "prune took a release's seed"
+if git -C "$here" rev-parse -q --verify refs/tags/v0.3.0 >/dev/null; then
+    p="$(git -C "$here" show v0.3.0:tools/release/SEED_TAG)"
+    out="$("$here/seed-prune.sh" "$p" 2>&1)" && fail "prune took the seed v0.3.0 needs"
+    case "$out" in *"$p is the pin"*) ;; *) fail "prune refused $p for another reason: $out" ;; esac
+fi
 echo PASS

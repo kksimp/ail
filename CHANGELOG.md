@@ -10,28 +10,57 @@ Seeds keep their dated tags (`seed-YYYY.MM.DD[a-z]`) and are not releases.
 <!-- highlights:begin -->
 ### Highlights
 
-v0.3.1 repairs faults of v0.3.0. No source has to change.
+v0.3.1 repairs faults of v0.3.0 and makes several things faster. No source has to change, but a few programs now give another, right result: see "Right results" below.
 
-**Fixed.**
-- A window with a 3-D view that was resized quickly lost its picture: for a moment on macOS and Linux, and on Windows until the program made a new one. The old picture now stays until the next one is there ([ADR 1902](docs/decisions/1902-gfx3d-picture-stays-while-resized.md)).
-- On Windows a windowed app could fail to open when its first picture came before the window existed, seen on a busy machine ([#3698](https://github.com/kksimp/ail/pull/3698)).
-- The build cache (`~/.cache/ail/build`) kept 64 programs whatever their size, 2.6 GB on a machine that builds the compiler often. It now stays at about 1 GiB and clears what killed builds left ([ADR 1901](docs/decisions/1901-build-cache-size-limit.md)).
-- On Windows `ail check`, `ail run`, `ail test` and `ail build` with no argument use the package in the current folder, as on the other systems, and an AIL unpacked by hand no longer tries to build its compiler again when it is started from both PowerShells.
-- On a Mac, `ail check`, `ail test` and `ail api --diff` with `--budget` and no file stopped with "unbound variable" in place of their usage.
-- A network failure of kind `Other` names the system's error number, as in `can't connect to 10.0.0.1:80 (system error 101)`. On Windows two waits could report the wrong error.
+**Windows and installing.**
+- `ail check`, `ail run`, `ail test` and `ail build` with no argument use the package in the current folder, as on the other systems. `ail run` typed in PowerShell 7 no longer stops with "New-TemporaryFile ... is not recognized", and an AIL unpacked by hand no longer tries to build its compiler again when it is started from both PowerShells.
+- Files and folders with paths over 260 characters work in `std.fs` ([#3681](https://github.com/kksimp/ail/issues/3681)), and `proc.run` starts a program whose name has no extension ([#3664](https://github.com/kksimp/ail/issues/3664)).
+- A windowed app could fail to open when its first picture came before the window existed, seen on a busy machine ([#3698](https://github.com/kksimp/ail/pull/3698)).
+- The installers stop a download that gets no data for 60 seconds and try again ([#3445](https://github.com/kksimp/ail/issues/3445)).
 
-**Faster.** Prompts on an Apple GPU: 15-26% for GGUF Q4_K_M and 2-8% for MLX 4-bit weights, on an M2 with a 1.5B model.
+**Right results.**
+- Methods and `mut` arguments when an argument changes the same object, such as `f(mut xs[next()], k)` or `c.box.grow(swap(c))`: an index ran twice, or a change was lost. Everything is now evaluated once, from left to right, and the place is reached last ([ADR 1796](docs/decisions/1796-order-of-a-receiver-and-its-arguments.md)).
+- `spawn f(b: x, a: y)` and `spawn` with defaults left out build ([#3412](https://github.com/kksimp/ail/issues/3412)), and a call that changes an object through a `ref` may stand on a line of its own.
+- A `close` from another task as a read began could be missed, so the read ran to its time limit ([#3547](https://github.com/kksimp/ail/issues/3547)).
+- `--accel` and `std.gpu` kernels: the remainder of a negative number on Vulkan (`-1 % 8` gave 7 on an NVIDIA card), range ends with side effects, small integer types, `round` of a half, and kernels with half constants that NVIDIA's assembler refused. Kernels written in Metal's language gave wrong results on CUDA where `select` had a vector of conditions (the first one counted for all), and on NVIDIA's Vulkan driver `float(half(x))` was not rounded; on CUDA, arithmetic of 8-bit numbers and swizzles such as `v.wzyx` stopped. Shaders written in AIL give the color their function gives.
+- On CUDA, `put_range` and the other copies from several tasks at once damaged the data with no error, in v0.3.0 too ([#3730](https://github.com/kksimp/ail/issues/3730)).
+- `std.audio` keeps the end of an M4A file to the sample, `std.sqlite` no longer takes `Ä` and `ä` for one name, `std.base32` refuses letters such as `ı`, and `std.gfx3d.model` reads names with spaces.
+- Programs that start in the same millisecond no longer draw the same `std.random` numbers, and two `ail test` runs on one package no longer disturb each other ([ADR 1906](docs/decisions/1906-test-runs-at-once.md)).
 
-**Known limits.** Those of v0.3.0, but for the two about windows.
+**Windows and 3-D.**
+- A 3-D view that was resized quickly lost its picture: for a moment on macOS and Linux, and on Windows until the program made a new one. The old picture now stays until the next one is there ([ADR 1902](docs/decisions/1902-gfx3d-picture-stays-while-resized.md)), and a new upscale factor no longer costs a frame ([ADR 1905](docs/decisions/1905-gfx3d-new-factor-keeps-the-window.md)).
+- On Vulkan a scene whose light had `diffuse` 0 was black. A scene with grass or rain could crash when it first got a rain cover ([#3733](https://github.com/kksimp/ail/issues/3733)). Cloth in shade now takes the light around it ([#3662](https://github.com/kksimp/ail/issues/3662)), a wide blur shows no woven pattern ([#3408](https://github.com/kksimp/ail/issues/3408)), rain and snow no longer jump when the wind changes ([#3588](https://github.com/kksimp/ail/issues/3588)), a click picks floors and walls that reach behind the camera, and quick gamepad presses are not lost ([#3328](https://github.com/kksimp/ail/issues/3328)).
+- New: `Look.split`, `Look.fringe`, `Look.shadows_tint` and `Look.highlights_tint` color a frame ([#3660](https://github.com/kksimp/ail/issues/3660), [#3284](https://github.com/kksimp/ail/issues/3284)).
+- A lamp's shadow costs about a third on an M2 (1.1 in place of 3.0 ms in a market with 12 people), and its edge runs evenly from lit to dark.
+
+**Faster.**
+- Builds: the compiler uses all cores. 100,000 lines built in 8.9 in place of 15.6 seconds on 4 cores.
+- Language models: prompts on an Apple GPU 15 to 26% faster for GGUF Q4_K_M and 2 to 9% for MLX 4-bit (an M2, prompts of 75, 442 and 2,350 tokens); writing with Q8_0 about twice as fast on an M2. Prompts on an NVIDIA card with CUDA about 26 to 40%. Prompts on the processor without AVX-VNNI: IQ4_NL about 24%, Q8_0 about 15%.
+- A list field handed to a function by name alone is no longer copied ([#3072](https://github.com/kksimp/ail/issues/3072), [#3149](https://github.com/kksimp/ail/issues/3149)), and writing numbers and short text takes up to 15% less time.
+- With `--gc low-pause` on many cores, the thread that draws loses less time while the collector marks ([ADR 1903](docs/decisions/1903-a-quarter-of-the-pool-marks.md)).
+
+**Also new.** `ail test --timeout MS` ([#3413](https://github.com/kksimp/ail/issues/3413)), `os.memory_limit()` for a container's or job's limit ([#3144](https://github.com/kksimp/ail/issues/3144)), and `AIL_GC_LOG=1` names the thread a long stop waited for. The build cache (`~/.cache/ail/build`) stays at about 1 GiB ([ADR 1901](docs/decisions/1901-build-cache-size-limit.md)). A network failure of kind `Other` names the system's error number. On a Mac, `--budget` with no file prints the usage.
+
+**Known limits.** Those of v0.3.0, without the ones repaired above.
 <!-- highlights:end -->
 
 ### Changes
 
 - A resized 3-D view keeps its picture, and a windowed app on Windows starts when its first picture comes early (#3698)
-- Faster prompts on Metal: GGUF 15-26%, MLX 2-8% (#3695)
+- A new upscale factor keeps the window and the surfaces of the view's size (#3708)
 - On Windows a bare `ail check`, `run`, `test` or `build` uses the package here, and both PowerShells can start one AIL (#3704)
-- The starter template is licensed under 0BSD, and its GitHub workflow passes on Windows (#3703)
 - The build cache has a size limit, and a network failure of kind `Other` names the system's error number (#3704)
+- The starter template is licensed under 0BSD, and its GitHub workflow passes on Windows (#3703)
+- Seven repairs in std and tools: gamepad presses, drifting rain and snow, long paths and programs without an extension on Windows, `ail test --timeout`, `os.memory_limit`, downloads that stall (#3719)
+- A missed socket close, named arguments in `spawn`, and no copy of a list field given to a function (#3725)
+- Wrong results in std, GPU kernels, shaders and the order of evaluation (#3714)
+- Cloth in shade, split toning and lens edge, depth of field without a pattern (#3720, #3721, #3722, #3723)
+- A lamp's shadow draws only what reaches it, with an even edge (#3713, #3715)
+- Faster builds on all cores (#3700)
+- Faster numbers and short text (#3718)
+- Faster prompts on Metal (#3695), Q8_0 and other integer formats on Metal (#3717), prompts on processors without AVX-VNNI (#3712), NVIDIA and Vulkan kernels (#3711)
+- Caches of a token decoder that grow, and less memory for prompts on a GPU (#3709)
+- Low-pause collection: fewer threads mark beside a program that draws (#3699), and the log names the thread a stop waited for (#3701)
 
 ## v0.3.0 - 2026-12-31
 

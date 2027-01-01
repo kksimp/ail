@@ -4,7 +4,7 @@
 #
 # It downloads the ready-built release, checks its SHA-256 and unpacks it under %LOCALAPPDATA%\Programs\ail. It asks
 # nothing and needs no administrator.
-#   $env:AIL_VERSION = 'v0.3.0'   the release to install
+#   $env:AIL_VERSION = 'v0.3.1'   the release to install
 #   $env:AIL_INSTALL_DIR = 'DIR'  where to install
 #   $env:AIL_NO_PATH = '1'        don't add DIR\bin to your user PATH
 #   $env:AIL_BASE_URL = 'URL'     download from URL/VERSION/ (a mirror or a folder)
@@ -14,7 +14,7 @@
 & {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'  # Windows PowerShell 5.1 downloads many times slower with the progress bar.
-$DefaultVersion = 'v0.3.0'
+$DefaultVersion = 'v0.3.1'
 
 $version = if ($env:AIL_VERSION) { $env:AIL_VERSION } else { $DefaultVersion }
 if (-not $version.StartsWith('v')) { $version = "v$version" }
@@ -44,7 +44,9 @@ try {
     }
     $want = Get-Content (Join-Path $tmp 'SHA256SUMS') | ForEach-Object { $p = -split $_; if ($p.Count -eq 2 -and $p[1] -eq $file) { $p[0] } }
     if (-not $want) { throw "install: SHA256SUMS has no line for $file" }
-    $got = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $file)).Hash
+    # Not Get-FileHash: Windows PowerShell 5.1 started from inside PowerShell 7 can't load that command.
+    $in = [System.IO.File]::OpenRead((Join-Path $tmp $file))
+    try { $got = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($in)) -replace '-', '' } finally { $in.Dispose() }
     if ($got -ne $want) { throw "install: the download's SHA-256 is $got, not $want; nothing installed" }
 
     $versions = Join-Path $dir 'versions'

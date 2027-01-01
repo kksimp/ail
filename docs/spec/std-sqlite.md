@@ -348,7 +348,7 @@ A page size of 1 in the header means 65536; a size that is not a power of two fr
 
 #### More on std.sqlite.6
 
-A table is found by name without regard to case; no table of that name is `SqliteKind.NoSuch`. A row stored before a column was added with ALTER TABLE has fewer values than the table has columns. A b-tree that reaches a page twice, or whose cells claim more payload bytes than the file holds, is `Corrupt`, so reading a hostile file takes time in proportion to its size.
+A table, column or index is found by name without regard to the case of A to Z, and of no other letter, as in SQLite: `É` and `é` are two tables; no table of that name is `SqliteKind.NoSuch`. A row stored before a column was added with ALTER TABLE has fewer values than the table has columns. A b-tree that reaches a page twice, or whose cells claim more payload bytes than the file holds, is `Corrupt`, so reading a hostile file takes time in proportion to its size.
 
 #### More on std.sqlite.8
 

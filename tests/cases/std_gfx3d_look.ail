@@ -3,6 +3,7 @@
 
 use std.gfx3d
 use std.gfx3d.render
+use std.gfx3d.soft
 
 fn main() ! render.RenderError
     mut r := render.software()
@@ -34,3 +35,44 @@ fn main() ! render.RenderError
     block8 := scene.look_block(64, 64) else return render.RenderError(why: "no block")
     r1, g1, b1 := gfx3d.looked(block8, 0.5, 0.5, 0.5, 32, 32)
     print("looked: {r1} {g1} {b1}")
+    # `split` leans shade to blue and light to warm, and keeps middle grey.
+    scene.look = gfx3d.Look(split: 0.1)
+    leaning := scene.look_block(64, 64) else return render.RenderError(why: "no block")
+    lr, _, lb := gfx3d.looked(leaning, 0.9, 0.9, 0.9, 32, 32)
+    dr, _, db := gfx3d.looked(leaning, 0.1, 0.1, 0.1, 32, 32)
+    mr, _, mb := gfx3d.looked(leaning, 0.5, 0.5, 0.5, 32, 32)
+    print("split: light warm {lr > 0.9 and lb < 0.9}, shade cool {dr < 0.1 and db > 0.1}, grey kept {(mr - mb).abs() < 0.001}")
+    # `fringe` reads red and blue nearer the middle, farther out the more.
+    scene.look = gfx3d.Look(fringe: 0.4)
+    lens := scene.look_block(64, 64) else return render.RenderError(why: "no block")
+    rx, ry := gfx3d.look_place(lens, 0, 0, 0.5)
+    bx, by := gfx3d.look_place(lens, 0, 0, 1.0)
+    print("fringe: corner reads red at {rx},{ry} and blue at {bx},{by}; the middle {gfx3d.look_place(lens, 32, 32, 1.0)}")
+    parted := r.render(scene, 64, 64)?
+    print("the block's edges part {parted.pixels != plain.pixels}")
+    # A GPU parts and leans its own frame as `soft.graded` does that frame.
+    mut gpu := render.open()
+    there := gpu.add_mesh(gfx3d.box(1.5, 1.5, 1.5))
+    scene.items = [gfx3d.Instance(mesh: there, at: gfx3d.v3(0.0, 0.75, 0.0), color: 0xc04020)]
+    scene.look = gfx3d.Look()
+    bare := gpu.render(scene, 64, 64)?
+    scene.look = gfx3d.Look(
+        split: 0.2,
+        fringe: 0.1,
+        shadows_tint: 0x8090ff,
+        highlights_tint: 0xffe0a0,
+    )
+    theirs := gpu.render(scene, 64, 64)?
+    parts := scene.look_block(64, 64) else return render.RenderError(why: "no block")
+    wanted := soft.graded(bare.pixels.to_list(), parts, 64, 64)
+    mut off := 0
+    for i in 0..theirs.pixels.len()
+        if (theirs.pixels[i].to_int() - wanted[i].to_int()).abs() > 1
+            off += 1
+    print("the GPU parts and leans as the processor does {off == 0}")
+    # Split toning: one tint for the dark, another for the bright.
+    scene.look = gfx3d.Look(shadows_tint: 0x0000ff, highlights_tint: 0xff0000)
+    two := scene.look_block(64, 64) else return render.RenderError(why: "no block")
+    hr, _, hb := gfx3d.looked(two, 1.0, 1.0, 1.0, 32, 32)
+    kr, _, kb := gfx3d.looked(two, 0.1, 0.1, 0.1, 32, 32)
+    print("tints: white turns red {hr > 0.99 and hb < 0.01}, the dark mostly blue {kb > kr * 5.0}")

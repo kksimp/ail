@@ -1,0 +1,170 @@
+## std.gpu.61: numbers of 8 bits in a translated kernel, scalars and vectors, signed and unsigned: arithmetic, shifts, bit
+## operations, comparisons, `select`, `min`, `max`, `clamp` and `abs` wrap to 8 bits and keep their sign. NVIDIA's PTX has no
+## 8-bit arithmetic, so std.gpu.ptx widens (std.gpu.58),
+## and a `select` of vectors picks each component by its own condition. The expected numbers are those the same lines give in C++ (clang 18,
+## `-fwrapv`, vectors by its extension).
+use std.gpu
+use std.gpu.msl
+use std.gpu.ptx
+
+fn source() str
+    lines := [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "kernel void k(device const uchar4 *x [[buffer(0)]], device const uchar4 *y [[buffer(1)]],",
+        "              device const char4 *z [[buffer(2)]], device const char4 *w [[buffer(3)]], device int4 *o [[buffer(4)]],",
+        "              uint i [[thread_position_in_grid]]) \{",
+        "    uchar4 a = x[i]; uchar4 b = y[i]; uchar4 d = b | 1;",
+        "    char4 s = z[i]; char4 t = w[i]; char4 u = t | 1;",
+        "    o[50 * i + 0] = int4(a + b);",
+        "    o[50 * i + 1] = int4(a - b);",
+        "    o[50 * i + 2] = int4(a * b);",
+        "    o[50 * i + 3] = int4(a / d);",
+        "    o[50 * i + 4] = int4(a % d);",
+        "    o[50 * i + 5] = int4(a << (b & 7));",
+        "    o[50 * i + 6] = int4(a >> (b & 7));",
+        "    o[50 * i + 7] = int4(a & b);",
+        "    o[50 * i + 8] = int4(a | b);",
+        "    o[50 * i + 9] = int4(a ^ b);",
+        "    o[50 * i + 10] = int4(~a);",
+        "    o[50 * i + 11] = int4(-a);",
+        "    o[50 * i + 12] = int4(a / 8);",
+        "    o[50 * i + 13] = int4(a % 8);",
+        "    o[50 * i + 14] = int4(a * 3 + 250);",
+        "    o[50 * i + 15] = int4(select(a, b, a < b));",
+        "    o[50 * i + 16] = int4(select(a, b, a == d));",
+        "    o[50 * i + 17] = int4(select(uchar4(1), uchar4(2), a >= b));",
+        "    o[50 * i + 18] = int4(select(uchar4(1), uchar4(2), uchar4(128) > a));",
+        "    o[50 * i + 19] = int4(select(uchar4(1), uchar4(2), a != b));",
+        "    o[50 * i + 20] = int4(min(a, b));",
+        "    o[50 * i + 21] = int4(max(a, b));",
+        "    o[50 * i + 22] = int4(clamp(a, uchar4(50), uchar4(200)));",
+        "    o[50 * i + 23] = int4(abs(s));",
+        "    o[50 * i + 24] = int4(s + t);",
+        "    o[50 * i + 25] = int4(s - t);",
+        "    o[50 * i + 26] = int4(s * t);",
+        "    o[50 * i + 27] = int4(s / u);",
+        "    o[50 * i + 28] = int4(s % u);",
+        "    o[50 * i + 29] = int4(s << (t & 7));",
+        "    o[50 * i + 30] = int4(s >> (t & 7));",
+        "    o[50 * i + 31] = int4(s & t);",
+        "    o[50 * i + 32] = int4(s | t);",
+        "    o[50 * i + 33] = int4(s ^ t);",
+        "    o[50 * i + 34] = int4(~s);",
+        "    o[50 * i + 35] = int4(-s);",
+        "    o[50 * i + 36] = int4(s / 8);",
+        "    o[50 * i + 37] = int4(s % 8);",
+        "    o[50 * i + 38] = int4(s * 3 + 250);",
+        "    o[50 * i + 39] = int4(select(s, t, s < t));",
+        "    o[50 * i + 40] = int4(select(s, t, s == u));",
+        "    o[50 * i + 41] = int4(select(char4(1), char4(2), s >= t));",
+        "    o[50 * i + 42] = int4(select(char4(1), char4(2), char4(-7) > s));",
+        "    o[50 * i + 43] = int4(select(char4(1), char4(2), s != t));",
+        "    o[50 * i + 44] = int4(min(s, t));",
+        "    o[50 * i + 45] = int4(max(s, t));",
+        "    o[50 * i + 46] = int4(clamp(s, char4(-50), char4(60)));",
+        "    uchar p = a.x; uchar q = b.y; char g = s.z; char h = t.w;",
+        "    uchar r = p; r += q; r *= 3; r -= 200; r <<= 1; r ^= q; r /= 7; r |= 130; r %= 100; r >>= 2;",
+        "    char v = g; v += h; v *= 3; v -= 100; v <<= 1; v ^= h; v /= 7; v -= 90; v %= 50; v >>= 2;",
+        "    o[50 * i + 47] = int4(r, v, uchar(p + q), char(g - h));",
+        "    o[50 * i + 48] = int4(p < q ? p : q, g < h ? g : h, p - q, -g);",
+        "    o[50 * i + 49] = int4(uchar(-p), char(g * h), uchar(~q) >> 1, char(h << 1) >> 2);",
+        "}",
+    ]
+    lines.join("\n")
+
+## One row per result of the kernel: its four components for each of the four threads.
+fn wanted() List[List[int]]
+    [
+        [0, 2, 5, 255, 124, 131, 144, 254, 4, 132, 24, 40, 129, 0, 15, 255],
+        [0, 0, 255, 255, 132, 127, 0, 0, 240, 134, 176, 22, 255, 32, 1, 253],
+        [0, 1, 6, 128, 0, 2, 64, 1, 196, 123, 80, 23, 64, 0, 56, 254],
+        [0, 1, 0, 0, 0, 43, 0, 1, 22, 0, 0, 3, 0, 0, 1, 254],
+        [0, 0, 2, 127, 128, 0, 200, 0, 8, 5, 100, 4, 64, 16, 1, 0],
+        [0, 2, 16, 127, 0, 4, 200, 128, 232, 128, 64, 62, 128, 16, 0, 252],
+        [0, 0, 0, 127, 8, 32, 200, 1, 62, 0, 6, 15, 32, 16, 0, 127],
+        [0, 1, 2, 0, 128, 0, 200, 255, 10, 5, 36, 9, 64, 16, 0, 0],
+        [0, 1, 3, 255, 252, 131, 200, 255, 250, 127, 244, 31, 65, 240, 15, 255],
+        [0, 0, 1, 255, 124, 131, 0, 0, 240, 122, 208, 22, 1, 224, 15, 255],
+        [255, 254, 253, 128, 127, 126, 55, 0, 5, 250, 155, 224, 191, 239, 247, 1],
+        [0, 255, 254, 129, 128, 127, 56, 1, 6, 251, 156, 225, 192, 240, 248, 2],
+        [0, 0, 0, 15, 16, 16, 25, 31, 31, 0, 12, 3, 8, 2, 1, 31],
+        [0, 1, 2, 7, 0, 1, 0, 7, 2, 5, 4, 7, 0, 0, 0, 6],
+        [250, 253, 0, 119, 122, 125, 82, 247, 232, 9, 38, 87, 186, 42, 18, 244],
+        [0, 1, 3, 128, 252, 129, 200, 255, 250, 127, 180, 31, 65, 240, 8, 254],
+        [0, 1, 2, 127, 128, 129, 200, 255, 250, 5, 100, 31, 64, 16, 8, 254],
+        [2, 2, 1, 1, 1, 2, 2, 2, 2, 1, 1, 2, 1, 1, 2, 2],
+        [2, 2, 2, 2, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 1],
+        [1, 1, 2, 2, 2, 2, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2],
+        [0, 1, 2, 127, 128, 2, 200, 255, 10, 5, 100, 9, 64, 16, 7, 1],
+        [0, 1, 3, 128, 252, 129, 200, 255, 250, 127, 180, 31, 65, 240, 8, 254],
+        [50, 50, 50, 127, 128, 129, 200, 200, 200, 50, 100, 50, 64, 50, 50, 200],
+        [0, 1, 2, 127, -128, 127, 56, 1, 6, 5, 100, 31, 64, 16, 8, 2],
+        [0, 2, 5, -1, 124, -125, -112, -2, 4, -124, 24, 40, -127, 0, 15, -1],
+        [0, 0, -1, -1, -124, 127, 0, 0, -16, -122, -80, 22, -1, 32, 1, -3],
+        [0, 1, 6, -128, 0, 2, 64, 1, -60, 123, 80, 23, 64, 0, 56, -2],
+        [0, 1, 0, -1, 42, -42, 1, 1, 0, 0, -1, 3, 0, -1, 1, -2],
+        [0, 0, 2, 0, -2, -1, -1, 0, -6, 5, 25, 4, 64, 1, 1, 0],
+        [0, 2, 16, 127, 0, 4, -56, -128, -24, -128, 64, 62, -128, 16, 0, -4],
+        [0, 0, 0, 127, -8, -32, -56, -1, -2, 0, 6, 15, 32, 16, 0, -1],
+        [0, 1, 2, 0, -128, 0, -56, -1, 10, 5, 36, 9, 64, 16, 0, 0],
+        [0, 1, 3, -1, -4, -125, -56, -1, -6, 127, -12, 31, 65, -16, 15, -1],
+        [0, 0, 1, -1, 124, -125, 0, 0, -16, 122, -48, 22, 1, -32, 15, -1],
+        [-1, -2, -3, -128, 127, 126, 55, 0, 5, -6, -101, -32, -65, -17, -9, 1],
+        [0, -1, -2, -127, -128, 127, 56, 1, 6, -5, -100, -31, -64, -16, -8, 2],
+        [0, 0, 0, 15, -16, -15, -7, 0, 0, 0, 12, 3, 8, 2, 1, 0],
+        [0, 1, 2, 7, 0, -7, 0, -1, -6, 5, 4, 7, 0, 0, 0, -2],
+        [-6, -3, 0, 119, 122, 125, 82, -9, -24, 9, 38, 87, -70, 42, 18, -12],
+        [0, 1, 3, 127, -4, 2, -56, -1, 10, 127, 100, 31, 65, 16, 8, 1],
+        [0, 1, 2, 127, -128, -127, -56, -1, -6, 5, 100, 31, 64, 16, 8, -2],
+        [2, 2, 1, 2, 1, 1, 2, 2, 1, 1, 2, 2, 1, 2, 2, 1],
+        [1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [1, 1, 2, 2, 2, 2, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2],
+        [0, 1, 2, -128, -128, -127, -56, -1, -6, 5, -76, 9, 64, -16, 7, -2],
+        [0, 1, 3, 127, -4, 2, -56, -1, 10, 127, 100, 31, 65, 16, 8, 1],
+        [0, 1, 2, 60, -50, -50, -50, -1, -6, 5, 60, 31, 60, 16, 8, -2],
+        [11, -12, 1, -126, 11, -9, 130, -55, 9, -12, 121, 91, 10, -7, 48, 7],
+        [0, -128, -1, -2, 2, -56, 126, 56, 127, 9, 123, -100, 64, 1, -176, -8],
+        [0, 0, 127, 0, 128, 56, 126, -1, 6, -124, 64, 4, 192, 8, 7, 0],
+    ]
+
+fn main() !
+    k := (msl.compile(source())?).kernel("k")?
+    text := ptx.from_spirv(k.words)?
+    small := [l for l in text.split("\n") if l.contains(".s8 ") or l.contains(".u8 ")]
+    other := [
+        l
+        for l in small if not (l.trim().starts_with("cvt.") or l.trim().starts_with("ld.") or l.trim().starts_with("st."))
+    ]
+    print("8-bit PTX other than conversions, loads and stores: {other.len()}")
+    picks := [l for l in text.split("\n") if l.contains("selp.b16 ")]
+    conditions := {l.split(", ").last() else "" for l in picks}
+    print("numbers picked by a vector select: {picks.len()}, each by a condition of its own: {conditions.len() == picks.len()}")
+    want := wanted()
+    dev := gpu.open() else
+        print("gpu msl bytes ok")
+        return
+    if not dev.msl()
+        print("gpu msl bytes ok")
+        return
+    x := dev.buffer(16)?
+    x.write_i32([2130837760, -3636864, 526648826, -33025984])
+    y := dev.buffer(16)?
+    y.write_i32([-2147286784, -3669252, 162823946, 17297473])
+    o := dev.buffer(64 * want.len())?
+    dev.run_all([gpu.Job(
+        p: dev.pipeline(source(), "k")?,
+        bufs: [x, y, x, y, o],
+        consts: [],
+        n: 4,
+    )])?
+    got := o.read_i32(16 * want.len())
+    mut bad := 0
+    for q in 0..want.len()
+        for i in 0..4
+            for c in 0..4
+                if got[4 * (want.len() * i + q) + c] != want[q][4 * i + c]
+                    bad += 1
+                    if bad <= 20
+                        print("result {q}, thread {i}, component {c}: {got[4 * (want.len() * i + q) + c]}, not {want[q][4 * i + c]}")
+    print(if bad == 0 then "gpu msl bytes ok" else "{bad} numbers differ")

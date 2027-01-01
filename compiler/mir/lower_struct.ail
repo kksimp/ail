@@ -464,19 +464,27 @@ fn Lower.struct_call(mut self, key str, recv Val?, args List[ast.Arg], pos ast.P
             pos,
             "calling `{key}` with {args.len() + vs.len()} arguments instead of {sig.params.len()}",
         )
-    for i in 0..args.len()
-        a := args[i]
+    first := vs.len()
+    vs.extend([-1 for _ in args])
+    mut on_turn := self.turns_of(args)
+    for i in [k for k in 0..args.len()].concat(on_turn.late)
+        if self.reached_later(mut on_turn, i)
+            continue
+        a := on_turn.args[i]
         if a.label != none
             return unsupported(pos, "calling `{key}` with a labelled argument")
-        t := sig.params[vs.len()]
+        t := sig.params[first + i]
         if ct := cell_ty(t)
-            vs.push(cell_arg(a, ct, mut cells)?)
+            vs[first + i] = cell_arg(a, ct, mut cells)?
             continue
-        note_lent_lit(decl_of(key), args, i)
+        note_lent_lit(decl_of(key), on_turn.args, i)
         v := lower_arg(a, t)?
-        vs.push(shield_arg_on(rcv, args, i, Val(id: convert(v, t, expr_pos(a.value)), ty: v.ty)))
+        vs[first + i] = shield_arg_on(rcv, on_turn.args, i, Val(
+            id: convert(v, t, expr_pos(a.value)),
+            ty: v.ty,
+        ))
         if a.moved
-            self.hold_part(v.ty, vs[vs.len() - 1])
+            self.hold_part(v.ty, vs[first + i])
     check_requires(key, vs, pos)
     self.parts_end(waiting)
     busy := ref_enter(rcv, key)

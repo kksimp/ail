@@ -1700,6 +1700,13 @@ pub fn decode_m4a(b bytes) audio.Clip ! audio.AudioError
             skip = t.edit_start.min(1.shl(40)) * rate / t.timescale.max(1)
             if t.edit_length >= 0
                 keep = t.edit_length.min(1.shl(40)) * rate / movie.timescale.max(1)
+                # The edit is often in whole milliseconds and the track's own duration in samples:
+                # where they agree within a tick, the edit ends with the track.
+                rest := (t.duration - t.edit_start).max(0).min(1.shl(40))
+                    * rate
+                    / t.timescale.max(1)
+                if (rest - keep).abs() <= rate / movie.timescale.max(1) + 1
+                    keep = rest
         elif sm := smpb(b)
             skip = sm.0
             keep = sm.1

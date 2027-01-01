@@ -2,6 +2,7 @@
 # Publish built seeds to seeds.voltare.us (a Cloudflare R2 bucket) and write the manifest.
 #   tools/release/seed-publish.sh [--partial] TAG DIR       publish a new tag
 #   tools/release/seed-publish.sh --add TAG DIR             add platforms to a tag that is already published
+# TAG is a release's own, like v0.3.1, or seed-YYYY.MM.DD[a-z] for a seed between two releases (ADR 1904).
 # DIR holds the ail-seed-* files and the seeds.sha256 that tools/release/seed.sh built. A new tag uploads
 #   ail/TAG/<asset>, ail/TAG/seeds.sha256, ail/TAG/manifest.json   (a tag's assets are immutable)
 #   ail/latest.json                                                 (a pointer for people; ./ail never reads it)
@@ -29,7 +30,7 @@ mode=new
 while [ $# -gt 0 ]; do case "$1" in --partial) mode=partial; shift ;; --add) mode=add; shift ;; -*) echo "seed-publish: unknown option $1" >&2; exit 2 ;; *) break ;; esac; done
 tag="${1:?$usage}"; dir="${2:?$usage}"
 bucket="${R2_BUCKET:-voltare-seeds}"; host="${SEED_HOST:-https://seeds.voltare.us}"
-case "$tag" in seed-*[!A-Za-z0-9._-]* | "" | */*) echo "seed-publish: bad tag '$tag'" >&2; exit 2 ;; esac
+[[ "$tag" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+|seed-[0-9][A-Za-z0-9._-]*)$ ]] || { echo "seed-publish: bad tag '$tag'; a release's is like v0.3.1, another seed's like seed-2027.01.15a" >&2; exit 2; }
 platforms="ail-seed-aarch64-macos ail-seed-x86_64-linux ail-seed-aarch64-linux ail-seed-x86_64-windows.exe"
 kc() { security find-generic-password -s ail-seed-r2 -a "$1" -w 2>/dev/null || true; }
 acct="${R2_ACCOUNT_ID:-$(kc account-id)}"; key="${R2_ACCESS_KEY_ID:-$(kc access-key-id)}"; secret="${R2_SECRET_ACCESS_KEY:-$(kc secret-access-key)}"
