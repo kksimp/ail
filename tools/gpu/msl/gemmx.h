@@ -27,7 +27,7 @@
 //     0 .. rows and the up product in rows .. 2 rows; a tile holds MX_BN / 2 of each, so each lane holds both numbers of an
 //     output, and `out[t * ostride + obase + r]` is `swiglu_tok_f32`'s g / (1 + exp32(-g)) * u (same operations, no fused
 //     multiply-add), with g and u the sums plus their bias as `hasb`: no SwiGLU pass, half the output written
-//   MX_OH 1 (with MX_GLU): `out` is half precision (the next product's tile would round it to half anyway: same bits)
+//   MX_OH 1 (with MX_GLU or MX_MOE): `out` is half precision (the next product's tile would round it to half anyway: same bits)
 //   MX_RES 1: `out[i] = res[i] + (sum + bias)` (`Ops32.add` of the residual in the epilogue, same bits); `res` is buffer 6
 //     and the constants move up by one
 //   MX_FMT 0: MLX 4-bit (above). 8: GGUF Q8_0, rows of `cols / 32` blocks of 34 bytes (d, a half; 32 i8 weights), weight =
@@ -37,6 +37,16 @@
 //     2048), all of one scale. `cols` a multiple of the format's block.
 //     With MX_GLU the GGUF formats read the gate's rows from buffer 0 and the up product's from buffer 1 (two matrices of
 //     `rows` rows, as a GGUF file has them).
+//     48: MXFP4, blocks of 17 bytes (the scale's power of two, then 32 4-bit floats); gemmb.h has the values.
+//   MX_MOE 1: the experts of a mixture (std.gpu.62, expertss.h), of a GGUF format: the matrices hold every expert's rows, and a
+//     tile's tokens are picks of one expert. Buffers: 0 the matrix, 1 with MX_GLU the up matrix, 2 the tiles (three numbers each:
+//     the expert, its first place in the order, the picks), 3 x, 4 bias, 5 out, 6 the order of the picks, 7 the up matrix's
+//     bias. Constants: 8 rows (an expert's), 9 cols, 10 the picks a row of `x` is read for (`used`, or 1 where each pick has
+//     its own), 11 the activation of `ex_act` (experts.h), 12 hasb, 13 the rows from one expert to the next, 14 and 15 the
+//     first row of the gate and of the up matrix in an expert's. Pick `k`'s results go to `out[k * rows + r]`. Tiles go by row
+//     first (MF_ORDER 0). A tile of no picks ends at once.
+//   MX_STORE 1 (with MX_SGL): the results go through threadgroup memory (`simdgroup_store`), for the SPIR-V translation
+//     (std.gpu.61), which has no `thread_elements`
 // The step's loops are unrolled in full: on the M2 at 64 64 32 hmma nopf the products of a Q8_0 layer take 18.5 ms instead of
 // 19.6, and a pass of 64 tokens of a 4B MLX 4-bit model about 268 ms instead of 281, with the same outputs.
 #include <metal_stdlib>
@@ -60,6 +70,10 @@ using namespace metal;
 #endif
 #ifndef MX_SGL
 #define MX_SGL 0
+#endif
+// threads a threadgroup: 128 or 256 (4 or 8 SIMD groups)
+#ifndef MX_NT
+#define MX_NT 128
 #endif
 #ifndef MX_CB
 #define MX_CB 0
@@ -91,12 +105,18 @@ using namespace metal;
 #ifndef MX_FMT
 #define MX_FMT 0
 #endif
+#ifndef MX_MOE
+#define MX_MOE 0
+#endif
+#ifndef MX_STORE
+#define MX_STORE 0
+#endif
 // `MX_G` 1: a GGUF format of 16 weights a thread a step; `MX_BLK` bytes a block of `MX_BLKN` weights
 #if MX_FMT == 0 || MX_FMT == 8
 #define MX_G 0
 #else
 #define MX_G 1
-#if MX_BN * MX_BK != 2048
+#if MX_BN * MX_BK != 16 * MX_NT && MX_BN * MX_BK != 32 * MX_NT
 #error "a GGUF format takes 16 weights a thread a step"
 #endif
 #endif
@@ -133,10 +153,16 @@ using namespace metal;
 #elif MX_FMT == 51
 #define MX_BLK 24
 #define MX_BLKN 32
+#elif MX_FMT == 48
+#define MX_BLK 17
+#define MX_BLKN 32
 #elif MX_FMT != 0
-#error "MX_FMT is 0 (MLX 4-bit) or a GGUF format: 2 to 6, 8, 16, 17, 40, 41, 50, 51"
+#error "MX_FMT is 0 (MLX 4-bit) or a GGUF format: 2 to 6, 8, 16, 17, 40, 41, 48, 50, 51"
 #endif
-#define MX_WN (4 / MX_WM)
+#if MX_MOE && (MX_FMT == 0 || MX_RES || MF_ORDER != 0)
+#error "MX_MOE takes a GGUF format, the plain or the gated epilogue, and tiles by row"
+#endif
+#define MX_WN (MX_NT / 32 / MX_WM)
 #if MX_WM != 1 && MX_WM != 2 && MX_WM != 4
 #error "MX_WM is 1, 2 or 4"
 #endif
@@ -146,8 +172,8 @@ using namespace metal;
 #if MX_GLU && (MX_BN / (8 * MX_WN)) % 2 != 0
 #error "MX_GLU needs an even number of fragments a SIMD group along the rows"
 #endif
-#if MX_OH && !MX_GLU
-#error "MX_OH needs MX_GLU"
+#if MX_OH && !MX_GLU && !MX_MOE
+#error "MX_OH needs MX_GLU or MX_MOE"
 #endif
 #if MX_GLU && MX_RES
 #error "MX_GLU and MX_RES are separate epilogues"
@@ -186,14 +212,24 @@ using namespace metal;
         pp[16] = pv.z;                                                                                                         \
         pp[24] = pv.w;                                                                                                         \
     } while (0)
+#elif MX_STORE
+#define MX_PUTW(r, c, v)                                                                                                       \
+    do {                                                                                                                       \
+        half4 pv = (v);                                                                                                        \
+        int pi = MX_AT(r, c);                                                                                                  \
+        wb[pi] = pv.x;                                                                                                         \
+        wb[pi + 1] = pv.y;                                                                                                     \
+        wb[pi + 2] = pv.z;                                                                                                     \
+        wb[pi + 3] = pv.w;                                                                                                     \
+    } while (0)
 #else
 #define MX_PUTW(r, c, v) *(threadgroup half4 *)(wb + MX_AT(r, c)) = (v)
 #endif
 // bytes of weights a thread dequantises a step (4, 8 or 16) and threads a row of the tile
-#define MX_WB (MX_BN * MX_BK / 2 / 128)
+#define MX_WB (MX_BN * MX_BK / 2 / MX_NT)
 #define MX_TPR (MX_BK / 2 / MX_WB)
 // four-number vectors of activations a thread loads a step
-#define MX_NX (MX_BM * MX_BK / 4 / 128)
+#define MX_NX (MX_BM * MX_BK / 4 / MX_NT)
 #define MX_NB (MX_DB ? 2 : 1)
 #if MX_XF
 #define MX_XT float
@@ -201,6 +237,20 @@ using namespace metal;
 #else
 #define MX_XT half
 #define MX_XT4 half4
+#endif
+// four activations at row `r`, column `c` of their tile
+#if MX_STORE
+#define MX_PUTX(r, c, v)                                                                                                       \
+    do {                                                                                                                       \
+        MX_XT4 pv = (v);                                                                                                       \
+        int pi = MX_AT(r, c);                                                                                                  \
+        xb[pi] = pv.x;                                                                                                         \
+        xb[pi + 1] = pv.y;                                                                                                     \
+        xb[pi + 2] = pv.z;                                                                                                     \
+        xb[pi + 3] = pv.w;                                                                                                     \
+    } while (0)
+#else
+#define MX_PUTX(r, c, v) *(threadgroup MX_XT4 *)(xb + MX_AT(r, c)) = (v)
 #endif
 #if MX_HMMA
 #define MX_FM simdgroup_half8x8
@@ -280,6 +330,8 @@ static inline float mx_scale(ushort h, int sfmt) {
 // What a thread keeps of its 16 weights between the load and the store: `wv` their bytes (nibbles or 2-bit parts, `sh` the
 // shift), `wh` the bytes with their upper bits (`hs` the shift; Q5_0 and Q5_1: `hs` the 16 bits), and scale `s` and minimum `b`.
 #define MX_WV 4
+// runs of 16 weights a thread unpacks a step
+#define MX_CH (MX_WB / 8)
 #define MX_HALF(p) float(*(device const half *)(p))
 #define MX_B16(v, p)                                                                                                           \
     do {                                                                                                                       \
@@ -333,6 +385,12 @@ static inline float mx_scale(ushort h, int sfmt) {
     if (MX_FMT == 41) b = MX_HALF(blk + 2);                                                                                    \
     sh = 4 * hh;                                                                                                               \
     MX_B16(wv, blk + MX_BLK - 16);
+#elif MX_FMT == 48
+#define MX_GLOAD                                                                                                               \
+    uint ex = uint(blk[0]);                                                                                                    \
+    s = as_type<float>(ex < 2u ? 0x00200000u << ex : (ex - 1u) << 23);                                                         \
+    sh = 4 * hh;                                                                                                               \
+    MX_B16(wv, blk + 1);
 #else
 #define MX_GLOAD                                                                                                               \
     s = MX_HALF(blk);                                                                                                          \
@@ -343,10 +401,15 @@ static inline float mx_scale(ushort h, int sfmt) {
 #endif
 #define MX_WEIGHTS(k0)                                                                                                         \
     do {                                                                                                                       \
-        int c = (k0) + 2 * lb, i = c % MX_BLKN, j = i / 32, hh = i % 32 / 16;                                                  \
-        device const uchar *blk = wp + c / MX_BLKN * MX_BLK;                                                                   \
-        (void)j;                                                                                                               \
-        MX_GLOAD                                                                                                               \
+        for (int q = 0; q < MX_CH; q++) {                                                                                      \
+            int c = (k0) + 2 * lb + 16 * q, i = c % MX_BLKN, j = i / 32, hh = i % 32 / 16;                                     \
+            device const uchar *blk = wp + c / MX_BLKN * MX_BLK;                                                               \
+            thread uchar4 *wv = wvs[q], *wh = whs[q];                                                                          \
+            thread float &s = ss[q], &b = bs[q];                                                                               \
+            thread int &sh = shs[q], &hs = hss[q];                                                                             \
+            (void)j, (void)wh, (void)b, (void)sh, (void)hs;                                                                    \
+            MX_GLOAD                                                                                                           \
+        }                                                                                                                      \
     } while (0)
 #if MX_FMT == 16 || MX_FMT == 17
 // four numbers from 8 bytes
@@ -364,6 +427,11 @@ static inline half4 mx_half(uchar4 lo, uchar4 hi) {
 static inline float4 mx_val(uchar4 v, uchar4 h, int sh, int hs, int k) {
 #if MX_FMT == 4 || MX_FMT == 41
     return float4((v >> uchar4(sh)) & uchar4(15));
+#elif MX_FMT == 48
+    // a sign and one of 0, 1, 2, 3, 4, 6, 8, 12
+    uchar4 n = (v >> uchar4(sh)) & uchar4(15);
+    float4 m = float4(n & uchar4(7));
+    return (m + max(m - 4.0f, 0.0f) + 2.0f * max(m - 6.0f, 0.0f)) * (1.0f - 2.0f * float4(n >> uchar4(3)));
 #elif MX_FMT == 40
     return float4((v >> uchar4(sh)) & uchar4(15)) - 8.0f;
 #elif MX_FMT == 2
@@ -399,22 +467,58 @@ static inline float4 mx_val(uchar4 v, uchar4 h, int sh, int hs, int k) {
         b = row_in ? mx_scale(bip[g], sfmt) : 0.0f;                                                                            \
     } while (0)
 #endif
-#define MX_LOAD(k0)                                                                                                            \
-    do {                                                                                                                       \
-        for (int q = 0; q < MX_NX; q++) {                                                                                      \
-            int e = int(tid) + 128 * q;                                                                                        \
-            int t = t0 + e / (MX_BK / 4);                                                                                      \
-            u[q] = t < ntok ? float4(*(device const MX_XIN4 *)(x + ulong(t) * ulong(cols) + ulong((k0) + e % (MX_BK / 4) * 4))) \
-                            : float4(0.0f);                                                                                    \
-        }                                                                                                                      \
-        MX_WEIGHTS(k0);                                                                                                        \
+// the row of `x` of this thread's activations `q` (token `t` of the tile)
+#if MX_MOE
+#define MX_XROW(q, t) ulong(xr[q])
+#else
+#define MX_XROW(q, t) ulong(t)
+#endif
+#define MX_LOAD(k0)                                                                                                                   \
+    do {                                                                                                                              \
+        for (int q = 0; q < MX_NX; q++) {                                                                                             \
+            int e = int(tid) + MX_NT * q;                                                                                               \
+            int t = t0 + e / (MX_BK / 4);                                                                                             \
+            u[q] = t < ntok ? float4(*(device const MX_XIN4 *)(x + MX_XROW(q, t) * ulong(cols) + ulong((k0) + e % (MX_BK / 4) * 4)))  \
+                            : float4(0.0f);                                                                                           \
+        }                                                                                                                             \
+        MX_WEIGHTS(k0);                                                                                                               \
     } while (0)
+
+// the biases of the output's row `r`, and the gated activation
+#if MX_MOE
+#define MX_BG(r) bias[wrow + (r)]
+#define MX_BU(r) bu[urow + (r)]
+#define MX_ACT(g, u) ex_act(act, g, u)
+#elif MX_GLU
+#define MX_BG(r) bias[r]
+#define MX_BU(r) bias[rows + (r)]
+#define MX_ACT(g, u) (g / (1.0f + mx_exp(-g)) * u)
+#else
+#define MX_BG(r) bias[obase + (r)]
+#endif
 
 // Buffers: 0 weights, 1 scales, 2 biases, 3 x, 4 bias, 5 out (6 res with MX_RES). Constants: 6 rows, 7 cols, 8 ntok, 9 group,
 // 10 sfmt, 11 hasb, 12 ostride, 13 obase (as `gemm_u4f`; one later with MX_RES). `cols` a multiple of `MX_BK`, `group` a
 // multiple of 32. With MX_GLU `rows` is the output's rows (the weights have twice as many).
 kernel void gemm_mx(
     device const uchar *w [[buffer(0)]],
+#if MX_MOE
+    device const uchar *wu [[buffer(1)]],
+    device const int *tl [[buffer(2)]],
+    device const MX_XIN *x [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    device MX_OT *out [[buffer(5)]],
+    device const int *ord [[buffer(6)]],
+    device const float *bu [[buffer(7)]],
+    constant int &rows [[buffer(8)]],
+    constant int &cols [[buffer(9)]],
+    constant int &per [[buffer(10)]],
+    constant int &act [[buffer(11)]],
+    constant int &hasb [[buffer(12)]],
+    constant int &stride [[buffer(13)]],
+    constant int &goff [[buffer(14)]],
+    constant int &uoff [[buffer(15)]],
+#else
     device const ushort *sc [[buffer(1)]],
     device const ushort *bi [[buffer(2)]],
     device const MX_XIN *x [[buffer(3)]],
@@ -431,14 +535,35 @@ kernel void gemm_mx(
     constant int &hasb [[buffer(MX_K11)]],
     constant int &ostride [[buffer(MX_K12)]],
     constant int &obase [[buffer(MX_K13)]],
+#endif
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
+    int nrt = (rows + MX_OR - 1) / MX_OR;
+#if MX_MOE
+    device const int *tile = tl + 3 * (int(tg) / nrt);
+    int ntok = tile[2], first = tile[1];
+    if (ntok == 0) return;
+    int r0 = (int(tg) % nrt) * MX_OR, t0 = 0;
+    // the expert's first rows
+    int wrow = tile[0] * stride + goff;
+    int xr[MX_NX];
+    for (int q = 0; q < MX_NX; q++) {
+        int t = (int(tid) + MX_NT * q) / (MX_BK / 4);
+        xr[q] = t < ntok ? ord[first + t] / per : 0;
+    }
+#if MX_GLU
+    int urow = tile[0] * stride + uoff;
+#endif
+#endif
     threadgroup MX_XT xs[MX_NB * MX_BM * MX_LD];
     threadgroup half ws[MX_NB * MX_BN * MX_LD];
-    int nrt = (rows + MX_OR - 1) / MX_OR;
-#if MF_ORDER == 0
+#if MX_STORE
+    threadgroup float es[MX_BM * MX_BN];
+#endif
+#if MX_MOE
+#elif MF_ORDER == 0
     int r0 = (int(tg) % nrt) * MX_OR;
     int t0 = (int(tg) / nrt) * MX_BM;
 #else
@@ -450,7 +575,9 @@ kernel void gemm_mx(
     int r0 = (pan * MF_ORDER + inp % pw) * MX_OR;
     int t0 = (inp / pw) * MX_BM;
 #endif
+#if MX_FMT == 0
     int groups = cols / group;
+#endif
     // the weights this thread dequantises: bytes `lb ..` +`MX_WB` of the step in row `lr` of the tile
     int lr = int(tid) / MX_TPR;
     int lb = (int(tid) % MX_TPR) * MX_WB;
@@ -462,11 +589,21 @@ kernel void gemm_mx(
     int row = (row_in ? r0 + lo : rows - 1) + (lr / (MX_BN / 2)) * rows;
 #else
     int row = row_in ? r0 + lo : rows - 1;
+#if MX_MOE
+    if (lr >= MX_BN / 2) {
+        w = wu;
+        row += urow - wrow;
+    }
+#else
     if (lr >= MX_BN / 2) w = (device const uchar *)sc;
+#endif
 #endif
 #else
     bool row_in = r0 + lr < rows;
     int row = row_in ? r0 + lr : rows - 1;
+#endif
+#if MX_MOE
+    row += wrow;
 #endif
 #if MX_FMT != 0
     device const uchar *wp = w + ulong(row) * ulong(cols / MX_BLKN * MX_BLK);
@@ -487,11 +624,15 @@ kernel void gemm_mx(
         for (int j = 0; j < MX_TN; j++) acc[i][j] = simdgroup_float8x8(0.0f);
     float4 u[MX_NX];
 #if MX_G
-    uchar4 wv[4], wh[4];
+    uchar4 wvs[MX_CH][4], whs[MX_CH][4];
     uint4 hd = uint4(0u);
-    float s = 0.0f, b = 0.0f;
-    int sh = 0, hs = 0;
-    for (int k = 0; k < 4; k++) wh[k] = uchar4(0);
+    float ss[MX_CH], bs[MX_CH];
+    int shs[MX_CH], hss[MX_CH];
+    for (int q = 0; q < MX_CH; q++) {
+        ss[q] = bs[q] = 0.0f;
+        shs[q] = hss[q] = 0;
+        for (int k = 0; k < 4; k++) whs[q][k] = uchar4(0);
+    }
     (void)hd;
 #elif MX_FMT == 8
     char4 wv[MX_WV];
@@ -515,19 +656,26 @@ kernel void gemm_mx(
         threadgroup half *wb = ws + buf * (MX_BN * MX_LD);
         MX_UNROLL
         for (int q = 0; q < MX_NX; q++) {
-            int e = int(tid) + 128 * q;
-            *(threadgroup MX_XT4 *)(xb + MX_AT(e / (MX_BK / 4), e % (MX_BK / 4) * 4)) = MX_XT4(u[q]);
+            int e = int(tid) + MX_NT * q;
+            MX_PUTX(e / (MX_BK / 4), e % (MX_BK / 4) * 4, MX_XT4(u[q]));
         }
         int lc = 2 * lb;
 #if MX_FMT == 16 || MX_FMT == 17
-        MX_PUTW(lr, lc, row_in ? mx_half(wv[0], wv[1]) : half4(half(0.0f)));
-        MX_PUTW(lr, lc + 4, row_in ? mx_half(wv[2], wv[3]) : half4(half(0.0f)));
-        MX_PUTW(lr, lc + 8, row_in ? mx_half(wh[0], wh[1]) : half4(half(0.0f)));
-        MX_PUTW(lr, lc + 12, row_in ? mx_half(wh[2], wh[3]) : half4(half(0.0f)));
+        MX_UNROLL
+        for (int q = 0; q < MX_CH; q++) {
+            MX_PUTW(lr, lc + 16 * q, row_in ? mx_half(wvs[q][0], wvs[q][1]) : half4(half(0.0f)));
+            MX_PUTW(lr, lc + 16 * q + 4, row_in ? mx_half(wvs[q][2], wvs[q][3]) : half4(half(0.0f)));
+            MX_PUTW(lr, lc + 16 * q + 8, row_in ? mx_half(whs[q][0], whs[q][1]) : half4(half(0.0f)));
+            MX_PUTW(lr, lc + 16 * q + 12, row_in ? mx_half(whs[q][2], whs[q][3]) : half4(half(0.0f)));
+        }
 #elif MX_G
         MX_UNROLL
-        for (int k = 0; k < 4; k++)
-            MX_PUTW(lr, lc + 4 * k, row_in ? half4(fma(float4(s), mx_val(wv[k], wh[k], sh, hs, k), float4(b))) : half4(half(0.0f)));
+        for (int q = 0; q < MX_CH; q++) {
+            MX_UNROLL
+            for (int k = 0; k < 4; k++)
+                MX_PUTW(lr, lc + 16 * q + 4 * k,
+                        row_in ? half4(fma(float4(ss[q]), mx_val(wvs[q][k], whs[q][k], shs[q], hss[q], k), float4(bs[q]))) : half4(half(0.0f)));
+        }
 #elif MX_FMT == 8
         MX_UNROLL
         for (int k = 0; k < MX_WV; k++) MX_PUTW(lr, lc + 4 * k, half4(float4(wv[k]) * s));
@@ -589,6 +737,16 @@ kernel void gemm_mx(
     // are unrolled in full (as MLX's STEEL_PRAGMA_UNROLL), so `acc` is never indexed by a variable: a loop left rolled would put
     // the accumulators in memory for the whole kernel (the suspected cause of gate_up at 32 64 32 taking twice as long with
     // the SwiGLU epilogue on the M2, whose larger body the compiler may not unroll by itself).
+#if MX_STORE
+    // fragment (i, j) of this SIMD group
+#define MX_EA(i, j) (((int(sg) * MX_TM + (i)) * MX_TN + (j)) * 64)
+#define MX_EL(i, j) float2(es[MX_EA(i, j) + 8 * fm + fn], es[MX_EA(i, j) + 8 * fm + fn + 1])
+    for (int i = 0; i < MX_TM; i++)
+        for (int j = 0; j < MX_TN; j++) simdgroup_store(acc[i][j], es + MX_EA(i, j), 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#else
+#define MX_EL(i, j) reinterpret_cast<thread float2 &>(acc[i][j].thread_elements())
+#endif
 #if MX_GLU
     // first the gate and up sums of this lane, out of the fragments (a small body); then the SwiGLU and the stores
     float2 gs[MX_TM][MX_TN / 2], us[MX_TM][MX_TN / 2];
@@ -596,8 +754,8 @@ kernel void gemm_mx(
     for (int i = 0; i < MX_TM; i++) {
         MX_UNROLL
         for (int j = 0; j < MX_TN / 2; j++) {
-            gs[i][j] = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
-            us[i][j] = reinterpret_cast<thread float2 &>(acc[i][j + MX_TN / 2].thread_elements());
+            gs[i][j] = MX_EL(i, j);
+            us[i][j] = MX_EL(i, j + MX_TN / 2);
         }
     }
 #endif
@@ -605,7 +763,11 @@ kernel void gemm_mx(
     for (int i = 0; i < MX_TM; i++) {
         int t = t0 + tm + 8 * MX_WM * i + fm;
         if (t >= ntok) continue;
+#if MX_MOE
+        device MX_OT *op = out + ulong(ord[first + t]) * ulong(rows);
+#else
         device MX_OT *op = out + ulong(t) * ulong(ostride) + ulong(obase);
+#endif
 #if MX_RES
         device const float *rp = res + ulong(t) * ulong(ostride) + ulong(obase);
 #endif
@@ -616,27 +778,27 @@ kernel void gemm_mx(
             int r = r0 + tn + 8 * MX_WN * j + fn;
             float2 g = gs[i][j], u = us[i][j];
             if (r < rows) {
-                float gi = g.x + (hasb != 0 ? bias[r] : 0.0f);
-                float ui = u.x + (hasb != 0 ? bias[rows + r] : 0.0f);
-                op[r] = MX_OT(gi / (1.0f + mx_exp(-gi)) * ui);
+                float gi = g.x + (hasb != 0 ? MX_BG(r) : 0.0f);
+                float ui = u.x + (hasb != 0 ? MX_BU(r) : 0.0f);
+                op[r] = MX_OT(MX_ACT(gi, ui));
             }
             if (r + 1 < rows) {
-                float gi = g.y + (hasb != 0 ? bias[r + 1] : 0.0f);
-                float ui = u.y + (hasb != 0 ? bias[rows + r + 1] : 0.0f);
-                op[r + 1] = MX_OT(gi / (1.0f + mx_exp(-gi)) * ui);
+                float gi = g.y + (hasb != 0 ? MX_BG(r + 1) : 0.0f);
+                float ui = u.y + (hasb != 0 ? MX_BU(r + 1) : 0.0f);
+                op[r + 1] = MX_OT(MX_ACT(gi, ui));
             }
         }
 #else
         MX_UNROLL
         for (int j = 0; j < MX_TN; j++) {
             int r = r0 + tn + 8 * MX_WN * j + fn;
-            float2 v = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
+            float2 v = MX_EL(i, j);
 #if MX_RES
             if (r < rows) op[r] = rp[r] + (v.x + (hasb != 0 ? bias[obase + r] : 0.0f));
             if (r + 1 < rows) op[r + 1] = rp[r + 1] + (v.y + (hasb != 0 ? bias[obase + r + 1] : 0.0f));
 #else
-            if (r < rows) op[r] = v.x + (hasb != 0 ? bias[obase + r] : 0.0f);
-            if (r + 1 < rows) op[r + 1] = v.y + (hasb != 0 ? bias[obase + r + 1] : 0.0f);
+            if (r < rows) op[r] = MX_OT(v.x + (hasb != 0 ? MX_BG(r) : 0.0f));
+            if (r + 1 < rows) op[r + 1] = MX_OT(v.y + (hasb != 0 ? MX_BG(r + 1) : 0.0f));
 #endif
         }
 #endif

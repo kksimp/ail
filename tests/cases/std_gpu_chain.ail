@@ -43,5 +43,20 @@ fn main() ! gpu.GpuError
         got3 := a.read_i32(4096)
         for i in 0..4096
             assert(got3[i] == want, "run_chunks_with {opts} at {i}: {got3[i]}, not {want}")
+    # `beside`: the bumps of `b` may run beside those of `a`, and each next pair still sees the one before
+    b := dev.buffer(4096 * 4)?
+    dev.run_all([gpu.Job(p: p, bufs: [b], consts: [], n: 4096)])?
+    b0 := b.read_i32(4096)
+    mut pairs := List[gpu.Job]()
+    for _c in 0..20
+        pairs.push(gpu.Job(p: p, bufs: [a], consts: [], n: 4096))
+        pairs.push(gpu.Job(p: p, bufs: [b], consts: [], n: 4096, beside: true))
+    for opts in [0, gpu.ENC_CONCURRENT, gpu.ENC_CONCURRENT + gpu.ENC_SPIN]
+        dev.run_chunks_with([pairs, pairs], opts)?
+    got4 := a.read_i32(4096)
+    got5 := b.read_i32(4096)
+    for i in 0..4096
+        assert(got4[i] == want + 120, "beside {i}: {got4[i]}, not {want + 120}")
+        assert(got5[i] == b0[i] + 120, "beside b {i}: {got5[i]}, not {b0[i] + 120}")
     dev.run_chunks([])?
     print("gpu chain ok")

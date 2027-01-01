@@ -4,6 +4,7 @@
 - Date: 2026-12-23
 - Decided by: AI (delegated, ADR 0076)
 - Amended: 2026-12-31 (shapes without loads ahead)
+- Amended by: [ADR 1938](1938-gguf-on-metal-side-by-side.md)
 
 ## Context
 

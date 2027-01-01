@@ -77,9 +77,46 @@ static float simd_shuffle_xor(float v, ushort mask) {
     wait(sgbar[my_sg]);
     return r;
 }
+#ifndef AD_MAT
+#define AD_MAT 0
+#endif
+static void simdgroup_barrier(int) { wait(sgbar[my_sg]); }
+struct half2 { half x, y; half2() {} half2(half a, half b) : x(a), y(b) {} };
+struct float2 {
+    float x, y;
+    float2() {}
+    explicit float2(float a) : x(a), y(a) {}
+    float2(float a, float b) : x(a), y(b) {}
+    float2 operator*(float s) const { return float2(x * s, y * s); }
+};
+// SIMD-group matrices in Apple's layout: each lane two numbers, row `fm`, columns `fn` and `fn + 1`
+static int coord_m() { int q = my_lane / 4; return (q & 4) + (my_lane / 2) % 4; }
+static int coord_n() { int q = my_lane / 4; return (q & 2) * 2 + (my_lane % 2) * 2; }
+template <class E> struct SgMat {
+    E e;
+    SgMat() {}
+    explicit SgMat(float) { e = E(0, 0); }
+    E &thread_elements() { return e; }
+};
+typedef SgMat<float2> simdgroup_float8x8;
+typedef SgMat<half2> simdgroup_half8x8;
+static float ma[32][64], mb[32][64];
+template <class A, class B> static void simdgroup_multiply_accumulate(simdgroup_float8x8 &d, A &a, B &b, simdgroup_float8x8 &c) {
+    int s = my_sg, m = coord_m(), n = coord_n();
+    ma[s][m * 8 + n] = float(a.e.x), ma[s][m * 8 + n + 1] = float(a.e.y);
+    mb[s][m * 8 + n] = float(b.e.x), mb[s][m * 8 + n + 1] = float(b.e.y);
+    wait(sgbar[s]);
+    float2 r = c.e;
+    for (int k = 0; k < 8; k++) {
+        r.x = std::fma(ma[s][m * 8 + k], mb[s][k * 8 + n], r.x);
+        r.y = std::fma(ma[s][m * 8 + k], mb[s][k * 8 + n + 1], r.y);
+    }
+    wait(sgbar[s]);
+    d.e = r;
+}
 #include "attndec.cpp.h"
 
-#define NT (AD_REP * AD_NSG * 32)
+#define NT ((AD_MAT ? 1 : AD_REP) * AD_NSG * 32)
 struct Case { int nkv, n; float qs; };
 
 static bool run_groups(int ngroups, int nt, void (*body)(int g, int tid)) {
@@ -150,9 +187,15 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst) {
 #endif
     float scale = 1.0f / std::sqrt(float(D));
     L = {&cs, qkv.data(), (half4 *)kc.data(), (half4 *)vc.data(), part.data(), out.data(), {cs.n - 1, cs.n}, as_type<int>(scale)};
+#if AD_MAT
+    bool ok = run_groups(cs.nkv * AD_NC / AD_NSG, NT, [](int g, int tid) {
+        attn_decm(L.q, (half *)L.k, (half *)L.v, L.p, L.posb, L.cs->nkv, L.sb, uint(g), uint(tid / 32), uint(tid % 32));
+    });
+#else
     bool ok = run_groups(cs.nkv * AD_NC, NT, [](int g, int tid) {
         attn_dec(L.q, L.k, L.v, L.p, L.posb, L.cs->nkv, L.sb, uint(g), uint(tid), uint(tid / 32), uint(tid % 32));
     });
+#endif
     ok = ok && run_groups(nh, AD_H4, [](int g, int tid) {
 #if AD_OUTH
         attn_dec_merge(L.p, (half4 *)L.o, L.posb, uint(g), uint(tid));
@@ -215,7 +258,7 @@ int main(int argc, char **argv) {
         if (b) printf("attn dec: nkv %d n %d qs %g: %d wrong\n", cs.nkv, cs.n, cs.qs, b);
         bad += b;
     }
-    printf("attn dec HD %d REP %d NSG %d U %d NC %d MINR %d OUTH %d: %s, largest error %.3g\n", AD_HD, AD_REP, AD_NSG, AD_U,
-           AD_NC, AD_MINR, AD_OUTH, bad ? "FAIL" : "ok", worst);
+    printf("attn dec HD %d REP %d NSG %d U %d NC %d MINR %d OUTH %d MAT %d: %s, largest error %.3g\n", AD_HD, AD_REP, AD_NSG, AD_U,
+           AD_NC, AD_MINR, AD_OUTH, AD_MAT, bad ? "FAIL" : "ok", worst);
     return bad ? 1 : 0;
 }
