@@ -35,6 +35,11 @@ try {
     foreach ($f in $file, 'SHA256SUMS') {
         # AIL_BASE_URL may also be a folder (an offline install, or a test).
         if (Test-Path -LiteralPath $base -PathType Container) { Copy-Item (Join-Path $base "$version\$f") (Join-Path $tmp $f) }
+        elseif (Get-Command -CommandType Application curl.exe -ErrorAction SilentlyContinue) {
+            # curl stops a download that gets no byte for 60 s; Invoke-WebRequest can wait on one for ever.
+            & curl.exe -fsSL --retry 3 --connect-timeout 20 --speed-limit 1 --speed-time 60 -o (Join-Path $tmp $f) "$base/$version/$f"
+            if ($LASTEXITCODE -ne 0) { throw "install: can't download $base/$version/$f (curl status $LASTEXITCODE)" }
+        }
         else { Invoke-WebRequest -UseBasicParsing "$base/$version/$f" -OutFile (Join-Path $tmp $f) }
     }
     $want = Get-Content (Join-Path $tmp 'SHA256SUMS') | ForEach-Object { $p = -split $_; if ($p.Count -eq 2 -and $p[1] -eq $file) { $p[0] } }

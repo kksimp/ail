@@ -205,6 +205,25 @@ holds `-0.0` now and then.
 ```ail pkg=test_oracle tool=test,--no-oracle,--against,old/prices.ail,new/prices.ail expect=passed rules=test.oracle.6
 ```
 
+**test.time.1** — Each test's process is stopped after 30 s, and the test fails.
+`ail test --timeout MS` sets that limit to `MS` milliseconds instead, shorter or
+longer. A test that reaches it between two statements stops itself with
+`trap[run.limit.1]`; one blocked in a call is killed 5 s later. *(ADR 1909)*
+
+```ail tool=test,--timeout,40000,FILE status=0 rules=test.time.1
+use std.time
+
+@test fn allowed_40_seconds()
+    time.sleep_ms(100)
+```
+
+```ail tool=test,--timeout,1000,FILE status=1 expect=1000 rules=test.time.1
+use std.time
+
+@test fn stopped_after_the_limit()
+    time.sleep_ms(8000)
+```
+
 ## Filtering and listing
 
 **test.filter.1** — `ail test --filter PATTERN FILE` runs only the tests whose name matches

@@ -34,8 +34,8 @@ main() {
     for need in bash tar find cksum; do
         command -v "$need" >/dev/null 2>&1 || fail "\`$need\` is needed and isn't installed"
     done
-    if command -v curl >/dev/null 2>&1; then get() { curl -fsSL --retry 3 -o "$2" "$1"; }
-    elif command -v wget >/dev/null 2>&1; then get() { wget -q -O "$2" "$1"; }
+    if command -v curl >/dev/null 2>&1; then get() { curl -fsSL --retry 3 --connect-timeout 20 --speed-limit 1 --speed-time 60 -o "$2" "$1"; }
+    elif command -v wget >/dev/null 2>&1; then get() { wget -q --tries=3 --timeout=60 -O "$2" "$1"; }
     else fail "curl or wget is needed"; fi
 
     name="ail-$version"
