@@ -181,6 +181,7 @@ v0.3.1 repairs faults of v0.3.0. No source has to change.
 - On Windows, an AIL unpacked by hand and started from PowerShell 7 can take its ready-built compiler for out of date and try to build it again, seen with `ail test`. Set `$env:AIL_NATIVE_FRESH = '1'` in that window first. The one-line install does not do this. The repair comes with the next version.
 - Two `ail test` runs at the same time on one package can disturb each other ("declared more than once", "can't write", or a good test reported as failed with "no such test"). Run them one after the other, or give each its own copy of the folder. The repair comes after v0.3.1.
 - `std.random` starts from the clock in milliseconds, so programs started in the same millisecond draw the same numbers. Use `crypto.random_bytes` for names and ids that must differ between programs. The repair comes after v0.3.1.
+- On a GPU used through Vulkan, in `std.gpu` kernels and with `--accel`, the remainder of a negative number can be wrong: on an NVIDIA card `-1 % 8` gave 7 in place of -1. Write `a - a / b * b` there. Metal and the CPU are right. The repair comes with v0.3.1.
 - On Windows a `net.connect` to the same machine failed once, in over 350,000, with kind `Other` and no cause we could find ([#3696](https://github.com/kksimp/ail/issues/3696)).
 - No editor extension is on a marketplace yet.
 - Agent benchmark: no new run was made for 0.3. On unseen tasks agents needed more tries in AIL than in C in both 0.2.0 runs; see [docs/agent-benchmark.md](docs/agent-benchmark.md).

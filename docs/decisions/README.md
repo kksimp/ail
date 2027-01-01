@@ -1639,6 +1639,10 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1904](1904-a-release-is-its-own-seed.md) | A release is its own seed (`ail/v0.3.1/`), dated seeds live between releases; `seed-prune.sh` keeps what a release pins (amends 1210, 1043) | Accepted | 2027-01-01 |
 | [1905](1905-gfx3d-new-factor-keeps-the-window.md) | `view.set_upscale` in play makes again only surfaces of the scene's own size; the window and surfaces of the view's size stay (std.gfx3d.65) *(delegated)* | Accepted | 2027-01-01 |
 | [1906](1906-test-runs-at-once.md) | `ail test` runs at once don't meet: a hidden `.ail` file is outside its module, and `std.random` starts from the system's random source (mod.unit.1, std.random.3) *(delegated)* | Accepted | 2027-01-01 |
+| [1907](1907-rain-and-snow-carried-by-a-changing-wind.md) | Rain and snow drift by the way a changing wind has come (`Scene.blown`, std.gfx3d.155) *(delegated)* | Accepted | 2027-01-01 |
+| [1908](1908-memory-limit-of-a-container.md) | `os.memory_limit()` tells a program its container's or job's memory limit (std.os.11) *(delegated)* | Accepted | 2027-01-01 |
+| [1909](1909-time-limit-for-each-test.md) | `ail test --timeout MS` sets the time limit for each test (test.time.1) *(delegated)* | Accepted | 2027-01-01 |
+| [1910](1910-long-paths-on-windows.md) | Long paths work in `std.fs` on Windows (std.fs.62) *(delegated)* | Accepted | 2027-01-01 |
 | [1913](1913-token-decoder-grows-and-file-order.md) | `std.gpu.token`: caches that grow (`Decoder.grow`, `Prefiller.grow`), q and k rows in a GGUF file's order (`TokenCfg.pairs`), a smaller prefill scratch, `Decoder.only`, `Buffer.discard` (std.gpu.3, std.gpu.46, std.gpu.51) *(delegated)* | Accepted | 2027-01-01 |
 | [1914](1914-gfx3d-lamp-sides.md) | A lamp's shadow squares draw only what reaches them, and Vulkan keeps those where nothing changed (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
 | [1915](1915-gfx3d-lamp-shadow-edges.md) | The edge of a lamp's shadow runs evenly: texels count by how much of them is covered (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |

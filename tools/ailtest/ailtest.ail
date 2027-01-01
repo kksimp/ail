@@ -87,8 +87,25 @@ fn ail_path() str
 ## How many rounds of dropping tests the backend rejects before giving up.
 MAX_ROUNDS := 12
 
-## Time one test may run, in milliseconds.
+## Time one test may run, in milliseconds, unless `--timeout` gives another (test.time.1).
 RUN_LIMIT_MS := 30000
+
+## How long after a `--timeout` a test that cannot trap by itself is killed: one
+## blocked in a call (run.limit.1) never gets to its own check.
+KILL_GRACE_MS := 5000
+
+## The `--timeout` of this run in milliseconds, or 0 without one.
+fn given_timeout() int
+    args := env.args()
+    for i, a in args.enumerate()
+        if a == "--timeout" and i + 1 < args.len()
+            return args[i + 1].to_int() else 0
+    0
+
+## When a test's process is killed, in milliseconds (test.time.1).
+fn kill_after() int
+    given := given_timeout()
+    if given > 0 then given + KILL_GRACE_MS else RUN_LIMIT_MS
 
 struct Param
     name str
@@ -1605,7 +1622,7 @@ fn try_case_in(
         argv = envs
         argv.push(exe)
         argv.extend(all)
-    r := proc.run(prog, argv, none, RUN_LIMIT_MS) else err
+    r := proc.run(prog, argv, none, kill_after()) else err
         return not_run(err)
     if r.status == 0
         return none
@@ -2036,15 +2053,17 @@ fn run_fuzz(
     Prop(status: "pass", message: "", cases: runs, input: "")
 
 ## Run the test binary on `arg`, with the trace limit `lim` (trace.run.4) when there is one.
-## Why a test binary gave no result: it ran past `RUN_LIMIT_MS` and was stopped, or it never started.
+## Why a test binary gave no result: it ran past its time limit and was stopped, or it never started.
 fn not_run(err proc.ProcError) str
     if err.kind == TimedOut
-        return "error: the test ran past its time limit ({RUN_LIMIT_MS / 1000} s) and was stopped"
+        given := given_timeout()
+        limit := if given > 0 then "{given} ms" else "{RUN_LIMIT_MS / 1000} s; `--timeout MS` sets it"
+        return "error: the test ran past its time limit ({limit}) and was stopped"
     "error: can't start the test binary"
 
 fn started(exe str, arg str, envs List[str]) proc.Output ! proc.ProcError
     if envs.is_empty()
-        return proc.run(exe, [arg], none, RUN_LIMIT_MS)?
+        return proc.run(exe, [arg], none, kill_after())?
     mut argv := envs
     argv.push(exe)
     argv.push(arg)
@@ -2055,8 +2074,8 @@ fn started(exe str, arg str, envs List[str]) proc.Output ! proc.ProcError
             line = "{line}set {e}&& "
         # cmd.exe reads `/` in the command word as a switch (`tests/x.exe` runs `tests`): use backslashes.
         win_exe := exe.replace("/", "\\")
-        return proc.run("cmd", ["/d", "/c", "{line}{win_exe} {arg}"], none, RUN_LIMIT_MS)?
-    proc.run("env", argv, none, RUN_LIMIT_MS)?
+        return proc.run("cmd", ["/d", "/c", "{line}{win_exe} {arg}"], none, kill_after())?
+    proc.run("env", argv, none, kill_after())?
 
 ## ---- Record and replay of tests (replay.rec.1, replay.run.1, replay.nat.1) ----
 
