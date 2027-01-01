@@ -39,9 +39,98 @@ fn Lower.hoist_place(mut self, e ast.Expr) ast.Expr?
     match e
         Index(r, idx, p) =>
             r2 := self.hoist_place(r)?
-            ast.Expr.Index(recv: r2, index: self.hoist_value(idx)?, pos: p)
+            i2 := match idx
+                Range(lo, hi, incl, rpos) =>
+                    mut a := lo
+                    if x := lo
+                        a = self.hoist_end(x)?
+                    mut b := hi
+                    if x := hi
+                        b = self.hoist_end(x)?
+                    ast.Expr.Range(lo: a, hi: b, inclusive: incl, pos: rpos)
+                # `g[i, j]` of a grid.
+                TupleLit(xs, tpos) => ast.Expr.TupleLit(
+                    items: [self.hoist_end(x)? for x in xs],
+                    pos: tpos,
+                )
+                _ => self.hoist_end(idx)?
+            ast.Expr.Index(recv: r2, index: i2, pos: p)
         Member(r, f, p) => Member(self.hoist_place(r)?, f, p)
         _ => e
+
+## The place `e` with its indexes evaluated now, when one of them can change what it is an index of: in
+## `c.w.xs[c.restart()]` the element is one of the list `restart` left (own.val.1). None when none can.
+fn Lower.settled(mut self, e ast.Expr) ast.Expr?
+    if self.is_rt or not self.index_moves(e)
+        return none
+    self.hoist_place(e)
+
+## The arguments of a call while they are worked out. A `mut` argument is the place itself: its indexes are evaluated in
+## its turn, and it is reached after the arguments that follow when one of them can change it (expr.call.3), as the
+## receiver of a method that changes it is. `late` holds those not reached yet.
+struct Turns
+    args List[ast.Arg]
+    late List[int]
+
+fn Lower.turns_of(self, args List[ast.Arg]) Turns
+    Turns(args: args, late: if self.is_rt then [] else [
+        i
+        for i in 0..args.len() if args[i].mutable and self.arg_moves(args, i)
+    ])
+
+## Whether argument `i` is reached later; its indexes are evaluated now.
+fn Lower.reached_later(mut self, mut t Turns, i int) bool
+    if a := self.at_one_place(t.args[i])
+        t.args[i] = a
+    if not t.late.contains(i)
+        return false
+    t.late = [k for k in t.late if k != i]
+    true
+
+## The argument `a` with the indexes of its place evaluated now when it is `mut`: what the call leaves is stored back
+## at the place the value was read from, and each index is evaluated once (expr.call.3).
+fn Lower.at_one_place(mut self, a ast.Arg) ast.Arg?
+    mut out := a
+    if a.mutable and not self.is_rt and has_open_index(a.value)
+        out.value = self.hoist_place(a.value)?
+    out
+
+## The receiver `recv` of a call with its indexes evaluated now: when one can change what it is an index of, and for a
+## `mut self` method that is given a copy and stored back, which an enum's is.
+fn Lower.settled_recv(mut self, recv ast.Expr, name str) ast.Expr?
+    if s := self.settled(recv)
+        return s
+    if self.is_rt or not has_open_index(recv)
+        return none
+    if not self.stored_back(recv, name)
+        return none
+    self.hoist_place(recv)
+
+## Whether `recv.name(..)` gives the method a copy of `recv` and stores it back: a `mut self` method of an enum.
+fn Lower.stored_back(self, recv ast.Expr, name str) bool
+    t := self.recv_ty(recv) else return false
+    f := self.own_method(recv, name) else return false
+    enum_name(t) != none and takes_mut_self(f)
+
+## Whether the place `e` has an index that is neither a literal nor a hidden variable.
+fn has_open_index(e ast.Expr) bool
+    match e
+        Member(r, _, _) => has_open_index(r)
+        Index(r, i, _) =>
+            settled := match i
+                Name(n, _) => n.starts_with("~")
+                _ => is_literal(i)
+            not settled or has_open_index(r)
+        _ => false
+
+fn Lower.index_moves(self, e ast.Expr) bool
+    match e
+        Member(r, _, _) => self.index_moves(r)
+        Index(r, i, _) =>
+            if is_literal(i)
+                return self.index_moves(r)
+            self.moved_by(r, [i]) or self.index_moves(r)
+        _ => false
 
 ## The value of `e`, kept in a new hidden variable; a `Name` for it.
 fn Lower.hoist_value(mut self, e ast.Expr) ast.Expr?
@@ -280,7 +369,7 @@ fn Lower.hoist_touching_args(
     if args.len() == 0
         return none
     p := full_path(recv)?
-    if p.len() < 2 or in_slice(recv)
+    if p.len() < 2 and not self.stored_back(recv, name) or in_slice(recv)
         return none
     # Named arguments run in the order of the parameters (expr.call.3).
     if args.any(|a| a.label != none)
@@ -310,7 +399,7 @@ fn Lower.hoist_touching_args(
                 a.value = self.hoist_apart(a.value)?
             else
                 a.value = self.hoist_owned(a.value, self.arg_want(recv, name, k))?
-        out.push(a)
+        out.push(self.at_one_place(a)?)
     (place, out)
 
 ## Whether argument `k`, `e`, is a variable, or a field or an element of one, that no later argument can

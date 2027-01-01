@@ -51,13 +51,16 @@ fn Lower.declare_param(mut self, p ast.Param, ty Ty, v int)
         _ => name = ""
     mut key := lookup(name) else ""
     mut place := none
+    mut at_place := a.value
     if key == ""
         if place_path(a.value) == none
             problem(at, "this `mut` argument isn't a variable, field or element")
             return none
-        place = a.value
+        # Its indexes are evaluated once: the value is read and written back at the same place (expr.call.3).
+        at_place = self.at_one_place(a)?.value
+        place = at_place
         self.note_ref_assign(a.value)
-    v := lower_value(a.value, t)?
+    v := lower_value(at_place, t)?
     cell := self.new_cell(convert(v, t, at), t)
     cells.push(Cell(key: key, place: place, cell: cell, ty: t, pos: at))
     cell

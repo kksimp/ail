@@ -456,8 +456,11 @@ fn Lower.generic_call(
     if args.len() != f.params.len()
         return unsupported(pos, "this call")
     mut vs := [Val(id: -1, ty: Ty.Unknown) for _ in args]
-    for k in self.args_order(args)
-        a := args[k]
+    mut on_turn := self.turns_of(args)
+    for k in self.args_order(args).concat(on_turn.late)
+        if self.reached_later(mut on_turn, k)
+            continue
+        a := on_turn.args[k]
         if a.label != none
             return unsupported(pos, "labelled arguments")
         pt := f.params[k].ty
@@ -465,11 +468,11 @@ fn Lower.generic_call(
         if aw == none
             # A function literal before its result type parameter is bound (type.fn.8).
             aw = partial_fn_want(pt, binds, params, gf.file)
-        note_lent_lit(f, args, k)
+        note_lent_lit(f, on_turn.args, k)
         v := lower_arg(a, aw)?
         self.unify(pt, v.ty, params, mut binds)
-        vs[k] = Val(id: shield_arg(args, k, v), ty: v.ty)
-    check_mut_overlap(args, pos)
+        vs[k] = Val(id: shield_arg(on_turn.args, k, v), ty: v.ty)
+    check_mut_overlap(on_turn.args, pos)
     if r := f.ret
         if w := want
             if not w.is_unit()
@@ -481,7 +484,7 @@ fn Lower.generic_call(
     if e := fn_errs.get(key)
         fn_errs[g] = e
     mut cells := List[Cell]()
-    ids := generic_arg_ids(args, vs, sig.params, 0, mut cells)
+    ids := generic_arg_ids(on_turn.args, vs, sig.params, 0, mut cells)
     res := Val(id: user_call(key, ids, sig.ret, pos, shown), ty: sig.ret)
     cells_back(cells)
     res
@@ -646,27 +649,30 @@ fn Lower.generic_method_call(
             "calling `{key}` with {args.len()} arguments instead of {f.params.len()}",
         )
     mut vs := [Val(id: -1, ty: Ty.Unknown) for _ in args]
-    for k in self.args_order(args)
-        a := args[k]
+    mut on_turn := self.turns_of(args)
+    for k in self.args_order(args).concat(on_turn.late)
+        if self.reached_later(mut on_turn, k)
+            continue
+        a := on_turn.args[k]
         if a.label != none
             return unsupported(pos, "calling `{key}` with a labelled argument")
         pt := f.params[k].ty
         mut aw := self.decl_type(pt, binds, mnames, gf.file)
         if aw == none
             aw = partial_fn_want(pt, binds, mnames, gf.file)
-        note_lent_lit(f, args, k)
+        note_lent_lit(f, on_turn.args, k)
         v := lower_arg(a, aw)?
         self.unify(pt, v.ty, mnames, mut binds)
-        vs[k] = Val(id: shield_arg_on(on, args, k, v), ty: v.ty)
-    check_mut_overlap(args, pos)
+        vs[k] = Val(id: shield_arg_on(on, on_turn.args, k, v), ty: v.ty)
+    check_mut_overlap(on_turn.args, pos)
     if not self.all_bound(mnames, binds, m, pos)
         return none
     full := "{key}[{[binds[n].name() for n in mnames].join(", ")}]"
     sig := self.instance(full, f, binds, tkey, gf.file)?
     mut cells := List[Cell]()
-    first := self.recv_arg(on, args, recv, sig.params[0], pos, mut cells)?
+    first := self.recv_arg(on, on_turn.args, recv, sig.params[0], pos, mut cells)?
     mut ids := [first]
-    ids.extend(generic_arg_ids(args, vs, sig.params, 1, mut cells))
+    ids.extend(generic_arg_ids(on_turn.args, vs, sig.params, 1, mut cells))
     res := Val(id: user_call(full, ids, sig.ret, pos, full), ty: sig.ret)
     cells_back(cells)
     res
@@ -695,27 +701,30 @@ fn Lower.owner_method_call(
         )
     mut binds := Map[str, Ty]()
     mut vs := [Val(id: -1, ty: Ty.Unknown) for _ in args]
-    for k in self.args_order(args)
-        a := args[k]
+    mut on_turn := self.turns_of(args)
+    for k in self.args_order(args).concat(on_turn.late)
+        if self.reached_later(mut on_turn, k)
+            continue
+        a := on_turn.args[k]
         if a.label != none
             return unsupported(pos, "calling `{key}` with a labelled argument")
         pt := f.params[k].ty
         mut aw := self.decl_type(pt, binds, mnames, gf.file)
         if aw == none
             aw = partial_fn_want(pt, binds, mnames, gf.file)
-        note_lent_lit(f, args, k)
+        note_lent_lit(f, on_turn.args, k)
         v := lower_arg(a, aw)?
         self.unify(pt, v.ty, mnames, mut binds)
-        vs[k] = Val(id: shield_arg_on(on, args, k, v), ty: v.ty)
-    check_mut_overlap(args, pos)
+        vs[k] = Val(id: shield_arg_on(on, on_turn.args, k, v), ty: v.ty)
+    check_mut_overlap(on_turn.args, pos)
     if not self.all_bound(mnames, binds, f.name, pos)
         return none
     full := "{key}[{[binds[n].name() for n in mnames].join(", ")}]"
     sig := self.instance(full, f, binds, owner, gf.file)?
     mut cells := List[Cell]()
-    first := self.recv_arg(on, args, recv, sig.params[0], pos, mut cells)?
+    first := self.recv_arg(on, on_turn.args, recv, sig.params[0], pos, mut cells)?
     mut ids := [first]
-    ids.extend(generic_arg_ids(args, vs, sig.params, 1, mut cells))
+    ids.extend(generic_arg_ids(on_turn.args, vs, sig.params, 1, mut cells))
     res := Val(id: user_call(full, ids, sig.ret, pos, full), ty: sig.ret)
     cells_back(cells)
     res
@@ -888,15 +897,18 @@ fn Lower.generic_static(mut self, g str, name str, args List[ast.Arg]?, pos ast.
         return unsupported(pos, "`{g}.{name}`")
     mut binds := Map[str, Ty]()
     mut vs := [Val(id: -1, ty: Ty.Unknown) for _ in given]
-    for k in self.args_order(given)
-        a := given[k]
+    mut on_turn := self.turns_of(given)
+    for k in self.args_order(given).concat(on_turn.late)
+        if self.reached_later(mut on_turn, k)
+            continue
+        a := on_turn.args[k]
         if a.label != none
             return unsupported(pos, "labelled arguments")
         pt := f.params[k].ty
         v := lower_arg(a, self.decl_type(pt, binds, gt.params, gf.file))?
         self.unify(pt, v.ty, gt.params, mut binds)
-        vs[k] = Val(id: shield_arg(given, k, v), ty: v.ty)
-    check_mut_overlap(given, pos)
+        vs[k] = Val(id: shield_arg(on_turn.args, k, v), ty: v.ty)
+    check_mut_overlap(on_turn.args, pos)
     self.binds_from_want(g, gt.params, want, mut binds)
     if not self.all_bound(gt.params, binds, g, pos)
         return none
@@ -908,7 +920,7 @@ fn Lower.generic_static(mut self, g str, name str, args List[ast.Arg]?, pos ast.
     self.instance_method(key)
     sig := sigs.get(key) else return unsupported(pos, "`{g}.{name}`")
     mut cells := List[Cell]()
-    ids := generic_arg_ids(given, vs, sig.params, 0, mut cells)
+    ids := generic_arg_ids(on_turn.args, vs, sig.params, 0, mut cells)
     check_requires(key, ids, pos)
     res := Val(id: user_call(key, ids, sig.ret, pos, key), ty: sig.ret)
     cells_back(cells)
