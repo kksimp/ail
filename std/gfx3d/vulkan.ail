@@ -844,6 +844,7 @@ pub struct Vulkan
     under_w int = 0
     under_h int = 0
     under_view int = 0
+    pane_view int = 0
     ## The frame before, for a scene that mirrors it (std.gfx3d.84): its
     ## image, memory and view, its size, the camera matrix it was drawn
     ## with, and the view at binding 8.
@@ -4098,12 +4099,15 @@ fn Vulkan.unseen(mut self, old List[int])
         self.back_view = 0
     if old[2] == self.under_view
         self.under_view = 0
+    if old[2] == self.pane_view
+        self.pane_view = 0
     if old[2] == self.cloud_view
         self.cloud_view = 0
     # The set of the sides may name it too: they bind theirs again.
     self.aside.sky_view = 0
     self.aside.back_view = 0
     self.aside.under_view = 0
+    self.aside.pane_view = 0
     self.aside.cloud_view = 0
     self.aside.deep_view = 0
     self.aside.glass_view = 0
@@ -5214,7 +5218,7 @@ fn Vulkan.frame_set(self, set_layout int, texels int, blank Block)(int, Block) !
     u32_at(pool_size, 0, 7)
     u32_at(pool_size, 4, 6)
     u32_at(pool_size, 8, 1)
-    u32_at(pool_size, 12, 7)
+    u32_at(pool_size, 12, 8)
     pool_info := info(33, 40)
     u32_at(pool_info, 20, 1)
     u32_at(pool_info, 24, 2)
@@ -5319,7 +5323,12 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     # Bindings 12 and 13 are the grass's floats and the grounds' words, for the
     # ground under grass (std.gfx3d.115).
     # Binding 14 is what lies under water (std.gfx3d.137).
-    bindings := rec(13 * 24)
+    # Binding 15 is a flat mirror's picture (std.gfx3d.160).
+    bindings := rec(14 * 24)
+    u32_at(bindings, 312, 15)
+    u32_at(bindings, 316, 1)
+    u32_at(bindings, 320, 1)
+    u32_at(bindings, 324, 0x10)
     u32_at(bindings, 288, 14)
     u32_at(bindings, 292, 1)
     u32_at(bindings, 296, 1)
@@ -5373,7 +5382,7 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     u32_at(bindings, 56, 1)
     u32_at(bindings, 60, 1)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 13)
+    u32_at(set_info, 20, 14)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -5526,7 +5535,7 @@ fn lit_want(
 ## The frame block of lamps: the eye, the flags, 32 point lights and the fog's
 ## color and start, density and falloff, down to the three vectors of the
 ## shafts of light and the eight of the veils.
-LAMP_BYTES := 3344
+LAMP_BYTES := 3408
 
 ## After them, `gfx3d.many_block` (std.gfx3d.87).
 MANY_BYTES := gfx3d.MANY_FOURS * 16
@@ -5739,7 +5748,7 @@ LAWN_BLANK := (gfx3d.GRASS_FRAME_FLOATS + gfx3d.GRASS_FIELDS * gfx3d.GRASS_FIELD
 
 ## The mask of the set with every effect: all but water, which only the veils'
 ## shaders have, and what only Metal has a shader without.
-LIT_FULL := gfx3d.EXTRA_ALL - gfx3d.EXTRA_WATER - gfx3d.EXTRA_WALLS
+LIT_FULL := gfx3d.EXTRA_ALL - gfx3d.EXTRA_WATER - gfx3d.EXTRA_WALLS - gfx3d.EXTRA_PANE
 
 ## The effects only an item with a finish of its own shows (std.gfx3d.117,
 ## `gfx3d.Scene.finished`): what wears none draws by sets without them.
@@ -6634,6 +6643,25 @@ fn Vulkan.set_lamps(
     # The street around a live environment (std.gfx3d.140).
     for k, value in gfx3d.walls_block(self.walls_now).enumerate()
         self.put_f32(at, 3296 + k * 4, value)
+    # A flat mirror (std.gfx3d.160) and its picture at binding 15.
+    mut flat := scene.mirror
+    if m := flat
+        # A picture the GPU does not have yet shows nothing.
+        if m.picture < 0 or m.picture + 1 >= self.held.len()
+            flat = none
+    mut pane := if self.held.len() > 0 then self.held[0][2] else 0
+    mut wide := 1
+    mut high := 1
+    if m := flat
+        pane = self.held[m.picture + 1][2]
+        wide = self.held[m.picture + 1][4]
+        high = self.held[m.picture + 1][5]
+    range := if scene.grade != none then gfx3d.LIVE_SCALE else 1.0
+    for k, value in gfx3d.pane_block(flat, range, wide, high).enumerate()
+        self.put_f32(at, 3344 + k * 4, value)
+    if pane != self.pane_view and pane != 0
+        self.bind_view(made.set, 15, pane)
+        self.pane_view = pane
     # Many lamps (std.gfx3d.87): their cells, written when the lamps change.
     # A scene without them has its lamps listed in the first cell and a cell
     # size without end (`per` 0), for the shader with every effect.
@@ -9503,6 +9531,7 @@ struct Aside
     deep_view int = 0
     cloud_view int = 0
     under_view int = 0
+    pane_view int = 0
     probes_set int = 0
     lawn_read int = 0
     lawn_land int = 0
@@ -9546,6 +9575,7 @@ fn Vulkan.step_aside(mut self)
         deep_view: self.deep_view,
         cloud_view: self.cloud_view,
         under_view: self.under_view,
+        pane_view: self.pane_view,
         probes_set: self.probes_set,
         lawn_read: self.lawn_read,
         lawn_land: self.lawn_land,
@@ -9585,6 +9615,7 @@ fn Vulkan.step_aside(mut self)
     self.deep_view = was.deep_view
     self.cloud_view = was.cloud_view
     self.under_view = was.under_view
+    self.pane_view = was.pane_view
     self.probes_set = was.probes_set
     self.lawn_read = was.lawn_read
     self.lawn_land = was.lawn_land
@@ -9616,12 +9647,16 @@ pub fn Vulkan.draw_side(
     self.load_textures(textures)?
     if to.handle + 1 >= self.held.len()
         return
-    self.hold_round(to.handle)?
+    # A mirror's picture is a texture of its own (std.gfx3d.160).
+    if to.side >= 0
+        self.hold_round(to.handle)?
     self.side_lane()?
     self.step_aside()
     mut why := ""
     unsafe
-        self.draw(meshes, textures, scene, size, size, mem.null(), side: to) else err
+        wide := if to.side < 0 then to.wide else size
+        tall := if to.side < 0 then to.tall else size
+        self.draw(meshes, textures, scene, wide, tall, mem.null(), side: to) else err
             why = err.why
     self.side_ms = if t := self.timings then t.gpu_ms else 0.0
     self.step_aside()
@@ -9790,6 +9825,9 @@ fn Vulkan.drop_round(mut self, handle int) ! VulkanError
 ## After `record`: keeps the frame, turned left to right as `cube_camera`
 ## asks, as the side `to` names, and fades what is shown.
 fn Vulkan.keep_side(self, to gfx3d.LiveSide, target Target)
+    if to.side < 0
+        self.keep_pane(to, target)
+        return
     r := self.rounds.get(to.handle) else return
     cb := self.command
     size := r.size
@@ -9815,6 +9853,29 @@ fn Vulkan.keep_side(self, to gfx3d.LiveSide, target Target)
     release(blit)
     if to.much > 0.0
         self.fade_round(r, to.to, to.much)
+
+## After `record`: keeps the frame in the picture of the mirror `to` names, as
+## it was drawn (std.gfx3d.160).
+fn Vulkan.keep_pane(self, to gfx3d.LiveSide, target Target)
+    image := self.held[to.handle + 1][0]
+    if image == self.held[0][0]
+        return
+    blit := rec(80)
+    u32_at(blit, 0, 1)
+    u32_at(blit, 12, 1)
+    u32_at(blit, 28, to.wide)
+    u32_at(blit, 32, to.tall)
+    u32_at(blit, 36, 1)
+    u32_at(blit, 40, 1)
+    u32_at(blit, 52, 1)
+    u32_at(blit, 68, to.wide)
+    u32_at(blit, 72, to.tall)
+    u32_at(blit, 76, 1)
+    self.transition(image, 0, 7, 0, 0x1000, 0x80, 0x1000)
+    unsafe
+        vkCmdBlitImage(self.command, target.images[1], 6, image, 7, 1, blit, 0)
+    self.transition(image, 7, 5, 0x1000, 0x20, 0x1000, 0x80)
+    release(blit)
 
 ## Moves what is shown the share `much` of the way to the half `to` of the
 ## pictures, and makes its smaller copies.

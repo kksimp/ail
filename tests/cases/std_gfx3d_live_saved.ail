@@ -1,0 +1,71 @@
+## A live environment is the same picture after `save_memory(picking: false)`, which keeps one point of a mesh, and it
+## holds a sky drawn as a mesh some thousands of units away (kksimp/ail#3731). It needs a GPU: only there do meshes go.
+use std.gfx3d
+use std.gfx3d.render
+
+## A box seen from inside, as a sky is.
+fn dome() gfx3d.Mesh
+    mut m := gfx3d.box(6000.0, 6000.0, 6000.0)
+    for t in 0..m.indices.len() / 3
+        a := m.indices[t * 3 + 1]
+        m.indices[t * 3 + 1] = m.indices[t * 3 + 2]
+        m.indices[t * 3 + 2] = a
+    m
+
+## The middle (as 0xRRGGBBAA) of a mirror that faces the eye, with or without a red block behind the eye, under a sky.
+fn shot(mut r render.Renderer, save bool, block bool) int ! render.RenderError
+    if save
+        r.save_memory(picking: false)
+    box := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    sky := r.add_mesh(dome())
+    mut items := [
+        gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(0.0, 0.0, -0.1),
+            color: 0xffffff,
+            scale: gfx3d.v3(6.0, 6.0, 0.2),
+            metal: 1.0,
+            rough: 0.0,
+        ),
+        gfx3d.Instance(mesh: sky, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0x3060c0),
+    ]
+    if block
+        items.push(gfx3d.Instance(
+            mesh: box,
+            at: gfx3d.v3(0.0, 0.0, 10.0),
+            color: 0xc02010,
+            scale: gfx3d.v3(4.0, 4.0, 4.0),
+        ))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+        items,
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 1.0, diffuse: 0.0)
+    street := r.add_live_environment(size: 32)
+    # The meshes are on the card, and gone from memory if saved, before the sides are drawn.
+    for _ in 0..4
+        _ := r.render(scene, 64, 64)?
+    scene.reflections = street
+    mut shown := r.render(scene, 64, 64)?
+    for _ in 0..8
+        _ := r.refresh_environment(street, scene, gfx3d.v3(0.0, 0.0, 0.3), cut: true)?
+        shown = r.render(scene, 64, 64)?
+    shown.pixel(32, 32)
+
+fn red(c int) bool
+    ((c >> 24) & 255) > ((c >> 8) & 255) + 40
+
+fn blue(c int) bool
+    ((c >> 8) & 255) > ((c >> 24) & 255) + 40
+
+fn main() ! render.RenderError
+    mut first := render.open_gpu() else
+        print("saved meshes in a live mirror: true, a sky far off: true")
+        return
+    mut second := render.open_gpu()?
+    block := shot(mut first, true, true)?
+    sky := shot(mut second, true, false)?
+    print("saved meshes in a live mirror: {red(block)}, a sky far off: {blue(sky)}")
+    if not red(block) or not blue(sky)
+        print("{block.to_hex()} {sky.to_hex()}")
