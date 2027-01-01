@@ -7,6 +7,7 @@
 - **Spec rules:** native.build.5, native.build.3
 - **Builds on:** [ADR 0393](0393-native-modules.md), [native-compile-speed.md](../design/native-compile-speed.md)
 - **Amends:** ADR 0393 (the rejected "cached, precompiled runtime" stays rejected; this caches whole results, not the runtime)
+- **Amended by:** [ADR 1901](1901-build-cache-size-limit.md) (a size limit beside the 64 entries)
 
 ## Context
 
