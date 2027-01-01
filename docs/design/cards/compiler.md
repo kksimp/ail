@@ -42,7 +42,7 @@ tests: 16 (`ail test` lists them)
 
 ## load (210 items)
 
-## mir (1974 items)
+## mir (1975 items)
 
 ## msl (57 items)
 
@@ -50,7 +50,7 @@ tests: 16 (`ail test` lists them)
 
 ## pkg (79 items)
 
-## ptx (81 items)
+## ptx (82 items)
 
 ## scaffold (22 items)
 

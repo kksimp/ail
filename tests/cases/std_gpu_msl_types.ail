@@ -4,9 +4,12 @@
 ## returns. `round` takes halves away from zero. The expected numbers are those the same lines give in C++ (clang 18, `-fwrapv`, vectors by its extension).
 use std.gpu
 use std.gpu.msl
+use std.gpu.ptx
 
 fn source() str
     lines := [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
         "struct Pair \{ int a; uint b; short c; float d; };",
         "static inline Pair make(int a) \{ Pair p; p.a = a; p.b = uint(a) + 7u; p.c = short(a * 3); p.d = float(a) * 0.5f; return p; }",
         "static inline uint five(float x) \{ if (x > 100.0f) return 1u; return 5u; }",
@@ -50,6 +53,9 @@ fn has_constant(words List[int], v int) bool
 
 fn main() !
     k := (msl.compile(source())?).kernel("k")?
+    # The CUDA translation takes every operation of it, also where there is no card (std.gpu.58).
+    for cc in [75, 86]
+        _ := ptx.from_spirv_for(k.words, cc)?
     print("cut to their type: {has_constant(k.words, 255)}, and not as written: {has_constant(k.words, 511)}")
     want := [
         [255, 4464, 65408, 1, -1, -480, 254, 254, 246, 0, -5, -6, -3, 3, -2, -3],

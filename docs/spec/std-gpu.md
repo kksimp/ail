@@ -976,7 +976,7 @@ which gives the weights of a block (256 for 2 to 6, Q2_K to Q6_K; 32 for 8 Q8_0,
 with the epilogues below; with `g.glu` `w` holds the gate's `rows` rows and `up` the up product's, else `up` is not read. On Metal a
 `Prefiller` whose weights' tile is half precision runs its GGUF products of more than 16 tokens this way, the head's too
 (`AIL_GPU_GEMM_KQ=0` or `AIL_GPU_GEMM_KERNEL=u4f` keep `gemm_k_pipeline` and `KQuant.block_at`), in 64 64 32 hmma nopf (32 64 32
-hmma nopf up to 32 tokens; a batch of up to 256 in whole tiles of 64 and what is left in tiles of 32 and 16, `AIL_GPU_MX_SPLIT=0` off) or the shape of a knob below (one with another `bn * bk` runs as 32 64 32) and with the epilogues of
+hmma nopf up to 32 tokens; up to 32 tokens left after whole tiles of 64 in a tile of 32 or 16, `AIL_GPU_MX_SPLIT=0` off) or the shape of a knob below (one with another `bn * bk` runs as 32 64 32) and with the epilogues of
 the MLX products, the SwiGLU where gate and up have
 one format; tools/gpu/layer/kxbench.ail times each format against the product it replaces. On Metal (unless
 `AIL_GPU_GEMM_KERNEL=u4f`) a `Prefiller` whose weights' tile is half precision runs its MLX products of more than 16 tokens
@@ -1302,7 +1302,7 @@ before it (the argument blocks and buffer writes go on the legacy stream; `AIL_G
 Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`, or
 `ptx.from_spirv_for(words, cc)` for the device's compute capability, which picks its tensor-core instructions) into PTX that
 the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
-sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
+sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. PTX computes in no fewer than 16 bits, so arithmetic, shifts, bit operations, comparisons, `min`, `max`, `clamp` and `abs` of 8-bit numbers run in 32 bits and keep the low 8 of the result. `dev.cuda()` is true for
 this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
 no MSL. `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
 tests/cases/std_gpu_cuda.ail translates every kernel and, with a device, compares `block_u4i8` with the CPU, launched and replayed. *(ADR 1494, ADR 1661)*
@@ -1397,7 +1397,8 @@ through `subgroupSizeControl` where the device offers it; elsewhere its pipeline
 Vulkan on the CPU, runs at most 16 lanes whatever it reports, so it is one of those, unless `AIL_GPU_VK_SPLIT=1` (lavapipe
 only, for checks): SIMD-group operations then go through `threadgroup` memory and barriers, slowly. A kernel with
 barriers or SIMD-group operations runs whole threadgroups: a job's `n` must be a multiple of its `tg` (64 when `tg` is 0).
-`precise::divide` and `precise::sqrt` are correctly rounded in f32, as Metal promises. In a source with `#pragma METAL fp
+`precise::divide` and `precise::sqrt` are correctly rounded in f32, as Metal promises. A float converted to
+`half` is rounded to it, as on Metal. In a source with `#pragma METAL fp
 contract(off)` (the f32 profile) no multiply and add are fused, and on Vulkan f32 `/` and `sqrt` are also correctly
 rounded there (Metal promises that only for the `precise::` forms); elsewhere division and `sqrt` are within the ULPs
 Vulkan allows, and `fma` need not be fused (Vulkan does not promise it). `dev.msl()` is true where translated kernels run and `dev.msl_simd()` where those with SIMD-group

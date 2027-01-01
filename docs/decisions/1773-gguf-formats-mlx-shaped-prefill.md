@@ -63,9 +63,9 @@ Half fragments give the sums of float ones, since the tiles are half already (a 
 
 ## Amendment, 2027-01-01: short prompts in whole tiles and a smaller one
 
-A tile of 64 multiplies the places of a prompt's last tile that hold no token. Up to 256 tokens the whole tiles of 64 are now one
-job, and what is left another in tiles of 32 and 16 (`mx_runs`); more than 48 tokens left still take a tile of 64. On the same
+A tile of 64 multiplies the places of a prompt's last tile that hold no token. The whole tiles of 64 are now one job, and up to 32
+tokens left another with a tile of 32, or of 16 for up to 16 (`mx_runs`); more than 32 left still take a tile of 64. On the same
 M2, a 1.5B, prompt tokens a second before and after: 75 tokens 408 and 500 (GGUF Q4_K_M), 452 and 581 (MLX 4-bit); 130 tokens 500
-and 580, 542 and 644; the same next tokens. Longer prompts keep one job: with the rule 300 tokens read 4 to 6% slower
-(741 and 694, 785 and 752), 442 and 800 the same. Rejected: whole batches in tiles of 32 where the last tile of 64 would be more
-than a quarter empty (478 and 536 at 75 tokens, 568 and 605 at 130).
+and 580, 542 and 644; 200 tokens 11 and 13% faster, 800 about 1%; the same next tokens. Rejected: 33 to 48 tokens left in a tile
+of 32 and one of 16, which read 110, 170, 231 and 300 tokens 3 to 10% slower than today; and whole batches in tiles of 32 where
+the last tile of 64 would be more than a quarter empty (478 and 536 at 75 tokens, 568 and 605 at 130).
