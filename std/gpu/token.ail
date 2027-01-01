@@ -2573,15 +2573,17 @@ fn Prefiller.mx_knob(self, m QMat) str
 ## tiles of 64 tokens, then what is left: more than 32 tokens in a tile of 64 too, more than 16 in one of 32, else one of 16, so a
 ## tile multiplies few tokens that are not there (a 1.5B Q4_K_M on an M2 read 75 tokens at 408 a second in two tiles of 64, at 500
 ## so). 33 to 48 tokens in a tile of 32 and one of 16 were 3 to 10% slower than one of 64. `AIL_GPU_MX_SPLIT=32` never takes the
-## tile of 16, `AIL_GPU_MX_SPLIT=0` one run alone, as a knob does: 32 tokens a tile up to 32, else 64.
+## tile of 16, `AIL_GPU_MX_SPLIT=16` takes only tiles of 16 for up to 48 left over, `AIL_GPU_MX_SPLIT=0` one run alone, as a knob
+## does: 32 tokens a tile up to 32, else 64.
 fn Prefiller.mx_runs(self, m QMat, ntok int) List[MxRun]
     split := env.get("AIL_GPU_MX_SPLIT") else ""
     if split == "0" or self.mx_knob(m) != ""
         return [MxRun(at: 0, n: ntok, bm: if ntok > 32 then MX_TILE else 32)]
     left := ntok % MX_TILE
-    if left == 0 or left > 32
+    if left == 0 or left > (if split == "16" then 48 else 32)
         return [MxRun(at: 0, n: ntok, bm: MX_TILE)]
-    last := MxRun(at: ntok - left, n: left, bm: if left <= 16 and split != "32" then 16 else 32)
+    small := split == "16" or left <= 16 and split != "32"
+    last := MxRun(at: ntok - left, n: left, bm: if small then 16 else 32)
     if last.at == 0
         return [last]
     [MxRun(at: 0, n: last.at, bm: MX_TILE), last]
@@ -2590,11 +2592,17 @@ fn Prefiller.mx_runs(self, m QMat, ntok int) List[MxRun]
 ## `bm` 64 32 hmma with no loads ahead of the products, for 16 tokens with the SIMD groups side by side along the rows (wm1): a
 ## 1.5B Q4_K_M read 442 tokens at 781 a second on an M2 in tiles of 64, against 621 with loads ahead and 32 64 32, and 2,350 at
 ## 757 against 657; its MLX 4-bit copy 823 against 762 and 789 against 770. Half fragments of the half tiles give the same sums
-## (a product of two halves is exact in f32).
+## (a product of two halves is exact in f32). `AIL_GPU_MX_LONG` sets the shape of the whole tiles of 64 and `AIL_GPU_MX_REST` of
+## the smaller ones, with the runs of `mx_runs` (the first number is not used), for tuning.
 fn Prefiller.mx_shape(self, m QMat, bm int) quant.GemmX
     knob := self.mx_knob(m)
     if knob != ""
         return quant.gemm_x_parse(knob)
+    own := env.get(if bm == MX_TILE then "AIL_GPU_MX_LONG" else "AIL_GPU_MX_REST") else ""
+    if own != ""
+        mut g := quant.gemm_x_parse(own)
+        g.bm = bm
+        return g
     quant.GemmX(bm: bm, hmma: true, pf: false, wm: if bm == 16 then 1 else 2)
 
 ## The `gemm_mx` pipeline of `g`, made once (std.gpu.55).
