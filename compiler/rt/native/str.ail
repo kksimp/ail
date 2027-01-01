@@ -162,8 +162,17 @@ fn u8_count(p int, from int, to int) int
 ## the parent is all ASCII (bytes equal characters) the count is the length.
 fn str_sub(p int, from int, to int) str
     chars := if load64(p) == load64(p + 8) then to - from else u8_count(p, from, to)
-    r := str_new(to - from, chars)
-    copy_bytes(r + 16, p + 16 + from, to - from)
+    m := to - from
+    r := str_new(m, chars)
+    # A piece of up to 16 bytes is one or two whole words, as in `str_split_put`.
+    src := p + 16 + from
+    if m > 16
+        copy_bytes(r + 16, src, m)
+    elif m > 8
+        store64(r + 16, load64(src))
+        store64(r + 8 + m, load64(src + m - 8))
+    elif m > 0
+        store64(r + 16, load64(src))
     str_at(r)
 
 # ---- traps (type.str.4, type.str.10, type.str.13-15) ----

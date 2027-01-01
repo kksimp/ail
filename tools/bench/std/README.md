@@ -20,7 +20,7 @@ Run (quiet host, load below 3; the Mac needs Homebrew python for `>= 3.10`):
 |---|---|---|---|---|---|
 | strings | `str_lines` split and join lines and words | `split`, `join` | `memchr` | `split`, `join` | `strings` |
 | | `str_replace` count, replace, find | `count`, `replace`, `find`, `rfind` | `memmem` | `str` | `strings` |
-| | `str_builder` concat in a loop | push pieces, `join` | `snprintf` into a growing buffer | `write!` into `String` | `strings.Builder` |
+| | `str_builder` concat in a loop | push pieces, `join` | `malloc` per piece, then one copy | `format!` into `Vec`, `concat` | slice, `strings.Join` |
 | | `str_case` trim, upper, lower | `trim`, `to_upper`, `to_lower` | `ctype.h` | `str` | `strings` |
 | | `num_text` int and float to text | interpolation, `:.3` | `snprintf` | `to_string`, `format!` | `strconv` |
 | | `text_num` text to int and float | `to_int`, `to_float` | `strtol`, `strtod` | `parse` | `strconv` |
@@ -48,6 +48,9 @@ Run (quiet host, load below 3; the Mac needs Homebrew python for `>= 3.10`):
 | | `sort_floats` floats | `sorted` | `qsort` | `sort_by(total_cmp)` | `slices.Sort` |
 | | `sort_structs` by int key, then name | `sorted(by: ...)` | `qsort` | `sort_by` | `slices.SortFunc` |
 | std | `gzip_roundtrip`, `csv_parse`, `url_parse`, `sha_hmac`, `xml_parse`, `db_rows` | std modules | zlib (gzip) | `flate2`, `csv`, `url` | stdlib |
+
+Every twin keeps what the AIL program keeps: `str_builder` holds the pieces and joins them, `csv_parse`
+holds all rows.
 
 Inputs: `NAME.args` is a size; `NAME.data` (`KIND SIZE`) names an input the harness generates once per size
 (deterministic: `text`, `utf8`, `nums`, `json`, `ndjson`, `tree`; see `gen_*` in `std.py`) and passes as the

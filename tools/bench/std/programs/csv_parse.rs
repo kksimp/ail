@@ -8,12 +8,13 @@ fn main() {
         writeln!(s, "{},\"name, {}\",{},\"say \"\"hi\"\" {}\"", i, i, i % 97, i % 5).unwrap();
     }
     let mut rd = csv::ReaderBuilder::new().has_headers(false).from_reader(s.as_bytes());
-    let (mut rows, mut qty, mut chars) = (0, 0i64, 0usize);
-    for r in rd.records() {
-        let r = r.unwrap();
-        rows += 1;
+    // All rows are kept, as `csv.parse` returns them.
+    let all: Vec<csv::StringRecord> = rd.records().map(|r| r.unwrap()).collect();
+    let (mut qty, mut chars) = (0i64, 0usize);
+    for r in &all {
         qty += r[2].parse::<i64>().unwrap_or(0);
         chars += r[1].len() + r[3].len();
     }
+    let rows = all.len();
     println!("rows {}, qty {}, chars {}", rows, qty, chars);
 }

@@ -1667,6 +1667,28 @@ fn main()
     print(acc)
 ```
 
+**native.match.3** — A `match` over a `str` whose arms each test string
+literals (alone or with `|`), with no guard, at least five distinct literals
+and more than one byte length among them, may read the value's byte length
+first and compare it only with the literals of that length, in arm order. The
+arm that runs is that of expr.match.1-12. `AIL_OPT_OFF=matchtree` turns it
+off. *(ADR 1944)*
+
+```ail rules=native.match.3
+fn keyword(s str) int
+    match s
+        "if" => 1
+        "else" => 2
+        "for" => 3
+        "while" => 4
+        "return" => 5
+        _ => 0
+
+fn main()
+    for w in ["if", "while", "iff", ""]
+        print(keyword(w))
+```
+
 **native.inline.1** — A call may be replaced by a copy of the callee's body
 when the callee is not on a cycle of the call graph, is not `main` or part of
 the runtime, has no loop, and makes no indirect call, and the call is inside

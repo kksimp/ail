@@ -45,6 +45,8 @@ fn Lower.tree_values(mut self, p ast.Pattern, s Val) List[int]?
 ## arms in order.
 fn Lower.match_tree(mut self, arms List[ast.Arm], s Val, tag int, en str) List[int]
     no_tree := List[int]()
+    if s.ty == Ty.Str and not opt_off("matchtree")
+        return self.str_tree(arms, s)
     if opt_off("matchtree") or not (en != "" or s.ty == Ty.Int)
         return no_tree
     mut cases := List[int]()
@@ -94,6 +96,95 @@ fn Lower.match_tree(mut self, arms List[ast.Arm], s Val, tag int, en str) List[i
         self.tree_emit(sv, sb, 0, sv.len(), key, target)
     if dflt < 0
         # Exhaustive (expr.match.2): no value reaches here.
+        seal(target)
+        cur = target
+        finish(unreachable_term())
+    bodies
+
+## The literals a `str` pattern tests, or none for another pattern.
+fn str_literals(p ast.Pattern) List[str]?
+    match p
+        Literal(lit, _) =>
+            match lit
+                StrLit(text) => return [text]
+                _ => return none
+        Alt(alts, _) =>
+            mut out := List[str]()
+            for a in alts
+                for t in str_literals(a)?
+                    out.push(t)
+            return out
+        _ => return none
+
+## `match_tree` for a `str` (native.match.3): the byte length picks the few
+## literals it can equal, and those are compared in order.
+fn Lower.str_tree(mut self, arms List[ast.Arm], s Val) List[int]
+    no_tree := List[int]()
+    mut lits := List[str]()
+    mut owner := List[int]()
+    mut seen := Set[str]()
+    mut dflt := -1
+    for idx in 0..arms.len()
+        if dflt >= 0
+            break
+        arm := arms[idx]
+        if arm.guard != none
+            return no_tree
+        match arm.pat
+            Wildcard(_) => dflt = idx
+            _ =>
+                texts := str_literals(arm.pat) else return no_tree
+                for t in texts
+                    if not seen.contains(t)
+                        seen.add(t)
+                        lits.push(t)
+                        owner.push(idx)
+    if lits.len() < MATCH_TREE_MIN
+        return no_tree
+    sizes := [t.byte_len() for t in lits]
+    mut lengths := List[int]()
+    for n in sizes
+        if not lengths.contains(n)
+            lengths.push(n)
+    # One length for all would test the length and then every literal, as before.
+    if lengths.len() < 2
+        return no_tree
+    sv := lengths.sorted()
+    mut bodies := [-1 for _ in 0..arms.len()]
+    for idx in owner
+        if bodies[idx] < 0
+            bodies[idx] = new_block()
+    mut target := -1
+    if dflt >= 0
+        bodies[dflt] = new_block()
+        target = bodies[dflt]
+    else
+        target = new_block()
+    sb := [new_block() for _ in sv]
+    key := call("rt.str_byte_len", [s.id], Ty.Int)
+    if dense(sv)
+        self.switch_emit(sv, sb, key, target)
+    else
+        self.tree_emit(sv, sb, 0, sv.len(), key, target)
+    for g in 0..sv.len()
+        seal(sb[g])
+        cur = sb[g]
+        same := [k for k in 0..lits.len() if sizes[k] == sv[g]]
+        for j in 0..same.len()
+            k := same[j]
+            last := j == same.len() - 1
+            nxt := if last then target else new_block()
+            branch(
+                call("rt.str_eq", [s.id, str_value(lits[k])], Ty.Bool),
+                bodies[owner[k]],
+                [],
+                nxt,
+                [],
+            )
+            if not last
+                seal(nxt)
+                cur = nxt
+    if dflt < 0
         seal(target)
         cur = target
         finish(unreachable_term())

@@ -1,0 +1,37 @@
+# std.db.3: one SQL text run again takes the new values, also after the table changed.
+use std.db
+
+fn show(d db.Db) !
+    for r in d.query("SELECT a, b FROM t ORDER BY a", [])?
+        print("{r.get("a")} {r.get("b")}")
+
+fn main() !
+    mut d := db.memory()
+    d.exec("CREATE TABLE t (a INTEGER, b TEXT)", [])?
+    ins := "INSERT INTO t (a, b) VALUES (?, ?)"
+    for i in 0..3
+        print(d.exec(ins, [Int(i), Text("x{i}")])?)
+    show(d)?
+    d.exec("DROP TABLE t", [])?
+    d.exec("CREATE TABLE t (b TEXT, a INTEGER)", [])?
+    print(d.exec(ins, [Int(7), Text("y")])?)
+    show(d)?
+    _ := d.exec(ins, [Int(1)]) else err
+        print(err.why)
+        0
+    _ := d.exec("INSERT INTO", []) else err
+        print(err.why)
+        0
+    print(d.exec(ins, [Int(8), Text("z")])?)
+    both := "DELETE FROM t WHERE a = ?; INSERT INTO t (a, b) VALUES (?1, 'again')"
+    print(d.exec(both, [Int(7)])?)
+    print(d.exec(both, [Int(8)])?)
+    mut long := List[str]()
+    for i in 0..400
+        long.push("({i + 100}, 'l')")
+    rows := long.join(",")
+    big := "INSERT INTO t (a, b) VALUES {rows}"
+    print(d.exec(big, [])?)
+    print(d.exec(big, [])?)
+    print(d.query("SELECT COUNT(*) AS c FROM t", [])?[0].get("c"))
+    show(d)?

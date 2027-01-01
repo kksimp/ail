@@ -222,6 +222,10 @@ pub unique struct Db
     saved_last int
     last int
     broken str
+    ## The text `exec` parsed last and what it gave, so a statement run again
+    ## with other values is not parsed again.
+    seen str
+    plan Parsed
 
 fn dberr(kind DbKind, why str) DbError
     DbError(kind: kind, why: why)
@@ -2754,6 +2758,8 @@ fn new_db(path str) Db
         saved_last: 0,
         last: 0,
         broken: "",
+        seen: "",
+        plan: Parsed(stmts: List[Stmt](), nparam: 0),
     )
 
 ## A database kept in memory only, gone when dropped (std.db.1).
@@ -2788,16 +2794,26 @@ fn check_params(need int, params List[Value]) ! DbError
             "the SQL has {need} ? parameter(s) but {params.len()} value(s) were given (std.db.3)",
         )
 
+## The longest text whose parsed statements `exec` keeps.
+PLAN_KEPT := 4096
+
 ## Runs the statements of `sql`, separated by `;`, with `params` as the
 ## values of its `?`s in order; the number of rows inserted, changed or
 ## deleted (std.db.3).
 pub fn Db.exec(mut self, sql str, params List[Value]) int ! DbError
     self.check_ok()?
-    ps := parse_all(sql)?
-    check_params(ps.nparam, params)?
+    if sql != self.seen
+        self.plan = parse_all(sql)?
+        self.seen = sql
+    check_params(self.plan.nparam, params)?
     mut n := 0
-    for st in ps.stmts
+    for i in 0..self.plan.stmts.len()
+        st := self.plan.stmts[i]
         n += self.run(st, params)?
+    # A long script is not kept: its statements would stay in memory.
+    if sql.len() > PLAN_KEPT
+        self.seen = ""
+        self.plan = Parsed(stmts: List[Stmt](), nparam: 0)
     n
 
 ## The rows of one SELECT, with `params` as the values of its `?`s (std.db.3).

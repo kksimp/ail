@@ -1488,6 +1488,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1789](1789-kept-lists-compared-word-for-word.md) | Under `--accel` a list kept on the device is used again only after every word has been compared with the kept copy; the sums of its words only remember a list seen once (std.gpu.6) *(delegated)* |
 | [1747](1747-gfx3d-eye-adapting.md) | `Grade.adapt`: the exposure follows 256 measured pixels of each finished frame, by the same steps on the CPU, Vulkan and Metal (std.gfx3d.77) *(delegated)* |
 | [1704](1704-json-view-read-only-reader.md) | `JsonView`: an experimental read-only JSON reader beside `Json`, for large documents read once (json.view.1-5) *(delegated)* | Accepted | 2026-12-23 |
+| [1743](1743-regex-captures-all.md) | `Regex.captures_all`: every match with its groups in one pass; the search starts from a character every match holds, and tests the first two characters of a word alternation exactly (`std.regex.31`) *(delegated)* | Accepted | 2026-12-23 |
 | [1763](1763-fs-hold-evict.md) | `fs.hold(view, at, n)` keeps pages of a view in memory where `fs.lock` is refused too, and `fs.evict` takes pages out of the file cache at once (std.fs.59); `os.memory_available()` is the memory free to use (std.os.10) *(delegated)* | Accepted | 2026-12-23 |
 | [1773](1773-gguf-formats-mlx-shaped-prefill.md) | Every GGUF format of the prefill in the MLX-shaped product (`GemmX.fmt`, `gemm_x_job_k`) (std.gpu.55) *(delegated)* | Accepted | 2026-12-23 |
 | [1707](1707-task-worker.md) | `task.worker()`: the pool thread a task runs on, to keep apart what every task writes (conc.par.32) *(delegated)* | Accepted | 2026-12-23 |
@@ -1647,3 +1648,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1914](1914-gfx3d-lamp-sides.md) | A lamp's shadow squares draw only what reaches them, and Vulkan keeps those where nothing changed (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
 | [1915](1915-gfx3d-lamp-shadow-edges.md) | The edge of a lamp's shadow runs evenly: texels count by how much of them is covered (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
 | [1916](1916-cuda-half-sums-and-shifts.md) | Half sums for cooperative matrices (`coop_half16x16_acc`, `Device.coop_half_sums`), `f16x2` arithmetic, and shifts for constant divisors on CUDA (std.gpu.72) *(delegated)* | Accepted | 2027-01-01 |
+| [1944](1944-str-match-by-length.md) | A `match` over a `str` picks its arm by byte length first (native.match.3) *(delegated)* | Accepted | 2027-01-01 |

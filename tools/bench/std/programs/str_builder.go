@@ -12,14 +12,10 @@ func main() {
 	if len(os.Args) > 1 {
 		n, _ = strconv.Atoi(os.Args[1])
 	}
-	var b strings.Builder
+	var parts []string
 	for i := 0; i < n; i++ {
-		b.WriteString("item ")
-		b.WriteString(strconv.Itoa(i))
-		b.WriteString(": ")
-		b.WriteString(strconv.Itoa(i * 3))
-		b.WriteString(";")
+		parts = append(parts, "item "+strconv.Itoa(i)+": "+strconv.Itoa(i*3)+";")
 	}
-	s := b.String()
+	s := strings.Join(parts, "")
 	fmt.Printf("length %d, tail %s\n", len(s), s[len(s)-20:])
 }
