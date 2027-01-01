@@ -1650,3 +1650,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1915](1915-gfx3d-lamp-shadow-edges.md) | The edge of a lamp's shadow runs evenly: texels count by how much of them is covered (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
 | [1916](1916-cuda-half-sums-and-shifts.md) | Half sums for cooperative matrices (`coop_half16x16_acc`, `Device.coop_half_sums`), `f16x2` arithmetic, and shifts for constant divisors on CUDA (std.gpu.72) *(delegated)* | Accepted | 2027-01-01 |
 | [1923](1923-hold-the-pointer.md) | A window holds and hides the pointer for a camera the mouse turns (std.app.58, std.gfx.18) *(delegated)* | Accepted | 2027-01-01 |
+| [1929](1929-gfx-playstation-pads-on-windows.md) | The Windows host reads PlayStation pads with raw input (std.gfx.11) *(delegated)* | Accepted | 2027-01-01 |

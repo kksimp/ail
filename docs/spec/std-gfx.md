@@ -95,18 +95,20 @@ also over several events of one frame: a tap sets both. `pad_down`,
 event `pad` (`id` the gamepad's number, `text` the state `buttons,lx,ly,rx,ry,
 lt,rt`, empty when disconnected) when a gamepad's state changes, and
 `pad_event(n, state)` makes one for a test. The macOS host reads gamepads with
-GameController, the Linux host with evdev and the Windows host with XInput (polled with each drawn
-frame, connected pads numbered from 0 in slot order); a host that can't sends no
+GameController, the Linux host with evdev and the Windows host with XInput and, for PlayStation
+pads, raw input (polled with each drawn frame, connected pads numbered from 0:
+XInput's in slot order, then the PlayStation pads); a host that can't sends no
 `pad` event, so `Input.pads` stays empty and every pad reads as `no_pad()`: a game
-must not need a gamepad. *(ADR 0985)*
+must not need a gamepad. *(ADR 0985, ADR 1929)*
 
 **std.gfx.17** — `Pad.kind` is a `PadKind`: `Xbox`, `PlayStation`, `Nintendo`
 or `Other`, which is also what a pad is where the host cannot tell. The host
 says it before a pad's first state, with a `pad` event whose `text` is
 `kind,NAME` (`xbox`, `playstation`, `nintendo` or `other`); a program that
 reads states itself skips it. The macOS host asks GameController, the Linux
-host goes by the device's vendor, and the Windows host says `Xbox`, as XInput
-shows no other pads. `gfx.rumble(f, n, low, high, ms)` shakes gamepad `n` once
+host goes by the device's vendor, and the Windows host says `Xbox` for a pad of
+XInput and `PlayStation` for one it reads with raw input, which does not yet
+rumble there. `gfx.rumble(f, n, low, high, ms)` shakes gamepad `n` once
 the frame `f` is drawn: `low` is the strength of the heavy motor and `high` of
 the light one, each held to 0.0 to 1.0. It ends by itself after `ms`
 milliseconds, a later one for the same pad takes its place, and `ms` 0 stops

@@ -1993,9 +1993,150 @@ static class Surfaces
     }
 }
 
+/// The input reports of Sony's pads, which XInput does not show (std.gfx.11). No calls to Windows: pad-check.ps1
+/// reads reports through it with no pad.
+static class SonyPad
+{
+    /// DualShock 4 (both, and its wireless adapter), DualSense and DualSense Edge.
+    public static bool Is(uint vendor, uint product)
+    {
+        return vendor == 0x054C && (product == 0x05C4 || product == 0x09CC || product == 0x0BA0 || product == 0x0CE6 || product == 0x0DF2);
+    }
+
+    /// A report as the state `Pads` sends, or null for one that holds no buttons and sticks.
+    public static string State(uint product, byte[] r)
+    {
+        bool sense = product == 0x0CE6 || product == 0x0DF2;
+        int stick, face, trigger; // where the four stick bytes, the two button bytes and the two trigger bytes start
+        if (sense && r.Length == 64 && r[0] == 0x01) { stick = 1; face = 8; trigger = 5; }  // DualSense, USB
+        else if (sense && r.Length >= 11 && r[0] == 0x31) { stick = 2; face = 9; trigger = 6; }             // DualSense, Bluetooth in full
+        else if (!sense && r.Length >= 12 && r[0] == 0x11) { stick = 3; face = 7; trigger = 10; }           // DualShock 4, Bluetooth in full
+        else if (r.Length >= 10 && r[0] == 0x01) { stick = 1; face = 5; trigger = 8; }                      // DualShock 4, and either in brief over Bluetooth
+        else return null;
+        return string.Format(CultureInfo.InvariantCulture, "{0},{1:0.000},{2:0.000},{3:0.000},{4:0.000},{5:0.000},{6:0.000}",
+            Bits(r[face], r[face + 1]),
+            Pads.Stick(Axis(r[stick], 1), 7849), Pads.Stick(Axis(r[stick + 1], -1), 7849),
+            Pads.Stick(Axis(r[stick + 2], 1), 8689), Pads.Stick(Axis(r[stick + 3], -1), 8689),
+            Pads.Trigger(r[trigger]), Pads.Trigger(r[trigger + 1]));
+    }
+
+    /// A stick byte, 128 at rest, on XInput's scale; `sign` -1 turns down-positive into up-positive.
+    static short Axis(byte b, int sign)
+    {
+        return (short)(sign * Math.Max(-32767, (b - 128) * 32767 / 127));
+    }
+
+    static int Bits(byte first, byte second)
+    {
+        // The directions: 0 is up and they go round by eighths, 8 none.
+        int[] hat = { 1024, 1024 | 8192, 8192, 2048 | 8192, 2048, 2048 | 4096, 4096, 1024 | 4096 };
+        int o = (first & 15) < 8 ? hat[first & 15] : 0;
+        if ((first & 0x20) != 0) o |= 1;    // cross: A
+        if ((first & 0x40) != 0) o |= 2;    // circle: B
+        if ((first & 0x10) != 0) o |= 4;    // square: X
+        if ((first & 0x80) != 0) o |= 8;    // triangle: Y
+        if ((second & 0x01) != 0) o |= 16;  // L1
+        if ((second & 0x02) != 0) o |= 32;  // R1
+        if ((second & 0x10) != 0) o |= 64;  // share or create
+        if ((second & 0x20) != 0) o |= 128; // options
+        if ((second & 0x40) != 0) o |= 256; // L3
+        if ((second & 0x80) != 0) o |= 512; // R3
+        return o;
+    }
+}
+
+/// Sony's pads through raw input: Windows sends this window their reports. Made and used on the window's thread.
+sealed class RawPads : NativeWindow
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct Wanted { public ushort Page, Usage; public uint Flags; public IntPtr Target; }
+
+    [DllImport("user32.dll")] static extern bool RegisterRawInputDevices(Wanted[] wanted, uint count, uint size);
+    [DllImport("user32.dll")] static extern uint GetRawInputData(IntPtr input, uint command, byte[] data, ref uint size, uint header);
+    [DllImport("user32.dll", EntryPoint = "GetRawInputDeviceInfoW")] static extern uint DeviceInfo(IntPtr device, uint command, byte[] data, ref uint size);
+
+    const int WM_INPUT_DEVICE_CHANGE = 0x00FE, WM_INPUT = 0x00FF;
+
+    sealed class Device { public IntPtr Handle; public uint Product; public string State; }
+
+    static readonly List<Device> devices = new List<Device>(); // Sony's pads, in the order they were seen
+    static RawPads window;
+
+    public static void Listen()
+    {
+        if (window != null) return;
+        window = new RawPads();
+        try
+        {
+            window.CreateHandle(new CreateParams { Parent = (IntPtr)(-3) }); // a window of messages only
+            var wanted = new Wanted[2];
+            for (int i = 0; i < 2; i++)
+                // Generic desktop: joystick (4) and gamepad (5); also while in the background, and told of removals.
+                wanted[i] = new Wanted { Page = 1, Usage = (ushort)(4 + i), Flags = 0x100 | 0x2000, Target = window.Handle };
+            RegisterRawInputDevices(wanted, 2, (uint)Marshal.SizeOf(typeof(Wanted)));
+        }
+        catch (Exception) { }
+    }
+
+    /// The state of each pad that has reported.
+    public static void AddStates(List<string> to)
+    {
+        foreach (Device d in devices) if (d.State != null) to.Add(d.State);
+    }
+
+    static Device Find(IntPtr handle)
+    {
+        foreach (Device d in devices) if (d.Handle == handle) return d;
+        var info = new byte[32];
+        uint size = 32;
+        BitConverter.GetBytes(size).CopyTo(info, 0);
+        uint got = DeviceInfo(handle, 0x2000000b, info, ref size);
+        if (got == 0 || got == uint.MaxValue || BitConverter.ToUInt32(info, 4) != 2) return null;
+        uint vendor = BitConverter.ToUInt32(info, 8), product = BitConverter.ToUInt32(info, 12);
+        if (!SonyPad.Is(vendor, product)) return null;
+        var made = new Device { Handle = handle, Product = product };
+        devices.Add(made);
+        return made;
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_INPUT_DEVICE_CHANGE && m.WParam.ToInt64() == 2)
+        {
+            IntPtr gone = m.LParam;
+            devices.RemoveAll(delegate(Device d) { return d.Handle == gone; });
+        }
+        else if (m.Msg == WM_INPUT) Take(m.LParam);
+        base.WndProc(ref m);
+    }
+
+    // RAWINPUT on x64: a header of 24 bytes (type, size, device, wParam), then a HID report's size, count and bytes.
+    static void Take(IntPtr input)
+    {
+        const uint Header = 24;
+        uint size = 0;
+        GetRawInputData(input, 0x10000003, null, ref size, Header);
+        if (size < Header + 8 || size > 65536) return;
+        var data = new byte[size];
+        if (GetRawInputData(input, 0x10000003, data, ref size, Header) != (uint)data.Length) return;
+        if (BitConverter.ToUInt32(data, 0) != 2) return;
+        Device d = Find((IntPtr)BitConverter.ToInt64(data, 8));
+        if (d == null) return;
+        int each = BitConverter.ToInt32(data, 24), count = BitConverter.ToInt32(data, 28);
+        for (int i = 0; i < count && each > 0 && 32 + (i + 1) * each <= data.Length; i++)
+        {
+            var report = new byte[each];
+            Array.Copy(data, 32 + i * each, report, 0, each);
+            string state = SonyPad.State(d.Product, report);
+            if (state != null) d.State = state;
+        }
+    }
+}
+
 /// Gamepads for std.gfx (std.gfx.11): XInput polled with each drawn frame, and a `pad` event when a
 /// pad's state changes. `text` is `buttons,lx,ly,rx,ry,lt,rt` with the bits of `pad_bit`; sticks are
-/// -1..1 (right and up positive), triggers 0..1. Connected pads are numbered from 0 in slot order.
+/// -1..1 (right and up positive), triggers 0..1. Connected pads are numbered from 0: XInput's in slot order,
+/// then Sony's (`RawPads`).
 static class Pads
 {
     [StructLayout(LayoutKind.Sequential)]
@@ -2039,6 +2180,7 @@ static class Pads
 
     static int dll = 0; // 0 unknown, 1 xinput1_4, 2 xinput9_1_0, -1 none
     static readonly List<string> last = new List<string>();
+    static readonly List<string> lastKinds = new List<string>();
 
     static bool Read(uint slot, out XState s)
     {
@@ -2059,7 +2201,7 @@ static class Pads
         return (dll == 1 ? Get14(slot, out s) : Get910(slot, out s)) == 0;
     }
 
-    static double Stick(short v, int dead)
+    public static double Stick(short v, int dead)
     {
         double a = Math.Min(Math.Abs((double)v), 32767);
         if (a <= dead) return 0;
@@ -2087,7 +2229,7 @@ static class Pads
         return o;
     }
 
-    static double Trigger(byte t) { return t < 30 ? 0 : (t - 30) / 225.0; }
+    public static double Trigger(byte t) { return t < 30 ? 0 : (t - 30) / 225.0; }
 
     static System.Windows.Forms.Timer timer;
 
@@ -2120,18 +2262,24 @@ static class Pads
                 Bits(s.Buttons), Stick(s.LX, 7849), Stick(s.LY, 7849), Stick(s.RX, 8689), Stick(s.RY, 8689), Trigger(s.LT), Trigger(s.RT)));
         }
         lock (slots) { slots.Clear(); slots.AddRange(found); }
+        int xinput = now.Count;
+        RawPads.Listen();
+        RawPads.AddStates(now);
         for (int i = 0; i < now.Count; i++)
         {
-            if (i < last.Count && last[i] == now[i]) continue;
             // std.gfx.17: XInput shows only Xbox-style pads; the kind goes before the first state.
-            if (i >= last.Count) Outbox.Send("pad", "id", i.ToString(CultureInfo.InvariantCulture), "text", "kind,xbox");
-            if (i < last.Count) last[i] = now[i]; else last.Add(now[i]);
+            string kind = i < xinput ? "kind,xbox" : "kind,playstation";
+            bool renamed = i >= lastKinds.Count || lastKinds[i] != kind;
+            if (!renamed && last[i] == now[i]) continue;
+            if (renamed) Outbox.Send("pad", "id", i.ToString(CultureInfo.InvariantCulture), "text", kind);
+            if (i < last.Count) { last[i] = now[i]; lastKinds[i] = kind; } else { last.Add(now[i]); lastKinds.Add(kind); }
             Outbox.Send("pad", "id", i.ToString(CultureInfo.InvariantCulture), "text", now[i]);
         }
         while (last.Count > now.Count)
         {
             int i = last.Count - 1;
             last.RemoveAt(i);
+            lastKinds.RemoveAt(i);
             Outbox.Send("pad", "id", i.ToString(CultureInfo.InvariantCulture), "text", "");
         }
     }

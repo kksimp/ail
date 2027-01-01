@@ -40,7 +40,7 @@ in a test.
 
 - `std.app` canvas programs do not get rumble from this; pads there are issue #2991.
 - Linux needs write access to the device to rumble; without it the pad still reads.
-- Windows says `Xbox`, as XInput shows only those pads (issue #3325).
+- Windows says `Xbox`, as XInput shows only those pads (issue #3325; since [ADR 1929](1929-gfx-playstation-pads-on-windows.md) it reads PlayStation pads too).
 
 ## Rejected alternatives
 
