@@ -564,13 +564,13 @@ fn pp_apply(op str, a int, b int) int
         ">" => if a > b then 1 else 0
         "<=" => if a <= b then 1 else 0
         ">=" => if a >= b then 1 else 0
-        "<<" => a.shl(b)
-        ">>" => a.shr(b)
-        "+" => a + b
-        "-" => a - b
-        "*" => a * b
-        "/" => if b == 0 then 0 else a / b
-        _ => if b == 0 then 0 else a % b
+        "<<" => if b < 0 or b > 63 then 0 else a.shl(b)
+        ">>" => if b < 0 or b > 63 then 0 else a.shr(b)
+        "+" => a.wrapping_add(b)
+        "-" => a.wrapping_sub(b)
+        "*" => a.wrapping_mul(b)
+        "/" => if b == 0 then 0 elif b == -1 then a.wrapping_neg() else a / b
+        _ => if b == 0 or b == -1 then 0 else a % b
 
 fn Ev.unary(mut self) int
     op := self.peek()
@@ -1899,6 +1899,13 @@ fn Lw.swizzle(mut self, v Val, comps List[int]) Val
     args.extend(comps)
     Val(id: self.r(79, self.t_vec(el, comps.len()), args), ty: self.t_vec(el, comps.len()))
 
+## The field `name` of the struct value `v`, as of `make(1).a`.
+fn Lw.field(mut self, v Val, of str, name str) Val
+    def := self.p.structs.get(of) else return self.fail("no struct `{of}`")
+    idx := def.names.index_of(name) else return self.fail("`{of}` has no field `{name}`")
+    t := self.resolve(def.tys[idx])
+    Val(id: self.r(81, t, [v.id, idx]), ty: t)
+
 ## `v` as type `to`: C's conversions, a scalar spread over a vector's lanes.
 fn Lw.convert(mut self, v Val, to int) Val
     if v.ty == to
@@ -2021,7 +2028,8 @@ fn f16_bits(x float) int
 ## C's integer promotion: `bool`, `char` and `short` work as `int`.
 fn Lw.promote(mut self, t int) int
     s := self.tys[self.scalar_of(t)]
-    if s.k == TY_BOOL or (s.k == TY_INT and s.bits < 32)
+    # A vector keeps its element type: `uchar4 - uchar4` is `uchar4`, as in Metal.
+    if s.k == TY_BOOL or (s.k == TY_INT and s.bits < 32 and self.lanes(t) == 1)
         return self.t_vec(self.i32(), self.lanes(t))
     t
 
@@ -2033,8 +2041,8 @@ fn Lw.common(mut self, a int, b int) int
         return self.t_vec(self.promote_el(self.scalar_of(a)), la)
     if lb > 1 and la == 1
         return self.t_vec(self.promote_el(self.scalar_of(b)), lb)
-    sa := self.promote(self.scalar_of(a))
-    sb := self.promote(self.scalar_of(b))
+    sa := if la > 1 then self.promote_el(self.scalar_of(a)) else self.promote(self.scalar_of(a))
+    sb := if lb > 1 then self.promote_el(self.scalar_of(b)) else self.promote(self.scalar_of(b))
     x := self.tys[sa]
     y := self.tys[sb]
     mut s := sa
@@ -2109,46 +2117,107 @@ fn Lw.declare(mut self, name str, t int, group bool) int
 fn Lw.node(self, i int) Node
     self.p.nodes[i]
 
-## The value of a constant integer expression whose names are all bound to constants (never variables), or none.
-fn Lw.kev(mut self, i int) int?
+## The value of a constant integer expression whose names are all bound to constants (never variables), or none, and the
+## type C gives it.
+fn Lw.kev_as(mut self, i int)(int, int)?
     self.cev_strict = true
-    r := self.cev(i)
+    r := self.cev_as(i)
     self.cev_strict = false
     r
 
+## `kev_as` as a value of the integer type `t`.
+fn Lw.kev(mut self, i int, t int) int?
+    v := self.kev_as(i)?
+    self.fit(v.0, t)
+
+## `v` in the integer type `t`: the low bits of it, sign-extended for a signed type. An `ulong` above the largest `long`
+## is the negative number of the same bits.
+fn Lw.fit(self, v int, t int) int
+    x := self.tys[t]
+    if x.k == TY_BOOL
+        return if v != 0 then 1 else 0
+    if x.bits >= 64
+        return v
+    w := v.bit_and(1.shl(x.bits) - 1)
+    if x.sgn and w >= 1.shl(x.bits - 1) then w - 1.shl(x.bits) else w
+
 ## The value of a constant integer expression (array lengths), or none.
 fn Lw.cev(mut self, i int) int?
+    v := self.cev_as(i)?
+    v.0
+
+## The value and the type of a constant integer expression, or none. Each step is done in the type C does it in, so
+## `uchar(511)` is 255 and `7u - 9` is 4294967294; what holds a float is none.
+fn Lw.cev_as(mut self, i int)(int, int)?
     n := self.p.nodes[i]
     if n.k == E_ID
         s := self.lookup(n.s)?
         if s.has_k and (s.k == SY_VAL or not self.cev_strict)
-            return s.konst
+            t := if s.k == SY_VAL then s.val.ty else self.lvs[s.lv].ty
+            return (self.fit(s.konst, t), t)
         return none
     if n.k == E_NUM
         r := parse_int(n.s) else return none
-        return r.0
+        t := self.literal_type(n.s, r.0, r.1)
+        return (self.fit(r.0, t), t)
     if n.k == E_UN
-        v := self.cev(n.a)?
-        return match n.s
-            "-" => 0 - v
-            "~" => v.bit_not()
-            "!" => if v == 0 then 1 else 0
-            _ => v
+        if n.s != "-" and n.s != "~" and n.s != "!" and n.s != "+"
+            return none
+        a := self.cev_as(n.a)?
+        if n.s == "!"
+            return (if a.0 == 0 then 1 else 0, self.t_bool())
+        t := self.promote(a.1)
+        v := match n.s
+            "-" => a.0.wrapping_neg()
+            "~" => a.0.bit_not()
+            _ => a.0
+        return (self.fit(v, t), t)
     if n.k == E_BIN
-        a := self.cev(n.a)?
-        b := self.cev(n.b)?
-        return pp_apply(n.s, a, b)
+        a := self.cev_as(n.a)?
+        b := self.cev_as(n.b)?
+        return self.cev_apply(n.s, a, b)
     if n.k == E_TERN
-        c := self.cev(n.a)?
-        return if c != 0 then self.cev(n.b) else self.cev(n.c)
+        c := self.cev_as(n.a)?
+        a := self.cev_as(n.b)?
+        b := self.cev_as(n.c)?
+        t := if a.1 == b.1 then a.1 else self.common(a.1, b.1)
+        return (self.fit(if c.0 != 0 then a.0 else b.0, t), t)
     if n.k == E_SIZEOF
-        return self.size_of(self.resolve(n.a))
+        return (self.size_of(self.resolve(n.a)), self.u64())
     if n.k == E_CTOR or n.k == E_CAST
         k := if n.k == E_CAST then n.b else (if n.kids.len() == 1 then n.kids[0] else -1)
         if k < 0
             return none
-        return self.cev(k)
+        v := self.cev_as(k)?
+        t := self.resolve(n.a)
+        if self.tys[t].k != TY_INT and self.tys[t].k != TY_BOOL
+            return none
+        return (self.fit(v.0, t), t)
     none
+
+## `a op b` for two constants and their types, or none where C leaves it undefined or a number above the largest `long`
+## would have to be divided, shifted down or compared.
+fn Lw.cev_apply(mut self, op str, a (int, int), b (int, int))(int, int)?
+    if op == "&&"
+        return (if a.0 != 0 and b.0 != 0 then 1 else 0, self.t_bool())
+    if op == "||"
+        return (if a.0 != 0 or b.0 != 0 then 1 else 0, self.t_bool())
+    shift := op == "<<" or op == ">>"
+    t := if shift then self.promote(a.1) else self.common(a.1, b.1)
+    x := self.fit(a.0, t)
+    y := if shift then b.0 else self.fit(b.0, t)
+    ty := self.tys[t]
+    if shift and (y < 0 or y >= ty.bits)
+        return none
+    if (op == "/" or op == "%") and y == 0
+        return none
+    high := not ty.sgn and (x < 0 or y < 0)
+    if high and not ["+", "-", "*", "&", "|", "^", "==", "!=", "<<"].contains(op)
+        return none
+    v := pp_apply(op, x, y)
+    if ["==", "!=", "<", ">", "<=", ">="].contains(op)
+        return (v, self.t_bool())
+    (self.fit(v, t), t)
 
 ## True when evaluating `i` reads no memory through a pointer or an index, calls nothing but arithmetic and assigns
 ## nothing: both arms of `?:` may then be evaluated.
@@ -2225,6 +2294,9 @@ fn Lw.expr(mut self, i int) Val
     if k == E_INDEX or k == E_MEMBER
         if k == E_MEMBER and self.is_vec_expr(n.a)
             v := self.expr(n.a)
+            vt := self.tys[v.ty]
+            if vt.k == TY_STRUCT
+                return self.field(v, vt.name, n.s)
             return self.swizzle(v, self.comps(n.s))
         if k == E_INDEX
             base := self.expr_type_hint(n.a)
@@ -2264,7 +2336,14 @@ fn Lw.expr_type_hint(mut self, i int) int
         if s.k == SY_VAL
             return if self.tys[s.val.ty].k == TY_VEC then 1 else 0
         return 0
-    if n.k == E_CALL or n.k == E_CTOR or n.k == E_BIN or n.k == E_ASTYPE or n.k == E_CAST
+    if n.k == E_CALL
+        or n.k == E_CTOR
+        or n.k == E_BIN
+        or n.k == E_ASTYPE
+        or n.k == E_CAST
+        or n.k == E_TERN
+        return 1
+    if n.k == E_MEMBER and self.is_vec_expr(n.a)
         return 1
     0
 
@@ -2281,7 +2360,7 @@ fn Lw.is_vec_expr(mut self, i int) bool
     if n.k == E_ID
         s := self.lookup(n.s) else return false
         return s.k == SY_VAL
-    false
+    n.k == E_MEMBER and self.is_vec_expr(n.a)
 
 ## The lanes `.xyzw` or `.rgba` name.
 fn Lw.comps(mut self, s str) List[int]
@@ -2324,18 +2403,22 @@ fn Lw.literal(mut self, s str) Val
     r := parse_int(s) else
         self.fail("the number `{s}` is not one")
         return Val(id: 0, ty: self.i32())
-    v := r.0
-    mut kind := r.1
+    t := self.literal_type(s, r.0, r.1)
+    Val(id: self.cint(t, r.0), ty: t)
+
+## The type of the integer literal `s`, whose value and suffix kind `parse_int` gave.
+fn Lw.literal_type(mut self, s str, v int, suffix int) int
+    is_hex := s.starts_with("0x") or s.starts_with("0X")
+    mut kind := suffix
     if kind == 0 and (v > 2147483647 or v < 0)
         kind = if is_hex and v <= 4294967295 and v >= 0 then 1 else 2
     if kind == 1 and (v > 4294967295 or v < 0)
         kind = 3
-    t := match kind
+    match kind
         0 => self.i32()
         1 => self.u32()
         2 => self.i64()
         _ => self.u64()
-    Val(id: self.cint(t, v), ty: t)
 
 fn Lw.name_value(mut self, name str) Val
     if s := self.lookup(name)
@@ -2681,13 +2764,17 @@ fn Lw.arith(mut self, op str, l Val, r Val) Val
         "-" => 130
         "*" => 132
         "/" => if sg then 135 else 134
-        "%" => if sg then 138 else 137
+        "%" => 137
         "&" => 199
         "|" => 197
         "^" => 198
         _ => 0
     if code == 0
         return self.fail("the operator `{op}`")
+    if op == "%" and sg
+        # Vulkan leaves OpSRem undefined for a negative number (without VK_KHR_maintenance8), and division defined.
+        q := self.r(135, t, [lv.id, rv.id])
+        return Val(id: self.r(130, t, [lv.id, self.r(132, t, [q, rv.id])]), ty: t)
     Val(id: self.r(code, t, [lv.id, rv.id]), ty: t)
 
 fn Lw.unary_neg(mut self, v Val) Val
@@ -2745,14 +2832,25 @@ fn Lw.ternary(mut self, c int, a int, b int) Val
     self.dead = true
     self.label(then_l)
     x := self.expr(a)
-    # the result type: from the first arm (C's would look at both; the subset's arms agree)
     t := x.ty
     st := if self.is_ptr(t) and not self.is_phys(t) then self.i32() else t
     var := self.local_var(st)
     self.emit(62, [var, x.id])
     self.branch(merge)
     self.label(else_l)
-    y := self.convert(self.expr(b), t)
+    own := self.expr(b)
+    # The result has the type C gives both arms together, known only now: when that isn't the first arm's, each arm keeps
+    # its own variable, and the one taken is converted behind them.
+    both := if self.is_ptr(t) or own.ty == t then t else self.common(t, own.ty)
+    if both != t
+        other := self.local_var(own.ty)
+        self.emit(62, [other, own.id])
+        self.branch(merge)
+        self.label(merge)
+        xv := self.convert(Val(id: self.r(61, t, [var]), ty: t), both)
+        yv := self.convert(Val(id: self.r(61, own.ty, [other]), ty: own.ty), both)
+        return Val(id: self.r(169, both, [cv.id, xv.id, yv.id]), ty: both)
+    y := self.convert(own, t)
     self.emit(62, [var, y.id])
     self.branch(merge)
     self.label(merge)
@@ -3020,7 +3118,7 @@ fn Lw.inline(mut self, name str, defs List[FnDef], args List[int]) Val
             self.tmpl.pop()
             # A constant integer argument the body never assigns is that constant in the body (loop bounds unroll).
             if self.tys[t].k == TY_INT and not self.assigns(def.body, prm.name)
-                if kv := self.kev(arg)
+                if kv := self.kev(arg, t)
                     syms.push(Sym(
                         k: SY_VAL,
                         val: Val(id: self.cint(t, kv), ty: t),
@@ -3830,7 +3928,7 @@ fn Lw.decl(mut self, n Node, rest List[int]?)
         # compiler folds it (`int e = 2 * i2;` in an unrolled loop): indices made from it stay constant.
         if dn.kids.len() == 0 and dn.a >= 0 and not group and self.tys[t].k == TY_INT
             if rs := rest
-                if kv := self.kev(dn.a)
+                if kv := self.kev(dn.a, t)
                     if not self.assigns_any(rs, dn.s)
                         self.bind(dn.s, Sym(
                             k: SY_VAL,
@@ -3858,7 +3956,13 @@ fn Lw.decl(mut self, n Node, rest List[int]?)
             if self.tys[t].k == TY_INT
                 if kv := self.cev(dn.a)
                     if s := self.lookup(dn.s)
-                        self.rebind(dn.s, Sym(k: s.k, lv: s.lv, val: s.val, has_k: true, konst: kv))
+                        self.rebind(dn.s, Sym(
+                            k: s.k,
+                            lv: s.lv,
+                            val: s.val,
+                            has_k: true,
+                            konst: self.fit(kv, t),
+                        ))
         elif dn.a >= 0
             self.init_list(li, t, dn.a)
 
@@ -4003,19 +4107,24 @@ fn Lw.unroll(mut self, n Node) bool
     t := self.resolve(dn.b)
     if self.tys[t].k != TY_INT
         return false
-    a := self.kev(dn.a) else return false
+    a := self.kev(dn.a, t) else return false
     cn := self.p.nodes[n.b]
     if cn.k != E_BIN or self.p.nodes[cn.a].k != E_ID or self.p.nodes[cn.a].s != name
         return false
     if cn.s != "<" and cn.s != "<=" and cn.s != "!="
         return false
-    b := self.kev(cn.b) else return false
+    end := self.kev_as(cn.b) else return false
+    # The test is done in the type C gives both sides, in which a negative counter or end would be a large one.
+    both := self.common(t, end.1)
+    b := self.fit(end.0, both)
+    if not self.is_signed(both) and (a < 0 or b < 0)
+        return false
     sn := self.p.nodes[n.c]
     mut step := 0
     if (sn.k == E_POST or sn.k == E_UN) and sn.s == "++" and self.is_name(sn.a, name)
         step = 1
     elif sn.k == E_ASSIGN and sn.s == "+=" and self.is_name(sn.a, name)
-        step = self.kev(sn.b) else return false
+        step = self.kev(sn.b, t) else return false
     if step <= 0
         return false
     mut vals := List[int]()
