@@ -1456,7 +1456,10 @@ host stretches the small frame over the canvas. A view the program presents
 to a window of its own (std.gfx3d.9) is enlarged by the GPU's own passes
 (std.gfx3d.99). A picture read with `render` or `render_to` has the size asked
 for and is never enlarged. `AIL_3D_METALFX=0` has Metal enlarge with its own
-passes (std.gfx3d.99) in place of MetalFX, for comparison. *(ADR 1737, ADR 1810)*
+passes (std.gfx3d.99) in place of MetalFX, for comparison. A new factor makes
+again only surfaces of the scene's own size: those of a view that copies its
+frames, and shared ones where the renderer cannot enlarge. *(ADR 1737, ADR 1810,
+ADR 1905)*
 
 **std.gfx3d.99** — Enlarging and sharpening the finished frame, each one pass
 over it, with no data from other frames. `soft.enlarged(px, sw, sh, w, h)`
