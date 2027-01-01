@@ -27,6 +27,8 @@ $env:AIL_ROOT = (Fwd $root)
 # Windows PowerShell 5.1 doesn't define $IsLinux/$IsMacOS, so they read as false there.
 $onWindows = -not ($IsLinux -or $IsMacOS)
 $exe = if ($onWindows) { '.exe' } else { '' }
+# Not New-TemporaryFile: a 5.1 that `ail.cmd` starts inside PowerShell 7 inherits its module path and can't load that command.
+function New-TempFile { [IO.FileInfo][IO.Path]::GetTempFileName() }
 function Fail([string]$message) {
     [Console]::Error.WriteLine("ail: $message")
     exit 2
@@ -71,6 +73,15 @@ function Split-Budget($list, [switch]$DropDiff) {
 
 # `ail` and `ail.cmd` send a lone `-` as this word, because `powershell -File` refuses a `-` before the script runs.
 $args = @($args | ForEach-Object { if ("$_" -clike '*--ail-lone-dash*') { "$_".Replace('--ail-lone-dash', '-') } else { $_ } })
+# tool.help.1: `check`, `run`, `test` or `build` alone means the package in this directory (the one with `ail.pkg`), as in ./ail.
+if ($args.Count -eq 1 -and "$($args[0])" -cin 'check', 'run', 'test', 'build') {
+    $word = "$($args[0])"
+    if (Test-Path -LiteralPath 'ail.pkg' -PathType Leaf) { $args = @($word, '.') }
+    else {
+        [Console]::Error.WriteLine("usage: ail $word FILE|DIR   (this directory has no ail.pkg, so name the program; ``ail help $word`` shows the options)")
+        exit 2
+    }
+}
 $cmd = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
 # A path that exists is handed on with forward slashes (see Fwd).
 $rest = @($args | Select-Object -Skip 1 | ForEach-Object { if ("$_" -and (Test-Path -LiteralPath "$_" -ErrorAction SilentlyContinue)) { Fwd "$_" } else { $_ } })
@@ -292,14 +303,18 @@ if ($route) {
     $srcFile = Join-Path $nativeDir 'ail.src'
     $srcNow = ''
     function Src-Stamp {
-        $lines = Get-ChildItem -Recurse -File -Filter *.ail -Path (Join-Path $root 'compiler'), (Join-Path $root 'std') -ErrorAction SilentlyContinue |
+        # Ordinal order: PowerShell 7 and Windows PowerShell 5.1 sort `-`, `_` and case by different rules, and one installation
+        # is started from both (`ail test` in PowerShell 7 starts `ail.cmd`, which is 5.1).
+        [string[]]$lines = @(Get-ChildItem -Recurse -File -Filter *.ail -Path (Join-Path $root 'compiler'), (Join-Path $root 'std') -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -notlike '.*' } |
-            Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($root.Length))|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }
+            ForEach-Object { "$($_.FullName.Substring($root.Length))|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" })
+        [Array]::Sort($lines, [StringComparer]::Ordinal)
         $sha = [System.Security.Cryptography.SHA256]::Create()
         $bytes = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
         ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join ''
     }
-    if ($env:AIL_NATIVE_FRESH -ne '1') {
+    # A ready-built release (tools\release\RELEASE, ADR 1898) has its CLI and its sources from one build: nothing to compare.
+    if ($env:AIL_NATIVE_FRESH -ne '1' -and -not (Test-Path -LiteralPath (Join-Path $root 'tools\release\RELEASE'))) {
         $srcNow = Src-Stamp
         if (Test-Path $srcFile) {
             if ($srcNow -ne (Get-Content $srcFile -TotalCount 1)) { $stale = $true }
@@ -512,17 +527,17 @@ if ($route) {
             }
             # eff.allow.10: with no `--allow`, the scopes of the package's `caps` lines become the run's policy.
             $policyFile = $null
-            if (-not $allowList) { $policyFile = New-TemporaryFile; $checkOpts += @('--policy-out', $policyFile.FullName) }
+            if (-not $allowList) { $policyFile = New-TempFile; $checkOpts += @('--policy-out', $policyFile.FullName) }
             # A warning on standard error is not an error of this script (see 'check').
             $ErrorActionPreference = 'Continue'
             & $native check-program @checkOpts $runFile
             $ErrorActionPreference = 'Stop'
             if ($LASTEXITCODE -ne 0) { if ($policyFile) { Remove-Item -Force $policyFile }; exit $LASTEXITCODE }
             if ($policyFile) { $allowList = "$(Get-Content -Raw $policyFile)".Trim(); Remove-Item -Force $policyFile }
-            $errFile = New-TemporaryFile
+            $errFile = New-TempFile
             # Start-Process with file redirection: PowerShell never wraps the child's stderr in error records,
             # so nothing on it can stop the script under 'Stop' (a `2>` redirection does, even with 'Continue').
-            $outFile = New-TemporaryFile
+            $outFile = New-TempFile
             $q = { param($t) '"' + ("$t" -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }
             $prepArgs = (@('prepare') + @($runOpts) + @($runFile) | ForEach-Object { & $q $_ }) -join ' '
             $pp = Start-Process -FilePath $native -ArgumentList $prepArgs -NoNewWindow -PassThru -RedirectStandardOutput $outFile.FullName -RedirectStandardError $errFile.FullName

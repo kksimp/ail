@@ -70,6 +70,28 @@ fn source() str
     ]
     lines.join("\n")
 
+## Metal's `round` takes a half away from zero (GLSL leaves it to the driver), and a `float` made a `half` and back is
+## rounded to half precision on the way.
+fn rounding_source() str
+    lines := [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "kernel void halves(device const float *x [[buffer(0)]], device float *o [[buffer(1)]], uint i [[thread_position_in_grid]]) \{",
+        "    o[4 * i] = round(x[i]);",
+        "    o[4 * i + 1] = float(half(x[i] / 7.0f));",
+        "    o[4 * i + 2] = float(round(half(x[i])));",
+        "    half d = half(x[i] / 7.0f);",
+        "    o[4 * i + 3] = float(d);",
+        "}",
+    ]
+    lines.join("\n")
+
+## `x` rounded to half precision.
+fn as_half(x float) float
+    mut b := List[u8]()
+    b.push_f16_le(x)
+    bytes.from_list(b).f16_le(0)
+
 ## `precise::divide` and `precise::sqrt` are correctly rounded in f32 on every host (Metal promises it; the translation
 ## makes them so on Vulkan, std.gpu.61).
 fn exact_source() str
@@ -210,6 +232,30 @@ fn main() ! gpu.GpuError
                     want += ((((r * 8 + k) * 5) % 9).to_float() - 4.0) * bv[c * 8 + k]
                 if cv[r * 8 + c] != 2.0 * want
                     bad += 1
+    # Halves of exact halves for `round`; then values whose sevenths are inexact as halves, subnormal halves (about
+    # 1e-6, 3e-5 and -6e-8) and one past the largest half.
+    rv := [
+        0.5, 1.5, 2.5, -0.5, -1.5, -2.5, -100.5, 0.25, -0.75, 63.5, 7.0, 1000.5, 0.000007, 0.00021,
+        -0.00000042, 490000.0,
+    ]
+    rb := dev.buffer(4 * rv.len())?
+    rb.write_f32(rv)
+    ro := dev.buffer(16 * rv.len())?
+    dev.run_all([gpu.Job(
+        p: dev.pipeline(rounding_source(), "halves")?,
+        bufs: [rb, ro],
+        consts: [],
+        n: rv.len(),
+    )])?
+    got_r := ro.read_f32(4 * rv.len())
+    for i in 0..rv.len()
+        v := rv[i].to_f32().to_float()
+        seventh := as_half((v.to_f32() / 7.0.to_f32()).to_float())
+        if got_r[4 * i] != v.round()
+            or got_r[4 * i + 1] != seventh
+            or got_r[4 * i + 2] != as_half(v).round()
+            or got_r[4 * i + 3] != seventh
+            bad += 1
     # correctly rounded `precise::divide` and `precise::sqrt`: f64 results rounded once more to f32 are the f32 ones. The
     # second half of the operands have exponents from -116 to 125 with a normal quotient (a SwiGLU gate of -87 divides by 6e37).
     ne := 8192

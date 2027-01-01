@@ -57,6 +57,9 @@ pub struct TokenCfg
     ## ALiBi: each head's slope, its scores plus the slope times minus the distance to the query, before the cap and the
     ## window; empty for none (std.gpu.65).
     pub alibi List[float] = []
+    ## The numbers of a q or k head that turn together are `2 j` and `2 j + 1`, the row order of GGUF files of the Llama
+    ## family, not `j` and `j + hd / 2` (std.gpu.46): such a file's q and k run from its own pages.
+    pub pairs bool = false
 
 ## Rows of a matrix as the model file holds them: `rows` rows of packed 4-bit weights (`cols / 2` bytes each) with the
 ## scale and bias of each group (`rows * cols / group` two-byte numbers each), and the bias of the output (empty for none).
@@ -635,7 +638,6 @@ pub fn open_decoder(
     for _l in 0..cfg.layers
         kcs.push(dev.buffer(2 * cfg.maxn * w)?)
         vcs.push(dev.buffer(2 * cfg.maxn * w)?)
-    nb := (cfg.maxn + 15) / 16
     half := cfg.hd / 2
     k32 := layer.open32(dev)?
     Decoder(
@@ -651,8 +653,7 @@ pub fn open_decoder(
         x: dev.buffer(4 * cfg.dim)?,
         x2: dev.buffer(4 * cfg.dim)?,
         qkv: dev.buffer(4 * (cfg.dim.max(cfg.nh * cfg.hd) + 2 * w))?,
-        # `attn_split_h`'s 16 parts of `hd + 4` floats a head are more than the scores and blocks of a short cache
-        scratch: dev.buffer(4 * cfg.nh * (cfg.maxn + cfg.hd * nb).max(16 * (cfg.hd + 4)))?,
+        scratch: dev.buffer(step_scratch(cfg))?,
         gu: dev.buffer(8 * cfg.ffn)?,
         logits: dev.buffer(4 * cfg.vocab)?,
         tok: dev.buffer(8)?,
@@ -669,6 +670,60 @@ pub fn open_decoder(
         opt: if plain_of(cfg, layers, head) then [] else [open_opt(dev, cfg, layers, head)?],
         dec: dec_attn(dev, cfg)?,
     )
+
+## Makes the caches hold `maxn` positions, more than now, and keeps what the first `keep` hold (std.gpu.46). The buffers
+## are replaced one at a time, so only one is there twice; where the device has no memory for the next one the decoder stays
+## good for the positions it had. Other copies of this `Decoder` (a `Prefiller`'s, `Prefiller.grow`) are not used afterwards.
+pub fn Decoder.grow(mut self, maxn int, keep int) ! gpu.GpuError
+    c := self.cfg
+    assert(maxn > c.maxn, "std.gpu.46: the caches grow")
+    assert(keep >= 0 and keep <= c.maxn, "std.gpu.46: the positions kept are inside the caches")
+    # the command buffers encoded for the next token name the old buffers
+    self.ahead = ref Ahead(opts: [], preps: [])
+    row := 2 * c.nkv * c.hd
+    for li in 0..self.kcs.len()
+        self.kcs[li] = longer(self.dev, self.kcs[li], maxn * row, keep * row)?
+        self.vcs[li] = longer(self.dev, self.vcs[li], maxn * row, keep * row)?
+    mut big := c
+    big.maxn = maxn
+    self.scratch = longer(self.dev, self.scratch, step_scratch(big), 0)?
+    if dec_room(c) < DEC_PARTS or (env.get("AIL_GPU_DEC_SHAPE") else "") != ""
+        # the kernels name the most parts, which the old scratch held fewer of
+        self.dec = dec_attn(self.dev, big)?
+    self.cfg = big
+
+## The decoder of a model with the layers `ls` alone, in that order, and the same norm and head (std.gpu.46): the same kernels,
+## matrices, scratch and, for those layers, caches, so it makes nothing and its steps write this decoder's caches and logits.
+pub fn Decoder.only(self, ls List[int]) Decoder
+    assert(
+        ls.len() > 0 and ls.all(|l| l >= 0 and l < self.cfg.layers),
+        "std.gpu.46: layers of the decoder",
+    )
+    mut d := self
+    d.cfg.layers = ls.len()
+    d.layers = [self.layers[l] for l in ls]
+    d.kcs = [self.kcs[l] for l in ls]
+    d.vcs = [self.vcs[l] for l in ls]
+    d.ahead = ref Ahead(opts: [], preps: [])
+    if self.opt.len() > 0
+        d.opt[0].lo = [self.opt[0].lo[l] for l in ls]
+    d
+
+## A buffer of at least `size` bytes that starts with the first `keep` of `b`: `b` where it is as large, else a new one, and `b`
+## is given back.
+fn longer(dev gpu.Device, b gpu.Buffer, size int, keep int) gpu.Buffer ! gpu.GpuError
+    if b.size() >= size
+        return b
+    out := dev.buffer(size)?
+    if keep > 0
+        out.put_range(0, b.take(keep), 0, keep)
+    b.discard()
+    out
+
+## The bytes of a step's scratch: the scores and blocks of each head, or `attn_split_h`'s 16 parts of `hd + 4` numbers, which
+## are more with short caches.
+fn step_scratch(c TokenCfg) int
+    4 * c.nh * (c.maxn + c.hd * ((c.maxn + 15) / 16)).max(16 * (c.hd + 4))
 
 ## The position from which `Decoder.step` takes `STEP_DEC` (std.gpu.50); `AIL_GPU_DEC_ATTN=N` sets it, 0 turns it off.
 pub STEP_DEC_FROM := 1024
@@ -688,7 +743,7 @@ fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
     if rep < 1 or rep > 16 or rep * c.nkv != c.nh
         return List[DecAttn]()
     sh := (env.get("AIL_GPU_DEC_SHAPE") else "").split(" ")
-    mut nc := 32
+    mut nc := DEC_PARTS
     mut nsg := 2
     mut u := 4
     mut minr := 16
@@ -697,8 +752,7 @@ fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
         nsg = sh[1].to_int() else nsg
         u = sh[2].to_int() else u
         minr = sh[3].to_int() else minr
-    # the parts, `nh * nc * (hd + 4)` floats, in the scratch of `nh * (maxn + hd * ceil(maxn / 16))`
-    nc = nc.min((c.maxn + c.hd * ((c.maxn + 15) / 16)) / (c.hd + 4)).min(64).max(1)
+    nc = nc.min(dec_room(c)).min(64).max(1)
     nsg = nsg.max(1)
     if sh.len() == 5 and sh[4] == "mat" and h4 >= 2 and h4 <= 32 and rep <= 8
         nsg = nsg.min(32).min(nc)
@@ -734,6 +788,13 @@ fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
         per: rep * nsg * 32,
         from: from,
     )]
+
+## The most parts a KV head of `dec_attn` by default.
+DEC_PARTS := 32
+
+## The parts of `hd + 4` numbers a head that a step's scratch of `maxn + hd * ceil(maxn / 16)` numbers holds.
+fn dec_room(c TokenCfg) int
+    (c.maxn + c.hd * ((c.maxn + 15) / 16)) / (c.hd + 4)
 
 ## Whether the decoder is the plain one `step` runs (std.gpu.46): no model option of std.gpu.62 and `nh * hd` equal to `dim`.
 ## A model that is not runs its tokens through `open_prefiller` and `Prefiller.run`, one or more at a time.
@@ -894,6 +955,7 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
             c.hd,
             pos,
             l.qkv.has_bias,
+            pairs: c.pairs,
         ))
         rest := o.pf.attn(
             self.qkv,
@@ -1492,7 +1554,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
             jobs.push(gpu.Job(
                 p: self.gemv[14],
                 bufs: [self.qkv, self.cs, self.sn, kc, vc, l.qkv.bias, self.posb],
-                consts: [c.hd, c.nh, c.nkv * c.hd, if l.qkv.has_bias then 1 else 0],
+                consts: [c.hd, c.nh, c.nkv * c.hd, layer.rope_flags(l.qkv.has_bias, c.pairs)],
                 n: (c.nh + c.nkv) * (c.hd / 2),
             ))
             if dec
@@ -1525,6 +1587,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 c.hd,
                 pos,
                 l.qkv.has_bias,
+                pairs: c.pairs,
             ))
         if dec and not ap
             jobs.extend(decj(kc, vc, pa.xf))
@@ -2001,7 +2064,6 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
     qd := c.nh * c.hd
     assert(qd % c.group == 0, "std.gpu.62: nh * hd is a multiple of the group")
     stride := qd + 2 * w
-    nb := (c.maxn + 15) / 16
     groups := c.dim / c.group
     fgroups := c.ffn / c.group
     big := c.ffn.max(c.dim).max(qd)
@@ -2037,7 +2099,7 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         h: dev.buffer(4 * nmax * c.dim)?,
         h2: dev.buffer(4 * nmax * c.dim)?,
         qkv: dev.buffer(4 * nmax * stride)?,
-        scratch: dev.buffer(4 * sub * c.nh * (c.maxn + c.hd * nb))?,
+        scratch: dev.buffer(4 * c.nh * pass_room(c, sub, opts.is_empty()))?,
         att: dev.buffer(4 * nmax * qd)?,
         ov: dev.buffer(4 * nmax * c.dim)?,
         x2: dev.buffer(4 * nmax * c.dim)?,
@@ -2075,6 +2137,74 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
     )
     pf.mx_warm()?
     pf
+
+## `Decoder.grow` for the prefiller's decoder and its own scratch (std.gpu.51), after the passes submitted. `self.dec` is then the
+## decoder to step with.
+pub fn Prefiller.grow(mut self, maxn int, keep int) ! gpu.GpuError
+    self.finish()?
+    c := self.dec.cfg
+    mut big := c
+    big.maxn = maxn
+    self.scratch = longer(
+        self.dec.dev,
+        self.scratch,
+        4 * c.nh * pass_room(big, self.sub(), self.opts.is_empty()),
+        0,
+    )?
+    self.dec.grow(maxn, keep)?
+
+## Makes the prefiller take batches of `nmax` tokens, more than now (std.gpu.51), after the passes submitted: one opened for
+## `PREFILL_SUB` tokens holds little until a long prompt comes. Not for a model with experts. After a `GpuError` it is good for
+## the batches it took before.
+pub fn Prefiller.widen(mut self, nmax int) ! gpu.GpuError
+    assert(
+        nmax > self.nmax and nmax <= PREFILL_MAX,
+        "std.gpu.51: a prefiller is widened to at most PREFILL_MAX tokens",
+    )
+    assert(
+        self.nmax >= PREFILL_SUB and self.moe.is_empty(),
+        "std.gpu.51: a prefiller of PREFILL_SUB tokens or more, without experts, is widened",
+    )
+    self.finish()?
+    c := self.dec.cfg
+    dev := self.dec.dev
+    self.x = longer(dev, self.x, 4 * nmax * c.dim, 0)?
+    self.h = longer(dev, self.h, 4 * nmax * c.dim, 0)?
+    self.h2 = longer(dev, self.h2, 4 * nmax * c.dim, 0)?
+    self.ov = longer(dev, self.ov, 4 * nmax * c.dim, 0)?
+    self.x2 = longer(dev, self.x2, 4 * nmax * c.dim, 0)?
+    self.dn = longer(dev, self.dn, 4 * nmax * c.dim, 0)?
+    self.x_alt = longer(dev, self.x_alt, 4 * nmax * c.dim, 0)?
+    self.qkv = longer(dev, self.qkv, 4 * nmax * (c.nh * c.hd + 2 * c.nkv * c.hd), 0)?
+    self.att = longer(dev, self.att, 4 * nmax * c.nh * c.hd, 0)?
+    self.gu = longer(dev, self.gu, 8 * nmax * c.ffn, 0)?
+    self.a = longer(dev, self.a, 4 * nmax * c.ffn, 0)?
+    self.cs = longer(dev, self.cs, 2 * nmax * c.hd, 0)?
+    self.sn = longer(dev, self.sn, 2 * nmax * c.hd, 0)?
+    self.cs2 = longer(dev, self.cs2, 2 * nmax * c.hd, 0)?
+    self.sn2 = longer(dev, self.sn2, 2 * nmax * c.hd, 0)?
+    self.cs_alt = longer(dev, self.cs_alt, 2 * nmax * c.hd, 0)?
+    self.sn_alt = longer(dev, self.sn_alt, 2 * nmax * c.hd, 0)?
+    self.cs2_alt = longer(dev, self.cs2_alt, 2 * nmax * c.hd, 0)?
+    self.sn2_alt = longer(dev, self.sn2_alt, 2 * nmax * c.hd, 0)?
+    self.nmax = nmax
+    self.mx_warm()?
+
+## The `f32` numbers of a pass's attention scratch for each query head: for `sub` tokens the scores and the blocks of
+## std.gpu.32 to std.gpu.34 over every position, or where every batch takes the attention in parts (`parts_only`) the parts
+## of the split attention, `hd + 4` numbers each, which the flash attentions' are within.
+fn pass_room(c TokenCfg, sub int, plain bool) int
+    if plain and parts_only(c)
+        return sub * (c.hd + 4) * ((c.maxn + 255) / 256).max(16)
+    sub * (c.maxn + c.hd * ((c.maxn + 15) / 16))
+
+fn Prefiller.room(self) int
+    pass_room(self.dec.cfg, self.sub(), self.opts.is_empty())
+
+## Whether a model with no options takes `tree_ok`'s attentions at every position.
+fn parts_only(c TokenCfg) bool
+    hd4 := c.hd / 4
+    c.planes < 0 and c.hd % 4 == 0 and hd4 <= 32 and 512 % hd4 == 0
 
 ## Whether the batched products run on the matrix units, and with how many simdgroups a threadgroup: from 4 tokens up (the M2
 ## measured it slower at 1 and 2, equal at 4, 1.5x at 16) over groups of 64, 4 simdgroups. `AIL_GPU_MMA=N` overrides: `0` never,
@@ -2440,31 +2570,21 @@ fn Prefiller.mx_knob(self, m QMat) str
     if own != "" then own else env.get("AIL_GPU_GEMM_MX") else ""
 
 ## The runs a `gemm_mx` product of `m` by `ntok` tokens is made in (std.gpu.55), each a job. With no knob set (`mx_knob`) whole
-## tiles of 64 tokens, then what is left: in tiles of 64 for more than 48 tokens, else one of 32 for more than 16 and one of 16 for
-## the last 16, so a tile multiplies few tokens that are not there (a 1.5B Q4_K_M on an M2 read 75 tokens at 410 a second in two
-## tiles of 64, at 481 in three of 32). `AIL_GPU_MX_SPLIT=32` never takes the tile of 16, `AIL_GPU_MX_SPLIT=0` one run alone,
-## as a knob does: 32 tokens a tile up to 32, else 64.
+## tiles of 64 tokens, then what is left: more than 32 tokens in a tile of 64 too, more than 16 in one of 32, else one of 16, so a
+## tile multiplies few tokens that are not there (a 1.5B Q4_K_M on an M2 read 75 tokens at 408 a second in two tiles of 64, at 500
+## so). 33 to 48 tokens in a tile of 32 and one of 16 were 3 to 10% slower than one of 64. `AIL_GPU_MX_SPLIT=32` never takes the
+## tile of 16, `AIL_GPU_MX_SPLIT=0` one run alone, as a knob does: 32 tokens a tile up to 32, else 64.
 fn Prefiller.mx_runs(self, m QMat, ntok int) List[MxRun]
     split := env.get("AIL_GPU_MX_SPLIT") else ""
     if split == "0" or self.mx_knob(m) != ""
         return [MxRun(at: 0, n: ntok, bm: if ntok > 32 then MX_TILE else 32)]
-    least := if split == "32" then 32 else 16
-    mut runs := List[MxRun]()
-    mut left := ntok % MX_TILE
-    # what is left fills a tile of 64, or nearly
-    if left > 32 + least % 32
-        left = 0
-    mut at := ntok - left
-    if at > 0
-        runs.push(MxRun(at: 0, n: at, bm: MX_TILE))
-    if left > least
-        n := left.min(32)
-        runs.push(MxRun(at: at, n: n, bm: 32))
-        at += n
-        left -= n
-    if left > 0
-        runs.push(MxRun(at: at, n: left, bm: least))
-    runs
+    left := ntok % MX_TILE
+    if left == 0 or left > 32
+        return [MxRun(at: 0, n: ntok, bm: MX_TILE)]
+    last := MxRun(at: ntok - left, n: left, bm: if left <= 16 and split != "32" then 16 else 32)
+    if last.at == 0
+        return [last]
+    [MxRun(at: 0, n: last.at, bm: MX_TILE), last]
 
 ## The `gemm_mx` shape of a product of `m` with tiles of `bm` tokens (std.gpu.55): the knob's (`mx_knob`) when one is set. Unset,
 ## `bm` 64 32 hmma with no loads ahead of the products, for 16 tokens with the SIMD groups side by side along the rows (wm1): a
@@ -3259,8 +3379,8 @@ fn Prefiller.attn_flash_jobs(
     tgs := c.nkv * ntg
     knob := (env.get("AIL_GPU_FLASH_PARTS") else "0").to_int() else 0
     mut want := if knob > 0 then knob else ((FLASH_TGS + tgs - 1) / tgs).min((n + FLASH_PART - 1) / FLASH_PART)
-    # the parts fit the scratch (`ntok * nh` heads of `nc * (hd + 4)` floats) and hold one block at least
-    room := self.nmax * (c.maxn + c.hd * ((c.maxn + 15) / 16)) / (ntok * (c.hd + 4))
+    # the parts fit the scratch (`room`: `ntok` tokens' `nc * (hd + 4)` floats a head) and hold one block at least
+    room := self.room() / (ntok * (c.hd + 4))
     want = want.min(room).min((n + bk - 1) / bk).max(1)
     span := ((n + want - 1) / want + bk - 1) / bk * bk
     nc := (n + span - 1) / span
@@ -3323,8 +3443,8 @@ fn Prefiller.attn_fmx_jobs(
     tgs := quant.attn_flash_mx_tgs(f, ntok, c.nkv, rep, 1)
     knob := (env.get("AIL_GPU_FLASH_PARTS") else "0").to_int() else 0
     mut want := if knob > 0 then knob else ((FLASH_TGS + tgs - 1) / tgs).min((n + FLASH_PART - 1) / FLASH_PART)
-    # the parts fit the scratch (`sub()` tokens of `nh` heads of `maxn + hd * ceil(maxn / 16)` floats)
-    room := self.sub() * (c.maxn + c.hd * ((c.maxn + 15) / 16)) / (ntok * (c.hd + 4))
+    # the parts fit the scratch (`room`)
+    room := self.room() / (ntok * (c.hd + 4))
     want = want.min(room).min((n + bk - 1) / bk).max(1)
     span := ((n + want - 1) / want + bk - 1) / bk * bk
     nc := (n + span - 1) / span
@@ -3384,7 +3504,7 @@ fn Prefiller.attn_split_jobs(
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
     nc := ((pos0 + ntok + 255) / 256).max(16)
     assert(
-        ntok * nc * (c.hd + 4) <= self.sub() * (c.maxn + c.hd * ((c.maxn + 15) / 16)),
+        ntok * nc * (c.hd + 4) <= self.room(),
         "std.gpu.55: the split attention's parts fit the scratch",
     )
     entry := if tree then "attn_split_tree_tok" else "attn_split_tok"
@@ -3552,13 +3672,7 @@ pub fn Prefiller.read_logits(self) List[float] ! gpu.GpuError
 ## `hd / 4` at most 32 and dividing 512 (and so 256), no model options.
 pub fn Prefiller.tree_ok(self, pos0 int, ntok int) bool
     c := self.dec.cfg
-    hd4 := c.hd / 4
-    c.planes < 0
-        and pos0 + ntok <= c.maxn
-        and c.hd % 4 == 0
-        and hd4 <= 32
-        and 512 % hd4 == 0
-        and self.opts.is_empty()
+    parts_only(c) and pos0 + ntok <= c.maxn and self.opts.is_empty()
 
 ## `names` padded to `n` entries with `label`: the kind of every job a stage pushed (for `AIL_GPU_PREFILL_TIMING`).
 fn tagged(names List[str], n int, label str) List[str]
@@ -3808,6 +3922,7 @@ fn Prefiller.pass(
             stride,
             c.nh + c.nkv,
             ntok,
+            pairs: c.pairs,
         ))
         jobs.push(self.pf.kv_append(self.qkv, kc, vc, pos0, w, qd, stride, ntok))
         names = tagged(names, jobs.len(), "rope+kv")

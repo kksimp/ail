@@ -61,14 +61,31 @@ enum V
     Rec(ty str, fields Map[str, V])
     Nothing
 
+## The program's functions, structs (a struct's fields and their types) and constants by their full names, the
+## file each function and constant is written in, and each file's module prefix and imports.
+pub struct World
+    pub fns Map[str, ast.FnDecl]
+    pub structs Map[str, Map[str, str]]
+    pub consts Map[str, ast.Expr]
+    pub fn_file Map[str, int]
+    pub const_file Map[str, int]
+    pub prefixes List[str]
+    pub aliases List[Map[str, str]]
+
+## What the value of a list of statements is for: nothing, the function's result, or an `if` inside an expression.
+enum Use
+    Ignored
+    Result
+    Inside
+
 struct Sh
-    fns Map[str, ast.FnDecl]
-    structs Map[str, Map[str, str]]
-    consts Map[str, ast.Expr]
+    world World
     ops List[int]
     env Map[str, V]
-    ## The module prefix of the function being inlined, and the keys of the calls in progress.
-    prefix str
+    ## The names declared since the branch being run began.
+    fresh Set[str]
+    ## The file of the function being inlined, and the keys of the calls in progress.
+    file int
     stack Set[str]
     at ast.Pos
     why Why?
@@ -100,21 +117,21 @@ fn vec(ty str, names List[str], values List[V]) V
         fields[names[i]] = values[i]
     V.Rec(ty, fields)
 
-## The surface's inputs as the fields of `gfx3d.Surface`.
-fn Sh.surface(mut self) V
+## The surface's inputs as the fields of `Surface`, whose module prefix is `home`.
+fn Sh.surface(mut self, home str) V
     xyz := ["x", "y", "z"]
     u := self.input(0)
     v := self.input(1)
-    at := vec("Vec3", xyz, [self.input(2), self.input(3), self.input(4)])
-    normal := vec("Vec3", xyz, [self.input(5), self.input(6), self.input(7)])
-    color := vec("Color", ["r", "g", "b"], [self.input(8), self.input(9), self.input(10)])
+    at := vec("{home}Vec3", xyz, [self.input(2), self.input(3), self.input(4)])
+    normal := vec("{home}Vec3", xyz, [self.input(5), self.input(6), self.input(7)])
+    color := vec("{home}Color", ["r", "g", "b"], [self.input(8), self.input(9), self.input(10)])
     time := self.input(11)
     p0 := self.input(12)
     p1 := self.input(13)
     p2 := self.input(14)
     p3 := self.input(15)
     vec(
-        "Surface",
+        "{home}Surface",
         ["u", "v", "at", "normal", "color", "time", "p0", "p1", "p2", "p3"],
         [u, v, at, normal, color, time, p0, p1, p2, p3],
     )
@@ -123,40 +140,12 @@ fn last_part(name str) str
     parts := name.split(".")
     parts[parts.len() - 1]
 
-## The module prefix of the function at `key`: without its name, and its type's for a method.
-fn prefix_of(key str, f ast.FnDecl) str
-    parts := key.split(".")
-    keep := parts.len() - (if f.owner != none then 2 else 1)
-    mut out := ""
-    for i in 0..keep
-        out = "{out}{parts[i]}."
-    out
-
-## The key of the function `name` that a call in this module means: `alias.name` when qualified.
-fn Sh.find(self, alias str, name str) str?
-    want := if alias.is_empty() then "{self.prefix}{name}" else "{alias}.{name}"
-    if self.fns.contains(want)
-        return want
-    if not alias.is_empty()
-        for k in self.fns.keys()
-            if k.ends_with(".{want}")
-                return k
-    none
-
-fn Sh.find_method(self, ty str, name str) str?
-    want := "{last_part(ty)}.{name}"
-    if self.fns.contains(want)
-        return want
-    for k in self.fns.keys()
-        if k.ends_with(".{want}")
-            return k
-    none
-
-## The fields of the struct `name`, if there is one.
-fn Sh.fields_of(self, name str) Map[str, str]?
-    if f := self.structs.get(name)
-        return f
-    self.structs.get(last_part(name))
+## The full name of `name`, or of `alias.name`, in the file being read; none when no import has that name.
+fn Sh.full(self, alias str, name str) str?
+    if alias.is_empty()
+        return "{self.world.prefixes[self.file]}{name}"
+    m := self.world.aliases[self.file].get(alias)?
+    "{m}.{name}"
 
 ## ---- values
 
@@ -229,7 +218,8 @@ fn returns(stmts List[ast.Stmt]) bool
     false
 
 ## Runs `stmts` and gives the value of the function they end: what they return, or their last expression.
-fn Sh.run(mut self, stmts List[ast.Stmt]) V
+## With `use` Ignored the last statement gives nothing either.
+fn Sh.run(mut self, stmts List[ast.Stmt], use_ Use) V
     for i in 0..stmts.len()
         if self.why != none
             return V.Nothing
@@ -239,8 +229,11 @@ fn Sh.run(mut self, stmts List[ast.Stmt]) V
                 if otherwise != none
                     return self.fail(pos, "`else` after a binding")
                 self.env[name] = self.expr(value)
+                self.fresh.add(name)
             Assign(target, op, value, pos) => self.assign(target, op, value, pos)
             Return(value, pos) =>
+                if use_ != Use.Result
+                    return self.fail(pos, "`return` inside an `if` that gives a value")
                 e := value else return self.fail(pos, "`return` without a value")
                 return self.expr(e)
             For(is_par, var, pos, _, iter, body, _) =>
@@ -248,20 +241,26 @@ fn Sh.run(mut self, stmts List[ast.Stmt]) V
                     return self.fail(pos, "`par for`")
                 mut flat := self.unroll(var, iter, body, pos)
                 flat.extend(stmts[i + 1..stmts.len()])
-                return self.run(flat)
+                return self.run(flat, use_)
             Eval(e) =>
                 match e
                     If(branches, els, _, pos) =>
-                        if last
-                            return self.if_value(branches, els, pos)
+                        if last and use_ == Use.Result
+                            tail := els else return self.fail(
+                                pos,
+                                "an `if` that gives a value needs an `else`",
+                            )
+                            return self.if_return(branches, 0, tail, [], pos)
+                        if last and use_ == Use.Inside
+                            return self.if_value(branches, 0, els, use_, pos)
                         mut leaves := false
                         for br in branches
                             leaves = leaves or returns(br.body)
                         if tail := els
                             leaves = leaves or returns(tail)
-                        if leaves
+                        if leaves and use_ == Use.Result
                             return self.if_return(branches, 0, els, stmts[i + 1..stmts.len()], pos)
-                        self.if_stmt(branches, 0, els, pos)
+                        self.if_value(branches, 0, els, Use.Ignored, pos)
                     _ =>
                         v := self.expr(e)
                         if last
@@ -318,24 +317,44 @@ fn Sh.cond_of(mut self, c ast.Cond, pos ast.Pos) int
             self.fail(pos, "an `if` that binds a name")
             0
 
-## An `if` whose branches change locals: run each on a copy, then pick.
-fn Sh.if_stmt(mut self, branches List[ast.Branch], k int, els List[ast.Stmt]?, pos ast.Pos)
+## An `if` whose branches may change locals: run each on a copy, then pick the locals and, unless it is
+## Ignored, the value.
+fn Sh.if_value(
+    mut self,
+    branches List[ast.Branch],
+    k int,
+    els List[ast.Stmt]?,
+    use_ Use,
+    pos ast.Pos,
+) V
     cond := self.cond_of(branches[k].cond, pos)
     before := self.env
-    self.run(branches[k].body)
+    outer := self.fresh
+    self.fresh = Set[str]()
+    a := self.run(branches[k].body, use_)
     then_env := self.env
     self.env = before
+    mut b := V.Nothing
     if k + 1 < branches.len()
-        self.if_stmt(branches, k + 1, els, pos)
+        b = self.if_value(branches, k + 1, els, use_, pos)
     elif tail := els
-        self.run(tail)
+        b = self.run(tail, use_)
+    elif use_ != Use.Ignored
+        return self.fail(pos, "an `if` that gives a value needs an `else`")
+    if self.why != none
+        return V.Nothing
     else_env := self.env
-    mut out := before
+    mut out := Map[str, V]()
     for name in before.keys()
-        a := then_env.get(name) else before[name]
-        b := else_env.get(name) else before[name]
-        out[name] = self.pick(cond, a, b, pos)
+        # A name a branch declares is an earlier block's, which ended.
+        if self.fresh.contains(name)
+            continue
+        x := then_env.get(name) else continue
+        y := else_env.get(name) else continue
+        out[name] = self.pick(cond, x, y, pos)
     self.env = out
+    self.fresh = outer
+    if use_ == Use.Ignored then V.Nothing else self.pick(cond, a, b, pos)
 
 ## An `if` some branch of which returns: each branch carries the statements after it.
 fn Sh.if_return(
@@ -350,7 +369,7 @@ fn Sh.if_return(
     before := self.env
     mut first := branches[k].body
     first.extend(rest)
-    a := self.run(first)
+    a := self.run(first, Use.Result)
     self.env = before
     mut b := V.Nothing
     if k + 1 < branches.len()
@@ -358,16 +377,11 @@ fn Sh.if_return(
     else
         mut other := els else List[ast.Stmt]()
         other.extend(rest)
-        b = self.run(other)
+        b = self.run(other, Use.Result)
     self.env = before
     if self.why != none
         return V.Nothing
     self.pick(cond, a, b, pos)
-
-## An `if` that is the function's value, or a value itself.
-fn Sh.if_value(mut self, branches List[ast.Branch], els List[ast.Stmt]?, pos ast.Pos) V
-    tail := els else return self.fail(pos, "an `if` that gives a value needs an `else`")
-    self.if_return(branches, 0, tail, [], pos)
 
 fn Sh.assign(mut self, target ast.Expr, op ast.BinOp?, value ast.Expr, pos ast.Pos)
     mut v := self.expr(value)
@@ -379,23 +393,51 @@ fn Sh.assign(mut self, target ast.Expr, op ast.BinOp?, value ast.Expr, pos ast.P
             if o := op
                 v = self.arith(o, old, v, pos)
             self.env[n] = v
-        Member(recv, field, _) =>
-            match recv
-                Name(n, _) =>
-                    old := self.env.get(n) else
-                        self.fail(pos, "a write to `{n}`, which is not a local")
-                        return
-                    match old
-                        Rec(ty, fields) =>
-                            mut out := fields
-                            if o := op
-                                had := fields.get(field) else V.Nothing
-                                v = self.arith(o, had, v, pos)
-                            out[field] = v
-                            self.env[n] = V.Rec(ty, out)
-                        _ => self.fail(pos, "a write to a field of something that has none")
-                _ => self.fail(pos, "a write to a field of a field")
+        Member(_, _, _) =>
+            mut path := List[str]()
+            n := root(target, mut path) else
+                self.fail(pos, "a write a shader does not have")
+                return
+            old := self.env.get(n) else
+                self.fail(pos, "a write to `{n}`, which is not a local")
+                return
+            self.env[n] = self.with_field(old, path, path.len() - 1, op, v, pos)
         _ => self.fail(pos, "a write a shader does not have")
+
+## The local a write to `local.a.b` changes, and the fields on the way, the last one first.
+fn root(e ast.Expr, mut path List[str]) str?
+    match e
+        Name(n, _) => n
+        Member(recv, field, _) =>
+            path.push(field)
+            root(recv, mut path)
+        _ => none
+
+## `old` with the field that `path[..k + 1]` names, from its end, set to `v`, or changed by it.
+fn Sh.with_field(mut self, old V, path List[str], k int, op ast.BinOp?, v V, pos ast.Pos) V
+    if k < 0
+        if o := op
+            return self.arith(o, old, v, pos)
+        return v
+    match old
+        Rec(ty, fields) =>
+            had := fields.get(path[k]) else return self.fail(
+                pos,
+                "`{last_part(ty)}` has no field `{path[k]}`",
+            )
+            mut out := fields
+            out[path[k]] = self.with_field(had, path, k - 1, op, v, pos)
+            V.Rec(ty, out)
+        _ => self.fail(pos, "a write to a field of something that has none")
+
+## The value of the constant `key`, read in the file that declares it.
+fn Sh.const_value(mut self, key str) V?
+    c := self.world.consts.get(key)?
+    self.read_in(self.world.const_file.get(key) else self.file, c)
+
+## Whether `n` names a module here.
+fn Sh.is_module(self, n str) bool
+    not self.env.contains(n) and self.world.aliases[self.file].contains(n)
 
 ## ---- expressions
 
@@ -415,11 +457,20 @@ fn Sh.expr(mut self, e ast.Expr) V
             self.at = pos
             if v := self.env.get(n)
                 return v
-            if c := self.consts.get("{self.prefix}{n}")
-                return self.expr(c)
+            if c := self.const_value("{self.world.prefixes[self.file]}{n}")
+                return c
             self.fail(pos, "`{n}`, which is neither a local nor a constant")
         Member(recv, field, pos) =>
             self.at = pos
+            match recv
+                Name(n, _) =>
+                    if self.is_module(n)
+                        key := self.full(n, field) else ""
+                        return self.const_value(key) else self.fail(
+                            pos,
+                            "`{n}.{field}`, which is not a constant",
+                        )
+                _ => self.at = pos
             match self.expr(recv)
                 Rec(ty, fields) => fields.get(field) else self.fail(
                     pos,
@@ -441,7 +492,7 @@ fn Sh.expr(mut self, e ast.Expr) V
             a := self.expr(l)
             b := self.expr(r)
             self.binary(op, a, b, pos)
-        If(branches, els, _, pos) => self.if_value(branches, els, pos)
+        If(branches, els, _, pos) => self.if_value(branches, 0, els, Use.Inside, pos)
         Method(recv, name, pos, args) =>
             self.at = pos
             self.method(recv, name, args, pos)
@@ -479,6 +530,12 @@ fn Sh.compare(mut self, code int, a V, b V, swapped bool, pos ast.Pos) V
                         if swapped then y <= x else x <= y
                     return V.Flag(self.emit(OP_BOOL, if held then 1 else 0, 0, 0))
                 _ => self.fail(pos, "an `int` compared with something else")
+        Flag(x) =>
+            y := self.flag(b, pos)
+            other := self.emit(OP_NOT, y, 0, 0)
+            if code == OP_EQ
+                return V.Flag(self.emit(OP_PICK, x, y, other))
+            return V.Flag(self.emit(OP_PICK, x, other, y))
         _ => self.num(a, pos)
     x := self.num(a, pos)
     y := self.num(b, pos)
@@ -512,20 +569,22 @@ fn Sh.method(mut self, recv ast.Expr, name str, args List[ast.Arg], pos ast.Pos)
     # `module.f(..)` and `module.Type(..)`.
     match recv
         Name(n, _) =>
-            if not self.env.contains(n) and not self.consts.contains("{self.prefix}{n}")
+            if self.is_module(n)
                 return self.named(n, name, args, pos)
         _ => self.at = pos
     v := self.expr(recv)
-    mut values := [self.expr(a.value) for a in args]
     match v
         Rec(ty, _) =>
-            key := self.find_method(ty, name) else return self.fail(
-                pos,
-                "`{last_part(ty)}` has no method `{name}`",
-            )
-            mut all := [v]
-            all.extend(values)
-            self.inline(key, all, pos)
+            key := "{ty}.{name}"
+            if not self.world.fns.contains(key)
+                return self.fail(
+                    pos,
+                    "`{last_part(ty)}` has no method `{name}` that a shader can inline",
+                )
+            return self.inline(key, v, args, pos)
+        _ => self.at = pos
+    values := [self.expr(a.value) for a in args]
+    match v
         Count(n) =>
             if name == "to_float" and values.len() == 0
                 return self.constant(n.to_float())
@@ -535,15 +594,62 @@ fn Sh.method(mut self, recv ast.Expr, name str, args List[ast.Arg], pos ast.Pos)
                 if code := UNARY.get(name)
                     return V.Num(self.emit(code, x, 0, 0))
             if values.len() == 1
+                if name == "pow"
+                    return V.Num(self.power(x, self.num(values[0], pos)))
                 if code := BINARY.get(name)
                     return V.Num(self.emit(code, x, self.num(values[0], pos), 0))
             self.fail(pos, "the method `{name}` of `float`")
         _ => self.fail(pos, "the method `{name}`")
 
+## The float that operation `n` always is, if it is one.
+fn Sh.known(self, n int) float?
+    if self.ops[n * 4] != OP_CONST
+        return none
+    mut b := List[u8]()
+    b.push_u32_le(self.ops[n * 4 + 1])
+    b.f32_le(0)
+
+## `x` to the power `y`. A GPU's own `pow` takes no `x` below 0 and not 0 to the 0, so the sign is put on apart.
+fn Sh.power(mut self, x int, y int) int
+    if e := self.known(y)
+        if e == 0.0
+            return self.num(self.constant(1.0), self.at)
+        if e == 1.0
+            return x
+        if e == 2.0 or e == 3.0 or e == 4.0
+            two := self.emit(BINARY["mul"], x, x, 0)
+            if e == 2.0
+                return two
+            return self.emit(BINARY["mul"], two, if e == 3.0 then x else two, 0)
+        if e != e.floor()
+            return self.emit(BINARY["pow"], x, y, 0)
+        size := self.emit(BINARY["pow"], self.emit(UNARY["abs"], x, 0, 0), y, 0)
+        if (e * 0.5).floor() == e * 0.5
+            return size
+        zero := self.num(self.constant(0.0), self.at)
+        below := self.emit(OP_LT, x, zero, 0)
+        return self.emit(OP_SELECT, below, self.emit(UNARY["neg"], size, 0, 0), size)
+    zero := self.num(self.constant(0.0), self.at)
+    below := self.emit(OP_LT, x, zero, 0)
+    half := self.emit(BINARY["mul"], y, self.num(self.constant(0.5), self.at), 0)
+    whole := self.emit(OP_EQ, y, self.emit(UNARY["floor"], y, 0, 0), 0)
+    odd := self.emit(OP_NE, half, self.emit(UNARY["floor"], half, 0, 0), 0)
+    size := self.emit(BINARY["pow"], self.emit(UNARY["abs"], x, 0, 0), y, 0)
+    turned := self.emit(OP_SELECT, odd, self.emit(UNARY["neg"], size, 0, 0), size)
+    # Below 0 a power that is not whole is no number, as the GPU's own may be.
+    signed := self.emit(OP_SELECT, whole, turned, self.emit(BINARY["pow"], x, y, 0))
+    given := self.emit(OP_SELECT, below, signed, size)
+    flat := self.emit(OP_EQ, y, zero, 0)
+    self.emit(OP_SELECT, flat, self.num(self.constant(1.0), self.at), given)
+
 ## A call of `alias.name(..)` or `name(..)`: a struct literal or a function of the program.
 fn Sh.named(mut self, alias str, name str, args List[ast.Arg], pos ast.Pos) V
     full := if alias.is_empty() then name else "{alias}.{name}"
-    if fields := self.fields_of(full)
+    key := self.full(alias, name) else return self.fail(
+        pos,
+        "a call of `{full}`, which a shader cannot inline",
+    )
+    if fields := self.world.structs.get(key)
         mut out := Map[str, V]()
         for i in 0..args.len()
             label := if l := args[i].label then l.name else ""
@@ -552,60 +658,77 @@ fn Sh.named(mut self, alias str, name str, args List[ast.Arg], pos ast.Pos) V
             out[label] = self.expr(args[i].value)
         if out.len() != fields.len()
             return self.fail(pos, "give `{full}` every field")
-        return V.Rec(full, out)
-    key := self.find(alias, name) else return self.fail(
-        pos,
-        "a call of `{full}`, which a shader cannot inline",
-    )
-    values := [self.expr(a.value) for a in args]
-    self.inline(key, values, pos)
+        return V.Rec(key, out)
+    if not self.world.fns.contains(key)
+        return self.fail(pos, "a call of `{full}`, which a shader cannot inline")
+    self.inline(key, none, args, pos)
 
-## The body of the function at `key` with `values` as its parameters, the receiver first.
-fn Sh.inline(mut self, key str, values List[V], pos ast.Pos) V
-    f := self.fns.get(key) else return self.fail(pos, "a function without a body")
-    body := f.body else return self.fail(pos, "a function without a body")
-    if self.stack.contains(key)
-        return self.fail(pos, "`{f.name}` calls itself")
-    mut names := List[str]()
-    if f.receiver != none
-        names.push("self")
+## A call of the function at `key` with `args`, by place or by name (expr.call.3), and its receiver, if any.
+fn Sh.inline(mut self, key str, receiver V?, args List[ast.Arg], pos ast.Pos) V
+    f := self.world.fns.get(key) else return self.fail(pos, "a function without a body")
+    mut env := Map[str, V]()
+    if r := f.receiver
+        if r.mutable
+            return self.fail(pos, "`{f.name}` takes `mut self`")
+        env["self"] = receiver else return self.fail(pos, "a method called without a receiver")
+    home := self.world.fn_file.get(key) else self.file
+    for i in 0..args.len()
+        mut name := ""
+        if l := args[i].label
+            name = l.name
+        elif i < f.params.len()
+            name = f.params[i].name
+        env[name] = self.expr(args[i].value)
     for p in f.params
         if p.mutable
             return self.fail(pos, "`{f.name}` takes a `mut` parameter")
-        names.push(p.name)
-    if names.len() != values.len()
-        return self.fail(pos, "give `{f.name}` every argument")
-    before := self.env
-    prefix := self.prefix
-    mut env := Map[str, V]()
-    for i in 0..names.len()
-        env[names[i]] = values[i]
+        if not env.contains(p.name)
+            # expr.call.4: a parameter left out takes its default.
+            d := p.default else return self.fail(pos, "give `{f.name}` every argument")
+            env[p.name] = self.read_in(home, d)
+    self.body(key, f, env, home, pos)
+
+## The plain constant `e` of the file `home`.
+fn Sh.read_in(mut self, home int, e ast.Expr) V
+    file := self.file
+    env := self.env
+    self.file = home
+    self.env = Map[str, V]()
+    v := self.expr(e)
+    self.file = file
     self.env = env
-    self.prefix = prefix_of(key, f)
+    v
+
+## The body of `f`, the function at `key` in the file `home`, with its parameters in `env`.
+fn Sh.body(mut self, key str, f ast.FnDecl, env Map[str, V], home int, pos ast.Pos) V
+    stmts := f.body else return self.fail(pos, "a function without a body")
+    if self.stack.contains(key)
+        return self.fail(pos, "`{f.name}` calls itself")
+    before := self.env
+    fresh := self.fresh
+    file := self.file
+    self.env = env
+    self.fresh = Set[str]()
+    self.file = home
     self.stack.add(key)
-    out := self.run(body)
+    out := self.run(stmts, Use.Result)
     self.stack.remove(key)
     self.env = before
-    self.prefix = prefix
+    self.fresh = fresh
+    self.file = file
     out
 
-## The code of the shader `key` among `fns`, or why it has none. `structs` maps a struct's name to its fields and
-## their types, `consts` a constant's full name to its value.
-pub fn translate(
-    key str,
-    fns Map[str, ast.FnDecl],
-    structs Map[str, Map[str, str]],
-    consts Map[str, ast.Expr],
-)(List[int], Why?)
+## The code of the shader `key` of `world`, or why it has none. `home` is the module prefix of `Surface`.
+pub fn translate(key str, world World, home str)(List[int], Why?)
     start := ast.Pos(line: 0, col: 0)
-    f := fns.get(key) else return (List[int](), Why(pos: start, text: "it is not a function of the program"))
+    f := world.fns.get(key) else return (List[int](), Why(pos: start, text: "it is not a function of the program"))
+    file := world.fn_file.get(key) else 0
     mut sh := Sh(
-        fns: fns,
-        structs: structs,
-        consts: consts,
+        world: world,
         ops: [],
         env: Map[str, V](),
-        prefix: prefix_of(key, f),
+        fresh: Set[str](),
+        file: file,
         stack: Set[str](),
         at: f.pos,
         why: none,
@@ -615,8 +738,8 @@ pub fn translate(
         or f.receiver != none
         or last_part(msl.type_name(f.params[0].ty)) != "Surface"
         return (List[int](), Why(pos: f.pos, text: "a shader must {shape}"))
-    surface := sh.surface()
-    out := sh.inline(key, [surface], f.pos)
+    surface := sh.surface(home)
+    out := sh.body(key, f, {f.params[0].name: surface}, file, f.pos)
     if w := sh.why
         return (List[int](), w)
     mut ids := List[int]()

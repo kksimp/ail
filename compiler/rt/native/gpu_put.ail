@@ -23,3 +23,18 @@ fn gpu_put_target(h int) int
         if load64(h + 8 * (GC_ARGS + 2 * k)) == GK_INTO
             return load64(h + 8 * (GC_ARGS + 2 * k + 1))
     0
+
+## Declines call `h`, which writes a vector in place, when its arguments hold that vector's buffer more than `own` times:
+## under another parameter, or through a copy of the vector, a thread could read an element another thread has written.
+fn gpu_put_apart(h int, own int)
+    target := gpu_put_target(h)
+    if target == 0
+        return
+    mut held := 0
+    argc := load64(h + 8 * GC_ARGC)
+    for k in 0..argc
+        if load64(h + 8 * (GC_ARGS + 2 * k)) == GK_KEEP
+            and load64(h + 8 * (GC_ARGS + 2 * k + 1)) == target
+            held += 1
+    if held > own
+        store64(h + 8 * GC_OK, 0)

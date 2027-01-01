@@ -99,11 +99,24 @@ fn utf8_chars(p int, n int) int
                 .bit_and(72340172838076673)
             chars += 8 - (cont * 72340172838076673).shr(56).bit_and(255)
         i += 8
-    while i < n
-        if load8(p + i).bit_and(192) != 128
-            chars += 1
-        i += 1
-    chars
+    if i == n
+        return chars
+    if n < 8
+        while i < n
+            if load8(p + i).bit_and(192) != 128
+                chars += 1
+            i += 1
+        return chars
+    # The last word ends at the text's end; the bytes already counted are its
+    # low ones, shifted out.
+    w := load64(p + n - 8)
+    cont := w
+        .bit_and(w.shl(1).bit_xor(-1))
+        .bit_and(-9187201950435737472)
+        .shr(7)
+        .bit_and(72340172838076673)
+        .shr(8 * (8 - (n - i)))
+    chars + (n - i) - (cont * 72340172838076673).shr(56).bit_and(255)
 
 ## The builder's text as a string object (its characters counted).
 fn sb_str() str
@@ -145,8 +158,18 @@ fn sb_text_at(c int, s str)
     while load64(c + 8) + n > load64(c + 16)
         sb_grow()
     len := load64(c + 8)
-    copy_bytes(load64(c) + len, p + 16, n)
+    at := load64(c) + len
     store64(c + 8, len + n)
+    # A short piece is two words with no call: a string's block ends on a word
+    # (ADR 0766) and so does the buffer's, but only `n` bytes may be counted as
+    # text, so the room for whole words is asked first.
+    if n > 8 and n <= 16
+        store64(at, load64(p + 16))
+        store64(at + n - 8, load64(p + 8 + n))
+    elif n > 0 and n <= 8 and len + 8 <= load64(c + 16)
+        store64(at, load64(p + 16))
+    else
+        copy_bytes(at, p + 16, n)
 
 fn put_int_at(c int, n int)
     while load64(c + 8) + 48 > load64(c + 16)

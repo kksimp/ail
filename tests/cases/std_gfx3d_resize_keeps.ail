@@ -1,0 +1,41 @@
+## A view that is resized asks the host to leave its picture on screen until the
+## next one is there; one that is closed does not (std.gfx3d.35).
+use std.app
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.viewport
+
+## What kind each line is, with "+keep" where it says so.
+fn kinds(sent List[str]) str
+    mut names := List[str]()
+    for line in sent
+        j := parse_json(line) else Json.Null
+        keep := if line.contains("\"keep\":true") then "+keep" else ""
+        names.push("{j.text("t", "?")}{keep}")
+    names.join(" ")
+
+fn vsync(text str) app.Event
+    mut ev := app.event(app.EventKind.Vsync)
+    ev.id = "v"
+    ev.text = text
+    ev
+
+fn main()
+    mut view := viewport.new("v", 40, 30)
+    mut r := render.software()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    scene := gfx3d.scene(cam, [], 0x203040)
+    _ := view.tick(app.event(app.EventKind.Start))
+    view.show(mut r, scene)
+    print("first frame: {kinds(view.lines())}")
+    view.resize(50, 40)
+    _ := view.tick(vsync("0"))
+    view.show(mut r, scene)
+    print("after a resize: {kinds(view.lines())}")
+    _ := view.tick(vsync("0"))
+    view.close(mut r)
+    print("closed: {kinds(view.lines())}")
+    view.show(mut r, scene)
+    print("shown again: {kinds(view.lines())}")
+    view.close(mut r)
+    print("closed: {kinds(view.lines())}")

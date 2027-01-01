@@ -44,6 +44,18 @@ a table, `d` made from the exponent byte. With AVX2 only, the values plus 12 (0 
 `vpmaddubsw` a block need two `vpmaddwd`, not one each. Same results (`bytes_rows_q8sg`). 16 tokens, 90 blocks a row, one
 thread, cloud x86-64: 24 to 45 billion multiply-adds a second with AVX2, 40 to 54 with AVX-VNNI.
 
+## IQ4_NL with AVX2: four rows a load (2027-01-01)
+
+`rows_iq4_nl_s` for 9 to 16 tokens on a CPU with AVX2 alone takes four rows against each load of the activations
+(`rq8n4_run`, compiler/x64/kernels_rq8n4.ail), up to 32 rows by eight blocks decoded once into the scratch. Before, one
+row at a time loaded the activations and two broadcasts for every two products. The weights take the activations' signs
+(no weight of the table is -128) and the activations their sizes, so an activation of -128 needs no form of its own and
+no scan. The sums and the fold are the same, so are the bits.
+
+Measured (cloud x86-64 with `AIL_VNNI=0`, Ail-LLM, 1.5B IQ4_NL, 493-token prompt, 4 threads, 4 alternating rounds): 97.3
+to 122.4 tokens/s, 1.265 times (not timed on a CPU without AVX-VNNI yet). Q8_0 keeps the one-row form: its weights can
+be -128, which the turned signs would wrap.
+
 ## K-quants (2026-12-18)
 
 `rows_q4_k_s`, `rows_q5_k_s` and `rows_q6_k_s` extend the rule to the K-quants (requested by the same lane lead: the

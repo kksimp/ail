@@ -157,6 +157,8 @@ function Finish-Suite($r) {
     if ($rc -eq 0 -and $redLines.Count -eq 0) { return }
     $script:fails++
     "RED $($r.Name)"
+    # A suite that ended without a word (#2748): the exit status is all there is to tell a crash from a start-up failure.
+    if (-not (@($lines) -match '\S')) { '  no output; exit status 0x{0:X8} after {1} s' -f $rc, $script:times[-1].Seconds }
     # Every failing case of the suite in one pass (GATE_SHOW lines, default 60), so one round fixes them all.
     $show = if ("$env:GATE_SHOW" -match '^[1-9]\d*$') { [int]$env:GATE_SHOW } else { 60 }
     $lines | Where-Object { $_ -match $pattern } | Select-Object -First $show | ForEach-Object { $_.Substring(0, [Math]::Min(200, $_.Length)) }
@@ -201,6 +203,10 @@ if ($args.Count -eq 0 -and $fails -eq 0) {
 }
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'ps1-args-test.ps1') *> (Join-Path $out 'ps1_args.log')
 if ($LASTEXITCODE -ne 0) { $fails++; 'RED ps1_args'; Get-LogLines (Join-Path $out 'ps1_args.log') | Select-Object -First 8 }
+# One AIL started from Windows PowerShell 5.1 and from PowerShell 7 in turn, and the seed download nested in both.
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test-two-shells.ps1') -Download *> (Join-Path $out 'two_shells.log')
+if ($LASTEXITCODE -ne 0) { $fails++; 'RED two_shells'; Get-LogLines (Join-Path $out 'two_shells.log') | Select-Object -First 12 }
+else { Get-LogLines (Join-Path $out 'two_shells.log') | Select-Object -Last 1 }
 # The shipped commands with only git on PATH (ADR 1059).
 $shipped = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'win-shipped-tools.ps1') 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) { $fails++; 'RED shipped tools'; $shipped }

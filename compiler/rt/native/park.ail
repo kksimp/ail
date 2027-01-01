@@ -285,7 +285,7 @@ fn park_sleep(ms int) bool
     if task_cancelled()
         park_unblock(rec)
         return true
-    got := park_now(w, time_mono_ns() + ms * 1000000, 0, 0, 0, 0)
+    got := park_now(w, time_mono_ns() + ms * 1000000, 0, 0, 0, 0, 0)
     park_unblock(rec)
     got != 0
 
@@ -311,7 +311,7 @@ fn park_futex(a int, v int)
         if ms != 0 and atomic_load(q) != 0
             ms = 0
         if ms == 0
-            park_now(w, 0, a, v, 0, 0)
+            park_now(w, 0, a, v, 0, 0, 0)
             return
         park_keep(a, v, ms, true)
         if ms < 0
@@ -392,7 +392,7 @@ fn park_timed_here(w int, a int, v int, ms int, count bool)
             park_keep(a, v, left, count)
             return
         if keep == 0
-            park_now(w, due, a, v, 0, 0)
+            park_now(w, due, a, v, 0, 0, 0)
             return
         park_keep(a, v, keep, count)
 
@@ -432,17 +432,19 @@ fn park_turn(ms int) bool
     w := park_here()
     if w == 0 or ms <= 0 or park_alone(w)
         return false
-    park_now(w, time_mono_ns() + ms * 1000000, 0, 0, 0, 0) != 0
+    park_now(w, time_mono_ns() + ms * 1000000, 0, 0, 0, 0, 0) != 0
 
 ## A wait of up to `ms` (negative: no limit) for one of the `n` pollfds at `pf` in a task:
 ## parks the task until one is ready or the time is up, then polls them once; the count of
 ## ready ones (0 when the time ran out) or a negative `errno`. `PARK_NO` when the task can't
 ## park here: the caller waits itself, holding the thread.
 fn park_poll(pf int, n int, ms int) int
-    park_poll_with(pf, n, ms, 0)
+    park_poll_with(pf, n, ms, 0, 0)
 
-## `park_poll` with `flags` (`PARK_UNREADY`, `PARK_TRUST`, ready.ail).
-fn park_poll_with(pf int, n int, ms int, flags int) int
+## `park_poll` with `flags` (`PARK_UNREADY`, `PARK_TRUST`, ready.ail). `guard`, when not 0, is a
+## word that holds the first descriptor while it is open (`net_wait_again`): once it holds
+## something else the wait is over and counts as ready, for the caller to see the close.
+fn park_poll_with(pf int, n int, ms int, flags int, guard int) int
     if ms == 0
         return PARK_NO
     # Windows' readiness set can't answer for every wait. Sockets it can't answer for are
@@ -471,6 +473,9 @@ fn park_poll_with(pf int, n int, ms int, flags int) int
     mut look := flags.bit_and(PARK_UNREADY) == 0 or target() == 3 or park_fds_taken(w, pf, n)
     trust := flags.bit_and(PARK_TRUST) != 0 and n == 1 and target() != 3
     while true
+        if park_closed(guard, pf)
+            park_unblock(rec)
+            return 1
         if look
             r := park_poll_now(pf, n, ts)
             if r != 0 and r != -4
@@ -494,20 +499,29 @@ fn park_poll_with(pf int, n int, ms int, flags int) int
             mut wake := now + nap * 1000000
             if due != 0 and due < wake
                 wake = due
-            if park_now(w, wake, 0, 0, 0, 0) == 0
+            if park_now(w, wake, 0, 0, 0, 0, 0) == 0
                 park_unblock(rec)
                 return PARK_NO
             if nap < 16
                 nap *= 2
         else
-            got := park_now(w, due, 0, 0, pf, n)
+            got := park_now(w, due, 0, 0, pf, n, guard)
             if got == 0
                 park_unblock(rec)
                 return PARK_NO
+            if got == 3
+                park_unblock(rec)
+                return 1
             if got == 2 and trust and not task_cancelled()
                 park_unblock(rec)
                 return 1
     0
+
+## Whether the descriptor of the first pollfd at `pf` was closed: the word `guard` (0: none)
+## no longer holds it. The read-modify-write orders the look after the caller's earlier
+## stores, which an atomic load alone would not on x86-64.
+fn park_closed(guard int, pf int) bool
+    guard != 0 and atomic_add(guard, 0) != park_fd(pf, 0)
 
 ## The task `rec` is no longer parked on a descriptor: a cancel has nothing to poke.
 fn park_unblock(rec int)
@@ -603,15 +617,15 @@ fn park_fds_taken(w int, pf int, n int) bool
 
 ## `park_poll` for one descriptor and its poll events; 1 when it is ready.
 fn park_poll_one(fd int, events int, ms int) int
-    park_wait_one(fd, events, ms, 0)
+    park_wait_one(fd, events, ms, 0, 0)
 
 ## `park_poll_one` with `park_poll_with`'s flags.
-fn park_wait_one(fd int, events int, ms int, flags int) int
+fn park_wait_one(fd int, events int, ms int, flags int, guard int) int
     if ms == 0 or park_here_as(true) == 0
         return PARK_NO
     pf := alloc_raw(8, KIND_BYTES)
     store64(pf, fd.bit_and(4294967295).bit_or(events.shl(32)))
-    r := park_poll_with(pf, 1, ms, flags)
+    r := park_poll_with(pf, 1, ms, flags, guard)
     if r > 0
         return 1
     r
@@ -704,8 +718,11 @@ fn park_lock_wait(a int, v int, ms int)
 ## Park the running task of worker part `w`: in a sleep until `due` (`time_mono_ns`) when
 ## `a` and `pf` are 0; on the word `a` while it holds `v`; on the `nfd` pollfds at `pf`;
 ## the last two also until `due` unless it is 0. Returns 0 when it could not park, 1 when
-## it is resumed, 2 when it is resumed because its readiness set reported a descriptor.
-fn park_now(w int, due int, a int, v int, pf int, nfd int) int
+## it is resumed, 2 when it is resumed because its readiness set reported a descriptor, 3
+## when it did not park because `guard` says the descriptor was closed (`park_closed`). That
+## look comes after the descriptor is marked, and `net_close` changes the word before it looks
+## for marks: one of the two sees the other.
+fn park_now(w int, due int, a int, v int, pf int, nfd int, guard int) int
     k := worker_index()
     p := load64(global(TASKS))
     base := load64(w + PW_BASE)
@@ -727,7 +744,10 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) int
     store64(buf + PB_OWNER, k)
     store64(buf + PB_SIG, 0)
     if pf != 0 and not park_arm(w, buf)
-        return 0
+        return if park_closed(guard, pf) then 3 else 0
+    if pf != 0 and park_closed(guard, pf)
+        park_disarm(w, buf)
+        return 3
     if pf == 0 and a != 0
         # A wake finds the task by its word (`park_words_wake`) and names it to this
         # worker by its tag, through the ring.

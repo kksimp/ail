@@ -52,8 +52,8 @@ material does.
   pixel; the fit costs one `pow`.
 - **Nothing taken from the material.** Cheaper by that `pow`, but pale
   cloth under strong light came out brighter than the light on it.
-- **Sheen from the sky and the surroundings.** It needs the lobe's total
-  again; cloth in shade keeps only the material's light for now.
+- **Sheen from a mirrored environment.** The light around the place stands
+  for it (see the amendment).
 - **Cloth's own scatter colour** (light inside the fibres). `scatter`
   from skin already wraps light for a finish that sets both.
 
@@ -64,3 +64,11 @@ material does.
   a scene with finishes.
 - The frame's block grows by 128 bytes over skin's in both graphics
   renderers.
+
+## Amendment, 2027-01-01: the light around the place (kksimp/ail#3662)
+
+Cloth in shade looked flat in a game: a finish's `sheen` did nothing without
+the sun or a lamp. The surface now also gains the light around the place (the
+two-color sky's or the probes') times the sheen times `sheen_loss`, which the
+shader has already. The surface's own color keeps all of that light, so
+shaded cloth gets no dark rim.

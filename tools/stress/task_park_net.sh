@@ -19,7 +19,7 @@ fail=0
 for ((r = 1; r <= rounds; r++)); do
   pids=()
   for ((j = 1; j <= par; j++)); do
-    "${pin[@]}" "$tmp/t" >"$tmp/out.$j" 2>&1 &
+    ${pin[@]+"${pin[@]}"} "$tmp/t" >"$tmp/out.$j" 2>&1 &
     pids+=($!)
   done
   for ((s = 0; s < limit; s++)); do

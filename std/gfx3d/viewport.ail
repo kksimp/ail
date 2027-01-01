@@ -36,6 +36,8 @@ pub struct Viewport
     pub upscale float
     stale bool
     resized bool
+    ## Whether the upscale factor changed since the last `show` (std.gfx3d.65).
+    refit bool = false
     ## The GPU surfaces (the main path), empty where frames are copied.
     targets List[metal.Shared]
     next int
@@ -160,7 +162,7 @@ pub fn Viewport.set_upscale(mut self, factor float)
     if factor == self.upscale
         return
     self.upscale = factor
-    self.stale = true
+    self.refit = true
 
 ## Names the factors a scene's `shrink` may take in this view
 ## (std.gfx3d.133); `Renderer.prepare_shrinks` says what they cost.
@@ -193,7 +195,7 @@ fn Viewport.sized_line(self, line str, enlarged float = 1.0) str
 
 ## Lets go of everything on screen and behind it, and tells the host to take away
 ## what it shows under the canvas.
-fn Viewport.release(mut self, mut renderer render.Renderer)
+fn Viewport.release(mut self, mut renderer render.Renderer, keep bool = false)
     # A frame under way finishes before its surface goes.
     metal.landed(self.flight)
     self.flight = 0
@@ -224,7 +226,9 @@ fn Viewport.release(mut self, mut renderer render.Renderer)
     self.waiting = false
     self.stale = false
     numbers := ids.join(",")
-    self.out.push("\{\"v\":1,\"t\":\"viewoff\",\"id\":{Json.Str(self.id).to_text()},\"surfaces\":[{numbers}]}")
+    # The host leaves the old picture on screen until the next one is there (ADR 1902).
+    kept := if keep then ",\"keep\":true" else ""
+    self.out.push("\{\"v\":1,\"t\":\"viewoff\",\"id\":{Json.Str(self.id).to_text()},\"surfaces\":[{numbers}]{kept}}")
 
 ## Takes the view off the screen and frees what it holds, for a program that goes
 ## back to other content (std.gfx3d.37). Return `lines()` afterwards. A later
@@ -436,11 +440,17 @@ pub fn Viewport.set_ahead(mut self, on bool)
 pub fn Viewport.show(mut self, mut renderer render.Renderer, scene gfx3d.Scene)
     if not self.started
         return
+    if self.refit
+        # Only surfaces of the scene's own size are made again. The GPU
+        # enlarges into those of the view's size (ADR 1905).
+        self.refit = false
+        if self.surface != none or self.targets.len() > 0 and not renderer.can_upscale()
+            self.stale = true
     if self.stale
         # The host has not answered yet: its answer asks for the next frame.
         if self.waiting
             return
-        self.release(mut renderer)
+        self.release(mut renderer, keep: true)
     renderer.prepare_shrinks(self.shrinks)
     pw, ph := self.pixel_size()
     # The scene's own size (std.gfx3d.65). A window of the program's own

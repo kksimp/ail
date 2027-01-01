@@ -1376,6 +1376,13 @@ fn main()
 A cap for one scope: read the cap, set the smaller one, run, and set the old one back
 (`old := task.threads()`, `task.set_threads(2)`, the work, `task.set_threads(old)`).
 
+A worker for a spawned task starts while fewer workers than the cap run, and the main thread is not one of them. A
+main thread that goes on computing after it spawned more long tasks than that therefore shares the cores with them,
+and loses its core for whole turns: 60 frames a second took 17 ms instead of 10 ms on four cores. A program that
+needs smooth frames beside such tasks lowers the cap by one before it spawns,
+`task.set_threads(task.threads() - 1)`. The default stays as it is: tasks are not preempted, so one core fewer would
+be idle in every program whose main thread sleeps or waits while its tasks compute (kksimp/ail#3665).
+
 **conc.par.19** — On Windows a waiting thread polls, so waking the workers and
 seeing them finish costs a parallel region about two timer ticks (31 ms). After
 two regions in a row that each ended within 40 ms, a loop the compiler chose

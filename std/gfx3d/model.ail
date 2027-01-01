@@ -144,7 +144,7 @@ fn sample(track Track, seconds float) List[float]
             top = mid
     if after == 0 or after == count
         k := if after == 0 then 0 else count - 1
-        return [track.values[k * per + skip + i] for i in 0..width]
+        return turned(track.path, [track.values[k * per + skip + i] for i in 0..width])
     a := after - 1
     if track.how == 1
         return [track.values[a * per + skip + i] for i in 0..width]
@@ -177,13 +177,16 @@ fn sample(track Track, seconds float) List[float]
             far *= flip
         for i in 0..width
             out.push(track.values[a * per + i] * near + track.values[after * per + i] * far)
-    if track.path == 1
-        mut long := 0.0
-        for v in out
-            long += v * v
-        if long > 0.0
-            return [v / long.sqrt() for v in out]
-    out
+    turned(track.path, out)
+
+## `value` of a track of the kind `path`: a rotation is brought to length 1.
+fn turned(path int, value List[float]) List[float]
+    if path != 1
+        return value
+    mut long := 0.0
+    for v in value
+        long += v * v
+    if long > 0.0 then [v / long.sqrt() for v in value] else value
 
 ## The color of a part whose file gives it none.
 PLAIN := 0xcccccc
@@ -207,6 +210,37 @@ struct Look
 fn words_of(line str) List[str]
     [w for w in line.replace("\t", " ").replace("\r", " ").split(" ") if w != ""]
 
+## What follows the first word of a line: a name may hold spaces.
+fn rest_of(line str) str
+    text := line.trim()
+    words := words_of(text)
+    if words.len() < 2
+        return ""
+    (text.strip_prefix(words[0]) else text).trim()
+
+## The picture's file that a `map_Kd` line names, which may hold spaces, after
+## options such as `-s 1 1 1`.
+fn map_file(line str) str
+    mut words := words_of(line)
+    mut left := rest_of(line)
+    words.remove_at(0)
+    while words.len() > 1 and words[0].starts_with("-")
+        most := match words[0]
+            "-o" | "-s" | "-t" => 3
+            "-mm" => 2
+            "-blendu" | "-blendv" | "-boost" | "-bm" | "-cc" | "-clamp" | "-imfchan" | "-texres" | "-type" => 1
+            _ => return left
+        mut drop := 1
+        while drop <= most and drop < words.len() - 1
+            # `-o`, `-s` and `-t` may leave out their last two numbers.
+            if drop > 1 and words[drop].to_float() == none
+                break
+            drop += 1
+        for _ in 0..drop
+            words.remove_at(0)
+            left = rest_of(left)
+    left
+
 ## The colors (`Kd`) and opacities (`d`) of the materials of an MTL file.
 fn materials_of(text str) Map[str, Look]
     mut out := Map[str, Look]()
@@ -216,7 +250,7 @@ fn materials_of(text str) Map[str, Look]
         if words.len() < 2
             continue
         if words[0] == "newmtl"
-            name = words[1]
+            name = rest_of(line)
             out[name] = Look(color: PLAIN, alpha: 1.0)
         elif words[0] == "Kd" and words.len() >= 4 and out.contains(name)
             r := words[1].to_float() else 0.8
@@ -228,8 +262,7 @@ fn materials_of(text str) Map[str, Look]
             out[name] = look
         elif words[0] == "map_Kd" and out.contains(name)
             mut look := out[name]
-            # Options such as `-s 1 1 1` come before the name.
-            look.file = words[words.len() - 1]
+            look.file = map_file(line)
             out[name] = look
         elif words[0] == "d" and out.contains(name)
             mut look := out[name]
@@ -292,8 +325,12 @@ fn face(
         if fields.len() >= 3 and fields[2] != ""
             n = numbered(fields[2], normals.len(), line)?
         bent.push(n)
+    # Every triangle of the fan counts: the first three corners may lie on a line.
     a := points[at[0]]
-    flat := points[at[1]].minus(a).cross(points[at[2]].minus(a)).unit()
+    mut across := points[at[1]].minus(a).cross(points[at[2]].minus(a))
+    for k in 3..at.len()
+        across = across.plus(points[at[k - 1]].minus(a).cross(points[at[k]].minus(a)))
+    flat := across.unit()
     mut corners := List[int]()
     for k in 0..at.len()
         spot := if shown[k] < 0 then gfx3d.v3(0.0, 0.0, 0.0) else spots[shown[k]]
@@ -332,7 +369,7 @@ pub fn obj(text str, materials str = "") Model ! ModelError
             v := if words.len() >= 3 then words[2].to_float() else 0.0
             spots.push(gfx3d.v3(u, 1.0 - (v else 0.0), 0.0))
         elif words[0] == "usemtl" and words.len() >= 2
-            current = words[1]
+            current = rest_of(raw)
         elif words[0] == "f"
             if not numbers.contains(current)
                 numbers[current] = parts.len()
@@ -355,6 +392,22 @@ pub fn obj(text str, materials str = "") Model ! ModelError
     Model(parts: out)
 
 # ---- Binary glTF 2.0 (std.gfx3d.16) ----
+
+## The file that the relative address `uri` names: `a%20b.png` is `a b.png`.
+fn named(uri str) str
+    data := uri.to_bytes()
+    mut out := List[u8]()
+    mut at := 0
+    while at < data.len()
+        if data[at] == 37 and at + 2 < data.len()
+            if pair := data[at + 1..at + 3].to_str()
+                if byte := bytes.from_hex(pair)
+                    out.push(byte[0])
+                    at += 3
+                    continue
+        out.push(data[at])
+        at += 1
+    bytes.from_list(out).to_str() else uri
 
 fn bad(why str) ModelError
     ModelError(why: "std.gfx3d.16: {why}")
@@ -628,7 +681,7 @@ fn File.part(
                 source := whole(self.item("textures", n)?, "source", -1)
                 entry := self.item("images", source)?
                 if entry.num("bufferView") == none
-                    file = entry.text("uri", "")
+                    file = named(entry.text("uri", ""))
                 else
                     picture = self.picture(n, mut found)?
         # The maps share the mesh's one set of texture coordinates.
@@ -884,10 +937,15 @@ fn File.clips(self, nodes int) List[Clip] ! ModelError
             how := key.text("interpolation", "LINEAR")
             times := self.values(whole(key, "input", -1), 1)?
             width := if kind == 1 then 4 else 3
-            values := self.values(whole(key, "output", -1), width)?
+            mut values := self.values(whole(key, "output", -1), width)?
             per := if how == "CUBICSPLINE" then width * 3 else width
             if times.len() == 0 or values.len() != times.len() * per
                 return bad("an animation's keys do not fit")
+            if kind == 1 and how != "CUBICSPLINE"
+                # Rotations kept in 8 or 16 bits are only about 1 long.
+                for k in 0..times.len()
+                    for m, v in turned(1, values[k * 4..k * 4 + 4]).enumerate()
+                        values[k * 4 + m] = v
             seconds = seconds.max(times[times.len() - 1])
             tracks.push(Track(
                 node: node,

@@ -29,5 +29,9 @@ case "$name" in
 esac
 
 bin="$dir/ail-$VERSION"
-if [ "$RUNNER_OS" = Windows ]; then bin="$(cygpath -w "$bin")"; fi
+if [ "$RUNNER_OS" = Windows ]; then
+    bin="$(cygpath -w "$bin")"
+    # v0.3.0 on Windows can take its own ready-built compiler for out of date and try to rebuild it, which fails here.
+    echo "AIL_NATIVE_FRESH=1" >> "$GITHUB_ENV"
+fi
 echo "$bin" >> "$GITHUB_PATH"

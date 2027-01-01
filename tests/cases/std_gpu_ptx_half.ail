@@ -1,0 +1,29 @@
+## std.gpu.58: half floats in PTX, as NVIDIA's assembler takes them. A half constant is its 16 bits, since PTX has no half
+## literal, and a half is divided and compared in `f32`, since `min.f16` and `max.f16` need compute capability 8.0 and
+## there is no `div.f16`. `ptxas` 12.9 accepts this kernel for sm_60; it refused the constants and the comparisons before.
+use std.gpu.msl
+use std.gpu.ptx
+
+fn source() str
+    lines := [
+        "kernel void k(device const half *a [[buffer(0)]], device half *o [[buffer(1)]], uint i [[thread_position_in_grid]]) \{",
+        "    half x = a[i];",
+        "    o[6 * i] = x * 0.5h + 1.5h;",
+        "    o[6 * i + 1] = clamp(x, -2.25h, 3.0h);",
+        "    o[6 * i + 2] = min(x, 7.0h);",
+        "    o[6 * i + 3] = max(x, 9.0h);",
+        "    o[6 * i + 4] = x / 3.0h;",
+        "    o[6 * i + 5] = simd_max(x) - simd_min(x);",
+        "}",
+    ]
+    lines.join("\n")
+
+fn main() !
+    text := ptx.from_spirv((msl.compile(source())?).kernel("k")?.words)?
+    lines := [l.trim() for l in text.split("\n")]
+    for c in [("0.5", "3800"), ("1.5", "3E00"), ("2.25", "4080"), ("3", "4200")]
+        n := [l for l in lines if l.starts_with("mov.u16 ") and l.ends_with(", 0x{c.1};")].len()
+        print("{c.0} as the bits {c.1}: {n}")
+    for op in ["min.f16", "max.f16", "div.rn.f16", "min.f32", "max.f32", "div.rn.f32"]
+        n := [l for l in lines if l.starts_with("{op} ")].len()
+        print("{op}: {if n > 0 then "used" else "not used"}")

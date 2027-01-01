@@ -26,6 +26,9 @@ a newcomer should have something worth copying after Hello World.
   repository: the `--tool` project, a README and a GitHub workflow that downloads a
   released toolchain (ADR 1898), checks its SHA-256 and runs `ail check` and
   `ail test`. The gate checks that it matches what `ail new --tool starter` writes.
+- The template is under 0BSD (`tools/starter/LICENSE`), so a copy carries no
+  conditions. Decided by the designer, 2026-12-31. Rejected: Apache 2.0 (the copy
+  keeps notices) and no licence (no right to reuse).
 
 ## Rejected alternatives
 

@@ -27,6 +27,9 @@ pub struct KParam
     pub name str
     pub kind str
     pub ty str
+    ## For a field of a struct argument: the parameter and the field. `name` is then the constant's own name.
+    pub of str = ""
+    pub field str = ""
 
 ## A kernel, or why there is none.
 pub struct Kernel
@@ -64,6 +67,10 @@ struct Em
     ## A kernel that writes an existing vector in place (`v.put(at, ..)`, std.gpu.57): "" for none, else "-" or the
     ## parameter that reads that same vector, which a thread may read only at its own index.
     into str
+    ## What the constants of the arguments are called (`constants`).
+    syms Map[str, str]
+    ## The ends of ranges stored so far.
+    ends int
 
 ## The AIL type as written, `List[float]`.
 fn type_text(t ast.TypeRef) str
@@ -201,7 +208,7 @@ fn Em.member_expr(mut self, recv ast.Expr, field str) Ex
             ty := self.env.get(p) else return self.reject("`{p}` has no known type")
             if not ty.starts_with("struct:")
                 return self.reject("a field of `{p}`, which is not a struct argument")
-            flat := "{p}_{field}"
+            flat := self.field_name(p, field)
             if not self.env.contains(flat)
                 return self.reject("`{p}` has no scalar field `{field}`")
             self.name_expr(flat)
@@ -292,7 +299,7 @@ fn Em.method_expr(mut self, recv ast.Expr, name str, args List[ast.Arg]) Ex
         if lst.is_empty()
             return self.reject("`len` of something that is not a list argument")
         self.lens.add(lst)
-        return Ex(text: "{lst}_len", ty: "int")
+        return Ex(text: self.len_name(lst), ty: "int")
     bn := self.bytes_of(recv)
     if not bn.is_empty()
         if args.len() != 1
@@ -504,12 +511,17 @@ fn Em.for_stmt(
             self.env[var] = "int"
             self.locals.add(var)
             cmp := if inclusive then "<=" else "<"
+            # The ends are read once, before the first turn (expr.loop.6).
+            mut end := h.text
+            mut head := List[str]()
+            for w in names(simd_words(h.text))
+                if head.is_empty() and simd_assigns(w, body)
+                    self.ends += 1
+                    end = "_end{self.ends}"
+                    head.push("{p}long {end} = {h.text};")
             inner := self.block(body, depth + 1)
-            cat3(
-                ["{p}for (long {var} = {l.text}; {var} {cmp} {h.text}; {var}++) \{"],
-                inner,
-                ["{p}}"],
-            )
+            head.push("{p}for (long {var} = {l.text}; {var} {cmp} {end}; {var}++) \{")
+            cat3(head, inner, ["{p}}"])
         _ =>
             self.reject("a `for` over something that is not a range")
             []
@@ -568,7 +580,39 @@ fn new_em(var str, env Map[str, str], structs Map[str, Map[str, str]]) Em
         ret_mode: "",
         ret_ty: "",
         into: "",
+        syms: Map[str, str](),
+        ends: 0,
     )
+
+## The names of the constants a kernel of `f` takes for the fields of its struct parameters (key `p.field`) and the
+## lengths of its lists (key `p.len()`): `p_field` and `p_len`, unless the function has that name for something else.
+pub fn constants(f ast.FnDecl, decls Map[str, Map[str, str]]) Map[str, str]
+    mut taken := Set[str]()
+    for p in f.params
+        taken.add(p.name)
+    if body := f.body
+        simd_declared(body, mut taken)
+    mut out := Map[str, str]()
+    for p in f.params
+        mut parts := List[(str, str)]()
+        if fields := decls.get(type_text(p.ty))
+            for k in names_of(fields)
+                parts.push(("{p.name}.{k}", "{p.name}_{k}"))
+        elif elem_of(type_text(p.ty)) != ""
+            parts.push(("{p.name}.len()", "{p.name}_len"))
+        for key, plain in parts
+            mut name := plain
+            while taken.contains(name)
+                name = "{name}_"
+            taken.add(name)
+            out[key] = name
+    out
+
+fn Em.field_name(self, p str, field str) str
+    self.syms.get("{p}.{field}") else "{p}_{field}"
+
+fn Em.len_name(self, lst str) str
+    self.syms.get("{lst}.len()") else "{lst}_len"
 
 ## Builds kernel `name` for `par for var in 0..n` with `body`. `env` maps each name the body may use
 ## to its AIL type (`List[float]`, `int`, `bytes`, ...).
@@ -608,6 +652,7 @@ pub fn kernel_decls(
     into str,
 ) Kernel
     mut env := Map[str, str]()
+    syms := constants(f, decls)
     for p in f.params
         t := type_text(p.ty)
         if p.name == var
@@ -616,7 +661,7 @@ pub fn kernel_decls(
             env[p.name] = "struct:{t}"
             for k in names_of(fields)
                 if msl_type(fields[k]) != ""
-                    env["{p.name}_{k}"] = fields[k]
+                    env[syms["{p.name}.{k}"]] = fields[k]
         else
             env[p.name] = t
     ret := f.ret else return Kernel(
@@ -634,9 +679,10 @@ pub fn kernel_decls(
     )
     if body.is_empty()
         return Kernel(ok: false, why: "the function has no body", source: "", params: [])
-    if k := simd_kernel(name, f, var, env, decls, body)
+    if k := simd_kernel(name, f, var, env, decls, syms, body)
         return k
     mut em := new_em(var, env, decls)
+    em.syms = syms
     em.fns = fns
     em.prefix = prefix
     em.stack.add(f.name)
@@ -703,12 +749,19 @@ fn Em.finish(mut self, name str, var str, lines List[str]) Kernel
         args.push("device const uchar* {n} [[buffer({k})]]")
     for n in names(self.scalars)
         k := params.len()
-        params.push(KParam(name: n, kind: "scalar", ty: env[n]))
+        mut of := ""
+        mut field := ""
+        for key in self.syms.keys()
+            dot := key.find(".") else continue
+            if self.syms[key] == n
+                of = key.slice(0, dot)
+                field = key.slice(dot + 1)
+        params.push(KParam(name: n, kind: "scalar", ty: env[n], of: of, field: field))
         args.push("constant {msl_type(env[n])}& {n} [[buffer({k})]]")
     for n in names(self.lens)
         k := params.len()
         params.push(KParam(name: n, kind: "len", ty: "int"))
-        args.push("constant long& {n}_len [[buffer({k})]]")
+        args.push("constant long& {self.len_name(n)} [[buffer({k})]]")
     if self.into != ""
         params.push(KParam(name: "_at", kind: "at", ty: "int"))
         args.push("constant long& _at [[buffer({params.len() - 1})]]")
@@ -983,7 +1036,7 @@ fn Em.call_expr(mut self, callee ast.Expr, args List[ast.Arg]) Ex
                         return self.reject("an argument of `{fname}` that is not a `{pt}` by name")
                     for k in names_of(fields)
                         if msl_type(fields[k]) != ""
-                            parts.push(self.name_expr("{n}_{k}").text)
+                            parts.push(self.name_expr(self.field_name(n, k)).text)
                 _ => return self.reject("an argument of `{fname}` that is not a `{pt}` by name")
         elif pt == "bytes"
             bn := self.bytes_of(a.value)
@@ -999,7 +1052,7 @@ fn Em.call_expr(mut self, callee ast.Expr, args List[ast.Arg]) Ex
                 return self.reject("`{ln}`, the vector written in place, passed to `{fname}`")
             self.ins.add(ln)
             self.lens.add(ln)
-            parts.push("{ln}, {ln}_len")
+            parts.push("{ln}, {self.len_name(ln)}")
         else
             x := fit(a.value, self.expr(a.value), pt)
             if x.ty != pt
@@ -1023,20 +1076,22 @@ fn Em.helper(mut self, fname str, g ast.FnDecl, rty str) str
         return ""
     mut env := Map[str, str]()
     mut sig := List[str]()
+    syms := constants(g, self.structs)
     for p in g.params
         t := type_text(p.ty)
         if fields := self.structs.get(t)
             env[p.name] = "struct:{t}"
             for k in names_of(fields)
                 if msl_type(fields[k]) != ""
-                    env["{p.name}_{k}"] = fields[k]
-                    sig.push("{msl_type(fields[k])} {p.name}_{k}")
+                    flat := syms["{p.name}.{k}"]
+                    env[flat] = fields[k]
+                    sig.push("{msl_type(fields[k])} {flat}")
         elif t == "bytes"
             env[p.name] = t
             sig.push("device const uchar* {p.name}")
         elif elem_of(t) != "" and msl_type(elem_of(t)) != ""
             env[p.name] = t
-            sig.push("device const {msl_type(elem_of(t))}* {p.name}, long {p.name}_len")
+            sig.push("device const {msl_type(elem_of(t))}* {p.name}, long {syms["{p.name}.len()"]}")
         elif msl_type(t) != ""
             env[p.name] = t
             sig.push("{msl_type(t)} {p.name}")
@@ -1044,6 +1099,7 @@ fn Em.helper(mut self, fname str, g ast.FnDecl, rty str) str
             self.reject("a call of `{fname}`, whose parameter `{p.name}` is a `{t}`")
             return ""
     mut sub := new_em("", env, self.structs)
+    sub.syms = syms
     sub.fns = self.fns
     sub.prefix = self.prefix
     sub.helpers = self.helpers

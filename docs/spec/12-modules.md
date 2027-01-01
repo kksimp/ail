@@ -14,7 +14,8 @@ Chapter key: `mod`
 module. Every top-level name declared in any of its files is visible in all of
 them without import. Duplicate top-level names within a module are a
 compile-time error, and so is an item of any module with the name of a prelude
-type or trait. *(ADR 0097, ADR 1868)*
+type or trait. A file whose name starts with `.` is part of no module; it is read
+only when a command names it. *(ADR 0097, ADR 1868, ADR 1906)*
 
 ```ail pkg=dupes tool=check,DIR status=2 expect=mod.unit.1 rules=mod.unit.1
 ```
