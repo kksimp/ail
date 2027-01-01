@@ -1382,6 +1382,17 @@ grey) * saturation`, then `(c - 0.5) * contrast + 0.5`, then is multiplied by
 nothing and costs nothing (`Scene.look_block` is `none`); `capture` draws
 without the look. *(ADR 1751)*
 
+Two more, both 0 by default. `Look.split` leans shade to blue and light to
+warm: after the saturation, red is multiplied by `1 + split * (2 * grey - 1)`
+and blue by `1 - split * (2 * grey - 1)`, so a middle grey keeps its color.
+`Look.fringe` parts the colors towards the corners as a plain lens does: with
+`off = fringe * h * (dx * dx + dy * dy) / 2` pixels for a frame `h` high, blue
+is read from the place `(dx, dy) * off` nearer the middle and red from half
+as far (`look_place`). `Look.shadows_tint` and `Look.highlights_tint`, both
+white by default, are split toning: after `split`, each channel is multiplied
+by `low + (high - low) * grey`, `low` and `high` that channel of the two tints
+from 0 to 1. *(ADR 1751)*
+
 **std.gfx3d.77** — `Grade.adapt`, `none` by default, lets the exposure follow
 how bright the frames come out. `Adapt` has `aim` (0.2), `least` (0.25),
 `most` (4), `speed` (0.05) and `cut` (false). A renderer keeps an eye, 1 at

@@ -3305,19 +3305,31 @@ SHADERS := """
     }
     // Colour grading (std.gfx3d.76), as gfx3d.looked has it: l is
     // gfx3d.Scene.look_block, the tint and the saturation, then the
-    // contrast, the vignette and the frame's width and height; more.x is 1
+    // contrast, the vignette and the frame's width and height, then the split
+    // and how far blue is drawn aside at a corner; more.x is 1
     // when the frame holds blue first, as one read back does.
-    struct Look \{ float4 tint; float4 how; float4 more; };
+    struct Look \{ float4 tint; float4 how; float4 lens; float4 shade; float4 light; float4 more; };
     fragment float4 look_f(float4 pos [[position]], constant Look& l [[buffer(0)]],
                            texture2d<float> frame [[texture(0)]]) \{
         float4 now = frame.read(uint2(int(pos.x), int(pos.y)));
         bool swap = l.more.x > 0.5;
-        float3 tinted = (swap ? now.zyx : now.xyz) * l.tint.xyz;
-        float grey = 0.2126 * tinted.x + 0.7152 * tinted.y + 0.0722 * tinted.z;
         float dx = pos.x / l.how.z * 2.0 - 1.0;
         float dy = pos.y / l.how.w * 2.0 - 1.0;
+        float3 seen = swap ? now.zyx : now.xyz;
+        if (l.lens.y > 0.0) \{
+            float off = l.lens.y * (dx * dx + dy * dy) * 0.5;
+            float2 way = float2(dx, dy) * off;
+            float4 red = frame.read(uint2(pos.xy - way * 0.5));
+            float4 blue = frame.read(uint2(pos.xy - way));
+            seen.x = swap ? red.z : red.x;
+            seen.z = swap ? blue.x : blue.z;
+        }
+        float3 tinted = seen * l.tint.xyz;
+        float grey = 0.2126 * tinted.x + 0.7152 * tinted.y + 0.0722 * tinted.z;
         float dim = 1.0 - l.how.y * (dx * dx + dy * dy) * 0.5;
-        float3 colored = float3(grey) + (tinted - float3(grey)) * l.tint.w;
+        float part = l.lens.x * (2.0 * grey - 1.0);
+        float3 colored = (float3(grey) + (tinted - float3(grey)) * l.tint.w) * float3(1.0 + part, 1.0, 1.0 - part)
+                         * mix(l.shade.xyz, l.light.xyz, grey);
         float3 pushed = (colored - float3(0.5)) * l.how.x + float3(0.5);
         float3 done = clamp(pushed * dim, float3(0.0), float3(1.0));
         return float4(swap ? done.zyx : done, now.w);
