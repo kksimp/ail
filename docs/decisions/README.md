@@ -1633,3 +1633,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1898](1898-ready-built-toolchain-and-installers.md) | Releases carry ready-built toolchains for the four hosts, installed by `install.sh` and `install.ps1` *(delegated)* | Accepted | 2026-12-31 |
 | [1899](1899-language-version-0-3.md) | The language version becomes 0.3: `ail new` writes `ail 0.3`, `ail 0.1` and `ail 0.2` trees stay accepted, `fix --migrate` rewrites the line *(delegated)* | Accepted | 2026-12-31 |
 | [1900](1900-starter-projects.md) | `ail new --tool\|--web\|--app` starters, `-` in a name, and `ail run` naming the window host (tool.new.7, std.app.10) *(delegated)* | Accepted | 2026-12-31 |
+| [1907](1907-rain-and-snow-carried-by-a-changing-wind.md) | Rain and snow drift by the way a changing wind has come (`Scene.blown`, std.gfx3d.155) *(delegated)* | Accepted | 2027-01-01 |
+| [1908](1908-memory-limit-of-a-container.md) | `os.memory_limit()` tells a program its container's or job's memory limit (std.os.11) *(delegated)* | Accepted | 2027-01-01 |
+| [1909](1909-time-limit-for-each-test.md) | `ail test --timeout MS` sets the time limit for each test (test.time.1) *(delegated)* | Accepted | 2027-01-01 |
+| [1910](1910-long-paths-on-windows.md) | Long paths work in `std.fs` on Windows (std.fs.62) *(delegated)* | Accepted | 2027-01-01 |
