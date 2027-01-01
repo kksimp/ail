@@ -93,7 +93,7 @@ fn main() ! gpu.GpuError
     out := dev.buffer(4 * ntok * dim)?
     g := ks.groups(dev, n, used, dim, ntok)?
     bm := ks.tile(e, fmt, fmt, ntok)
-    print("format {fmt}, {n} experts of {ffn}, {used} a token, dim {dim}, {ntok} tokens: tile {bm}")
+    print("format {fmt}, {n} experts of {ffn}, {used} a token, dim {dim}, {ntok} tokens: tiles {bm.0} and {bm.1}")
     slow := [
         old.pick_job(e, lg, lg, false, ids, wt, ntok),
         old.gu_job(e, fmt, gate, up, x, ids, act, x, x, false, ntok),
@@ -105,13 +105,22 @@ fn main() ! gpu.GpuError
         line = "{line} {names[i]} {best_ms(dev, [slow[i]])?:.3}"
     print("{line}, all {best_ms(dev, slow)?:.3} ms, in a run of 24 {layers_ms(dev, slow)?:.3} ms each")
     first := ks.pick_job(e, lg, lg, false, ids, wt, ntok)
-    fast := if bm
+    fast := if bm.0
         == 0 then [
             first,
             ks.gu_job(e, fmt, gate, up, x, ids, act2, x, x, false, ntok),
             ks.down_job(e, fmt, down, act2, ids, wt, out, x, false, ntok),
         ] else [first].concat(ks.batch_jobs(e, bm, fmt, gate, up, x, x, false, fmt, down, x, false, x, ids, wt, act2, g, out, ntok))
-    fnames := if bm == 0 then names else ["pick", "count", "tiles", "gate and up", "down", "sum"]
+    fnames := if bm.0 == 0 then names elif fast.len() == 8 then [
+        "pick",
+        "count",
+        "tiles",
+        "gate and up",
+        "small",
+        "down",
+        "small",
+        "sum",
+    ] else ["pick", "count", "tiles", "gate and up", "down", "sum"]
     line = "  new:"
     for i in 0..fast.len()
         line = "{line} {fnames[i]} {best_ms(dev, [fast[i]])?:.3}"

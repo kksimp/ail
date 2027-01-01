@@ -14,7 +14,7 @@ done
 # FMT FN BN BB LANE PB RPSN, then the tile: BM WM GLU OH XH
 run() {
     g++ -O1 -g -std=c++20 -pthread -Wno-attributes -fsanitize=address,undefined -fno-sanitize=alignment -DFMT=$1 -DFN=$2 -DBN=$3 -DBB=$4 -DLANE=$5 -DPB=$6 \
-        -DRPSN=$7 -DMX_FMT=$8 -DMX_MOE=$9 -DMX_CUT=$(($9 && ${11} == 2)) -DMX_BM=${10} -DMX_BN=64 -DMX_BK=32 -DMX_WM=${11} -DMX_GLU=${12} -DMX_OH=${13} -DMX_XH=${14} \
+        -DRPSN=$7 -DMX_FMT=$8 -DMX_MOE=$9 -DMX_BM=${10} -DMX_BN=64 -DMX_BK=32 -DMX_WM=${11} -DMX_GLU=${12} -DMX_OH=${13} -DMX_XH=${14} \
         -DMX_HMMA=${15} -I"$out" -Itools/gpu -o "$out/t$n" tools/gpu/test_experts.cpp
     "$out/t$n"
 }

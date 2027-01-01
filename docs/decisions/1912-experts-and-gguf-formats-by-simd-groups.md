@@ -20,8 +20,8 @@ with a row's shape per format (`lane_shape`, timed by `tools/gpu/kbench/blanes.a
 std.gpu.62 is amended, on Metal:
 
 - A step's experts run in those lanes.
-- A batch's tokens are grouped by expert: picks sorted by a count, cut into tiles of 16, 32 or 64 tokens, and multiplied by `gemm_mx`
-  (`MX_MOE`), which reads each weight once for a tile. The gate, the up product and the activation are one kernel. The tile follows the
+- A batch's tokens are grouped by expert: picks sorted by a count, cut into tiles of 64 and of 16 tokens, and multiplied by `gemm_mx`
+  (`MX_MOE`), which reads each weight once for a tile. The gate, the up product and the activation are one kernel. The tiles follow the
   mean picks of an expert, from the model's shape and the batch alone, so the same prompt takes the same path each time.
 - The residual, scaled or not (std.gpu.63), is added in the product or the experts' sum before it: two dispatches a layer fewer.
 - A model whose options leave plain scores, or only scale them, takes the plain model's attention.
@@ -31,7 +31,24 @@ The picks and their weights keep their bits. The sums keep std.gpu.53's bound, n
 `tools/gpu/test_experts.sh` runs the grouping, the tiles and the lanes of all 14 formats as C++ against double precision, and the tests
 of std.gpu.53 and std.gpu.62 pass through SPIR-V with the new kernels forced on (`AIL_GPU_KQ_LANES=any`).
 
+On the M2, 32 experts of 512 x 1024 in Q4_K, 8 a token, one layer in a run of 24 (ms):
+
+| tokens | before | tiles of 16 | 32 | 64 |
+|---|---|---|---|---|
+| 1 | 0.56 | 0.22 (no tiles) | | |
+| 8 | | 0.86 | 1.83 | 3.67 |
+| 32 | | 1.03 | 2.16 | 4.34 |
+| 128 | | 2.39 | 3.14 | 4.55 |
+| 256 | | 4.39 | 5.39 | 6.91 |
+| 506 | 83 | 8.17 | | 7.52 |
+
+A tile of 64 costs less for each token it holds, a tile of 16 less for each place left empty, and an expert leaves half a tile empty
+on average: so both, the large ones first.
+
 ## Rejected alternatives
+
+- A tile that multiplies only its rows with tokens: 11.4 ms at 506 tokens against 7.5, as the loop is no longer unrolled in full.
+- Tiles of 32: slower than 16 up to 256 tokens and than 64 at 506.
 
 - Counting threadgroups with an indirect dispatch: a tile without picks already ends at its first read, and an indirect dispatch needs
   new device calls and a barrier between the count and the product.

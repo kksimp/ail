@@ -41,6 +41,7 @@ typedef V4<uint> uint4;
 typedef V4<ushort> ushort4;
 typedef V2<half> half2;
 typedef V2<uint> uint2;
+typedef V2<int> int2;
 typedef V2<ushort> ushort2;
 typedef float2 packed_float2;
 typedef ushort2 packed_ushort2;

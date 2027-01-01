@@ -1057,12 +1057,13 @@ then the shared expert's, times the sigmoid of `sh_gate`'s product with the inpu
 may differ from `TokenCfg.ffn`, the widest. `raw`: the router reads the layer's input. The kernels (`kquant.open_experts`,
 tools/gpu/msl/experts.h) are one thread a number with no SIMD-group operations, for a step and for a batch. On Metal
 `ExpertShape`'s products use SIMD groups instead (ADR 1912): a step's picked experts in the lanes of std.gpu.53
-(`tools/gpu/msl/expertss.h`), and a batch's tokens grouped by expert. `experts_pick_g` picks for each token, `experts_count` sorts the
-tokens' picks by expert and cuts each expert's list into tiles of 16, 32 or 64 tokens, and `gemm_mx` with `MX_MOE` runs one
+(`tools/gpu/msl/expertss.h`), and a batch's tokens grouped by expert. `experts_pick_g` picks for each token, `experts_count` and
+`experts_tiles` sort the tokens' picks by expert and cut each expert's list into tiles of 64 and of 16 tokens, and `gemm_mx` with `MX_MOE` runs one
 threadgroup a tile and output block, as many as the picks could ever need, one without picks ending at once: a weight is read once for a
 tile, not once for each token. Gate and up are made together with the activation between them; `experts_sum` adds each token's outputs in pick order. The
-tile follows the mean picks an expert has in a full batch: 64 from 48, 32 from 12, 16 from 4, else the one-thread kernels; `AIL_GPU_MOE_TILE` sets it (0
-turns the grouping off). The picks and their weights are the same numbers either way; the sums are in another order, within std.gpu.53's bound.
+tiles follow the mean picks an expert has in the batch (`Experts.tile`): from 32 an expert's picks fill tiles of 64 and what is left
+goes in tiles of 16 (more than 48 left take a 64), below it all tiles are of 16, and below 1 the kernels of a step serve the batch.
+`AIL_GPU_MOE_TILE` sets them ("64 16", one number for one size, 0 turns the grouping off). The picks and their weights are the same numbers either way; the sums are in another order, within std.gpu.53's bound.
 tools/gpu/test_experts.sh runs the grouping and every format's tiles as C++ against a double-precision product.
 tests/cases/std_gpu_token_moe.ail checks four such models as std_gpu_token_ln.ail does. *(ADR 1677, ADR 1912)*
 
