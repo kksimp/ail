@@ -919,6 +919,10 @@ pub trait App
     ## the mouse turns; `move` events then carry `dx` and `dy` (std.app.58).
     fn hold_pointer(self) bool
         false
+    ## Whether the host reads gamepads for this window though nothing is drawn
+    ## with std.gfx, and sends their `pad` events (std.app.59).
+    fn pads(self) bool
+        false
     ## Whether the app draws up to the window's top edge, with no title bar
     ## (std.app.25); the host then reports its window controls' insets.
     fn edge(self) bool
@@ -1111,6 +1115,7 @@ struct Screen
     focus str
     hover bool
     hold bool
+    pads bool
     edge bool
     drops bool
     size WindowSize?
@@ -1125,6 +1130,7 @@ fn screen[T App](a T) Screen
         focus: a.focus(),
         hover: a.hover(),
         hold: a.hold_pointer(),
+        pads: a.pads(),
         edge: a.edge(),
         drops: a.drops(),
         size: a.size(),
@@ -1143,6 +1149,7 @@ fn frame_of(s Screen) str
     focus := s.focus.to_json().to_text()
     hov := if s.hover then ",\"hover\":true" else ""
     held := if s.hold then ",\"hold\":true" else ""
+    polled := if s.pads then ",\"pads\":true" else ""
     edge := if s.edge then ",\"edge\":true" else ""
     drops := if s.drops then ",\"drops\":true" else ""
     mut size := ""
@@ -1154,7 +1161,7 @@ fn frame_of(s Screen) str
         size = "{size},\"fullscreen\":true"
     if c := s.back
         size = "{size},\"background\":{c.bit_and(0xffffff)}"
-    "\{\"v\":1,\"t\":\"view\",\"title\":{title},\"focus\":{focus}{hov}{held}{edge}{drops}{size},\"tree\":{s.tree.to_json().to_text()}}"
+    "\{\"v\":1,\"t\":\"view\",\"title\":{title},\"focus\":{focus}{hov}{held}{polled}{edge}{drops}{size},\"tree\":{s.tree.to_json().to_text()}}"
 
 ## The line that puts `text` on the system clipboard (std.app.26), for
 ## `lines()`: a host that cannot write the clipboard ignores it.

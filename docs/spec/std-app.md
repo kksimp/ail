@@ -541,6 +541,13 @@ far behind it is. `script` and `step` join nothing. *([ADR 1700](../decisions/17
 
 *(ADR 1923)*
 
+**std.app.59** — `trait App` has `pads(self) bool` (default `false`). While it is `true`
+the host reads gamepads about 60 times a second, with or without a `std.gfx` surface, and
+sends `pad` events as std.gfx.11 and std.gfx.17 say; `gfx.next_input` makes `Input.pads`
+of them. A program rumbles a pad by giving `host.rumble_line` among its `lines`. A Linux
+host that may open no input device says on standard error, once, how to be let in. A host
+built before this ignores the flag. *(ADR 1924)*
+
 ## Examples
 
 ```ail rules=std.app.52

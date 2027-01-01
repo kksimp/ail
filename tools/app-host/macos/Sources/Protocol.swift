@@ -230,6 +230,12 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 Surfaces.setText(obj)
                 return true
             }
+            if kind == "rumble" {
+                // std.gfx.17
+                let n = Int(num(obj, "pad")), low = Double(num(obj, "low")), high = Double(num(obj, "high")), ms = Int(num(obj, "ms"))
+                DispatchQueue.main.async { Pads.rumble(n, low, high, ms) }
+                return true
+            }
             if kind == "present" {
                 Surfaces.present(obj)
                 return true
@@ -321,6 +327,8 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
             Hover.enabled = flag(obj, "hover")
             let hold = flag(obj, "hold") // std.app.58
             DispatchQueue.main.async { Hold.want(hold) }
+            let pads = flag(obj, "pads") // std.app.59
+            DispatchQueue.main.async { Pads.ask(pads) }
             Edge.wanted = flag(obj, "edge")
             if first {
                 first = false

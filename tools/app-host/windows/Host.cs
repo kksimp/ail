@@ -2004,6 +2004,39 @@ static class Pads
     [DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")] static extern uint Get14(uint user, out XState s);
     [DllImport("xinput9_1_0.dll", EntryPoint = "XInputGetState")] static extern uint Get910(uint user, out XState s);
 
+    // std.gfx.17
+    [StructLayout(LayoutKind.Sequential)]
+    struct XVibration { public ushort Low, High; }
+
+    [DllImport("xinput1_4.dll", EntryPoint = "XInputSetState")] static extern uint Set14(uint user, ref XVibration v);
+    [DllImport("xinput9_1_0.dll", EntryPoint = "XInputSetState")] static extern uint Set910(uint user, ref XVibration v);
+
+    static readonly List<uint> slots = new List<uint>(); // the XInput slot of each connected pad
+    static readonly System.Threading.Timer[] stops = new System.Threading.Timer[4];
+
+    static void Shake(uint slot, double low, double high)
+    {
+        var v = new XVibration { Low = (ushort)(Math.Max(0, Math.Min(low, 1)) * 65535), High = (ushort)(Math.Max(0, Math.Min(high, 1)) * 65535) };
+        if (dll == 1) Set14(slot, ref v);
+        else if (dll == 2) Set910(slot, ref v);
+    }
+
+    public static void Rumble(int pad, double low, double high, int ms)
+    {
+        uint slot;
+        lock (slots)
+        {
+            // `slots` is written by Poll on the window's thread.
+            if (pad < 0 || pad >= slots.Count || dll <= 0) return;
+            slot = slots[pad];
+        }
+        if (stops[slot] != null) stops[slot].Dispose();
+        stops[slot] = null;
+        if (ms <= 0) { Shake(slot, 0, 0); return; }
+        Shake(slot, low, high);
+        stops[slot] = new System.Threading.Timer(delegate { Shake(slot, 0, 0); }, null, ms, System.Threading.Timeout.Infinite);
+    }
+
     static int dll = 0; // 0 unknown, 1 xinput1_4, 2 xinput9_1_0, -1 none
     static readonly List<string> last = new List<string>();
 
@@ -2056,19 +2089,42 @@ static class Pads
 
     static double Trigger(byte t) { return t < 30 ? 0 : (t - 30) / 225.0; }
 
+    static System.Windows.Forms.Timer timer;
+
+    /// std.app.59: read 60 times a second while the app asks, surface or not. On the window's thread.
+    public static void Ask(bool on)
+    {
+        if (on && timer == null)
+        {
+            timer = new System.Windows.Forms.Timer { Interval = 16 };
+            timer.Tick += delegate { Poll(); };
+            timer.Start();
+        }
+        else if (!on && timer != null)
+        {
+            timer.Dispose();
+            timer = null;
+        }
+    }
+
     public static void Poll()
     {
         var now = new List<string>();
+        var found = new List<uint>();
         for (uint slot = 0; slot < 4; slot++)
         {
             XState s;
             if (!Read(slot, out s)) continue;
+            found.Add(slot);
             now.Add(string.Format(CultureInfo.InvariantCulture, "{0},{1:0.000},{2:0.000},{3:0.000},{4:0.000},{5:0.000},{6:0.000}",
                 Bits(s.Buttons), Stick(s.LX, 7849), Stick(s.LY, 7849), Stick(s.RX, 8689), Stick(s.RY, 8689), Trigger(s.LT), Trigger(s.RT)));
         }
+        lock (slots) { slots.Clear(); slots.AddRange(found); }
         for (int i = 0; i < now.Count; i++)
         {
             if (i < last.Count && last[i] == now[i]) continue;
+            // std.gfx.17: XInput shows only Xbox-style pads; the kind goes before the first state.
+            if (i >= last.Count) Outbox.Send("pad", "id", i.ToString(CultureInfo.InvariantCulture), "text", "kind,xbox");
             if (i < last.Count) last[i] = now[i]; else last.Add(now[i]);
             Outbox.Send("pad", "id", i.ToString(CultureInfo.InvariantCulture), "text", now[i]);
         }
@@ -2340,7 +2396,7 @@ static class Views
     public sealed class Job
     {
         public string Title, Focus;
-        public bool Hover, Edge, Drops, Hold;
+        public bool Hover, Edge, Drops, Hold, Pads;
         public List<object> Menus; // a `menus` line from before the first view
         public int W, H, LeastW, LeastH;
         public bool Full;
@@ -2434,6 +2490,7 @@ static class Views
         form.ApplySize(job.W, job.H);
         bool starts = job.Hold && !Dpi.Hold;
         Dpi.Hold = job.Hold;
+        Pads.Ask(job.Pads); // std.app.59
         form.ShowView(job.Title.Length > 0 ? job.Title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", job.Focus, job.Tree, job.Hover, job.Edge, job.Drops);
         // std.app.58: taken when the app starts asking; a canvas that went away lets go.
         if (!job.Hold || (CanvasView.Holder != null && CanvasView.Holder.IsDisposed)) CanvasView.LetPointerGo();
@@ -3478,6 +3535,13 @@ static class Program
                     try { if (revealPath.Length > 0) Process.Start("explorer.exe", "/select,\"" + revealPath.Replace('/', '\\') + "\""); } catch (Exception) { }
                     continue;
                 }
+                if (kind == "rumble")
+                {
+                    // std.gfx.17
+                    Pads.Rumble((int)Json.Num(Json.Get(obj, "pad")), Json.Num(Json.Get(obj, "low")),
+                        Json.Num(Json.Get(obj, "high")), (int)Json.Num(Json.Get(obj, "ms")));
+                    continue;
+                }
                 if (kind == "awake")
                 {
                     // std.app.49: no idle sleep while on (SetThreadExecutionState on the form's thread).
@@ -3522,6 +3586,7 @@ static class Program
                 var job = new Views.Job();
                 job.Title = title; job.Focus = focus; job.Hover = hover; job.Edge = edge; job.Drops = drops;
                 job.Hold = Json.Flag(Json.Get(obj, "hold"));
+                job.Pads = Json.Flag(Json.Get(obj, "pads"));
                 job.Menus = early; job.W = zw; job.H = zh; job.Tree = tree; job.Seq = viewSeq;
                 job.LeastW = lw; job.LeastH = lh; job.Full = full;
                 object back = Json.Get(obj, "background");
