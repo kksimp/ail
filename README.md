@@ -52,6 +52,9 @@ On Windows, in PowerShell:
 irm https://raw.githubusercontent.com/kksimp/ail/main/install.ps1 | iex
 ```
 
+v0.3.0 on Windows: use the built-in Windows PowerShell, not PowerShell 7, where `ail run` fails, and name the
+folder in `ail test .`. The next version repairs both ([known limits](CHANGELOG.md)).
+
 Then `ail new hello` makes a project with a test, and `ail run hello` runs it. `ail new --tool`, `--web`
 and `--app` start from a working program.
 
