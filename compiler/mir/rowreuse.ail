@@ -1,0 +1,716 @@
+## Refilling the rows of a replaced list of lists (native.reuse.4, ADR 1925). In
+##
+##     for s in 0..steps
+##         x = [[f(x[i][j]) for j in 0..m] for i in 0..n]
+##
+## every turn makes `n` new rows and drops `n` old ones. Where nothing can still
+## reach the list that the last turn replaced, the comprehension takes that
+## list's row blocks, emptied, instead of making new ones. The loop carries the
+## replaced list in a hidden block parameter, the spare, so two generations of
+## rows take turns, and the comprehension may read `x` while it fills.
+##
+## Rows given to the wrong comprehension would change values the program still
+## reads, so the pass refuses whatever it does not know. It follows the list,
+## its rows and their data words through the function and the functions it
+## calls, and into the task function of a parallel loop that reads it. Any use
+## not listed in `RowFlow.use_ok` refuses the loop: a store of the list or of a
+## row, a closure or spawned task that takes one, a row put into a second list, a
+## shallow copy of the outer list.
+##
+## `AIL_OPT_OFF=rowreuse` turns the pass off.
+
+## What a followed value is.
+RR_LIST := 0
+
+RR_LIST_DATA := 1
+
+RR_ROW := 2
+
+RR_ROW_DATA := 3
+
+fn rr_maker(name str) bool
+    name == "rt.list_new"
+        or name == "rt.list_news"
+        or name == "rt.list_new_for"
+        or name == "rt.list_new_fors"
+
+## `List[List[float]]` and `List[List[int]]`: rows that hold no reference.
+fn rr_nested(t Ty) bool
+    match t
+        List(row) =>
+            match row
+                List(e) =>
+                    match e
+                        Float | Int => true
+                        _ => false
+                _ => false
+        _ => false
+
+pub fn reuse_rows(mut m Module)
+    mut by_name := Map[str, int]()
+    for k in 0..m.funcs.len()
+        by_name[m.funcs[k].name] = k
+    if not by_name.contains("rt.row_take") or not by_name.contains("rt.row_take_for")
+        return
+    for k in 0..m.funcs.len()
+        if not m.funcs[k].name.starts_with("rt.")
+            rows_in(mut m, k, by_name)
+
+## The values of one function that reach a followed list.
+struct RowFlow
+    level Map[int, int]
+    ok bool
+
+fn RowFlow.at(self, v int) int
+    self.level.get(v) else -1
+
+fn RowFlow.put(mut self, v int, l int) bool
+    have := self.at(v)
+    if have == l
+        return false
+    if have >= 0
+        self.ok = false
+        return false
+    self.level[v] = l
+    true
+
+## Spread the levels in `flow` forward to what is read out of a followed value,
+## and both ways across jumps and copies.
+fn rr_spread(f Func, mut flow RowFlow)
+    mut changed := true
+    while changed and flow.ok
+        changed = false
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op == "copy"
+                    if flow.at(i.arg(0)) >= 0
+                        changed = flow.put(i.dst, flow.at(i.arg(0))) or changed
+                    elif flow.at(i.dst) >= 0
+                        changed = flow.put(i.arg(0), flow.at(i.dst)) or changed
+                elif i.op == "get" or i.op == "ldx"
+                    l := flow.at(i.arg(0))
+                    if l == RR_LIST or l == RR_LIST_DATA
+                        changed = flow.put(i.dst, RR_ROW) or changed
+                elif i.op == "data" or i.op == "load" and i.imm == 16
+                    l := flow.at(i.arg(0))
+                    if l == RR_LIST
+                        changed = flow.put(i.dst, RR_LIST_DATA) or changed
+                    elif l == RR_ROW
+                        changed = flow.put(i.dst, RR_ROW_DATA) or changed
+                elif i.op == "call" and is_push_name(i.name) and i.argc() == 2
+                    if flow.at(i.arg(0)) == RR_LIST
+                        changed = flow.put(i.arg(1), RR_ROW) or changed
+            for k in 0..blk.term.targets.len()
+                ps := f.blocks[blk.term.targets[k]].params
+                for j in 0..blk.term.args[k].len()
+                    a := blk.term.args[k][j]
+                    if flow.at(a) >= 0
+                        changed = flow.put(ps[j], flow.at(a)) or changed
+                    elif flow.at(ps[j]) >= 0
+                        changed = flow.put(a, flow.at(ps[j])) or changed
+
+## The rows `f` makes and pushes into one place once: no loop runs the push
+## again without making a new row, and no second push takes the same one.
+fn rr_once(f Func, defs List[Def]) Set[int]
+    made := rr_made(f)
+    loops := find_loops(f)
+    mut once := Set[int]()
+    mut twice := Set[int]()
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            if i.op != "call"
+                or not is_push_name(i.name)
+                or i.argc() != 2
+                or not made.contains(i.arg(1))
+                continue
+            row := i.arg(1)
+            if once.contains(row)
+                twice.add(row)
+            once.add(row)
+            for lp in loops
+                if lp.member[b] and not lp.member[defs[row].block]
+                    twice.add(row)
+    mut out := Set[int]()
+    for row in once
+        if not twice.contains(row)
+            out.add(row)
+    out
+
+## Whether every followed value comes from where it may: a maker, a read out of
+## a followed list, a copy or a jump. `given` holds the values the function is
+## handed: a callee's parameter, a task's captured list.
+fn rr_sources_ok(f Func, flow RowFlow, given Set[int]) bool
+    for p in f.params
+        if flow.at(p) >= 0 and not given.contains(p)
+            return false
+    for blk in f.blocks
+        for i in blk.insts
+            if i.dst < 0 or given.contains(i.dst)
+                continue
+            l := flow.at(i.dst)
+            if l < 0 or i.op == "copy"
+                continue
+            made := i.op == "call" and rr_maker(i.name)
+            if l == RR_LIST
+                if not made
+                    return false
+            elif l == RR_ROW
+                if not made and i.op != "get" and i.op != "ldx"
+                    return false
+            elif i.op != "data" and i.op != "load"
+                return false
+    true
+
+## The values of `f` that a maker made.
+fn rr_made(f Func) Set[int]
+    mut made := Set[int]()
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "call" and rr_maker(i.name) and i.dst >= 0
+                made.add(i.dst)
+    made
+
+## The base and byte offset of the address of primitive `i`, through one
+## addition of a constant.
+fn rr_addr(f Func, defs List[Def], i Inst)(int, int)
+    base := i.arg(0)
+    if a := inst_of(f, defs, base)
+        if a.op == "add"
+            if k := const_of(f, defs, a.arg(1))
+                return (a.arg(0), k + i.imm)
+    (base, i.imm)
+
+fn rr_load(i Inst) bool
+    i.op == "prim" and (i.name == "load64" or i.name == "loadf") and i.argc() == 1
+
+fn rr_store(i Inst) bool
+    i.op == "prim" and (i.name == "store64" or i.name == "storef") and i.argc() == 2
+
+## The chunk function of the parallel loop that `grp` or `env` value `v` of `f`
+## belongs to, by the task number its `rt.par_start` names.
+fn rr_task(m Module, by_name Map[str, int], f Func, defs List[Def], v int)(int, int)?
+    i := inst_of(f, defs, v)?
+    if i.op != "call" or i.name != "rt.par_start"
+        return none
+    id := const_of(f, defs, i.arg(0))?
+    t := by_name.get("task.{id}")?
+    if m.funcs[t].params.len() != 1
+        return none
+    (t, id)
+
+## The values of `f` through which environment `env` is reached, and whether
+## nothing but loads, stores and the region's own two calls use them.
+fn rr_env_private(f Func, defs List[Def], env int) bool
+    mut at := Set[int]()
+    at.add(env)
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "add" and i.arg(0) == env and const_of(f, defs, i.arg(1)) != none
+                at.add(i.dst)
+    for blk in f.blocks
+        for i in blk.insts
+            for k in 0..i.argc()
+                if not at.contains(i.arg(k))
+                    continue
+                ok := i.op == "add" and k == 0 and at.contains(i.dst)
+                    or (rr_load(i) or rr_store(i)) and k == 0
+                    or i.op == "call" and k == 1 and (i.name == "rt.par_start" or i.name == "rt.par_combine")
+                if not ok
+                    return false
+        for u in blk.term.uses()
+            if at.contains(u)
+                return false
+    true
+
+## The parallel loop that `f` hands list `v` to when `i` stores it into an
+## environment: the environment, the byte offset and the chunk function.
+struct RowCapture
+    env int
+    off int
+    start int
+    task int
+    id int
+
+fn rr_capture(m Module, by_name Map[str, int], f Func, defs List[Def], i Inst) RowCapture?
+    env, off := rr_addr(f, defs, i)
+    made := inst_of(f, defs, env)?
+    if made.op != "call" or made.name != "rt.env_new" or not rr_env_private(f, defs, env)
+        return none
+    mut start := -1
+    for blk in f.blocks
+        for c in blk.insts
+            if c.op == "call" and c.name == "rt.par_start" and c.arg(1) == env
+                if start >= 0
+                    return none
+                start = c.dst
+    if start < 0
+        return none
+    # The list must not be read back here.
+    for blk in f.blocks
+        for c in blk.insts
+            if rr_load(c)
+                b, o := rr_addr(f, defs, c)
+                if b == env and o == off
+                    return none
+    task, id := rr_task(m, by_name, f, defs, start)?
+    RowCapture(env: env, off: off, start: start, task: task, id: id)
+
+## The values of task function `f` that hold its environment; none when it does
+## more with one than read through it.
+fn rr_task_envs(f Func, defs List[Def]) Set[int]?
+    mut envs := Set[int]()
+    for blk in f.blocks
+        for i in blk.insts
+            if rr_load(i)
+                b, o := rr_addr(f, defs, i)
+                if b == f.params[0] and o == T_ARGS
+                    envs.add(i.dst)
+    mut at := Set[int]()
+    for e in envs
+        at.add(e)
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "add" and envs.contains(i.arg(0)) and const_of(f, defs, i.arg(1)) != none
+                at.add(i.dst)
+    for blk in f.blocks
+        for i in blk.insts
+            for k in 0..i.argc()
+                if not at.contains(i.arg(k))
+                    continue
+                if not (i.op == "add" and k == 0 and at.contains(i.dst) or rr_load(i) and k == 0)
+                    return none
+        for u in blk.term.uses()
+            if at.contains(u)
+                return none
+    envs
+
+## Whether the chunk function `t` only reads the list at offset `off` of its
+## environment.
+fn rr_read_ok(m Module, by_name Map[str, int], t int, off int, mut seen Set[str]) bool
+    key := "read|{t}|{off}"
+    if seen.contains(key)
+        return true
+    seen.add(key)
+    defs := defs_of(m.funcs[t])
+    envs := rr_task_envs(m.funcs[t], defs) else return false
+    mut flow := RowFlow(level: {}, ok: true)
+    mut given := Set[int]()
+    for blk in m.funcs[t].blocks
+        for i in blk.insts
+            if rr_load(i)
+                b, o := rr_addr(m.funcs[t], defs, i)
+                if envs.contains(b) and o == off
+                    given.add(i.dst)
+                    flow.level[i.dst] = RR_LIST
+    rr_follow_ok(m, by_name, t, mut flow, given, -1, false, mut seen)
+
+## The list the chunk function `t` leaves in word `word` of its record, or -1.
+fn rr_chunk_list(f Func, defs List[Def], word int) int
+    mut list := -1
+    for blk in f.blocks
+        for i in blk.insts
+            if rr_store(i)
+                b, o := rr_addr(f, defs, i)
+                if b == f.params[0] and o == T_ARGS + 8 * word
+                    if list >= 0
+                        return -1
+                    list = i.arg(1)
+    list
+
+## Whether every row of that list is made in the chunk and held by nothing else.
+fn rr_chunk_ok(m Module, by_name Map[str, int], t int, word int, mut seen Set[str]) bool
+    key := "chunk|{t}|{word}"
+    if seen.contains(key)
+        return true
+    seen.add(key)
+    defs := defs_of(m.funcs[t])
+    list := rr_chunk_list(m.funcs[t], defs, word)
+    if list < 0
+        return false
+    mut flow := RowFlow(level: {}, ok: true)
+    flow.level[list] = RR_LIST
+    rr_follow_ok(m, by_name, t, mut flow, Set[int](), list, false, mut seen)
+
+## Follow the levels set in `flow` through function `k` and say whether every
+## source and use is one that keeps the rows apart. `left` is the chunk list a
+## task function may store in its record; `ends` allows a `return`.
+fn rr_follow_ok(
+    m Module,
+    by_name Map[str, int],
+    k int,
+    mut flow RowFlow,
+    given Set[int],
+    left int,
+    ends bool,
+    mut seen Set[str],
+) bool
+    rr_spread(m.funcs[k], mut flow)
+    if not flow.ok or not rr_sources_ok(m.funcs[k], flow, given)
+        return false
+    defs := defs_of(m.funcs[k])
+    once := rr_once(m.funcs[k], defs)
+    for blk in m.funcs[k].blocks
+        for i in blk.insts
+            for a in 0..i.argc()
+                if flow.at(i.arg(a)) < 0
+                    continue
+                if i.arg(a) == left and a == 1 and rr_store(i)
+                    continue
+                if not flow.use_ok(m, by_name, k, defs, once, i, a, mut seen)
+                    return false
+        v := blk.term.value
+        if v >= 0 and flow.at(v) >= 0
+            # The function that holds the loop may return the list: no turn follows.
+            if not ends or blk.term.kind != "return"
+                return false
+    true
+
+## Whether instruction `i` keeps no reference to its followed operand `a`.
+fn RowFlow.use_ok(
+    self,
+    m Module,
+    by_name Map[str, int],
+    k int,
+    defs List[Def],
+    once Set[int],
+    i Inst,
+    a int,
+    mut seen Set[str],
+) bool
+    l := self.at(i.arg(a))
+    list_or_row := l == RR_LIST or l == RR_ROW
+    match i.op
+        "copy" | "len" | "cap" | "bounds" => true
+        "data" => a == 0 and list_or_row
+        "load" => a == 0 and list_or_row and (i.imm == 0 or i.imm == 8 or i.imm == 16)
+        "get" | "ldx" => a == 0
+        "vldx" => a == 0 and l == RR_ROW_DATA
+        "store" => a == 0 and list_or_row and i.imm == 0 and self.at(i.arg(1)) < 0
+        "set" => a == 0 and l == RR_ROW and self.at(i.arg(2)) < 0
+        "stx" | "vstx" => a == 0 and l == RR_ROW_DATA and self.at(i.arg(2)) < 0
+        "prim" =>
+            # Captured by a parallel loop, whose chunks may only read it.
+            if not rr_store(i) or a != 1 or l != RR_LIST
+                return false
+            c := rr_capture(m, by_name, m.funcs[k], defs, i) else return false
+            rr_read_ok(m, by_name, c.task, c.off, mut seen)
+        "call" =>
+            if is_push_name(i.name)
+                if i.argc() != 2
+                    return false
+                into := self.at(i.arg(0))
+                if into == RR_ROW
+                    return a == 0 and self.at(i.arg(1)) < 0
+                # Only a row made here goes into a followed list, and only once.
+                return into == RR_LIST and self.at(i.arg(1)) == RR_ROW and once.contains(i.arg(1))
+            if i.name == "rt.list_reserve"
+                return a == 0 and list_or_row
+            if i.name == "rt.list_copy"
+                return a == 0 and l == RR_ROW
+            if i.name == "rt.list_copy_deep"
+                return a == 0 and list_or_row
+            if i.name == "rt.par_gather"
+                # The chunks' rows join the list.
+                if a != 2 or l != RR_LIST
+                    return false
+                word := const_of(m.funcs[k], defs, i.arg(1)) else return false
+                t, _ := rr_task(m, by_name, m.funcs[k], defs, i.arg(0)) else return false
+                return rr_chunk_ok(m, by_name, t, word, mut seen)
+            if i.name.starts_with("rt.")
+                return false
+            c := by_name.get(i.name) else return false
+            rr_param_ok(m, by_name, c, a, l, mut seen)
+        _ => false
+
+## Whether function `c` keeps no reference to its parameter `a`, a value at
+## level `l`, and returns none. A function already being checked counts as
+## safe: whatever breaks the rule does so in one of the bodies that are read.
+fn rr_param_ok(m Module, by_name Map[str, int], c int, a int, l int, mut seen Set[str]) bool
+    key := "{c}|{a}|{l}"
+    if seen.contains(key)
+        return true
+    seen.add(key)
+    if a >= m.funcs[c].params.len()
+        return false
+    p := m.funcs[c].params[a]
+    mut flow := RowFlow(level: {}, ok: true)
+    flow.level[p] = l
+    mut given := Set[int]()
+    given.add(p)
+    rr_follow_ok(m, by_name, c, mut flow, given, -1, false, mut seen)
+
+## An instruction of a function.
+struct RowAt
+    block int
+    at int
+
+## Where one list gets its rows.
+struct RowSite
+    ## The list the loop makes.
+    list int
+    ## Where a row of it is made in the loop's own function.
+    here RowAt?
+    ## The environments of the parallel loops whose chunks also make its rows.
+    regions List[RowRegion]
+
+struct RowRegion
+    env int
+    start int
+    task int
+    word int
+
+## Where function `k` makes the one row value that it pushes into `list`; none
+## when it pushes none or more than one. `rr_once` has already checked that the
+## row is pushed once.
+fn rr_row(m Module, k int, defs List[Def], list int)(RowAt?, bool)
+    mut row := -1
+    for blk in m.funcs[k].blocks
+        for i in blk.insts
+            if i.op == "call" and is_push_name(i.name) and i.argc() == 2 and i.arg(0) == list
+                if row >= 0
+                    return (none, false)
+                row = i.arg(1)
+    if row < 0
+        return (none, true)
+    rd := defs[row]
+    if not rr_made(m.funcs[k]).contains(row) or rd.at < 0
+        return (none, false)
+    (RowAt(block: rd.block, at: rd.at), true)
+
+## The place where loop `l`, whose header parameter `j` is the list, makes its
+## next list and that list's rows; none when the spare can't be proved dead.
+fn rr_site(m Module, k int, by_name Map[str, int], loops List[LoopInfo], l int, j int) RowSite?
+    lp := loops[l]
+    x := m.funcs[k].blocks[lp.header].params[j]
+    # Each way round the loop either keeps the list or replaces it by one list.
+    mut next := -1
+    for b in lp.latches
+        t := m.funcs[k].blocks[b].term
+        for e in 0..t.targets.len()
+            if t.targets[e] != lp.header
+                continue
+            a := t.args[e][j]
+            if a == x
+                continue
+            if next >= 0 and a != next
+                return none
+            next = a
+    if next < 0
+        return none
+    defs := defs_of(m.funcs[k])
+    d := defs[next]
+    if d.at < 0 or not lp.member[d.block]
+        return none
+    maker := m.funcs[k].blocks[d.block].insts[d.at]
+    if maker.op != "call" or not rr_maker(maker.name)
+        return none
+    # Made once a turn: no inner loop around it.
+    inner := innermost(loops, d.block) else return none
+    if inner.header != lp.header
+        return none
+    mut flow := RowFlow(level: {}, ok: true)
+    flow.level[x] = RR_LIST
+    mut seen := Set[str]()
+    if not rr_follow_ok(
+        m,
+        by_name,
+        k,
+        mut flow,
+        Set[int](),
+        -1,
+        true,
+        mut seen,
+    ) or flow.at(next) != RR_LIST
+        return none
+    # Where the new list is made, only the list being replaced is still to be read.
+    mut inside := Set[int]()
+    for v in 0..m.funcs[k].vals.len()
+        if flow.at(v) >= 0
+            inside.add(v)
+    n := m.funcs[k].blocks.len()
+    mut live_in := [Set[int]() for _ in 0..n]
+    mut changed := true
+    while changed
+        changed = false
+        for b in 0..n
+            now := live_before(m.funcs[k], inside, live_in, b, 0)
+            if now.len() != live_in[b].len()
+                live_in[b] = now
+                changed = true
+    # From just past the maker: at instruction 0 `live_before` drops the block's own parameters.
+    for v in live_before(m.funcs[k], inside, live_in, d.block, d.at + 1)
+        if v != x and v != next
+            return none
+    here, ok := rr_row(m, k, defs, next)
+    if not ok
+        return none
+    if at := here
+        if not lp.member[at.block]
+            return none
+    mut regions := List[RowRegion]()
+    for b in 0..m.funcs[k].blocks.len()
+        for i in m.funcs[k].blocks[b].insts
+            if i.op == "call" and i.name == "rt.par_gather" and i.arg(2) == next
+                if not lp.member[b]
+                    return none
+                word := const_of(m.funcs[k], defs, i.arg(1)) else return none
+                task, _ := rr_task(m, by_name, m.funcs[k], defs, i.arg(0)) else return none
+                start := inst_of(m.funcs[k], defs, i.arg(0)) else return none
+                regions.push(RowRegion(env: start.arg(1), start: i.arg(0), task: task, word: word))
+    RowSite(list: next, here: here, regions: regions)
+
+fn rows_in(mut m Module, k int, by_name Map[str, int])
+    loops := find_loops(m.funcs[k])
+    for l in 0..loops.len()
+        if loops[l].pre < 0
+            continue
+        header := loops[l].header
+        # The parameters as they are now: the spares this adds are not looked at.
+        count := m.funcs[k].blocks[header].params.len()
+        for j in 0..count
+            if not rr_nested(m.funcs[k].vals[m.funcs[k].blocks[header].params[j]])
+                continue
+            if site := rr_site(m, k, by_name, loops, l, j)
+                spare := rr_spare(mut m.funcs[k], loops[l], j)
+                for r in site.regions
+                    rr_chunk_rewrite(mut m, k, r, spare)
+                if at := site.here
+                    zero := rr_value(mut m.funcs[k], Ty.Int)
+                    most := rr_value(mut m.funcs[k], Ty.Int)
+                    mut z := inst(zero, "const", [])
+                    z.imm = 0
+                    mut all := inst(most, "const", [])
+                    all.imm = 9223372036854775807
+                    rr_take(mut m.funcs[k], at, spare, site.list, zero, most, [z, all])
+
+fn rr_value(mut g Func, t Ty) int
+    g.vals.push(t)
+    g.names.push("")
+    g.vals.len() - 1
+
+## Give loop `lp` its spare for header parameter `j`: the list the last turn
+## replaced.
+fn rr_spare(mut g Func, lp LoopInfo, j int) int
+    x := g.blocks[lp.header].params[j]
+    t := g.vals[x]
+    # Before the loop there is nothing to take from.
+    zero := rr_value(mut g, Ty.Int)
+    empty := rr_value(mut g, t)
+    mut make := inst(empty, "call", [zero])
+    make.name = "rt.list_new"
+    g.blocks[lp.pre].insts.push(inst(zero, "const", []))
+    g.blocks[lp.pre].insts.push(make)
+    spare := rr_value(mut g, t)
+    g.blocks[lp.header].params.push(spare)
+    for b in 0..g.blocks.len()
+        for e in 0..g.blocks[b].term.targets.len()
+            if g.blocks[b].term.targets[e] != lp.header
+                continue
+            give := if b
+                == lp.pre then empty elif g.blocks[b].term.args[e][j]
+                == x then spare else x
+            g.blocks[b].term.args[e].push(give)
+    spare
+
+## Make the row at `at` come from `spare`: row `base` plus the length of `list`,
+## below `end`. `first` defines `base` and `end`.
+fn rr_take(mut g Func, at RowAt, spare int, list int, base int, end int, first List[Inst])
+    old := g.blocks[at.block].insts[at.at]
+    mut take := inst(old.dst, "call", [spare, list, base, end, old.arg(0)])
+    take.name = "rt.row_take"
+    if old.name == "rt.list_new_for" or old.name == "rt.list_new_fors"
+        take = inst(old.dst, "call", [spare, list, base, end, old.arg(0), old.arg(1), old.arg(2)])
+        take.name = "rt.row_take_for"
+    take.site = old.site
+    mut insts := List[Inst]()
+    for x in 0..g.blocks[at.block].insts.len()
+        if x == at.at
+            insts.extend(first)
+            insts.push(take)
+        else
+            insts.push(g.blocks[at.block].insts[x])
+    g.blocks[at.block].insts = insts
+
+## How many parallel loops of the program start task `id`.
+fn rr_starts(m Module, id int) int
+    mut n := 0
+    for f in m.funcs
+        defs := defs_of(f)
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op == "call" and i.name.starts_with("rt.par_start") and const_of(
+                    f,
+                    defs,
+                    i.arg(0),
+                ) == id
+                    n += 1
+    n
+
+## Hand the spare to the chunks of region `r` through one more word of their
+## environment, and take their rows from it.
+fn rr_chunk_rewrite(mut m Module, k int, r RowRegion, spare int)
+    t := r.task
+    defs := defs_of(m.funcs[k])
+    made := defs[r.env]
+    begun := defs[r.start]
+    if made.at < 0 or begun.at < 0
+        return
+    words := const_of(
+        m.funcs[k],
+        defs,
+        m.funcs[k].blocks[made.block].insts[made.at].arg(0),
+    ) else return
+    id := const_of(
+        m.funcs[k],
+        defs,
+        m.funcs[k].blocks[begun.block].insts[begun.at].arg(0),
+    ) else return
+    # One region only: another would start the chunks with no spare to load.
+    if rr_starts(m, id) != 1
+        return
+    cdefs := defs_of(m.funcs[t])
+    list := rr_chunk_list(m.funcs[t], cdefs, r.word)
+    if list < 0
+        return
+    here, ok := rr_row(m, t, cdefs, list)
+    at := here else return
+    if not ok
+        return
+    # The environment's new word, stored before the region starts.
+    size := rr_value(mut m.funcs[k], Ty.Int)
+    mut sz := inst(size, "const", [])
+    sz.imm = words + 1
+    mut grown := m.funcs[k].blocks[made.block].insts[made.at].with_arg(0, size)
+    mut put := inst(-1, "prim", [r.env, spare])
+    put.name = "store64"
+    put.imm = 8 * words
+    mut insts := List[Inst]()
+    for x in 0..m.funcs[k].blocks[made.block].insts.len()
+        if x == made.at
+            insts.push(sz)
+            insts.push(grown)
+            insts.push(put)
+        else
+            insts.push(m.funcs[k].blocks[made.block].insts[x])
+    m.funcs[k].blocks[made.block].insts = insts
+    rec := m.funcs[t].params[0]
+    env := rr_value(mut m.funcs[t], Ty.Int)
+    theirs := rr_value(mut m.funcs[t], m.funcs[k].vals[spare])
+    lo := rr_value(mut m.funcs[t], Ty.Int)
+    hi := rr_value(mut m.funcs[t], Ty.Int)
+    mut first := [
+        rr_word(env, rec, T_ARGS),
+        rr_word(theirs, env, 8 * words),
+        rr_word(lo, rec, T_ARGS + 8),
+        rr_word(hi, rec, T_ARGS + 16),
+    ]
+    # The take moves down by nothing: the loads go in front of the entry block.
+    rr_take(mut m.funcs[t], at, theirs, list, lo, hi, [])
+    first.extend(m.funcs[t].blocks[0].insts)
+    m.funcs[t].blocks[0].insts = first
+
+fn rr_word(dst int, base int, off int) Inst
+    mut i := inst(dst, "prim", [base])
+    i.name = "load64"
+    i.imm = off
+    i

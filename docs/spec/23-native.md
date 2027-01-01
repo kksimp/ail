@@ -2316,6 +2316,23 @@ fn main()
     for r in kept
         print(r.name)
 ```
+**native.reuse.4** — Where a loop replaces a `List[List[float]]` or
+`List[List[int]]` by a new one each turn, and nothing else can reach the
+replaced list or its rows, the next turn's rows may be the replaced rows,
+emptied. No program can tell. *(ADR 1925)*
+
+```ail rules=native.reuse.4
+fn main()
+    mut x := [[i + j for j in 0..3] for i in 0..3]
+    mut kept := [0]
+    for s in 0..4
+        if s == 1
+            kept = x[0]
+        x = [[x[2 - i][j] + 1 for j in 0..3] for i in 0..3]
+    print(x)
+    print(kept)
+```
+
 **native.test.1** — *Retired (ADR 0900).* `ail test --native` compared each native
 verdict with the interpreter's. With the interpreter gone, `ail test` runs every
 `@test` function natively (native.test.2-5), and `ail test --native` is refused

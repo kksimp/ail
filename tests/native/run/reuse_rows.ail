@@ -1,0 +1,100 @@
+# A loop that rebuilds a list of lists refills the rows it replaced
+# (native.reuse.4), only while nothing else can reach them. Each part holds
+# on to something in one way; every line prints what a build with
+# `AIL_OPT_OFF=rowreuse` prints.
+
+struct Holder
+    g List[List[int]]
+
+fn total(g List[List[int]]) int
+    mut s := 0
+    for r in 0..g.len()
+        for c in 0..g[r].len()
+            s = (s * 7 + g[r][c]) % 1000003
+    s
+
+fn row_total(r List[int]) int
+    mut s := 0
+    for v in r
+        s = (s * 7 + v) % 1000003
+    s
+
+fn first_of(g List[List[int]]) List[int]
+    g[0]
+
+fn start(n int, m int) List[List[int]]
+    [[i * 31 + j for j in 0..m] for i in 0..n]
+
+# The pass applies: nothing holds the replaced list. The body reads other rows.
+fn plain(n int, m int) int
+    mut x := [[i * 31 + j for j in 0..m] for i in 0..n]
+    for s in 0..9
+        x = [[x[n - 1 - i][j] + s for j in 0..m] for i in 0..n]
+    total(x)
+
+# The same on the pool, with the captured list read by every chunk.
+fn pooled(n int, m int) int
+    mut x := [[i * 31 + j for j in 0..m] par for i in 0..n]
+    for s in 0..9
+        x = [[x[n - 1 - i][j] + x[i][(j + 1) % m] + s for j in 0..m] par for i in 0..n]
+    total(x)
+
+# The row length changes from turn to turn, and one turn in three keeps x.
+fn shapes(n int) int
+    mut x := start(n, 4)
+    mut x2 := [[i + j for j in 0..4] for i in 0..n]
+    mut out := 0
+    for s in 0..12
+        m := 4 + (s % 5) * 3
+        x2 = [[x2[i][0] + j + s for j in 0..m] for i in 0..n]
+        out = (out + total(x2) + total(x)) % 1000003
+    out
+
+fn kept_row(n int, m int)
+    mut x := [[i * 31 + j for j in 0..m] for i in 0..n]
+    mut kept := [0]
+    mut last := [0]
+    for s in 0..6
+        if s == 1
+            kept = x[1]
+        x = [[x[i][j] + 1 for j in 0..m] for i in 0..n]
+        print(row_total(kept) + row_total(last))
+        last = first_of(x)
+    print(total(x))
+
+fn kept_whole(n int, m int)
+    mut x := [[i * 31 + j for j in 0..m] for i in 0..n]
+    mut before := [[0]]
+    mut h := Holder(g: [[0]])
+    mut bag := List[List[int]]()
+    for s in 0..6
+        print(total(before))
+        before = x
+        if s % 2 == 0
+            h.g = x
+        bag.push(x[s % n])
+        x = [[x[i][j] + 1 for j in 0..m] for i in 0..n]
+        print(total(h.g))
+    print(total(bag))
+
+fn held_by_task_and_closure(n int, m int)
+    mut x := [[i * 31 + j for j in 0..m] for i in 0..n]
+    mut later := List[fn() int]()
+    for s in 0..6
+        t := spawn total(x)
+        u := spawn row_total(x[0])
+        if s == 1
+            later.push(|| row_total(x[2]))
+        x = [[x[i][j] + 1 for j in 0..m] for i in 0..n]
+        print((t.wait() else 0) + (u.wait() else 0))
+        print([f() for f in later])
+
+fn main()
+    print(plain(5, 9))
+    print(plain(300, 70))
+    print(pooled(5, 9))
+    print(pooled(512, 200))
+    print(shapes(40))
+    kept_row(6, 5)
+    kept_whole(6, 5)
+    held_by_task_and_closure(6, 50)
