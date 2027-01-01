@@ -114,102 +114,105 @@ kernel void experts_tiles(
     }
 }
 
-// `out[t * dim + r]`: the outputs `y` of token `t`'s picks (`dim` numbers a pick) times their weights, added in order. A thread
-// makes four numbers.
-kernel void experts_sum(
-    device const float4 *y [[buffer(0)]],
-    device const float *wt [[buffer(1)]],
-    device float4 *out [[buffer(2)]],
-    constant int &dim [[buffer(3)]],
-    constant int &used [[buffer(4)]],
-    uint i [[thread_position_in_grid]])
-{
-    int d4 = dim / 4, t = int(i) / d4, c = int(i) % d4;
-    float4 a = float4(0.0f);
-    for (int s = t * used; s < (t + 1) * used; s++) a = fma(float4(wt[s]), y[s * d4 + c], a);
-    out[i] = a;
+// `out[t * dim + r]`: the outputs `y` of token `t`'s picks (`dim` numbers a pick, halves or f32) times their weights, added in
+// order. A thread makes four numbers.
+#define EXPERTS_SUM(NAME, T4)                                                                         \
+kernel void NAME(                                                                                     \
+    device const T4 *y [[buffer(0)]],                                                                 \
+    device const float *wt [[buffer(1)]],                                                             \
+    device float4 *out [[buffer(2)]],                                                                 \
+    constant int &dim [[buffer(3)]],                                                                  \
+    constant int &used [[buffer(4)]],                                                                 \
+    uint i [[thread_position_in_grid]])                                                               \
+{                                                                                                     \
+    int d4 = dim / 4, t = int(i) / d4, c = int(i) % d4;                                               \
+    float4 a = float4(0.0f);                                                                          \
+    for (int s = t * used; s < (t + 1) * used; s++) a = fma(float4(wt[s]), float4(y[s * d4 + c]), a); \
+    out[i] = a;                                                                                       \
 }
+EXPERTS_SUM(experts_sum, float4)
+EXPERTS_SUM(experts_sum_h, half4)
 
 // `experts_gu_FMT` and `experts_down_FMT` by SIMD groups, for a few tokens: `RPS` rows of one pick's gate and up products and
 // their activation, or `RPS` rows of a token's down products over all its picks, a SIMD group. `LANEFN` is a stream lane of
-// gemvk.h or gemvb.h, its blocks `BN` weights and `BB` bytes, `PB` parts a block. `XH` 1: `x` and the activations `a` are half
-// precision (`OT` half), else f32. In the down product a pick's parts start at the lane after the last pick's, so short rows
+// gemvk.h or gemvb.h, its blocks `BN` weights and `BB` bytes, `PB` parts a block. The activations `a` are halves, and with `XH` 1 the
+// inputs `x` (`XT` half), else f32. In the down product a pick's parts start at the lane after the last pick's, so short rows
 // keep every lane busy.
-#define EXPERTS_S(NAME, LANEFN, BN, BB, PB, RPS, XH, OT) \
-kernel void experts_gu_##NAME( \
-    device const uchar *wg [[buffer(0)]], \
-    device const uchar *wu [[buffer(1)]], \
-    device const OT *x [[buffer(2)]], \
-    device const int *ids [[buffer(3)]], \
-    device OT *out [[buffer(4)]], \
-    device const float *bg [[buffer(5)]], \
-    device const float *bu [[buffer(6)]], \
-    constant int &dim [[buffer(7)]], \
-    constant int &npick [[buffer(8)]], \
-    constant int &ffn [[buffer(9)]], \
-    constant int &used [[buffer(10)]], \
-    constant int &stride [[buffer(11)]], \
-    constant int &goff [[buffer(12)]], \
-    constant int &uoff [[buffer(13)]], \
-    constant int &act [[buffer(14)]], \
-    constant int &has_b [[buffer(15)]], \
-    uint tg [[threadgroup_position_in_grid]], \
-    uint sg [[simdgroup_index_in_threadgroup]], \
-    uint nsg [[simdgroups_per_threadgroup]], \
-    uint lane [[thread_index_in_simdgroup]]) \
-{ \
-    int u = int(tg) * int(nsg) + int(sg), per = (ffn + RPS - 1) / RPS; \
-    int ts = u / per, r0 = u % per * RPS; \
-    if (ts >= npick) return; \
-    int row = ids[ts] * stride, nb = dim / BN; \
-    device const OT *xt = x + ts / used * dim; \
-    float g[RPS], v[RPS]; \
-    LANEFN(wg + (ulong)(row + goff) * (ulong)(nb * BB), xt, XH, ffn, nb, r0, int(lane), 32, g); \
-    LANEFN(wu + (ulong)(row + uoff) * (ulong)(nb * BB), xt, XH, ffn, nb, r0, int(lane), 32, v); \
-    for (int r = 0; r < RPS; r++) { \
-        float a = simd_sum(g[r]), b = simd_sum(v[r]); \
-        if (lane != 0u || r0 + r >= ffn) continue; \
-        if (has_b != 0) { \
-            a = a + bg[row + goff + r0 + r]; \
-            b = b + bu[row + uoff + r0 + r]; \
-        } \
-        out[ts * ffn + r0 + r] = OT(ex_act(act, a, b)); \
-    } \
-} \
-kernel void experts_down_##NAME( \
-    device const uchar *w [[buffer(0)]], \
-    device const OT *a [[buffer(1)]], \
-    device const int *ids [[buffer(2)]], \
-    device const float *wt [[buffer(3)]], \
-    device float *out [[buffer(4)]], \
-    device const float *bd [[buffer(5)]], \
-    constant int &dim [[buffer(6)]], \
-    constant int &ntok [[buffer(7)]], \
-    constant int &ffn [[buffer(8)]], \
-    constant int &used [[buffer(9)]], \
-    constant int &has_b [[buffer(10)]], \
-    uint tg [[threadgroup_position_in_grid]], \
-    uint sg [[simdgroup_index_in_threadgroup]], \
-    uint nsg [[simdgroups_per_threadgroup]], \
-    uint lane [[thread_index_in_simdgroup]]) \
-{ \
-    int u = int(tg) * int(nsg) + int(sg), per = (dim + RPS - 1) / RPS; \
-    int t = u / per, r0 = u % per * RPS; \
-    if (t >= ntok) return; \
-    int nb = ffn / BN, np = nb * PB; \
-    float y[RPS]; \
-    for (int r = 0; r < RPS; r++) y[r] = 0.0f; \
-    for (int s = 0; s < used; s++) { \
-        int k = t * used + s; \
-        float d[RPS]; \
-        LANEFN(w + (ulong)(ids[k] * dim) * (ulong)(nb * BB), a + k * ffn, XH, dim, nb, r0, \
-               (int(lane) + 32 - s * np % 32) % 32, 32, d); \
-        for (int r = 0; r < RPS; r++) y[r] = fma(wt[k], d[r], y[r]); \
-    } \
-    for (int r = 0; r < RPS; r++) { \
-        float v = simd_sum(y[r]); \
-        if (lane != 0u || r0 + r >= dim) continue; \
+#define EXPERTS_S(NAME, LANEFN, BN, BB, PB, RPS, XH, XT)                                                              \
+kernel void experts_gu_##NAME(                                                                                        \
+    device const uchar *wg [[buffer(0)]],                                                                             \
+    device const uchar *wu [[buffer(1)]],                                                                             \
+    device const XT *x [[buffer(2)]],                                                                                 \
+    device const int *ids [[buffer(3)]],                                                                              \
+    device half *out [[buffer(4)]],                                                                                   \
+    device const float *bg [[buffer(5)]],                                                                             \
+    device const float *bu [[buffer(6)]],                                                                             \
+    constant int &dim [[buffer(7)]],                                                                                  \
+    constant int &npick [[buffer(8)]],                                                                                \
+    constant int &ffn [[buffer(9)]],                                                                                  \
+    constant int &used [[buffer(10)]],                                                                                \
+    constant int &stride [[buffer(11)]],                                                                              \
+    constant int &goff [[buffer(12)]],                                                                                \
+    constant int &uoff [[buffer(13)]],                                                                                \
+    constant int &act [[buffer(14)]],                                                                                 \
+    constant int &has_b [[buffer(15)]],                                                                               \
+    uint tg [[threadgroup_position_in_grid]],                                                                         \
+    uint sg [[simdgroup_index_in_threadgroup]],                                                                       \
+    uint nsg [[simdgroups_per_threadgroup]],                                                                          \
+    uint lane [[thread_index_in_simdgroup]])                                                                          \
+{                                                                                                                     \
+    int u = int(tg) * int(nsg) + int(sg), per = (ffn + RPS - 1) / RPS;                                                \
+    int ts = u / per, r0 = u % per * RPS;                                                                             \
+    if (ts >= npick) return;                                                                                          \
+    int row = ids[ts] * stride, nb = dim / BN;                                                                        \
+    device const XT *xt = x + ts / used * dim;                                                                        \
+    float g[RPS], v[RPS];                                                                                             \
+    LANEFN(wg + (ulong)(row + goff) * (ulong)(nb * BB), xt, XH, ffn, nb, r0, int(lane), 32, g);                       \
+    LANEFN(wu + (ulong)(row + uoff) * (ulong)(nb * BB), xt, XH, ffn, nb, r0, int(lane), 32, v);                       \
+    for (int r = 0; r < RPS; r++) {                                                                                   \
+        float a = simd_sum(g[r]), b = simd_sum(v[r]);                                                                 \
+        if (lane != 0u || r0 + r >= ffn) continue;                                                                    \
+        if (has_b != 0) {                                                                                             \
+            a = a + bg[row + goff + r0 + r];                                                                          \
+            b = b + bu[row + uoff + r0 + r];                                                                          \
+        }                                                                                                             \
+        out[ts * ffn + r0 + r] = half(ex_act(act, a, b));                                                             \
+    }                                                                                                                 \
+}                                                                                                                     \
+kernel void experts_down_##NAME(                                                                                      \
+    device const uchar *w [[buffer(0)]],                                                                              \
+    device const half *a [[buffer(1)]],                                                                               \
+    device const int *ids [[buffer(2)]],                                                                              \
+    device const float *wt [[buffer(3)]],                                                                             \
+    device float *out [[buffer(4)]],                                                                                  \
+    device const float *bd [[buffer(5)]],                                                                             \
+    constant int &dim [[buffer(6)]],                                                                                  \
+    constant int &ntok [[buffer(7)]],                                                                                 \
+    constant int &ffn [[buffer(8)]],                                                                                  \
+    constant int &used [[buffer(9)]],                                                                                 \
+    constant int &has_b [[buffer(10)]],                                                                               \
+    uint tg [[threadgroup_position_in_grid]],                                                                         \
+    uint sg [[simdgroup_index_in_threadgroup]],                                                                       \
+    uint nsg [[simdgroups_per_threadgroup]],                                                                          \
+    uint lane [[thread_index_in_simdgroup]])                                                                          \
+{                                                                                                                     \
+    int u = int(tg) * int(nsg) + int(sg), per = (dim + RPS - 1) / RPS;                                                \
+    int t = u / per, r0 = u % per * RPS;                                                                              \
+    if (t >= ntok) return;                                                                                            \
+    int nb = ffn / BN, np = nb * PB;                                                                                  \
+    float y[RPS];                                                                                                     \
+    for (int r = 0; r < RPS; r++) y[r] = 0.0f;                                                                        \
+    for (int s = 0; s < used; s++) {                                                                                  \
+        int k = t * used + s;                                                                                         \
+        float d[RPS];                                                                                                 \
+        LANEFN(w + (ulong)(ids[k] * dim) * (ulong)(nb * BB), a + k * ffn, 1, dim, nb, r0,                             \
+               (int(lane) + 32 - s * np % 32) % 32, 32, d);                                                           \
+        for (int r = 0; r < RPS; r++) y[r] = fma(wt[k], d[r], y[r]);                                                  \
+    }                                                                                                                 \
+    for (int r = 0; r < RPS; r++) {                                                                                   \
+        float v = simd_sum(y[r]);                                                                                     \
+        if (lane != 0u || r0 + r >= dim) continue;                                                                    \
         if (has_b != 0) for (int s = t * used; s < (t + 1) * used; s++) v = fma(wt[s], bd[ids[s] * dim + r0 + r], v); \
-        out[t * dim + r0 + r] = v; \
-    } \
+        out[t * dim + r0 + r] = v;                                                                                    \
+    }                                                                                                                 \
 }

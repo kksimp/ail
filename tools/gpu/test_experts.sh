@@ -33,7 +33,7 @@ while read -r f fn bn bb lane pb rps; do
     if [ "$fn" = 32 ]; then go $f $fn $bn $bb $lane $pb $rps 0 0 32 2 0 0 0 0; continue; fi
     go $f $fn $bn $bb $lane $pb $rps $fn 0 32 2 0 0 0 0
     go $f $fn $bn $bb $lane $pb $rps $fn 1 32 2 1 1 0 1
-    go $f $fn $bn $bb $lane $pb $rps $fn 1 16 1 0 0 1 1
+    go $f $fn $bn $bb $lane $pb $rps $fn 1 16 1 0 1 1 1
 done <<'LIST'
 f32 32 32 128 gkb_f32_lane_4 1 4
 f16 16 32 64 gkb_f16_lane_4 1 4
@@ -50,7 +50,7 @@ q4_k 4 256 144 gk4qs32_lane_8 4 8
 q3_k 3 256 110 gkb_q3_k_lane_4 8 4
 q2_k 2 256 84 gkb_q2_k_lane_4 8 4
 LIST
-go q8_0 8 32 34 gk8_16_lane_4 2 4 8 1 64 2 1 0 0 1
-go q4_k 4 256 144 gk4qs32_lane_4 4 4 4 1 64 2 0 0 0 0
+go q8_0 8 32 34 gk8_16_lane_4 2 4 8 1 64 2 1 1 0 1
+go q4_k 4 256 144 gk4qs32_lane_4 4 4 4 1 64 2 0 1 1 1
 done_ok
 exit $fail

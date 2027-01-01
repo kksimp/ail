@@ -35,6 +35,8 @@ new += 'GEMVS_MSL := "' + lit(read("gemvs.h")) + '"\n'
 new += 'GEMMF_MSL := "' + lit(read("gemmf.h")) + '"\n'
 # the MLX-shaped float batched product (std.gpu.55, Metal only): gemmx.h alone, its tile and options set by the defines in front
 new += 'GEMMX_MSL := "' + lit(read("gemmx.h")) + '"\n'
+# the experts' gated activations (std.gpu.62): exact.h, in front of gemmx.h with MX_MOE and of experts.h and expertss.h (kquant.ail)
+new += 'pub EXACT_MSL := "' + lit(read("exact.h")) + '"\n'
 # the stream form for a small batch (issue 2144): gemvst.h alone, its shape and tokens set by the defines in front
 new += 'GEMVST_MSL := "' + lit(read("gemvst.h")) + '"\n'
 # the flash attention of prefill (std.gpu.55): flash.h alone, its head dimension and block set by the defines in front (public:

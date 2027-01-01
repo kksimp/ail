@@ -138,7 +138,7 @@ static void feed(int n, int used, int ntok, int dim, int ffn, bool inter, int ac
             wt[t * used + s] = 0.5f + 0.4f * un();
         }
     size_t na = size_t(npick) * ffn, no = size_t(ntok) * dim;
-    std::vector<float> a0(na, NAN), o0(no, NAN), a1(na, NAN), o1(no, NAN);
+    std::vector<float> a0(na, NAN), o0(no, NAN), o1(no, NAN);
     int gb = dim / BN * BB, db = ffn / BN * BB;
     for (size_t i = 0; i < na; i++) OLD_GU(wg.data(), wu, x.data(), ids.data(), a0.data(), bg.data(), bu.data(), dim, gb, ffn, used, stride, goff, uoff, act, hb, uint(i));
     // the next product's inputs are the same numbers for every kernel
@@ -166,24 +166,18 @@ static void feed(int n, int used, int ntok, int dim, int ffn, bool inter, int ac
     int per = (ffn + RPSN - 1) / RPSN, pd = (dim + RPSN - 1) / RPSN;
     // a few tokens: the SIMD-group kernels
     if (ntok <= 4) {
-        run_groups((npick * per + 3) / 4, [&](uint tg, uint, uint sg, uint lane) {
-            experts_gu_f32s(wg.data(), wu, x.data(), ids.data(), a1.data(), bg.data(), bu.data(), dim, npick, ffn, used, stride, goff, uoff, act, hb, tg, sg, 4, lane);
-        });
-        same("experts_gu_s", a0, a1, 1e-4);
+        for (int h : {0, 1}) {
+            std::vector<half> a1(na, half(NAN));
+            run_groups((npick * per + 3) / 4, [&](uint tg, uint, uint sg, uint lane) {
+                if (h) experts_gu_halves(wg.data(), wu, xh.data(), ids.data(), a1.data(), bg.data(), bu.data(), dim, npick, ffn, used, stride, goff, uoff, act, hb, tg, sg, 4, lane);
+                else experts_gu_f32s(wg.data(), wu, x.data(), ids.data(), a1.data(), bg.data(), bu.data(), dim, npick, ffn, used, stride, goff, uoff, act, hb, tg, sg, 4, lane);
+            });
+            same("experts_gu_s", a0, conv<float>(a1), 8e-3);
+        }
         run_groups((ntok * pd + 3) / 4, [&](uint tg, uint, uint sg, uint lane) {
-            experts_down_f32s(wd.data(), a.data(), ids.data(), wt.data(), o1.data(), bd.data(), dim, ntok, ffn, used, hb, tg, sg, 4, lane);
+            experts_down_f32s(wd.data(), ah.data(), ids.data(), wt.data(), o1.data(), bd.data(), dim, ntok, ffn, used, hb, tg, sg, 4, lane);
         });
         same("experts_down_s", o0, o1, 1e-4);
-        std::vector<half> a2(na, half(NAN));
-        std::vector<float> o2(no, NAN);
-        run_groups((npick * per + 3) / 4, [&](uint tg, uint, uint sg, uint lane) {
-            experts_gu_halves(wg.data(), wu, xh.data(), ids.data(), a2.data(), bg.data(), bu.data(), dim, npick, ffn, used, stride, goff, uoff, act, hb, tg, sg, 4, lane);
-        });
-        same("experts_gu_s half", a0, conv<float>(a2), 8e-3);
-        run_groups((ntok * pd + 3) / 4, [&](uint tg, uint, uint sg, uint lane) {
-            experts_down_halves(wd.data(), ah.data(), ids.data(), wt.data(), o2.data(), bd.data(), dim, ntok, ffn, used, hb, tg, sg, 4, lane);
-        });
-        same("experts_down_s half", o0, o2, 1e-4);
     }
 #if MX_MOE
     // a batch: the picks by expert, then the products a tile of one expert's picks at a time
@@ -215,7 +209,7 @@ static void feed(int n, int used, int ntok, int dim, int ffn, bool inter, int ac
         gemm_mx(wd.data(), wd.data(), tl.data(), ai.data(), bd.data(), y.data(), ord.data(), bd.data(), dim, ffn, one, act, hb, dim, zero, zero, tg, tid, sg, lane);
     });
     std::vector<float> om(no, NAN);
-    for (size_t i = 0; i < no / 4; i++) experts_sum((const float4 *)y.data(), wt.data(), (float4 *)om.data(), dim, used, uint(i));
+    for (size_t i = 0; i < no / 4; i++) experts_sum_h((const half4 *)y.data(), wt.data(), (float4 *)om.data(), dim, used, uint(i));
     same("gemm_mx down", o0, om, 2e-2);
 #endif
     (void)one; (void)zero;

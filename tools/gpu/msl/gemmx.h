@@ -27,7 +27,7 @@
 //     0 .. rows and the up product in rows .. 2 rows; a tile holds MX_BN / 2 of each, so each lane holds both numbers of an
 //     output, and `out[t * ostride + obase + r]` is `swiglu_tok_f32`'s g / (1 + exp32(-g)) * u (same operations, no fused
 //     multiply-add), with g and u the sums plus their bias as `hasb`: no SwiGLU pass, half the output written
-//   MX_OH 1 (with MX_GLU): `out` is half precision (the next product's tile would round it to half anyway: same bits)
+//   MX_OH 1 (with MX_GLU or MX_MOE): `out` is half precision (the next product's tile would round it to half anyway: same bits)
 //   MX_RES 1: `out[i] = res[i] + (sum + bias)` (`Ops32.add` of the residual in the epilogue, same bits); `res` is buffer 6
 //     and the constants move up by one
 //   MX_FMT 0: MLX 4-bit (above). 8: GGUF Q8_0, rows of `cols / 32` blocks of 34 bytes (d, a half; 32 i8 weights), weight =
@@ -45,6 +45,8 @@
 //     its own), 11 the activation of `ex_act` (experts.h), 12 hasb, 13 the rows from one expert to the next, 14 and 15 the
 //     first row of the gate and of the up matrix in an expert's. Pick `k`'s results go to `out[k * rows + r]`. Tiles go by row
 //     first (MF_ORDER 0). A tile of no picks ends at once.
+//   MX_STORE 1 (with MX_SGL): the results go through threadgroup memory (`simdgroup_store`), for the SPIR-V translation
+//     (std.gpu.61), which has no `thread_elements`
 // The step's loops are unrolled in full: on the M2 at 64 64 32 hmma nopf the products of a Q8_0 layer take 18.5 ms instead of
 // 19.6, and a pass of 64 tokens of a 4B MLX 4-bit model about 268 ms instead of 281, with the same outputs.
 #include <metal_stdlib>
@@ -101,6 +103,9 @@ using namespace metal;
 #endif
 #ifndef MX_MOE
 #define MX_MOE 0
+#endif
+#ifndef MX_STORE
+#define MX_STORE 0
 #endif
 // `MX_G` 1: a GGUF format of 16 weights a thread a step; `MX_BLK` bytes a block of `MX_BLKN` weights
 #if MX_FMT == 0 || MX_FMT == 8
@@ -163,8 +168,8 @@ using namespace metal;
 #if MX_GLU && (MX_BN / (8 * MX_WN)) % 2 != 0
 #error "MX_GLU needs an even number of fragments a SIMD group along the rows"
 #endif
-#if MX_OH && !MX_GLU
-#error "MX_OH needs MX_GLU"
+#if MX_OH && !MX_GLU && !MX_MOE
+#error "MX_OH needs MX_GLU or MX_MOE"
 #endif
 #if MX_GLU && MX_RES
 #error "MX_GLU and MX_RES are separate epilogues"
@@ -203,6 +208,16 @@ using namespace metal;
         pp[16] = pv.z;                                                                                                         \
         pp[24] = pv.w;                                                                                                         \
     } while (0)
+#elif MX_STORE
+#define MX_PUTW(r, c, v)                                                                                                       \
+    do {                                                                                                                       \
+        half4 pv = (v);                                                                                                        \
+        int pi = MX_AT(r, c);                                                                                                  \
+        wb[pi] = pv.x;                                                                                                         \
+        wb[pi + 1] = pv.y;                                                                                                     \
+        wb[pi + 2] = pv.z;                                                                                                     \
+        wb[pi + 3] = pv.w;                                                                                                     \
+    } while (0)
 #else
 #define MX_PUTW(r, c, v) *(threadgroup half4 *)(wb + MX_AT(r, c)) = (v)
 #endif
@@ -218,6 +233,20 @@ using namespace metal;
 #else
 #define MX_XT half
 #define MX_XT4 half4
+#endif
+// four activations at row `r`, column `c` of their tile
+#if MX_STORE
+#define MX_PUTX(r, c, v)                                                                                                       \
+    do {                                                                                                                       \
+        MX_XT4 pv = (v);                                                                                                       \
+        int pi = MX_AT(r, c);                                                                                                  \
+        xb[pi] = pv.x;                                                                                                         \
+        xb[pi + 1] = pv.y;                                                                                                     \
+        xb[pi + 2] = pv.z;                                                                                                     \
+        xb[pi + 3] = pv.w;                                                                                                     \
+    } while (0)
+#else
+#define MX_PUTX(r, c, v) *(threadgroup MX_XT4 *)(xb + MX_AT(r, c)) = (v)
 #endif
 #if MX_HMMA
 #define MX_FM simdgroup_half8x8
@@ -519,6 +548,9 @@ kernel void gemm_mx(
 #endif
     threadgroup MX_XT xs[MX_NB * MX_BM * MX_LD];
     threadgroup half ws[MX_NB * MX_BN * MX_LD];
+#if MX_STORE
+    threadgroup float es[MX_BM * MX_BN];
+#endif
 #if MX_MOE
 #elif MF_ORDER == 0
     int r0 = (int(tg) % nrt) * MX_OR;
@@ -610,7 +642,7 @@ kernel void gemm_mx(
         MX_UNROLL
         for (int q = 0; q < MX_NX; q++) {
             int e = int(tid) + 128 * q;
-            *(threadgroup MX_XT4 *)(xb + MX_AT(e / (MX_BK / 4), e % (MX_BK / 4) * 4)) = MX_XT4(u[q]);
+            MX_PUTX(e / (MX_BK / 4), e % (MX_BK / 4) * 4, MX_XT4(u[q]));
         }
         int lc = 2 * lb;
 #if MX_FMT == 16 || MX_FMT == 17
@@ -683,6 +715,16 @@ kernel void gemm_mx(
     // are unrolled in full (as MLX's STEEL_PRAGMA_UNROLL), so `acc` is never indexed by a variable: a loop left rolled would put
     // the accumulators in memory for the whole kernel (the suspected cause of gate_up at 32 64 32 taking twice as long with
     // the SwiGLU epilogue on the M2, whose larger body the compiler may not unroll by itself).
+#if MX_STORE
+    // fragment (i, j) of this SIMD group
+#define MX_EA(i, j) (((int(sg) * MX_TM + (i)) * MX_TN + (j)) * 64)
+#define MX_EL(i, j) float2(es[MX_EA(i, j) + 8 * fm + fn], es[MX_EA(i, j) + 8 * fm + fn + 1])
+    for (int i = 0; i < MX_TM; i++)
+        for (int j = 0; j < MX_TN; j++) simdgroup_store(acc[i][j], es + MX_EA(i, j), 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#else
+#define MX_EL(i, j) reinterpret_cast<thread float2 &>(acc[i][j].thread_elements())
+#endif
 #if MX_GLU
     // first the gate and up sums of this lane, out of the fragments (a small body); then the SwiGLU and the stores
     float2 gs[MX_TM][MX_TN / 2], us[MX_TM][MX_TN / 2];
@@ -690,8 +732,8 @@ kernel void gemm_mx(
     for (int i = 0; i < MX_TM; i++) {
         MX_UNROLL
         for (int j = 0; j < MX_TN / 2; j++) {
-            gs[i][j] = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
-            us[i][j] = reinterpret_cast<thread float2 &>(acc[i][j + MX_TN / 2].thread_elements());
+            gs[i][j] = MX_EL(i, j);
+            us[i][j] = MX_EL(i, j + MX_TN / 2);
         }
     }
 #endif
@@ -728,13 +770,13 @@ kernel void gemm_mx(
         MX_UNROLL
         for (int j = 0; j < MX_TN; j++) {
             int r = r0 + tn + 8 * MX_WN * j + fn;
-            float2 v = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
+            float2 v = MX_EL(i, j);
 #if MX_RES
             if (r < rows) op[r] = rp[r] + (v.x + (hasb != 0 ? bias[obase + r] : 0.0f));
             if (r + 1 < rows) op[r + 1] = rp[r + 1] + (v.y + (hasb != 0 ? bias[obase + r + 1] : 0.0f));
 #else
-            if (r < rows) op[r] = v.x + (hasb != 0 ? MX_BG(r) : 0.0f);
-            if (r + 1 < rows) op[r + 1] = v.y + (hasb != 0 ? MX_BG(r + 1) : 0.0f);
+            if (r < rows) op[r] = MX_OT(v.x + (hasb != 0 ? MX_BG(r) : 0.0f));
+            if (r + 1 < rows) op[r + 1] = MX_OT(v.y + (hasb != 0 ? MX_BG(r + 1) : 0.0f));
 #endif
         }
 #endif

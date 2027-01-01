@@ -1,0 +1,142 @@
+## Read speed of the products of one vector in the GGUF formats beside Q4_K and Q6_K (std.gpu.53), half activations: the kernel
+## with a row a thread against the SIMD-group lanes of tools/gpu/msl/gemvb.h (GEMVKS) in each shape: rows a SIMD group, weights a
+## part (Q8_0), SIMD groups splitting a row and SIMD groups a threadgroup. The matrix is made in enough copies that a run reads
+## from memory; a run is a chain of dependent dispatches. Prints GB/s and checks every output against the plain kernel's.
+## Run from the repository root: `./ail run tools/gpu/kbench/blanes.ail FMT ROWS COLS [MB_A_RUN]` (formats 4, 6, 8, 40, 48).
+use std.env
+use std.fs
+use std.gpu
+use std.gpu.kquant
+use std.time
+
+## `rows` rows of `cols` weights in format `fmt`: noise with small scales, a run of noise repeated.
+fn blocks(fmt int, rows int, cols int, seed int) bytes
+    bw := if fmt < 8 then 256 else 32
+    bs := kquant.row_bytes(fmt, bw)
+    total := rows * kquant.row_bytes(fmt, cols)
+    mut x := 88172645463325252 + seed * 7919
+    mut run := List[u8]()
+    n := (1048576 / bs * bs).min(total)
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        run.push_u8((x >> 33) & 255)
+    # where a block has its halves: the scale and, for Q4_K, the minimum
+    ds := if fmt == 6 then [208] elif fmt == 4 then [0, 2] else [0]
+    hi := if fmt == 6 then 0x04 elif fmt == 4 then 0x10 else 0x18
+    for b in 0..n / bs
+        if fmt == 48
+            run[b * bs] = (122 + b % 3).to_u8()
+            continue
+        for d in ds
+            run[b * bs + d] = 0
+            run[b * bs + d + 1] = (hi + b % 3).to_u8()
+    chunk := bytes.from_list(run)
+    mut out := List[u8]()
+    while out.len() + chunk.len() <= total
+        out.push_bytes(chunk)
+    out.push_bytes(chunk[0..total - out.len()])
+    bytes.from_list(out)
+
+fn worst(got List[float], want List[float]) float
+    mut sq := 0.0
+    mut w := 0.0
+    for i in 0..want.len()
+        sq += want[i] * want[i]
+        w = w.max((got[i] - want[i]).abs())
+    w / (sq / want.len().to_float()).sqrt().max(0.000001)
+
+fn best_ms(dev gpu.Device, jobs List[gpu.Job]) float ! gpu.GpuError
+    mut best := 1000000.0
+    for _t in 0..7
+        t0 := time.mono_ns()
+        dev.run_all(jobs)?
+        best = best.min((time.mono_ns() - t0).to_float() / 1000000.0)
+    best
+
+struct Lane
+    line str
+    name str
+
+fn lane(fmt int, rps int, q int) Lane
+    match fmt
+        4 => Lane(line: "GK4QS_LANE({rps}, {q})", name: "gk4qs{q}_lane_{rps}")
+        6 => Lane(line: "GK6BS_LANE({rps})", name: "gk6bs_lane_{rps}")
+        8 => Lane(line: "GK8_LANE({rps}, {q})", name: "gk8_{q}_lane_{rps}")
+        40 => Lane(line: "GKB_LANE(q4_0, 32, 18, {rps})", name: "gkb_q4_0_lane_{rps}")
+        _ => Lane(line: "GKB_LANE(mxfp4, 32, 17, {rps})", name: "gkb_mxfp4_lane_{rps}")
+
+fn main() ! gpu.GpuError
+    a := [v.to_int() else 0 for v in env.args()]
+    if a.len() < 3
+        print("blanes FMT ROWS COLS [MB_A_RUN]")
+        return
+    fmt, rows, cols := (a[0], a[1], a[2])
+    dev := gpu.open()?
+    mut src := "#define GK_LANES_ONLY 1\n"
+    for h in ["gemvk", "gemmb", "gemvb"]
+        src = "{src}{fs.read_text("tools/gpu/msl/{h}.h") else return gpu.GpuError(why: "run from the repository root")}"
+    bw := if fmt < 8 then 256 else 32
+    size := rows * kquant.row_bytes(fmt, cols)
+    mb := if a.len() > 3 then a[3] else 200
+    copies := (64000000 / size + 1).min(16).min(mb)
+    mut ws := List[gpu.Buffer]()
+    for k in 0..copies
+        ws.push(dev.upload(blocks(fmt, rows, cols, k))?)
+    # halves of plain size: the high byte of each from a short cycle
+    his := [0x34, 0xB8, 0x3C, 0xB4, 0x38, 0xBC, 0x38, 0x34, 0xB4]
+    xh := dev.upload(bytes.from_list([
+        if i % 2 == 1 then his[i / 2 % 9].to_u8() else 0.to_u8()
+        for i in 0..cols * 2
+    ]))?
+    out := dev.buffer(4 * rows)?
+    reps := (mb * 1000000 / size + 1)
+    gbs := |ms float| (reps * size).to_float() / ms / 1000000.0
+    print("format {fmt}, {rows} x {cols}: {size.to_float() / 1000000.0:.1} MB, {copies} copies, {reps} a run")
+    # one a part: the plain kernel
+    name := if fmt == 4 then "gk4qs32_lane_4" elif fmt == 6 then "gk6bs_lane_4" else ""
+    base_lane := lane(fmt, 4, 32)
+    p0 := if fmt < 8 then dev.pipeline("{src}\n{base_lane.line}\nGEMVKS(base, {name}, 4, 1, 1)\n", "base")? else dev.pipeline(
+        src,
+        "gemmb_{if fmt == 8 then "q8_0" elif fmt == 40 then "q4_0" else "mxfp4"}_t1",
+    )?
+    rb := kquant.row_bytes(fmt, cols)
+    t0 := best_ms(dev, [
+        if fmt < 8 then gpu.Job(
+            p: p0,
+            bufs: [ws[r % copies], xh, out, out],
+            consts: [rows, cols / bw, 0, 0],
+            n: (rows + 7) / 8 * 64,
+            tg: 64,
+        ) else gpu.Job(p: p0, bufs: [ws[r % copies], xh, out, out], consts: [rows, cols, rb, 1, rows, 0, 0, 1], n: rows)
+        for r in 0..reps
+    ])?
+    want := out.read_f32(rows)
+    print("  plain: {t0 / reps.to_float() * 1000.0:.1} us, {gbs(t0):.1} GB/s")
+    mut best := 0.0
+    mut best_s := ""
+    for q in (if fmt == 4 or fmt == 8 then [8, 16, 32] else [32])
+        for rps in [1, 2, 4, 8]
+            for nk in [[2, 1], [4, 1], [8, 1], [4, 2], [4, 4]]
+                l := lane(fmt, rps, q)
+                per := rps * nk[0] / nk[1]
+                p := dev.pipeline(
+                    "{src}\n{l.line}\nGEMVKS(one, {l.name}, {rps}, 1, {nk[1]})\n",
+                    "one",
+                )?
+                t := best_ms(dev, [
+                    gpu.Job(
+                        p: p,
+                        bufs: [ws[r % copies], xh, out, out],
+                        consts: [rows, cols / bw, 0, 0],
+                        n: (rows + per - 1) / per * nk[0] * 32,
+                        tg: nk[0] * 32,
+                    )
+                    for r in 0..reps
+                ])?
+                d := worst(out.read_f32(rows), want)
+                text := "rps {rps} q {q} ks {nk[1]} nsg {nk[0]}"
+                print("  {text}: {t / reps.to_float() * 1000.0:.1} us, {gbs(t):.1} GB/s{if d < 0.01 then "" else " DIFFERS {d}"}")
+                if gbs(t) > best and d < 0.01
+                    best = gbs(t)
+                    best_s = text
+    print("BEST format {fmt} {rows} x {cols}: {best_s}, {best:.1} GB/s against {gbs(t0):.1}")

@@ -430,6 +430,7 @@ struct MoeBufs
     wt gpu.Buffer
     a gpu.Buffer
     y gpu.Buffer
+    g kquant.ExpertGroups
 
 ## `MoeBufs` for the layers' biggest mixture, one entry; empty where no layer has experts.
 fn moe_bufs(
@@ -461,8 +462,11 @@ fn moe_bufs(
             wide = wide.max(m.shape.used * m.shape.ffn)
     if n == 0
         return List[MoeBufs]()
+    ks := kquant.open_experts(dev, fmts, batch: ntok > 1)?
+    g := ks.groups(dev, n, used, c.dim, ntok)?
     [MoeBufs(
-        ks: kquant.open_experts(dev, fmts)?,
+        ks: ks,
+        g: g,
         lg: dev.buffer(4 * ntok * n)?,
         ids: dev.buffer(4 * ntok * used)?,
         wt: dev.buffer(4 * ntok * used)?,
@@ -482,6 +486,31 @@ fn moe_jobs(
     e := m.shape
     g := m.gate.kparts[0]
     d := m.down.kparts[0]
+    bm := b.ks.tile(e, g.fmt, d.fmt, ntok)
+    if bm > 0
+        return [b.ks.pick_job(e, b.lg, sel, not m.sel_bias.is_empty(), b.ids, b.wt, ntok)].concat(
+            b.ks.batch_jobs(
+                e,
+                bm,
+                g.fmt,
+                g.w,
+                m.up.kparts[0].w,
+                m.gate.bias,
+                m.up.bias,
+                m.gate.has_bias,
+                d.fmt,
+                d.w,
+                m.down.bias,
+                m.down.has_bias,
+                x,
+                b.ids,
+                b.wt,
+                b.a,
+                b.g,
+                out,
+                ntok,
+            ),
+        )
     [
         b.ks.pick_job(e, b.lg, sel, not m.sel_bias.is_empty(), b.ids, b.wt, ntok),
         b.ks.gu_job(
@@ -800,6 +829,7 @@ fn Decoder.kjobs(
     out gpu.Buffer,
     res gpu.Buffer,
     has_res bool,
+    half_x bool = false,
 ) List[gpu.Job]
     ks := m.kparts
     if ks.len() == 2 and ks[0].fmt == 4 and ks[1].fmt == 6 and ks[0].rows % 4 == 0
@@ -808,7 +838,7 @@ fn Decoder.kjobs(
             ks[1].w,
             ks[0].rows,
             x,
-            false,
+            half_x,
             res,
             has_res,
             out,
@@ -819,9 +849,57 @@ fn Decoder.kjobs(
     mut jobs := List[gpu.Job]()
     mut at := 0
     for k in ks
-        jobs.push(self.kqs[0].part_at(k.fmt, k.w, x, false, res, has_res, out, k.rows, m.cols, at))
+        jobs.push(self.kqs[0].part_at(k.fmt, k.w, x, half_x, res, has_res, out, k.rows, m.cols, at))
         at += k.rows
     jobs
+
+## The bits of the scores' scale: `att_scale`, or 1 / sqrt(hd) where it is 0.
+fn score_scale(c TokenCfg) int
+    decode.f32_bits(if c.att_scale == 0.0 then 1.0.to_f32() / c.hd.to_f32().sqrt() else c.att_scale.to_f32())
+
+## Whether a model with options can take the attention of `attn_two_h` and `attn_split_h` in a layer with no window: half-precision
+## activations' kernels, a head size they take, and the scores at most scaled. `AIL_GPU_OPT_ATTN=0` turns it off.
+fn Decoder.opt_attn_ok(self) bool
+    c := self.cfg
+    h4 := c.hd / 4
+    c.planes < 0
+        and not self.dev.spirv()
+        and c.att_cap == 0.0
+        and c.alibi.is_empty()
+        and c.hd % 4 == 0
+        and h4 <= 32
+        and 256 % h4 == 0
+        and c.maxn >= 64
+        and (env.get("AIL_GPU_OPT_ATTN") else "") != "0"
+
+## That attention of the token at `pos` with the scores' scale `sb`, into `out` as halves.
+fn Decoder.opt_attn(
+    self,
+    kc gpu.Buffer,
+    vc gpu.Buffer,
+    out gpu.Buffer,
+    pos int,
+    sb int,
+) List[gpu.Job]
+    c := self.cfg
+    if pos < STEP_SPLIT_FROM
+        return [gpu.Job(
+            p: self.gemv[16],
+            bufs: [self.qkv, kc, vc, out],
+            consts: [pos + 1, c.nkv, c.nh / c.nkv, c.hd, sb],
+            n: c.nh * 512,
+            tg: 512,
+        )]
+    [
+        gpu.Job(
+            p: self.gemv[18],
+            bufs: [self.qkv, kc, vc, self.scratch],
+            consts: [pos + 1, c.nkv, c.nh / c.nkv, c.hd, sb],
+            n: c.nh * 16 * 256,
+            tg: 256,
+        ),
+        gpu.Job(p: self.gemv[20], bufs: [self.scratch, out], consts: [c.hd], n: c.nh * 32, tg: 32),
+    ]
 
 ## The jobs of one token at `pos` of a model with options (std.gpu.62), every product a K-quant one with `f32` inputs:
 ## the norms, the q and k norms, RoPE and the cache write of `Kernels32.rope_qkv`, the attention of std.gpu.32 to std.gpu.35
@@ -833,9 +911,10 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
     stride := qd + 2 * c.nkv * c.hd
     eps := c.eps.to_f32()
     epsb := decode.f32_bits(eps)
-    sb := decode.f32_bits(if c.att_scale == 0.0 then 1.0.to_f32() / c.hd.to_f32().sqrt() else c.att_scale.to_f32())
+    sb := score_scale(c)
     n := pos + 1
     swa_t := not c.freqs_swa.is_empty()
+    short := self.opt_attn_ok()
     mut chunks := List[List[gpu.Job]]()
     mut jobs := List[gpu.Job]()
     for li in 0..c.layers
@@ -873,7 +952,11 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
             pos,
             l.qkv.has_bias,
         ))
-        rest := o.pf.attn(
+        # a layer whose scores are at most scaled takes the plain models' attention, in one job or split (`STEP_ATTN3`)
+        one := short and (not l.swa or c.swa == 0)
+        if one
+            jobs.extend(self.opt_attn(kc, vc, o.att, pos, sb))
+        rest := if one then List[gpu.Job]() else o.pf.attn(
             self.qkv,
             kc,
             vc,
@@ -887,31 +970,32 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
             stride,
             sb,
         )
-        jobs.push(gpu.Job(
-            p: o.ps[2],
-            bufs: [self.qkv, kc, self.scratch, o.slopes],
-            consts: [
-                pos,
-                c.nkv,
-                c.nh / c.nkv,
-                c.hd,
-                n,
-                sb,
-                c.nh,
-                stride,
-                decode.f32_bits(c.att_cap.to_f32()),
-                if l.swa then c.swa else 0,
-                if c.alibi.is_empty() then 0 else 1,
-            ],
-            n: c.nh * ((n + 3) / 4) * 64,
-            tg: 64,
-        ))
+        if not one
+            jobs.push(gpu.Job(
+                p: o.ps[2],
+                bufs: [self.qkv, kc, self.scratch, o.slopes],
+                consts: [
+                    pos,
+                    c.nkv,
+                    c.nh / c.nkv,
+                    c.hd,
+                    n,
+                    sb,
+                    c.nh,
+                    stride,
+                    decode.f32_bits(c.att_cap.to_f32()),
+                    if l.swa then c.swa else 0,
+                    if c.alibi.is_empty() then 0 else 1,
+                ],
+                n: c.nh * ((n + 3) / 4) * 64,
+                tg: 64,
+            ))
         for k in 1..rest.len()
             jobs.push(rest[k])
         if l.post1.is_empty() and c.res_scale == 1.0 and not l.o.has_bias
-            jobs.extend(self.kjobs(l.o, o.att, self.x2, self.x, true))
+            jobs.extend(self.kjobs(l.o, o.att, self.x2, self.x, true, half_x: one))
         else
-            jobs.extend(self.kjobs(l.o, o.att, o.t1, l.o.bias, l.o.has_bias))
+            jobs.extend(self.kjobs(l.o, o.att, o.t1, l.o.bias, l.o.has_bias, half_x: one))
             if not l.post1.is_empty()
                 jobs.push(self.o32.rms(o.t1, lo.post1, o.t2, c.dim, eps, 1))
             jobs.push(self.add_res(
@@ -3276,6 +3360,20 @@ fn Prefiller.fmx_ok(self, pos0 int, ntok int) bool
         return false
     self.dec.cfg.hd % 8 == 0
 
+## Whether a batch of a model with options takes that attention in a layer with no window (std.gpu.62): the conditions of
+## `fmx_ok`, and the scores at most scaled (no cap, no ALiBi).
+fn Prefiller.fmx_opts_ok(self, pos0 int, ntok int) bool
+    c := self.dec.cfg
+    d := self.dec.dev
+    not d.spirv()
+        and d.msl_simd()
+        and quant.flash_mx_on()
+        and (env.get("AIL_GPU_FLASH") else "") != "0"
+        and self.hd_ok(pos0, ntok)
+        and c.hd % 8 == 0
+        and c.att_cap == 0.0
+        and c.alibi.is_empty()
+
 ## The flash attention of a batch in MLX's shape (std.gpu.55): `attn_flash_mx` (`tools/gpu/msl/flashmx.h`, shape
 ## `AIL_GPU_FLASH_MX`), one job for the whole batch, a threadgroup for each block of (token, query head) rows of a key head, the
 ## last tokens first. Where the batch has fewer than `FLASH_TGS` threadgroups its positions are split in `nc` parts (each at least
@@ -3292,7 +3390,7 @@ fn Prefiller.attn_fmx_jobs(
     f := quant.flash_mx_knob(n)
     bk := f.block(c.hd)
     stride := c.nh * c.hd + 2 * c.nkv * c.hd
-    sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
+    sb := score_scale(c)
     rep := c.nh / c.nkv
     tgs := quant.attn_flash_mx_tgs(f, ntok, c.nkv, rep, 1)
     knob := (env.get("AIL_GPU_FLASH_PARTS") else "0").to_int() else 0
@@ -3407,6 +3505,9 @@ fn Prefiller.attn_all(
     c := self.dec.cfg
     # the MLX-shaped flash attention takes the whole batch at any position (std.gpu.55)
     mx := not tree and self.fmx_ok(pos0, ntok)
+    if has_opts and not swa and not tree and self.fmx_opts_ok(pos0, ntok)
+        # the options change the scores' scale only
+        return self.attn_fmx_jobs(kc, vc, pos0, ntok)
     whole := not has_opts and self.tree_ok(pos0, ntok) and (pos0 + ntok <= ATTN_TWO_MAX or mx)
     step := if whole or tree then ntok else self.sub()
     qb := 4 * (c.nh * c.hd + 2 * c.nkv * c.hd)
@@ -3525,14 +3626,12 @@ pub fn Prefiller.read_logits(self) List[float] ! gpu.GpuError
 ## `attn_tree_tok`; past `ATTN_TWO_MAX` their split shape, ADR 1552): half-precision activations, positions inside the caches,
 ## `hd / 4` at most 32 and dividing 512 (and so 256), no model options.
 pub fn Prefiller.tree_ok(self, pos0 int, ntok int) bool
+    self.opts.is_empty() and self.hd_ok(pos0, ntok)
+
+fn Prefiller.hd_ok(self, pos0 int, ntok int) bool
     c := self.dec.cfg
     hd4 := c.hd / 4
-    c.planes < 0
-        and pos0 + ntok <= c.maxn
-        and c.hd % 4 == 0
-        and hd4 <= 32
-        and 512 % hd4 == 0
-        and self.opts.is_empty()
+    c.planes < 0 and pos0 + ntok <= c.maxn and c.hd % 4 == 0 and hd4 <= 32 and 512 % hd4 == 0
 
 ## `names` padded to `n` entries with `label`: the kind of every job a stage pushed (for `AIL_GPU_PREFILL_TIMING`).
 fn tagged(names List[str], n int, label str) List[str]
