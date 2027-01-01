@@ -8,6 +8,10 @@ use std.gpu.ptx
 ## A kernel with a `uint4` access of its own alignment and a 2-byte aligned `packed_half4` one.
 VEC_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void v(device const uint4 *a [[buffer(0)]], device uint4 *b [[buffer(1)]], device const packed_half4 *c [[buffer(2)]], device float *d [[buffer(3)]], uint i [[thread_position_in_grid]]) \{\n    b[i] = a[i] + 1u;\n    half4 h = half4(c[i]);\n    d[i] = float(h.x + h.w);\n}\n"
 
+## A `threadgroup` array of `half4`, written at an index of any value and read at another: the array's alignment is the
+## vector's.
+GROUP_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void g(device const half4 *a [[buffer(0)]], device half4 *b [[buffer(1)]], uint t [[thread_index_in_threadgroup]]) \{\n    threadgroup half4 h[64];\n    h[t] = a[t];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    b[t] = h[63u - t];\n}\n"
+
 ## A kernel that calls `tanh` (GLSL.std.450 21, #2481).
 TANH_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void t(device float *a [[buffer(0)]], uint i [[thread_position_in_grid]]) \{\n    a[i] = tanh(a[i]);\n}\n"
 
@@ -64,6 +68,22 @@ fn main() ! gpu.GpuError
         "uint4 access as one instruction",
     )
     assert(not vt.contains(".v4.b16"), "a packed_half4 load stays one a lane")
+    # std.gpu.58: so is a vector in workgroup memory, whose accesses promise no alignment, where its address has one.
+    gl := msl.compile(GROUP_MSL) else e
+        assert(false, "{e.why}")
+        return
+    gk := gl.kernel("g") else e
+        assert(false, "{e.why}")
+        return
+    gt := ptx.from_spirv(gk.words) else e
+        assert(false, "threadgroup half4: {e.why}")
+        return
+    assert(
+        gt.contains("st.shared.v4.b16")
+            and gt.contains("ld.shared.v4.b16")
+            and not gt.contains("st.shared.b16"),
+        "a threadgroup half4 access as one instruction",
+    )
     # std.gpu.58 (ADR 1661): in the block form the entry's one parameter is the address of the arguments.
     vb := ptx.from_spirv_block(k.words, 0) else e
         assert(false, "{e.why}")
