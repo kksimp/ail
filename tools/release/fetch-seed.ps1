@@ -53,7 +53,8 @@ try {
     } catch { Remove-Item -Force $file -ErrorAction SilentlyContinue } }
     $gh = $null
     if (-not $plain) { $gh = Get-Command gh -ErrorAction SilentlyContinue }
-    if ($gh) { & gh auth status *> $null }
+    # Windows PowerShell 5.1 turns a redirected native error line into a script error, which 'Stop' would throw.
+    if ($gh) { $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'; & gh auth status *> $null; $ErrorActionPreference = $eap }
     if ($plain) {
         # Downloaded without a login; the SHA-256 check below still applies.
     } elseif ($gh -and $LASTEXITCODE -eq 0) {
