@@ -1,6 +1,6 @@
 # AIL quick reference
 
-> **Non-normative.** One page for people and AI agents writing AIL. The
+> **Non-normative.** One page for AI agents and people writing AIL. The
 > [spec](spec/) is authoritative. Items marked **(not yet)** are specified but
 > not built in the native compiler yet.
 

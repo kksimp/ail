@@ -2,7 +2,7 @@
 
 **AI-First Language**, by Voltare. Pronounced "ale".
 
-AIL is a native, memory-safe systems language for people **and** AI agents. It compiles straight to
+AIL is a native, memory-safe systems language for AI agents **and** people. It compiles straight to
 machine code for Linux, macOS and Windows, with a garbage collector and no lifetimes to annotate.
 
 ```ail
@@ -127,14 +127,21 @@ pass on Windows x86-64 before every release
 
 ## Install
 
-There is no installer yet: the repository is the toolchain. Clone it as in [Try it](#try-it) (a shallow
-clone is much smaller) and run `./ail` from its root, or `.\ail.ps1` in PowerShell 5.1 or later.
-Seeds are published for macOS ARM64, Linux x86-64, Linux ARM64 and Windows x86-64. Windows notes
-(PowerShell 5.1 and 7, execution policy, where files go): [docs/windows.md](docs/windows.md).
+The one-line install in [Try it](#try-it) downloads the ready-built release, checks its SHA-256, unpacks
+it under `~/.ail` (`%LOCALAPPDATA%\Programs\ail` on Windows) and adds its `bin` to your PATH. It needs no
+compiler build and no root or administrator. To remove AIL, delete that folder, the build cache and the
+PATH entry; [install.sh](install.sh) and [install.ps1](install.ps1) list them and their settings.
 
-Put `ail` on your PATH, so a project's agent kit and MCP registration can run a bare `ail`
-([ADR 1058](docs/decisions/1058-ail-on-path-and-doctor.md)). `ail doctor` checks the toolchain and
-`ail doctor --path` prints the line to add to your shell profile; nothing edits your files for you.
+### From a source checkout
+
+To work on AIL or run the newest `main`, clone the repository (a shallow clone is much smaller) and run
+`./ail` from its root, or `.\ail.ps1` in PowerShell 5.1 or later. Seeds are published for macOS ARM64,
+Linux x86-64, Linux ARM64 and Windows x86-64. Windows notes (PowerShell 5.1 and 7, execution policy,
+where files go): [docs/windows.md](docs/windows.md).
+
+To run the checkout's `ail` from anywhere, put it on your PATH, so a project's agent kit and MCP
+registration can run a bare `ail` ([ADR 1058](docs/decisions/1058-ail-on-path-and-doctor.md)).
+`ail doctor` checks the toolchain and `ail doctor --path` prints the line to add to your shell profile.
 
 ```sh
 mkdir -p ~/.local/bin && ln -s "$PWD/ail" ~/.local/bin/ail   # a symlink works: ail finds its root through it
@@ -168,7 +175,7 @@ Python, no package manager. To remove AIL, delete the clone and the cache.
 
 ## Documentation
 
-Documents are written for people and AI agents, in the usual order:
+Documents are written for AI agents and people, in the usual order:
 
 1. **Getting started:** [Install](#install), [AIL on Windows](docs/windows.md), [tutorial](docs/tutorial.md)
 2. **Tour:** [How-to](docs/how-to.md), [quick reference](docs/quick-reference.md)

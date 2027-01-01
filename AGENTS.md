@@ -9,7 +9,7 @@ discovers it.
 
 **AIL** (AI-First Language, pronounced "ale", by **Voltare**) is a native,
 garbage-collected, memory-safe systems programming language designed so that
-humans and AI agents are both first-class programmers. Source files use `.ail`.
+AI agents and humans are both first-class programmers. Source files use `.ail`.
 The CLI is `ail` (`ail build`, `ail run`, `ail test`, `ail fmt`, `ail check`).
 
 The project is in **Stage 2: native self-hosting**. The Rust bootstrap and its

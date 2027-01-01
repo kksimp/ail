@@ -9,6 +9,10 @@ can emit ARM64 executables, but none has been run on hardware.
 It targets Windows PowerShell 5.1 (the one that ships with Windows) and
 PowerShell 7.
 
+To use AIL without a checkout, run `irm https://raw.githubusercontent.com/kksimp/ail/main/install.ps1 | iex`, which
+installs the ready-built release ([ADR 1898](decisions/1898-ready-built-toolchain-and-installers.md)). The rest
+of this page is about a source checkout.
+
 ## What you need
 
 - Windows PowerShell 5.1 or PowerShell 7, and `git`. Nothing needs
@@ -112,8 +116,7 @@ green on Windows x86-64 before every release, with the fixed point of
 
 ## Rejected alternatives
 
-- **An installer or `winget` package:** a second thing to sign, publish and
-  keep in step with the seed; the clone is the toolchain.
+- **A `winget` package:** one more thing to publish and keep in step with each release.
 - **Requiring PowerShell 7:** most Windows machines have only 5.1, and
   `ail.ps1` works on both.
 - **Requiring WSL:** would hide Windows-only faults instead of fixing them.
