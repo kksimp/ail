@@ -24,3 +24,7 @@ ail build .                   # make a program you can copy
 ## Other shapes
 
 `ail new --web NAME` starts a web service and `ail new --app NAME` a windowed app.
+
+## Licence
+
+0BSD: copy this template and make it yours, with nothing to keep or credit. AIL itself has its own licence.
