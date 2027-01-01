@@ -1,0 +1,92 @@
+## Element accesses of a block the pairing pass made vectors in: a load of what an earlier load or store of the block
+## already has is that value, and a store that a later one overwrites with no read between is dropped
+## (native.vec.15, ADR 1976). `forward.ail` does this for `float`s before `slp.ail` makes pairs; this does it for the
+## pairs, and for the `float`s beside them.
+
+FWD_SPAN := 400
+
+pub fn forward_pairs(mut g Func)
+    mut consts := Map[int, int]()
+    mut paired := false
+    for blk in g.blocks
+        for i in blk.insts
+            if i.op == "const" and i.dst >= 0
+                consts[i.dst] = i.imm
+            elif i.op == "vstx"
+                paired = true
+    if not paired
+        return
+    mut repl := [v for v in 0..g.vals.len()]
+    mut changed := false
+    mut gone := [[false for _ in blk.insts] for blk in g.blocks]
+    for b in 0..g.blocks.len()
+        insts := g.blocks[b].insts
+        if not sp_has_vstx(insts)
+            continue
+        # The accesses whose value is still what memory holds, and the stores nothing has read since.
+        mut known := List[int]()
+        mut unread := List[int]()
+        for k in 0..insts.len()
+            i := insts[k]
+            acc := sp_access(i)
+            if acc == 0
+                if not sp_movable(i)
+                    known = []
+                    unread = []
+                continue
+            mut same := -1
+            for p in known
+                if sp_same(g, insts[p], i, consts)
+                    same = p
+            if acc == 1
+                if same >= 0 and sp_access(insts[same]) == 2 and k - same <= FWD_SPAN
+                    have := if sp_access(insts[same]) == 2 then insts[same].arg(2) else insts[same].dst
+                    if g.vals[have] == g.vals[i.dst]
+                        repl[i.dst] = have
+                        gone[b][k] = true
+                        changed = true
+                        continue
+                unread = [p for p in unread if not sp_alias(g, insts[p], i, consts)]
+                known.push(k)
+                continue
+            for p in unread
+                if sp_same(g, insts[p], i, consts)
+                    gone[b][p] = true
+                    changed = true
+            known = [p for p in known if not sp_alias(g, insts[p], i, consts)]
+            unread = [p for p in unread if not sp_alias(g, insts[p], i, consts)]
+            known.push(k)
+            unread.push(k)
+    if not changed
+        return
+    for b in 0..g.blocks.len()
+        for k in 0..g.blocks[b].insts.len()
+            i := g.blocks[b].insts[k]
+            g.blocks[b].insts[k] = i.with_args([resolve_val(repl, a) for a in i.operands()])
+        g.blocks[b].insts = [g.blocks[b].insts[k] for k in 0..g.blocks[b].insts.len() if not gone[b][k]]
+        mut t := g.blocks[b].term
+        if t.cond >= 0
+            t.cond = resolve_val(repl, t.cond)
+        if t.value >= 0
+            t.value = resolve_val(repl, t.value)
+        t.args = [[resolve_val(repl, a) for a in edge] for edge in t.args]
+        g.blocks[b].term = t
+
+fn sp_has_vstx(insts List[Inst]) bool
+    for i in insts
+        if i.op == "vstx"
+            return true
+    false
+
+## Whether two element accesses are the same 8-byte elements, all of them.
+fn sp_same(g Func, x Inst, y Inst, consts Map[int, int]) bool
+    if x.arg(0) != y.arg(0) or x.imm != 8 or y.imm != 8 or sp_width(g, x) != sp_width(g, y)
+        return false
+    mut xo := x.elem_off()
+    mut yo := y.elem_off()
+    if x.arg(1) != y.arg(1)
+        xi := consts.get(x.arg(1)) else return false
+        yi := consts.get(y.arg(1)) else return false
+        xo += xi
+        yo += yi
+    xo == yo

@@ -1,0 +1,202 @@
+## Two independent square roots, or two independent divisions, of one block done as one two-lane instruction
+## (native.vec.15, ADR 1976).
+##
+## A core's square root and divide units take one operation at a time and stay busy for many cycles, and the two-lane
+## forms do two for about the price of one. Code such as a distance per pair of points has several of them in one
+## block that do not depend on each other. The block's instructions are reordered, keeping every data dependency and
+## the order of every two accesses that may touch the same memory, so that both operands are ready before either
+## result is needed. Each lane does its scalar operation on its scalar operands, so each result has the same bits.
+
+## How many instructions apart the two of a pair may be: further apart, results would stay live for long.
+SQRTPAIR_SPAN := 96
+## Segments longer than this are left alone, which bounds the time the search takes.
+SQRTPAIR_MAX := 1500
+
+pub fn sqrt_pairs(mut g Func)
+    mut consts := Map[int, int]()
+    mut found := false
+    for blk in g.blocks
+        mut sqrts := 0
+        mut divs := 0
+        for i in blk.insts
+            if i.op == "const" and i.dst >= 0
+                consts[i.dst] = i.imm
+            elif i.op == "sqrt"
+                sqrts += 1
+            elif i.op == "fdiv"
+                divs += 1
+        if sqrts >= 2 or divs >= 2
+            found = true
+    if not found
+        return
+    for b in 0..g.blocks.len()
+        insts := g.blocks[b].insts
+        n := insts.len()
+        mut out := List[Inst]()
+        mut from := 0
+        mut changed := false
+        # Nothing moves across a call, a trap or anything else that is not plain arithmetic or an element access.
+        for k in 0..n + 1
+            if k < n and sp_movable(insts[k])
+                continue
+            seg := [insts[j] for j in from..k]
+            done := sp_segment(mut g, seg, consts, mut out)
+            changed = changed or done
+            if k < n
+                out.push(insts[k])
+            from = k + 1
+        if changed
+            g.blocks[b].insts = out
+
+fn sp_movable(i Inst) bool
+    i.op == "ldx" or i.op == "stx" or i.op == "vldx" or i.op == "vstx" or i.op == "data" or i.is_pure()
+
+fn sp_access(i Inst) int
+    if i.op == "ldx" or i.op == "vldx"
+        return 1
+    if i.op == "stx" or i.op == "vstx" then 2 else 0
+
+## How many elements an access covers.
+fn sp_width(g Func, i Inst) int
+    if i.op == "vldx" or i.op == "vstx" then 2 else 1
+
+## Whether two element accesses may touch the same bytes: unless they have the same base and index and their
+## 8-byte element ranges are apart.
+fn sp_alias(g Func, x Inst, y Inst, consts Map[int, int]) bool
+    if x.arg(0) != y.arg(0) or x.imm != 8 or y.imm != 8
+        return true
+    mut xo := x.elem_off()
+    mut yo := y.elem_off()
+    if x.arg(1) != y.arg(1)
+        xi := consts.get(x.arg(1)) else return true
+        yi := consts.get(y.arg(1)) else return true
+        xo += xi
+        yo += yi
+    xo < yo + sp_width(g, y) and yo < xo + sp_width(g, x)
+
+## Append `seg` to `out`, its independent square roots and divisions paired. Whether any was.
+fn sp_segment(mut g Func, seg List[Inst], consts Map[int, int], mut out List[Inst]) bool
+    n := seg.len()
+    mut cands := 0
+    for i in seg
+        if i.op == "sqrt" or i.op == "fdiv"
+            cands += 1
+    if cands < 2 or n > SQRTPAIR_MAX
+        out.extend(seg)
+        return false
+    mut def := Map[int, int]()
+    mut preds := [List[int]() for _ in 0..n]
+    mut loads := List[int]()
+    mut stores := List[int]()
+    for k in 0..n
+        i := seg[k]
+        for u in i.operands()
+            p := def.get(u) else continue
+            preds[k].push(p)
+        acc := sp_access(i)
+        if acc != 0
+            for p in stores
+                if sp_alias(g, seg[p], i, consts)
+                    preds[k].push(p)
+        if acc == 2
+            for p in loads
+                if sp_alias(g, seg[p], i, consts)
+                    preds[k].push(p)
+            stores.push(k)
+        elif acc == 1
+            loads.push(k)
+        if i.dst >= 0
+            def[i.dst] = k
+    # `mate[k]` is the other instruction of `k`'s pair, else -1.
+    mut mate := [-1 for _ in 0..n]
+    mut paired := false
+    for k in 0..n
+        op := seg[k].op
+        if mate[k] >= 0 or op != "sqrt" and op != "fdiv"
+            continue
+        for j in k + 1..n
+            if j - k > SQRTPAIR_SPAN
+                break
+            if mate[j] >= 0 or seg[j].op != op
+                continue
+            if sp_reaches(preds, mate, j, k) or sp_reaches(preds, mate, k, j)
+                continue
+            mate[k] = j
+            mate[j] = k
+            paired = true
+            break
+    if not paired
+        out.extend(seg)
+        return false
+    # Emit in the original order, except that an instruction waits for what it reads.
+    mut done := [false for _ in 0..n]
+    for k in 0..n
+        sp_emit(mut g, seg, preds, mate, k, mut done, mut out)
+    true
+
+## Whether `from` (or its mate) depends on `to` (or its mate) through the dependencies, pairs counting as one node.
+fn sp_reaches(preds List[List[int]], mate List[int], from int, to int) bool
+    mut seen := Map[int, bool]()
+    mut work := [from]
+    if mate[from] >= 0
+        work.push(mate[from])
+    while work.len() > 0
+        x := work.pop() else break
+        for p in preds[x]
+            if p == to or p == mate[to] and mate[to] >= 0
+                return true
+            if not seen.contains(p)
+                seen[p] = true
+                work.push(p)
+                if mate[p] >= 0
+                    work.push(mate[p])
+    false
+
+## Emit `k`, after everything it depends on. The pairing left no cycle, so this ends.
+fn sp_emit(
+    mut g Func,
+    seg List[Inst],
+    preds List[List[int]],
+    mate List[int],
+    k int,
+    mut done List[bool],
+    mut out List[Inst],
+)
+    if done[k]
+        return
+    m := mate[k]
+    for p in preds[k]
+        sp_emit(mut g, seg, preds, mate, p, mut done, mut out)
+    if m < 0
+        done[k] = true
+        out.push(seg[k])
+        return
+    for p in preds[m]
+        sp_emit(mut g, seg, preds, mate, p, mut done, mut out)
+    if done[k]
+        return
+    done[k] = true
+    done[m] = true
+    low := if k < m then seg[k] else seg[m]
+    high := if k < m then seg[m] else seg[k]
+    mut args := List[int]()
+    for q in 0..low.argc()
+        x := low.arg(q)
+        y := high.arg(q)
+        v := sp_new(mut g, Ty.Vec2)
+        if x == y
+            out.push(inst(v, "vsplat", [x]))
+        else
+            out.push(inst(v, "vpack", [x, y]))
+        args.push(v)
+    both := sp_new(mut g, Ty.Vec2)
+    out.push(inst(both, if low.op == "sqrt" then "vsqrt" else "vfdiv", args))
+    out.push(inst(low.dst, "vlane", [both]))
+    mut upper := inst(high.dst, "vlane", [both])
+    upper.imm = 1
+    out.push(upper)
+
+fn sp_new(mut g Func, ty Ty) int
+    g.vals.push(ty)
+    g.names.push("")
+    g.vals.len() - 1
