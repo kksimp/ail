@@ -30,8 +30,9 @@ use ail doctor | grep -q '^ok    path:' || fail "ail doctor doesn't take the ins
 extra="$(cd "$t/home" && find . -mindepth 1 -maxdepth 1 ! -name .ail ! -name .bashrc ! -name .bash_profile ! -name .cache | tr '\n' ' ')"
 [ -z "$extra" ] || fail "written outside the install folder: $extra"
 
+# The pattern list opens with a parenthesis: the bash 3.2 of macOS reads a bare `)` as the end of `$(`.
 file="$(cd "$t/srv/$tag" && ls ail-"$tag"-*.tar.gz | while read -r f; do
-    case "$(uname -s)-$(uname -m):$f" in Darwin-arm64:*macos-arm64* | Linux-x86_64:*linux-x64* | Linux-aarch64:*linux-arm64*) echo "$f" ;; esac; done)"
+    case "$(uname -s)-$(uname -m):$f" in (Darwin-arm64:*macos-arm64* | Linux-x86_64:*linux-x64* | Linux-aarch64:*linux-arm64*) echo "$f" ;; esac; done)"
 [ -n "$file" ] || fail "no archive for this host in $dist"
 # refused WHAT TEXT: the install fails, says TEXT, and the installed toolchain still runs.
 refused() {
