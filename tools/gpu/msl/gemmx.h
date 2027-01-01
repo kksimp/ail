@@ -43,6 +43,19 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
+// MX_MATH: the compiler's freedom with the sums. 0 safe (the library's setting), 1 relaxed, 2 fast: fused and reordered
+// operations, other low bits
+#ifndef MX_MATH
+#define MX_MATH 0
+#endif
+#if MX_MATH == 1
+#pragma METAL fp math_mode(relaxed)
+#pragma METAL fp contract(fast)
+#elif MX_MATH == 2
+#pragma METAL fp math_mode(fast)
+#pragma METAL fp contract(fast)
+#endif
+
 #ifndef MX_BM
 #define MX_BM 32
 #endif
@@ -252,9 +265,15 @@ using namespace metal;
 
 #if MX_GLU
 // `e32_exp` of ops32.h (Cephes' expf with explicit operations), so the SwiGLU is `swiglu_tok_f32`'s bits; no fused multiply-add
+#if MX_MATH == 0
 #pragma METAL fp contract(off)
+#endif
 static inline float mx_pow2(int k) { return as_type<float>(uint(k + 127) << 23); }
 static inline float mx_exp(float x) {
+#if MX_MATH != 0
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+#endif
     if (x != x) return x;
     if (x >= 88.0f) return as_type<float>(0x7F800000u);
     if (x < -87.0f) return 0.0f;
