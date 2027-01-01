@@ -171,7 +171,7 @@ fn gc_inc_start(a int) bool
     # The wait for the others to park is part of the pause they all spend
     # (mem.gc.5), as in `gc_collect`.
     t0 := hg_now()
-    glog_open(t0)
+    glog_open()
     gc_stop_world()
     glog_phase(GP_WAIT)
     hset(HG_T0, t0)
@@ -226,7 +226,7 @@ fn gc_inc_start(a int) bool
 ## shared one still hold, then starts the lazy sweep.
 fn gc_inc_finish()
     t0 := hg_now()
-    glog_open(t0)
+    glog_open()
     gc_stop_world()
     glog_phase(GP_WAIT)
     hg_begin()
@@ -240,7 +240,7 @@ fn gc_inc_finish()
 ## marking. True when the mark ended.
 fn gc_inc_try_end() bool
     t0 := hg_now()
-    glog_open(t0)
+    glog_open()
     gc_stop_world()
     glog_phase(GP_WAIT)
     hset(HG_T0, t0)
@@ -848,7 +848,9 @@ fn gc_inc_help(head int) bool
         return gc_bg_step()
     if hv_owed() and load64(head) == 0
         if atomic_load(global(GC_REQ)) != 0
+            glog_turn(1)
             gc_park()
+            glog_turn(0)
             return true
         return hv_step()
     if hs(H_MARKING) == 0 or hs(H_TBLK) == 0 or load64(head) != 0
@@ -857,7 +859,9 @@ fn gc_inc_help(head int) bool
     if c == 0
         return false
     if atomic_load(global(GC_REQ)) != 0
+        glog_turn(1)
         gc_park()
+        glog_turn(0)
         return true
     if gc_inc_timed(c, GI_HELP_WORK) == 0
         if gc_inc_idle()
@@ -902,7 +906,7 @@ fn gc_inc_share_all()
     atomic_store(global(ALLOC_OWNER), thread_id())
     if hs(H_MARKING) != 0
         t0 := hg_now()
-        glog_open(t0)
+        glog_open()
         gc_stop_world()
         glog_phase(GP_WAIT)
         hset(HG_T0, t0)
