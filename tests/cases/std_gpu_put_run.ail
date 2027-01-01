@@ -1,0 +1,41 @@
+## The main task runs kernels and waits while others put into the same device's buffers (kksimp/ail#3730): a wait that
+## began before a put was staged must not free its bytes. Every byte arrives. Only a CUDA device stages its copies.
+use std.gpu
+
+PART := 6 * 1024 * 1024
+TASKS := 3
+ROUNDS := 12
+SRC := "kernel void bump(device int *x [[buffer(0)]], uint i [[thread_position_in_grid]]) \{ x[i] += 1; }"
+
+fn part(which int) bytes
+    mut out := List[u8]()
+    for i in 0..PART
+        out.push(((i + which * 37) % 251).to_u8())
+    bytes.from_list(out)
+
+fn put(buf gpu.Buffer, which int, data bytes)
+    buf.put_range(which * PART, data, 0, PART)
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("puts beside kernels: 0 bytes wrong, 96 runs counted")
+        return
+    p := dev.library(SRC)?.pipeline(dev, "bump")?
+    x := dev.buffer(4 * 1024)?
+    x.write_i32([0 for _ in 0..1024])
+    buf := dev.buffer(PART * TASKS)?
+    parts := [part(w) for w in 0..TASKS]
+    mut wrong := 0
+    for _ in 0..ROUNDS
+        g := TaskGroup()
+        for w in 0..TASKS
+            g.add(spawn put(buf, w, parts[w]))
+        for _ in 0..8
+            dev.run(p, [x], [], 1024)?
+        g.wait_all() else return
+        back := buf.take(PART * TASKS)
+        for w in 0..TASKS
+            for i in 0..PART
+                if back[w * PART + i] != parts[w][i]
+                    wrong += 1
+    print("puts beside kernels: {wrong} bytes wrong, {x.read_i32(1024)[1023]} runs counted")

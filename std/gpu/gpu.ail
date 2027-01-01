@@ -829,8 +829,9 @@ pub fn Device.wait_prepared(self, p Prepared, opts int) ! GpuError
         if p.cu != 0
             unsafe
                 cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
+                mark := cu_stage_mark(self.libs.cu_pin)
                 cu_check(cuCtxSynchronize(), "the kernels")?
-                cu_stage_done(self.libs.cu_pin)
+                cu_stage_done(self.libs.cu_pin, mark)
         return
     if self.vk != 0
         return
@@ -5628,11 +5629,11 @@ CU_STAGE_PART := 4194304
 ## The largest copy left to the driver when the device is idle.
 CU_STAGE_MIN := 65536
 
-## A device's staging state: three words, the address of `CU_STAGE_BYTES` of page-locked memory, the bytes of it that
+## A device's staging state: four words, the address of `CU_STAGE_BYTES` of page-locked memory, the bytes of it that
 ## copies still in flight may read, and its size (0 not made yet, -1 none: the copies are then the driver's own).
 fn cu_stage_new() int
     unsafe
-        st := vk_rec(3)
+        st := vk_rec(4)
         if (env.get("AIL_CUDA_STAGE") else "") == "0"
             st.offset(2).write(-1)
         addr_int(st)
@@ -5655,12 +5656,26 @@ fn cu_stage(pin int) int
 ## the same place, and one copy would overwrite the other's bytes before the device took them (kksimp/ail#3730).
 CU_STAGE_LOCK := Mutex(0)
 
-## The device finished every copy started before: the staging memory is free again.
-fn cu_stage_done(pin int)
-    with CU_STAGE_LOCK as mut _
-        cu_stage_free(pin)
+## How often copies or kernels were started on the device of state `pin`. Read before a wait for the device, it tells
+## `cu_stage_done` whether the wait covered all of them.
+fn cu_stage_mark(pin int) int
+    mut mark := 0
+    if pin != 0
+        with CU_STAGE_LOCK as mut _
+            unsafe
+                mark = vk_words(pin).offset(3).read()
+    mark
 
-## `cu_stage_done` for a task that holds `CU_STAGE_LOCK`.
+## The device finished every copy started before `mark` was read: the staging memory is free again, unless another task
+## started one since, which the wait may not have covered (kksimp/ail#3730).
+fn cu_stage_done(pin int, mark int)
+    if pin != 0
+        with CU_STAGE_LOCK as mut _
+            unsafe
+                if vk_words(pin).offset(3).read() == mark
+                    cu_stage_free(pin)
+
+## `cu_stage_done` for a task that holds `CU_STAGE_LOCK` since before it waited.
 fn cu_stage_free(pin int)
     if pin != 0
         unsafe
@@ -5673,6 +5688,8 @@ fn cu_stage_busy(pin int)
             unsafe
                 used := vk_words(pin).offset(1)
                 used.write(used.read().max(64))
+                grew := vk_words(pin).offset(3)
+                grew.write(grew.read() + 1)
 
 ## Copies `n` bytes at the host address `src` to the device address `dst`, 0 or the `CUresult` of the failure: into the
 ## staging memory, and from there by `cuMemcpyHtoDAsync` on the legacy stream, so the call returns once the bytes are
@@ -5709,6 +5726,7 @@ fn cu_put_held(pin int, dst int, src int, n int) int
             if r != 0
                 return r
             st.offset(1).write(used + (k + 63) / 64 * 64)
+            st.offset(3).write(st.offset(3).read() + 1)
             done += k
     0
 
@@ -6100,6 +6118,8 @@ fn Device.cu_replay(self, live List[Job], arena int, wait bool, t0 int) bool ! G
                 return false
             self.libs.cu_graph = graph
             self.libs.cu_exec = cell.read()
+        # Before the launch: the graph waits only for the copies made before it.
+        mark := cu_stage_mark(self.libs.cu_pin)
         ordered := (env.get("AIL_GPU_CU_ORDER") else "") != "0"
         if ordered
             # The argument blocks (and any buffer written by a copy) went to the device by `cuMemcpyHtoD` on the legacy
@@ -6134,7 +6154,7 @@ fn Device.cu_replay(self, live List[Job], arena int, wait bool, t0 int) bool ! G
             cu_check(cuStreamSynchronize_parked(stream), "the kernels")?
             if ordered
                 # the graph waited for the copies made before it
-                cu_stage_done(self.libs.cu_pin)
+                cu_stage_done(self.libs.cu_pin, mark)
         else
             cu_stage_busy(self.libs.cu_pin)
     true
@@ -6373,8 +6393,9 @@ fn Device.cu_run_with(self, jobs List[Job], wait bool) ! GpuError
         if not wait and timing == 0
             cu_stage_busy(self.libs.cu_pin)
             return
+        mark := cu_stage_mark(self.libs.cu_pin)
         cu_check(cuCtxSynchronize(), "the kernels")?
-        cu_stage_done(self.libs.cu_pin)
+        cu_stage_done(self.libs.cu_pin, mark)
         if timing > 0
             t2 := time.mono_ns()
             all := cu_event_ms(evs[0], evs[evs.len() - 1])
