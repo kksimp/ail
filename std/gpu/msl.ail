@@ -2937,6 +2937,9 @@ fn Lw.rebind(mut self, name str, s Sym)
 
 ## `(T)x`.
 fn Lw.cast(mut self, v Val, t int) Val
+    # `(void)x;` marks a name as used
+    if self.tys[t].k == TY_VOID
+        return Val(id: 0, ty: t)
     if self.is_ptr(t) and self.is_ptr(v.ty)
         if self.is_phys(t) != self.is_phys(v.ty)
             return self.fail("a cast between a device pointer and a thread pointer")
@@ -3021,6 +3024,11 @@ fn Lw.convert_vec(mut self, v Val, t int) Val
     ts := self.tys[self.scalar_of(t)]
     if v.ty == t
         return v
+    # a packed vector as the plain one: the same numbers (no conversion keeps a width)
+    fx := self.tys[v.ty]
+    tx := self.tys[t]
+    if fx.k == TY_VEC and tx.k == TY_VEC and fx.n == tx.n and fx.el == tx.el
+        return Val(id: v.id, ty: t)
     if fs.k == TY_FLOAT and ts.k == TY_FLOAT
         return Val(id: self.fconvert(t, v.id), ty: t)
     if ts.k == TY_FLOAT
