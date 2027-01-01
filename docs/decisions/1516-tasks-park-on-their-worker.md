@@ -429,3 +429,19 @@ Rejected: **wake the thread at once** from `cancel`: it needs a second descripto
 per-thread wake object on Windows, for at most 100 ms on a path that is not the default on Linux and macOS.
 
 Decided by: AI (delegated, ADR 0076).
+
+## Amendment 2027-01-01: a close that comes as a wait begins
+
+Two waits on a connection did not see a close from another task and ended only at the connection's time limit (#3547,
+std.net.12). A read that had just emptied the socket waits before it reads again; when the close came first, it waited
+on descriptor -1, which `poll` passes over. It fails with `closed` now. And a task could mark its descriptor as waited
+on after `net_close` had looked for marks, so `close` took the readiness event away with the descriptor. After it marks,
+the task now reads the handle's descriptor word again and does not park when it changed; `net_close` writes the word
+before it looks for marks, so one of the two sees the other.
+
+The second was shown with delays put into `park_now` and `net_close`: 50 of 50 waits were missed without the look,
+none with it.
+
+Rejected: **keeping the descriptor open until every task that read its number is done**, a count on every read and write.
+
+Decided by: AI (delegated, ADR 0076).
