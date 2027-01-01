@@ -3,7 +3,7 @@
 ##
 ## `std.random` (std.random.1-4, ADR 0614): one splitmix64 generator for the
 ## program, in global slots 62 (state) and 63 (set once seeded). Without a
-## seed it starts from the clock (std.random.3); the sequence for a seed is
+## seed it starts from the system's random source (std.random.3); the sequence for a seed is
 ## not specified across releases. Tasks share the generator: each draw moves
 ## the state by one atomic step, so no two draws take the same state; which task
 ## gets which number depends on scheduling. A call `random.NAME(...)` is a call of
@@ -25,10 +25,15 @@ fn random_first()
     _ := atomic_cas(global(RAND_STATE), 0, random_start())
     atomic_store(global(RAND_SEEDED), 1)
 
-## The first state: `AIL_SEED` when `ail run --seed S` set it (std.random.3), else the clock.
+## The first state: `AIL_SEED` when `ail run --seed S` set it (std.random.3), else 8 bytes of the
+## system's random source: with the clock, programs started in one millisecond drew the same numbers (ADR 1906).
 fn random_start() int
     s := os_env_get("AIL_SEED")
     if not os_ok()
+        b := alloc_raw(8, KIND_BYTES)
+        if tc_random(b, 8) == 0
+            return load64(b)
+        # No such source (a sandbox without /dev): the clock.
         return time_now_ms() * 2862933555777941757 + 1
     a := str_addr(s)
     mut v := 0

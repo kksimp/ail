@@ -356,12 +356,14 @@ fn net_wait(fd int, events int, ms int) int
 ## `net_wait` right after a read or write on `fd` said `EAGAIN`, by a caller that tries it
 ## again whenever this says ready: a parked task skips the look before it parks and the one
 ## after its readiness set reports `fd` (`PARK_UNREADY`, `PARK_TRUST`), two system calls
-## per wait.
-fn net_wait_again(fd int, events int, ms int) int
+## per wait. `held` is the word of the connection's or listener's object that holds `fd` until
+## `net_close` writes -1: a wait that parks looks at it again once it can be woken, so a close
+## from another task is not missed (std.net.12). The caller looks at it too, after the wait.
+fn net_wait_again(fd int, events int, ms int, held int) int
     if det_on() or ms == 0 or load64(global(MULTI)) == 0 or worker_index() < 0
         return net_wait(fd, events, ms)
     wait_flush()
-    pr := park_wait_one(fd, events, ms, PARK_UNREADY.bit_or(PARK_TRUST))
+    pr := park_wait_one(fd, events, ms, PARK_UNREADY.bit_or(PARK_TRUST), held)
     if pr != PARK_NO
         return pr
     net_poll_blocked(fd, events, ms)
@@ -619,6 +621,20 @@ fn net_fail(url str, kind str, message str, at str) int
     err_tag(err_tag_of("net.NetError"))
     0
 
+## `net_fail` for the system's error `e` (a positive `errno`). A failure of kind `other` has the system's own
+## number in its text, so the error says what the kind can't; on Windows that is the Winsock code.
+fn net_os_fail(url str, e int, message str, at str) int
+    kind := net_errno_kind(e)
+    if not str_eq(kind, "other")
+        return net_fail(url, kind, message, at)
+    mut n := e
+    if target() == 3 and e < 1000
+        for code in 10000..10100
+            if wnet_errno(code) == -e
+                n = code
+                break
+    net_fail(url, kind, "{message} (system error {n})", at)
+
 fn net_closed(what str, at str) int
     net_fail("", "closed", "this {what} is closed", at)
 
@@ -873,7 +889,7 @@ fn net_dial_ms(host str, port int, url str, ms int, at str) int
             at,
         )
     if fd < 0
-        return net_fail(url, net_errno_kind(-load64(err)), "can't connect to {url}", at)
+        return net_os_fail(url, -load64(err), "can't connect to {url}", at)
     net_count(NS_OPENED, 1)
     net_add(fd, NET_CONN, net_name(fd, true), "")
 
@@ -974,17 +990,17 @@ fn net_accept(h int, at str) int
         if r == -4
             continue
         if r != -11 and r != -35
-            return net_fail("", net_errno_kind(-r), "can't accept a connection", at)
+            return net_os_fail("", -r, "can't accept a connection", at)
         # std.net.12: `l.close()` from another task closes the descriptor, which
         # wakes no `poll` on Linux, so the wait is bounded and the handle rechecked.
-        w := net_wait_again(fd, 1, 250)
+        w := net_wait_again(fd, 1, 250, o + NET_FD)
         if load64(o + NET_FD) != fd
             return net_closed("listener", at)
         # A cancelled task ends its wait, also where it did not park (conc.cancel.2).
         if task_cancelled()
             return net_fail("", "closed", "the task was cancelled", at)
         if w < 0
-            return net_fail("", net_errno_kind(-w), "can't accept a connection", at)
+            return net_os_fail("", -w, "can't accept a connection", at)
         fd = load64(o + NET_FD)
         if fd < 0
             return net_closed("listener", at)
@@ -1011,7 +1027,8 @@ fn net_close(h int)
             # large send or `TransmitFile` never turns into a reset the peer reads as `closed`.
             net_sys_shutdown(load64(o + NET_FD))
         fd := load64(o + NET_FD)
-        store64(o + NET_FD, -1)
+        # Atomic: a task about to park on `fd` reads it after it marked itself (`park_now`).
+        atomic_store(o + NET_FD, -1)
         if target() != 3 and load64(o + NET_KIND) == NET_CONN and fd >= 0
             # Linux and macOS: `close` does not wake a task blocked reading or writing the
             # socket on another thread (#2404). Shutting both directions first makes it
@@ -1082,6 +1099,10 @@ fn net_room(o int)
 fn net_fill(o int) int
     net_room(o)
     fd := load64(o + NET_FD)
+    # Closed since the caller looked: a drained fill would wait on -1, which `poll` passes
+    # over, until the time limit (std.net.12).
+    if fd < 0
+        return -9
     flags := load64(o + NET_FLAGS)
     # Not once TLS is on: a flag from the clear text before `c.handshake` says nothing of records
     # the handshake read ahead (tls_ahead.ail).
@@ -1111,7 +1132,7 @@ fn net_fill(o int) int
             continue
         if r != -11 and r != -35
             return r
-        w := net_wait_again(fd, 1, net_budget(o))
+        w := net_wait_again(fd, 1, net_budget(o), o + NET_FD)
         if load64(o + NET_FD) != fd
             return -9
         if w == 0
@@ -1153,7 +1174,7 @@ fn net_io_fail(o int, e int, at str) int
     if e == -125
         # The task was cancelled while it waited on the connection (#2525).
         return net_fail(peer, "closed", "the task was cancelled", at)
-    net_fail(peer, net_errno_kind(-e), "the connection failed", at)
+    net_os_fail(peer, -e, "the connection failed", at)
 
 ## One step of UTF-8 decoding at `p + i` of `n` bytes: the bytes the step
 ## takes, times 4, plus 1 for a character, 0 for bytes that aren't one (one
@@ -1409,7 +1430,7 @@ fn net_write(h int, text str, at str)
         if r != -11 and r != -35 and r != 0
             net_io_fail(o, r, at)
             return
-        w := net_wait_again(fd, 4, load64(o + NET_TIMEOUT))
+        w := net_wait_again(fd, 4, load64(o + NET_TIMEOUT), o + NET_FD)
         if load64(o + NET_FD) != fd
             net_io_fail(o, -9, at)
             return

@@ -39,6 +39,21 @@ try {
         if ($v -notlike "ail $($tag.Substring(1)) ($tag*") { Fail "ail --version says $v" }
         & $ail new hello | Out-Null; if ($LASTEXITCODE -ne 0) { Fail 'ail new hello' }
         $out = "$(& $ail run hello)"; if ($out -ne 'Hello, world!') { Fail "ail run hello printed $out" }
+        # tool.help.1: alone, each means the package here.
+        Push-Location hello
+        try {
+            foreach ($c in 'check', 'test', 'run', 'build') { & $ail $c | Out-Null; if ($LASTEXITCODE -ne 0) { Fail "a bare ail $c" } }
+        } finally { Pop-Location }
+        # PowerShell 7 (ail.ps1 by name) and then Windows PowerShell (ail.cmd) on one install: no rebuild of the CLI.
+        if (Get-Command pwsh -ErrorAction SilentlyContinue) {
+            $ps1 = Join-Path $t "inst\versions\$tag\ail.ps1"
+            $cli = Join-Path $t "inst\versions\$tag\.native\ail.exe"
+            $built = (Get-Item -LiteralPath $cli).LastWriteTimeUtc
+            & pwsh -NoProfile -ExecutionPolicy Bypass -File $ps1 check hello | Out-Null
+            if ($LASTEXITCODE -ne 0) { Fail 'ail.ps1 check under pwsh' }
+            & $ail check hello | Out-Null
+            if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $cli).LastWriteTimeUtc -ne $built) { Fail 'the CLI was rebuilt after pwsh' }
+        }
         # The PATH advice names the installer's bin, which an upgrade keeps, not the version's own folder.
         $advice = "$(& $ail doctor --path)"
         if ($advice -notlike '*\inst\bin;*') { Fail "ail doctor --path says $advice" }

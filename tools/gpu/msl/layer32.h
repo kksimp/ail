@@ -313,7 +313,9 @@ kernel void fold_rows_f32(
 // `rope_f32` over the q of a stacked q, k, v output (in place), and `rope_kv_f32` of ops32.h over its k and v: the
 // rotated key and the value go to position `pos` of the caches as halves; the k and v in `qkv` are left as they were.
 // Thread i is pair i % (hd / 2) of head i / (hd / 2); heads 0 .. nh are q's, the nkv after them the keys'. With
-// `has_bias`, `bias[r]` is first added to every number read (`add_f32` of the product's bias), and q is stored with it.
+// bit 0 of `flags`, `bias[r]` is first added to every number read (`add_f32` of the product's bias), and q is stored with it.
+// Pair j of a head is its numbers j and j + hd / 2, or with bit 1 of `flags` 2 j and 2 j + 1, the order of a GGUF file's rows
+// (std.gpu.46).
 static inline void rope_qkv_body(
     device float *qkv,
     device const float *cs,
@@ -325,36 +327,40 @@ static inline void rope_qkv_body(
     int pos,
     int nh,
     int w,
-    int has_bias,
+    int flags,
     uint i)
 {
+    bool has_bias = (flags & 1) != 0;
+    bool pairs = (flags & 2) != 0;
     int half_ = hd / 2;
     int h = int(i) / half_;
     int j = int(i) % half_;
     int b = h * hd;
-    float a = qkv[b + j];
-    float c = qkv[b + j + half_];
-    if (has_bias != 0) {
-        a = a + bias[b + j];
-        c = c + bias[b + j + half_];
+    int p0 = pairs ? 2 * j : j;
+    int p1 = pairs ? 2 * j + 1 : j + half_;
+    float a = qkv[b + p0];
+    float c = qkv[b + p1];
+    if (has_bias) {
+        a = a + bias[b + p0];
+        c = c + bias[b + p1];
     }
     float r0 = a * cs[j] - c * sn[j];
     float r1 = c * cs[j] + a * sn[j];
     if (h < nh) {
-        qkv[b + j] = r0;
-        qkv[b + j + half_] = r1;
+        qkv[b + p0] = r0;
+        qkv[b + p1] = r1;
     } else {
         int kb = b - nh * hd;
-        float v0 = qkv[b + w + j];
-        float v1 = qkv[b + w + j + half_];
-        if (has_bias != 0) {
-            v0 = v0 + bias[b + w + j];
-            v1 = v1 + bias[b + w + j + half_];
+        float v0 = qkv[b + w + p0];
+        float v1 = qkv[b + w + p1];
+        if (has_bias) {
+            v0 = v0 + bias[b + w + p0];
+            v1 = v1 + bias[b + w + p1];
         }
-        kc[pos * w + kb + j] = as_type<ushort>(half(r0));
-        kc[pos * w + kb + j + half_] = as_type<ushort>(half(r1));
-        vc[pos * w + kb + j] = as_type<ushort>(half(v0));
-        vc[pos * w + kb + j + half_] = as_type<ushort>(half(v1));
+        kc[pos * w + kb + p0] = as_type<ushort>(half(r0));
+        kc[pos * w + kb + p1] = as_type<ushort>(half(r1));
+        vc[pos * w + kb + p0] = as_type<ushort>(half(v0));
+        vc[pos * w + kb + p1] = as_type<ushort>(half(v1));
     }
 }
 
@@ -369,10 +375,10 @@ kernel void rope_qkv_f32(
     constant int &pos [[buffer(7)]],
     constant int &nh [[buffer(8)]],
     constant int &w [[buffer(9)]],
-    constant int &has_bias [[buffer(10)]],
+    constant int &flags [[buffer(10)]],
     OPS_ARGS)
 {
-    rope_qkv_body(qkv, cs, sn, kc, vc, bias, hd, pos, nh, w, has_bias, i);
+    rope_qkv_body(qkv, cs, sn, kc, vc, bias, hd, pos, nh, w, flags, i);
 }
 
 // `rope_qkv_f32` with the position read from `posb[0]` (std.gpu.50, ADR 1460): a token's command buffer that does not depend
@@ -388,10 +394,10 @@ kernel void rope_qkv_pf32(
     constant int &hd [[buffer(7)]],
     constant int &nh [[buffer(8)]],
     constant int &w [[buffer(9)]],
-    constant int &has_bias [[buffer(10)]],
+    constant int &flags [[buffer(10)]],
     OPS_ARGS)
 {
-    rope_qkv_body(qkv, cs, sn, kc, vc, bias, hd, posb[0], nh, w, has_bias, i);
+    rope_qkv_body(qkv, cs, sn, kc, vc, bias, hd, posb[0], nh, w, flags, i);
 }
 
 // `attn_softmax_f32` of ops32.h with the sum of the weights in the 16-lane order of `dot32` (std.gpu.21): the sum is

@@ -141,7 +141,9 @@ so a missing one is `expr.call.1`, and an unknown name, a repeated name, a name
 for a parameter already given by position, or a positional argument after a
 named one is an error. Arguments are evaluated in parameter order, not source
 order, and one without `mut` keeps the value it had then: in `f(xs, grow(mut xs))`
-the function gets `xs` from before `grow`. `mut` and `move` go before the value (`f(mut v: xs)`). Built-in
+the function gets `xs` from before `grow`. One with `mut` is the place itself: its indexes are evaluated
+once, in its turn, and it is reached after the arguments that follow, so in `f(mut a.n, a.up())` the function
+starts from what `up` left in `a.n`. `mut` and `move` go before the value (`f(mut v: xs)`). Built-in
 functions and methods don't take named arguments. *(ADR 0454, ADR 1104, ADR 1796)*
 
 ```ail rules=expr.call.3

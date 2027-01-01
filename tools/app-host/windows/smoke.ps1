@@ -73,6 +73,10 @@ foreach ($o in $orders) {
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'window-test.ps1')
 if ($LASTEXITCODE -ne 0) { Write-Output 'smoke: RED the window test'; exit 1 }
 
+# ---- a 3-D view keeps its picture when it is resized (std.gfx3d.35, ADR 1902) ----
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'keep-check.ps1')
+if ($LASTEXITCODE -ne 0) { Write-Output 'smoke: RED the resized 3-D view'; exit 1 }
+
 # `vsync` follows a painted frame, and Windows paints no window when the session has no desktop (SSH, a service).
 if (-not [Environment]::UserInteractive) {
     Write-Output 'smoke: GREEN except the shared surface, NOT RUN: it needs a signed-in desktop (std.gfx.8)'

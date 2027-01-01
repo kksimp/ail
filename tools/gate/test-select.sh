@@ -21,6 +21,7 @@ for f in SEED_TAG ail compiler/main.ail tools/self-host/run.sh unlisted/path; do
 has tools/gate/nativex.ail nativex@3/4; has tools/gate/nativex.ail selfhost1
 has tools/gate/spec.ail spec@0/4; has tools/gate/pe.ail pe; has tools/gate/net_server.py net
 is "a script no suite reads" "$(pick tools/gate/batch.sh tools/gate/win-gate.ps1)" "$(pick docs/status.md)"
+is "a test only the docs suite runs" "$(pick tools/gate/test-stale-cli.sh)" "$(pick docs/status.md)"
 # The packages that build the whole checker are a suite of their own, which goes wherever `cases` goes.
 has compiler/mir/lower.ail guide; has compiler/guide/guide.ail guide; has tests/cases/packages/guide_names/main.ail guide
 has compiler/mir/lower.ail checkfuzz; has compiler/rt/native/core.ail checkfuzz

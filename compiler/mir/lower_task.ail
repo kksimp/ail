@@ -230,7 +230,8 @@ fn Lower.lower_spawn(mut self, e ast.Expr, pos ast.Pos) Val?
             self.spawn_call("{m}.{name}", name, npos, args, npos, pos)
         _ => unsupported(pos, "`spawn` of anything but a function call")
 
-## Queues the task `key(args)` and returns its record.
+## Queues the task `key(args)` and returns its record. Named arguments and left-out defaults are placed as in a plain
+## call (expr.call.3, expr.call.4).
 fn Lower.spawn_call(
     mut self,
     key str,
@@ -245,12 +246,13 @@ fn Lower.spawn_call(
     sig := sigs.get(key) else return unsupported(npos, "calling `{name}`")
     if not tk.on
         return unsupported(pos, "`spawn`")
-    if args.len() != sig.params.len()
+    passed := label_ordered_method(key, args) else args
+    if passed.len() != sig.params.len()
         return unsupported(cpos, "this call")
     rec := call("rt.task_new", [konst(tk.sites.len(), Ty.Int)], Ty.Int)
     mut traced := List[int]()
-    for k in 0..args.len()
-        a := args[k]
+    for k in 0..passed.len()
+        a := passed[k]
         if a.label != none
             return unsupported(cpos, "labelled arguments")
         v := lower_value(a.value, sig.params[k])?

@@ -65,8 +65,8 @@ fn main()
 ```
 
 **std.sched.5** — The split, or one unit alone, runs: whichever is predicted fastest by more than the margin (5%).
-An unmeasured placement is probed with a real job within the budget (0.5% of the site's time); drift over a quarter
-re-probes. `s.tune(budget, margin)`. *(ADR 1471)*
+An unmeasured placement is probed with a real job within the budget (0.5% of the site's time), the split with one
+large enough to be cut; drift over a quarter re-probes. `s.tune(budget, margin)`. *(ADR 1471)*
 
 ```ail rules=std.sched.5
 fn ns(rows int, cost float) int

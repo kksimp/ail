@@ -25,8 +25,10 @@ shared memory, zeroed, that the CPU and GPU both see; a non-positive size is a
 `GpuError`. `b.size()`, `b.release()`, `b.write_f32(xs)` and `b.read_f32(n)`
 (single-precision, `xs` rounded as `to_f32` does), `b.write_i32(xs)` and
 `b.read_i32(n)` access the memory from the start of the buffer. `b.same(other)`
-is whether two `Buffer` values are the same device buffer.
-*(ADR 1319)*
+is whether two `Buffer` values are the same device buffer. `b.discard()` is
+`b.release()` that also gives the memory back where a prepared command buffer
+that will not run (`Device.prepare`) still names `b`.
+*(ADR 1319, ADR 1913)*
 
 **std.gpu.4** — `Device.pipeline(source, entry) Pipeline ! GpuError` compiles
 the MSL `source` and makes a pipeline of its kernel `entry`. A compile error,
@@ -619,7 +621,13 @@ final norm, the head and the argmax with one `Device.run_all` (one command buffe
 chosen token. Positions are fed in order from 0; the caches hold what the earlier calls wrote. The rotation of position `pos`
 turns pair `i` by `pos * f(i)`: `f` is `cfg.freqs` when it is not empty (`cfg.hd / 2` numbers, such as Llama 3's `rope_freqs`
 or YaRN's; `cfg.theta` is then unused), else `1 / cfg.theta^(2 i / cfg.hd)`. The prompt pass (`Prefiller`, std.gpu.51) uses the same
-frequencies. *(ADR 1438)*
+frequencies. With `cfg.pairs` the numbers of a q or k head that turn together are `2 i` and `2 i + 1`, the row order of GGUF
+files of the Llama family, else `i` and `i + cfg.hd / 2`, so either kind of file is multiplied from its own pages.
+`Decoder.grow(maxn, keep)` makes the caches hold `maxn` positions, more than before, and keeps what the first `keep` hold; the
+steps and passes after it give the numbers of a decoder opened with `maxn`. It makes one buffer at a time and gives the old one
+back, and after a `GpuError` the decoder is good for the positions it had. Copies of the decoder made before it are not used
+afterwards (`Prefiller.grow`, std.gpu.51, grows both). `Decoder.only(ls)` is the decoder of the layers `ls` alone with the same
+norm and head, over the same buffers: it checks a model's kernels at the cost of a few layers. *(ADR 1438, ADR 1913)*
 
 **std.gpu.47** — *(experimental)* The products of a token are the fused product of `Kernels32.product` (std.gpu.21, std.gpu.37)
 in the layout measured best on the M2 (ADR 1369): 4 threads a row and 8 rows a threadgroup for a row of at most 32 groups; a longer
@@ -679,7 +687,8 @@ ADR 1462, ADR 1491, ADR 1678)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most
 `token.PREFILL_MAX`, 1024) tokens over a `Decoder`'s weights and caches. Its activations' buffers are made for `nmax` tokens; its
-attention's scratch, the integer products' sums and a tree pass's buffers for `nmax.min(token.PREFILL_SUB)` (64) tokens. In a pass
+attention's scratch (in a half-activation model with no options the parts of the split attention alone, `sub * nh * (hd + 4) *
+max(16, ceil(maxn / 256))` numbers), the integer products' sums and a tree pass's buffers for `nmax.min(token.PREFILL_SUB)` (64) tokens. In a pass
 of more than `PREFILL_SUB` tokens in a float mode the products and the elementwise jobs take the whole batch and the attention runs
 in sub-batches of `PREFILL_SUB` tokens (each bound at its first token with `Job.offs`), except std.gpu.55's one-job attention,
 which takes the whole batch; with `all`, or in an integer mode, such a batch is run as passes of `PREFILL_SUB` tokens in order. A
@@ -710,11 +719,14 @@ keys and values (nothing reads it): it writes the caches as `run` does and
 chooses no token, for the batches of a prompt whose next token is not wanted. With Metal it returns once the pass is committed
 (`Device.submit_chunks`), so the caller prepares the next batch while the device runs; the pass's inputs (the embedded rows and
 the rotation tables) are in two sets of buffers used in turn, and a pass first waits for the pass submitted two before it.
-`Prefiller.finish()` waits for every submitted pass and reports the first failure; `run`, `run_tree` and `keep` wait for them
+`Prefiller.grow(maxn, keep)` is `Decoder.grow` for the prefiller's decoder and its own scratch, after the passes submitted;
+`Prefiller.dec` is then the decoder to step with. `Prefiller.widen(nmax)` makes the buffers
+of a prefiller opened for `PREFILL_SUB` tokens or more, of a model without experts, hold batches of up to `nmax`; the numbers of a pass do not change. `Prefiller.finish()` waits for every submitted pass and reports the first failure; `run`, `run_tree` and `keep` wait for them
 too, and the device runs the passes in the order given. On CUDA and Vulkan `submit` waits for its pass. A batch of more than 8
 tokens is cut into command buffers of two layers (`AIL_GPU_PREFILL_CHUNK=N` layers, for timing). tests/cases/std_gpu_token.ail checks a tree's tokens against its
 branches as chains, a step after `keep` against the step after the chain, and the token after passes that were submitted
-against the same passes run. *(ADR 1438, ADR 1487, ADR 1552)*
+against the same passes run; tests/cases/std_gpu_token_grow.ail checks grown caches, `pairs` and `Decoder.only`. *(ADR 1438,
+ADR 1487, ADR 1552, ADR 1913)*
 
 **std.gpu.52** — *(experimental)* The fast float mode: `TokenCfg.planes` 0 makes `Decoder.step` run each 4-bit product with
 `quant.gemv_u4f_job` (`tools/gpu/msl/gemv.h`), which dequantises the weights in registers (`scale * nibble + bias`, half or
@@ -802,11 +814,11 @@ rows a SIMD group, and the others four (`gemv_q4kq32`). Cold on the M2:
 the Q6_K head 77.2 to 83.0 GB/s, gate and up 68.4 to 74.6, the Q4_K down product 67.9 to 75.9, the Q6_K one 75.4 to 79.8, q, k and
 v 44.4 to 54.3.
 On Metal one vector's product of a matrix in Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q5_K or MXFP4 takes the same shape
-(`tools/gpu/msl/gemvb.h`: a SIMD group for 1, 4 or 8 rows, a lane for a part of each block, `simd_sum` for a row, a long row
-over several SIMD groups), and `q4_k_at` and `q6_k_at` take it with `f32` inputs too. The bound on the sums is the one above. F16, BF16 and F32, more than one
-vector, Vulkan and CUDA keep the one-thread kernels. `AIL_GPU_KQ_LANES=0` turns it off; `AIL_GPU_KQ_LANES="RPS Q KS NSG/RPS Q KS NSG"`
-sets rows a SIMD group, weights a step, SIMD groups a row and SIMD groups a threadgroup, for rows of up to 2,048 weights and for
-longer ones (tools/gpu/kbench/blanes.ail times them). *(ADR 1455, ADR 1461, ADR 1912)*
+(`tools/gpu/msl/gemvb.h`: a SIMD group for 1, 2 or 4 rows, a lane for a part of each block, `simd_sum` for a row, a long row
+over several SIMD groups), and `q4_k_at` and `q6_k_at` take it with `f32` inputs too. The bound on the sums is the one above. F16,
+BF16 and F32, more than one vector, Vulkan and CUDA keep the one-thread kernels. `AIL_GPU_KQ_LANES=0` turns it off;
+`AIL_GPU_KQ_LANES="RPS Q KS NSG/RPS Q KS NSG"` sets rows a SIMD group, weights a step, SIMD groups a row and SIMD groups a
+threadgroup, for rows of up to 2,048 weights and for longer ones (tools/gpu/kbench/blanes.ail times them). *(ADR 1455, ADR 1461)*
 
 ```ail rules=std.gpu.53 norun
 use std.gpu
@@ -964,14 +976,14 @@ which gives the weights of a block (256 for 2 to 6, Q2_K to Q6_K; 32 for 8 Q8_0,
 with the epilogues below; with `g.glu` `w` holds the gate's `rows` rows and `up` the up product's, else `up` is not read. On Metal a
 `Prefiller` whose weights' tile is half precision runs its GGUF products of more than 16 tokens this way, the head's too
 (`AIL_GPU_GEMM_KQ=0` or `AIL_GPU_GEMM_KERNEL=u4f` keep `gemm_k_pipeline` and `KQuant.block_at`), in 64 64 32 hmma nopf (32 64 32
-hmma nopf up to 32 tokens) or the shape of a knob below (one with another `bn * bk` runs as 32 64 32) and with the epilogues of
+hmma nopf up to 32 tokens; up to 32 tokens left after whole tiles of 64 in a tile of 32 or 16, `AIL_GPU_MX_SPLIT=0` off) or the shape of a knob below (one with another `bn * bk` runs as 32 64 32) and with the epilogues of
 the MLX products, the SwiGLU where gate and up have
 one format; tools/gpu/layer/kxbench.ail times each format against the product it replaces. On Metal (unless
 `AIL_GPU_GEMM_KERNEL=u4f`) a `Prefiller` whose weights' tile is half precision runs its MLX products of more than 16 tokens
 this way, the shape from `AIL_GPU_GEMM_MX` ("BM BN BK" then any of hmma, xf, sgl, db, nopf; `quant.gemm_x_knob()`, named
 by `GemmX.name()`; also wm1, wm4, xh), or per product from `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`,
 `AIL_GPU_MX_GU` and `AIL_GPU_MX_DOWN` when set; with neither knob set 64 64 32 hmma nopf, the M2's fastest,
-and up to 32 tokens 32 64 32 (gate_up with wm1). A `Prefiller` makes the pipelines its passes take
+and the smaller tiles named above (16 64 32 with wm1). A `Prefiller` makes the pipelines its passes take
 when it opens (`AIL_GPU_MX_WARM=0`: at first use). `quant.gemm_x_job_ex(p, g, w, sc, bi, x, bias, out, res, rows, ...)` adds the
 epilogues: with `g.res` each output is `res` at the same place plus the product (`Ops32.add`'s bits); with `g.glu` the weights'
 rows are a gated product's gate then up rows, `rows` the output's, and each output is SwiGLU's `g / (1 + exp32(-g)) * u` of
@@ -1301,7 +1313,7 @@ before it (the argument blocks and buffer writes go on the legacy stream; `AIL_G
 Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`, or
 `ptx.from_spirv_for(words, cc)` for the device's compute capability, which picks its tensor-core instructions) into PTX that
 the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
-sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
+sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. PTX computes in no fewer than 16 bits, so arithmetic, shifts, bit operations, comparisons, `min`, `max`, `clamp` and `abs` of 8-bit numbers run in 32 bits and keep the low 8 of the result. `dev.cuda()` is true for
 this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
 no MSL. `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
 tests/cases/std_gpu_cuda.ail translates every kernel and, with a device, compares `block_u4i8` with the CPU, launched and replayed. *(ADR 1494, ADR 1661)*
@@ -1328,7 +1340,9 @@ staging copy too. `dev.buffer(size)` stays host-visible: device memory the host 
 1 GiB, else host memory, and the small mapped window of device memory (256 MiB on a discrete GPU without Resizable
 BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. Where that memory is
 device memory the CPU does not cache (a discrete GPU's mapped window), `Buffer.take` and the `read_*` methods copy it on
-the device into host memory the CPU caches and read that copy, kept and grown between reads. A translated kernel's
+the device into host memory the CPU caches and read that copy, kept and grown between reads. A read of at most 1,024
+bytes is made in place, which costs less than the copy's submission. `dev.weight_buffer(size)` is a zeroed buffer of the kind
+`upload` fills, for weights, caches and scratch that only kernels use: device memory also where `dev.buffer` takes host memory. A translated kernel's
 argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. A `run_all` whose jobs are all
 translated kernels and whose kernels, thread counts, threadgroup widths and argument block sizes match the previous
 such run (in the same order and chunks, with the same argument buffer) writes its argument blocks and submits the command buffers
@@ -1384,7 +1398,9 @@ parameters, scalar and vector types to 4 lanes (`half`, `packed_*`), `as_type`, 
 32-bit word, so threads must not store into the same word at once), barriers, the `metal_stdlib` math the modules call,
 SIMD-group sums, maxima, minima, shuffles and broadcasts over 32 lanes, and 8 x 8 `simdgroup_float8x8` and
 `simdgroup_half8x8` matrices (`simdgroup_load`, `simdgroup_store`, `simdgroup_multiply`, `simdgroup_multiply_accumulate`,
-`make_filled_simdgroup_matrix`), made with shuffles, two elements a lane. Anything else is a `GpuError` starting
+`make_filled_simdgroup_matrix`), made with shuffles, two elements a lane. An expression has the type and the value it
+has in Metal, also when it is known while translating: `uchar(511)` is 255, `c ? 1.5f : f(x)` is a `float`, and `uchar4 -
+uchar4` stays `uchar4`; `round` takes halves away from zero on every device. Anything else is a `GpuError` starting
 `std.gpu.61` that names the construct and kernel; `pipeline` reports it. Device pointers are buffer device addresses
 (`bufferDeviceAddress`), so the device needs Vulkan 1.2 with that feature, and `shaderFloat16`, `shaderInt8` and 8- and
 16-bit storage where a kernel uses them. A kernel with SIMD-group operations needs subgroups of 32 or 64 lanes, required
@@ -1392,7 +1408,8 @@ through `subgroupSizeControl` where the device offers it; elsewhere its pipeline
 Vulkan on the CPU, runs at most 16 lanes whatever it reports, so it is one of those, unless `AIL_GPU_VK_SPLIT=1` (lavapipe
 only, for checks): SIMD-group operations then go through `threadgroup` memory and barriers, slowly. A kernel with
 barriers or SIMD-group operations runs whole threadgroups: a job's `n` must be a multiple of its `tg` (64 when `tg` is 0).
-`precise::divide` and `precise::sqrt` are correctly rounded in f32, as Metal promises. In a source with `#pragma METAL fp
+`precise::divide` and `precise::sqrt` are correctly rounded in f32, as Metal promises. A float converted to
+`half` is rounded to it, as on Metal. In a source with `#pragma METAL fp
 contract(off)` (the f32 profile) no multiply and add are fused, and on Vulkan f32 `/` and `sqrt` are also correctly
 rounded there (Metal promises that only for the `precise::` forms); elsewhere division and `sqrt` are within the ULPs
 Vulkan allows, and `fma` need not be fused (Vulkan does not promise it). `dev.msl()` is true where translated kernels run and `dev.msl_simd()` where those with SIMD-group
@@ -1442,3 +1459,23 @@ fn main() ! gpu.GpuError
     dev.run_all([gpu.Job(p: p, bufs: [x], consts: [], n: 4)])?
     print(x.read_f32(4))
 ```
+
+**std.gpu.72** — *(experimental)* Half sums. Where `dev.coop_half_sums()` is true (CUDA with `dev.coop_matrix()`, and NVIDIA's
+Vulkan driver, unless `AIL_GPU_VK_COOP=1`), the 16 x 16 cooperative matrices of std.gpu.61 have a fourth type,
+`coop_half16x16_acc`: an accumulator of halves, which NVIDIA's tensor cores sum at twice the rate of a `float` one. Every sum is
+rounded to half precision and is infinite beyond 65504, so a kernel sums a few steps in it and adds them to a `float`
+accumulator with `coop_add(d, h)` (`d += float(h)`).
+
+On CUDA, sums, differences, products and `fma` of half vectors are `f16x2` instructions, two elements each with the same
+results, and an integer division or remainder by a constant power of two is made of shifts, rounding to zero.
+On every device the remainder of a negative number has the sign of the number: `-1 % 8` is `-1`.
+tests/cases/std_gpu_gemmc.ail checks the half sums, tests/cases/std_gpu_divshift.ail the shifts.
+*(ADR 1916)*
+
+**std.gpu.73** — *(experimental)* Pipelines made ahead. Vulkan's driver compiles a translated kernel for each threadgroup width
+at the first run that has it, one kernel after the other, and a large kernel takes it tens of milliseconds.
+`dev.make_ready([gpu.Ready(p: pipeline, tg: width), ...])` compiles them now, up to 8 at once; `tg` is the `Job.tg` of the jobs
+to come, 0 for the default. One that is there already is not made again. An error is the driver's for one of them, and the
+others are kept. On Metal and CUDA a pipeline is ready as soon as it is made and the call does nothing. Results are the same
+with and without it. tests/cases/std_gpu_vk_replay.ail calls it.
+*(ADR 1916)*

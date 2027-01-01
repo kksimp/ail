@@ -2672,6 +2672,7 @@ fn ffi_in_wait() bool
 fn blocked_enter() int
     # Before anything holds a value: see the note below.
     blocked_check()
+    glog_here()
     # No value may live across a call below `thread_slot`: the code generators keep such values in
     # callee-saved registers, which would then hold this function's values, not the caller's, when
     # `gc_regs` records them (the caller's are saved in this frame, which is gone once it returns, so
@@ -2710,7 +2711,9 @@ fn gc_park()
 ## the code generators call this only when `GC_REQ` is set.
 fn gc_poll()
     if load64(global(MULTI)) != 0
+        glog_turn(load64(frame_ptr() + 8))
         gc_park()
+        glog_turn(0)
 
 ## The threads a collection holds (mem.gc.5): the pool's running count, the main thread among them.
 fn gc_held_threads() int
@@ -2747,13 +2750,18 @@ fn gc_stop_world()
     # until the live count stops growing, so no counted slot is scanned unparked.
     mut from := 0
     mut upto := 1 + load64(p + P_LIVE)
+    mut late := -1
     while from < upto
         for t in from..upto
             if t != me
                 while atomic_load(p + P_PARK + 8 * t) == 0
+                    late = t
+                    glog_watch(t)
                     yield_cpu()
         from = upto
         upto = 1 + atomic_load(p + P_LIVE)
+    if late >= 0
+        glog_late(late)
 
 ## Mark from the queued roots with the parked threads' help (ADR 0944),
 ## when the heap is large and other threads exist; false leaves the marking

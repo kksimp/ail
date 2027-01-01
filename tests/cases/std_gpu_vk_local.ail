@@ -44,6 +44,19 @@ fn main() ! gpu.GpuError
         want.block_u4i8(w, x, rb, g, 0, rows)
         assert(ob.read_sums(n) == want, "u4i8 sums from device memory differ for {t} tokens")
         assert(ob2.read_sums(n) == want, "u4i8 sums from the stacked buffer differ for {t} tokens")
+    # A kernel-only buffer is zeroed and takes the host's bytes; a small read of a mapped buffer is made in place, a larger
+    # one through the copy, with the same bytes.
+    wk := dev.weight_buffer(4096)?
+    assert(
+        wk.take(4096) == bytes.from_list([0.to_u8() for _ in 0..4096]),
+        "a weight buffer is not zeroed",
+    )
+    wk.put_range(8, w, 0, 2048)
+    assert(wk.take(2056)[8..2056] == w[0..2048], "the weight buffer's bytes differ")
+    mb := dev.buffer(4096)?
+    mb.put_range(0, w, 0, 4096)
+    for n in [1, 516, 1024, 1025, 4096]
+        assert(mb.take(n) == w[0..n], "a read of {n} bytes differs")
     # More than one staging buffer's worth (64 MiB) goes in several copies.
     big := bytes.from_list([(i % 251).to_u8() for i in 0..67108864 + 4100])
     bb := dev.upload(big)?

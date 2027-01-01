@@ -31,8 +31,9 @@ pub fn codegen.align(mut List[u8], int) [mutates]
 pub fn codegen.push64(mut List[u8], int) [mutates]
 pub fn codegen.utf8(str) List[u8]  ## The UTF-8 bytes of a string.
 pub fn codegen.emitted(mir.Func) mir.Func  ## `f` once its code is in the image: the name and the parameters, which the trap texts and the call table read.
-pub fn codegen.add_trap_texts(mut codegen.Image, mir.Module, int, str) [mutates]  ## The constant texts a trap stub passes to `rt.trap` (native-abi.md §7):
+pub fn codegen.add_trap_texts(mut codegen.Image, mir.Module, Map[str, bool], int, str) [mutates]  ## The constant texts a trap stub passes to `rt.trap` (native-abi.md §7):
 pub fn codegen.add_call_table(mut codegen.Image, mir.Module) [mutates]  ## Append the call table the runtime reads to print a trap's stack
+pub fn codegen.takes_params(mir.Module) Map[str, bool]  ## Whether each function of `m` takes parameters, by name: made once, as one walk of the functions for each trap
 pub codegen.IQ2_GRID_XXS := ...
 pub codegen.IQ2_GRID_XS := ...
 pub codegen.IQ2_GRID_S := ...
@@ -75,4 +76,4 @@ pub fn codegen.wrap_block(mir.Func, List[int], mir.Doms, List[int]) int  ## The 
 pub fn codegen.div_magic(int) List[int]  ## Division by the constant `d` (3 <= d < 2^31) with a multiply, after
 ```
 
-trimmed to fit 2000 tokens (~1614); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence)
+trimmed to fit 2000 tokens (~1673); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence)

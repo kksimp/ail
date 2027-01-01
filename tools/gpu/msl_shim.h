@@ -150,6 +150,10 @@ template <class T> struct Coop {
 typedef Coop<half> coop_half16x16_a;
 typedef Coop<half> coop_half16x16_b;
 typedef Coop<float> coop_float16x16_acc;
+// A half accumulator: on the tensor cores every step is rounded to half, here only the 16 steps' sum is.
+struct coop_half16x16_acc : Coop<half> {
+    using Coop<half>::Coop;
+};
 template <class T> [[maybe_unused]] static void coop_load(Coop<T> &m, const T *p, int ld, int cm) {
     for (int r = 0; r < 16; r++)
         for (int c = 0; c < 16; c++) m.e[r][c] = cm ? p[c * ld + r] : p[r * ld + c];
@@ -164,6 +168,18 @@ template <class T> [[maybe_unused]] static void coop_store(const Coop<T> &m, T *
             for (int k = 0; k < 16; k++) s = std::fma(float(a.e[i][k]), float(b.e[k][j]), s);
             d.e[i][j] = s;
         }
+}
+[[maybe_unused]] static void coop_multiply_accumulate(coop_half16x16_acc &d, const Coop<half> &a, const Coop<half> &b, const coop_half16x16_acc &c) {
+    for (int i = 0; i < 16; i++)
+        for (int j = 0; j < 16; j++) {
+            float s = float(c.e[i][j]);
+            for (int k = 0; k < 16; k++) s = std::fma(float(a.e[i][k]), float(b.e[k][j]), s);
+            d.e[i][j] = half(s);
+        }
+}
+[[maybe_unused]] static void coop_add(Coop<float> &d, const coop_half16x16_acc &h) {
+    for (int i = 0; i < 16; i++)
+        for (int j = 0; j < 16; j++) d.e[i][j] += float(h.e[i][j]);
 }
 
 #ifdef SHIM_FIBERS

@@ -53,6 +53,20 @@ Q8_0 lanes family (`vec_rq8xk`: AVX-VNNI, AVX512-VNNI, AVX2 and ARM64 `sdot`, th
 them), one token in four lanes; `rxsk_def` (rt/native/rows_xsk.ail) is the definition. A new method rather than a mode of
 `rows_iq4_xs`: its `sx` and its numbers differ, and the caller chooses them.
 
+## Amendment 2027-01-01: three rows a load in `rows_iq4_xs_k`'s AVX2 kernel
+
+Without AVX-VNNI each product needs the activations and their `|x|`, so a row pair made three 32-byte loads for two
+products a token group and the loads, not the multiplies, held the loop back. `rxsk_runs3`
+(compiler/x64/kernels_rxsk3.ail) runs three rows a pass on the same two loads, decodes 24 rows' super-blocks into a
+buffer before any product, makes a super-block's eight `ls - 32` at once in one register (they were eight scalar
+sequences), and reads the activations from a copy that starts a cache line. It takes 16 tokens as well as runs of 16,
+with any number of rows. The operations on each float are the same in the same order, so the results are the same bits.
+
+Timing (cloud x86-64, `AIL_VNNI=0`, one thread, 256 x 1,536, two builds in turn): 16 tokens 44 to 54.5 GMAC/s, 128 tokens
+53 to 59. A 1.5B model's 493-token prompt (ail-llm, paired runs): 1.30 times as fast at 4 threads, 1.17 at one.
+
+Rejected: weights times `ls - 32` as words against activations as words (`vpmaddwd` alone): half the loop's speed here.
+
 ## Consequences
 
 - `tests/native/run/bytes_rows_iq4.ail` checks the sums for every remainder of the four-block loop (IQ4_NL 1 to 13

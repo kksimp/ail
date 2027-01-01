@@ -38,8 +38,9 @@ side per edge. *(ADR 1692)*
 
 **std.gfx3d.6** — `Renderer.pick(scene, x, y, w, h)` is the number in
 `scene.items` of the nearest instance under pixel position `x`, `y` of a `w` by
-`h` view, or `none`. Triangles reaching behind the camera are ignored.
-*(ADR 1692)*
+`h` view, or `none`. A triangle that reaches behind the camera, such as the
+floor the camera stands on, counts where it lies in front of the near plane,
+as it is drawn. *(ADR 1692)*
 
 **std.gfx3d.7** — `use std.gfx3d.render`: `open()` draws on the GPU where there
 is a backend and on the CPU elsewhere (`AIL_3D=software` forces the CPU),
@@ -138,10 +139,11 @@ light is: a light stronger than 1 counts as 1 here. *(ADR 1692)*
 the `Model` in a Wavefront OBJ file: one `Part` (`name`, `mesh`, `color`,
 `alpha`) per material used, with `Kd` and `d` of the MTL text, plain grey
 without one. Faces may have any number of corners (split as a fan, so they
-should be convex) and negative numbers; a face without normals is flat.
+should be convex) and negative numbers; a face without normals is flat, also
+where its first three corners lie on a line.
 `vt` places each corner on the texture, and
-`map_Kd` names the picture's file in `Part.texture_file`, which the program
-reads. Groups are ignored. A malformed line fails with
+`map_Kd` names the picture's file, after any options, in `Part.texture_file`,
+which the program reads. The names of materials and files may hold spaces. Groups are ignored. A malformed line fails with
 `ModelError` naming it. *(ADR 1692)*
 
 **std.gfx3d.16** — `model.glb(data)` is the `Model` in a binary glTF 2.0 file:
@@ -149,7 +151,8 @@ a part per primitive of the scene's meshes, with each node's transform applied,
 the material's base color (given in sRGB), and its alpha when `alphaMode` is
 `BLEND`. A primitive without normals is flat. A base color texture stored in
 the file as PNG or JPEG is decoded into `Model.pictures`, and `Part.picture` is
-its number there; one kept in another file is named in `Part.texture_file`.
+its number there; one kept in another file is named in `Part.texture_file`
+(`%20` in its address is a space).
 A stored `normalTexture` and `metallicRoughnessTexture` are read the same way
 into `Part.normals` and `Part.roughness`, when they use the texture coordinates
 of the material's first picture; their factors and scales are not applied.
@@ -411,8 +414,8 @@ its body and the functions it calls, which may use `float` and `bool`
 arithmetic and comparisons, structs, locals, `if`, `for` between constants,
 `return`, constants and the methods `abs`, `floor`, `ceil`, `sqrt`, `sin`,
 `cos`, `tan`, `atan2`, `exp`, `ln`, `log2`, `pow`, `min` and `max`. Anything
-else, a function that calls itself, or more than 4096 operations is a compile
-error at its line. `add_shader` asks the GPU's driver for nothing: the first
+else, such as a `mut` parameter or `mut self`, a function that calls itself, or
+more than 4096 operations is a compile error at its line. `add_shader` asks the GPU's driver for nothing: the first
 `prepare` (std.gfx3d.63) or frame after it compiles all shaders added so far
 at once, and says there if the driver refuses one. A handle no shader has, or an item with `layers`, is drawn
 without one. The GPUs' pictures agree with the CPU's closely but not to the
@@ -665,12 +668,14 @@ where their sum does not. *(ADR 1692)*
 **std.gfx3d.35** — `view.resize(w, h)` makes the view `w` by `h` points from the
 next `show`. That `show` first lets go of everything made for the old size (the
 shared surfaces or mapping, on a Mac its IOSurfaces, the swapchain and overlay),
-tells the host to drop its side (`{"v":1,"t":"viewoff","id":I}`), and then draws
-at the new size. A resized view does not change the window's size or move the
+tells the host so (`{"v":1,"t":"viewoff","id":I,"keep":true}`), and then draws
+at the new size. With `keep` the host leaves the old picture on screen until the
+first of the new size takes its place; without it, as `close` sends the line, the
+picture goes at once. A resized view does not change the window's size or move the
 keyboard. While the host has not answered the last frame, `show` waits for its
 answer. The file of copied frames (std.gfx.8) is removed when the host answers
 buffer 1, not at the first `vsync`: a late redraw of the surface before can
-report buffer 0 as well. *(ADR 1692, ADR 1895)*
+report buffer 0 as well. *(ADR 1692, ADR 1895, ADR 1902)*
 
 **std.gfx3d.36** — `view.set_scale(s)`, above 0 and at most 8, draws `s` pixels
 for each point: `view.pixel_size()` is the size of the frames, and `w` and `h`
@@ -734,8 +739,10 @@ light's lamps cast shadows: at most `MAX_LAMP_SHADOWS` (4), at most the lamps
 there are, and none without `Light.shadows`; `scene.lamp_shadows()` gives the
 number. They are the lamps nearest the camera's eye, the nearest first
 (`scene.lamps_in_order()`; without an eye, the first in the list), and the
-other lamps light as before. Such a lamp lights a surface by the share of the
-9 texels around its place that hold nothing nearer the lamp, in the lamp's six
+other lamps light as before. Such a lamp lights a surface by the share of a
+square of two texels around its place whose texels hold nothing nearer the
+lamp, each of the 9 texels it may touch counted by how much of it the square
+covers *(ADR 1915)*, in the lamp's six
 squares of the shadow map, one for each side of a cube around it
 (`cube_side`): 256 texels a side for one or two lamps and 170 for more, in the
 map's last quarter (`lamp_face_side`, `lamp_face_at`). What casts into them is
@@ -762,8 +769,15 @@ other squares are kept.
 Where the camera is and what it sees play no part: `keep.settled(lamps,
 casting)` puts each lamp that still casts where it was among the casting ones,
 whichever is nearest now. `Scene.plan_kept` with `lamps_held` gives a held
-lamp no draws. Metal does this; `AIL_3D_LAMP_KEEP=0` draws every lamp's
-squares every frame. *(ADR 1725)*
+lamp no draws. Metal and Vulkan do this; `AIL_3D_LAMP_KEEP=0` draws every
+lamp's squares every frame.
+A side of a lamp draws only the items whose box may reach into it:
+`placed.lamp_faces(n, at)` gives those sides of a lamp at `at` for item `n` as
+bits, never fewer than the box touches. With `faces`, the sides to draw of
+each lamp, `Scene.plan_kept` makes the draws so: `Run.faces` holds the sides
+that draw a run, and alike items that reach into different sides are a run for
+each side. With `split` false, as `AIL_3D_SQUARE_CULL=0` (std.gfx3d.96) has it,
+every side draws them all. Neither changes a pixel. *(ADR 1725, ADR 1914)*
 
 **std.gfx3d.59** — `PointLight.halo`, 0 by default, makes the air around a lamp
 glow, for each of the first `MAX_POINT_LIGHTS` lamps and a camera with an eye.
@@ -1368,6 +1382,17 @@ grey) * saturation`, then `(c - 0.5) * contrast + 0.5`, then is multiplied by
 nothing and costs nothing (`Scene.look_block` is `none`); `capture` draws
 without the look. *(ADR 1751)*
 
+Two more, both 0 by default. `Look.split` leans shade to blue and light to
+warm: after the saturation, red is multiplied by `1 + split * (2 * grey - 1)`
+and blue by `1 - split * (2 * grey - 1)`, so a middle grey keeps its color.
+`Look.fringe` parts the colors towards the corners as a plain lens does: with
+`off = fringe * h * (dx * dx + dy * dy) / 2` pixels for a frame `h` high, blue
+is read from the place `(dx, dy) * off` nearer the middle and red from half
+as far (`look_place`). `Look.shadows_tint` and `Look.highlights_tint`, both
+white by default, are split toning: after `split`, each channel is multiplied
+by `low + (high - low) * grey`, `low` and `high` that channel of the two tints
+from 0 to 1. *(ADR 1751)*
+
 **std.gfx3d.77** — `Grade.adapt`, `none` by default, lets the exposure follow
 how bright the frames come out. `Adapt` has `aim` (0.2), `least` (0.25),
 `most` (4), `speed` (0.05) and `cut` (false). A renderer keeps an eye, 1 at
@@ -1395,7 +1420,10 @@ changed, to the bit. Any other becomes the weighted mean of itself, counted
 1, and of the 16 pixels at `occlusion_ring()` times `share * R` pixels from
 its middle, each counted by its own share, where `R` is `blur` times the
 frame's height and at most `FOCUS_MOST`, 24; places past the frame's edge
-are the edge's. So what is sharp gives nothing to the blur beside it. Alpha
+are the edge's. A pixel whose `share * R` is `FOCUS_FILL`, 4, or more then
+becomes the mean of itself and its 8 neighbours as those means left them, each
+counted by its share, which closes the gaps between the 16 places: without it
+they show as a woven pattern. So what is sharp gives nothing to the blur beside it. Alpha
 is not changed. The blur comes after bloom (std.gfx3d.46) and before
 smoothing (std.gfx3d.70), eye adapting and the look. With `blur` or `range`
 at 0 or less, or a camera with no perspective, there is no blur
@@ -1454,7 +1482,10 @@ host stretches the small frame over the canvas. A view the program presents
 to a window of its own (std.gfx3d.9) is enlarged by the GPU's own passes
 (std.gfx3d.99). A picture read with `render` or `render_to` has the size asked
 for and is never enlarged. `AIL_3D_METALFX=0` has Metal enlarge with its own
-passes (std.gfx3d.99) in place of MetalFX, for comparison. *(ADR 1737, ADR 1810)*
+passes (std.gfx3d.99) in place of MetalFX, for comparison. A new factor makes
+again only surfaces of the scene's own size: those of a view that copies its
+frames, and shared ones where the renderer cannot enlarge. *(ADR 1737, ADR 1810,
+ADR 1905)*
 
 **std.gfx3d.99** — Enlarging and sharpening the finished frame, each one pass
 over it, with no data from other frames. `soft.enlarged(px, sw, sh, w, h)`
@@ -2946,8 +2977,12 @@ from the surface's own color, which keeps `1 - s * sheen_loss(nap, nv)` of
 the sun's and the lamps' light, `s` the largest channel of the sheen there and `sheen_loss`
 the share `sheen_light` comes to over every direction of light:
 `(0.187 + 0.235 * q) * (1 - nv) ^ (1.052 * q - 0.092) + 0.106 / max(nap, 1)`
-with `q` the square root of `nap`, at most 1. The sky and the surroundings
-add no sheen. The three renderers draw the same picture. *(ADR 1813)*
+with `q` the square root of `nap`, at most 1. Of the light around the place
+(the two-color sky's or the probes', std.gfx3d.44 and std.gfx3d.94) the
+surface gains that light times the sheen times `sheen_loss(nap, nv)`: all
+that the fibres send to the eye of a light from every side. A mirrored
+environment adds no sheen of its own. The three renderers draw the same
+picture. *(ADR 1813)*
 
 ```ail rules=std.gfx3d.102
 use std.gfx3d
@@ -3831,7 +3866,7 @@ the eye. Each streak has a strength of its own, from 0.55 of that up, and
 comes and goes over the outer thirds of its length (`rain_along`). Its color is the sky's light and half the sun's, and that of the
 first `RAIN_LAMPS` (4) of `lamps_in_order` where it is, so that a brighter
 light for a moment is lightning. The scene's fog dims it as it does anything
-else; the rain adds no haze of its own. With `Scene.rain_cover`,
+else; the rain adds no haze of its own. How far they have drifted is std.gfx3d.155. With `Scene.rain_cover`,
 `Light.shadows` and a camera with an eye (`covered()`), a drop under
 something that casts shadows is not drawn, by the one texel of the rain's
 square (std.gfx3d.85) over it, at the drop's own height, so rain falls in
@@ -4326,7 +4361,8 @@ and drawn after the streaks of `rain` (std.gfx3d.116), in the same draw, and
 lit, hidden by `rain_cover` and faded by fog as those are. With both it is
 sleet; `fallen()` counts the two. Flakes fall in boxes 40 units wide at most,
 a third of them in smaller ones near the eye. A flake falls `SNOW_FALL` (1.1)
-a second, drifts with the wind times `SNOW_DRIFT` (2) and wanders up to
+a second, drifts with the wind (std.gfx3d.155) times
+`SNOW_DRIFT` (2) and wanders up to
 `SNOW_WANDER` (0.3) along each axis at one of two slow paces. It is 0.3 to 1.7
 of `SNOW_SIZE` (0.035) across, at least 1.5 pixels and at most a fiftieth of
 the picture's height, up to 1.7 times as long along its way, and
@@ -4730,6 +4766,30 @@ fn main()
     print("by distance: {scene.draw_order()}")
     scene.items[0].order = -1
     print("the lake first: {scene.draw_order()}")
+```
+
+**std.gfx3d.155** — Rain (std.gfx3d.116) and snow (std.gfx3d.129) drift as far
+as the wind has carried the air since `time` was 0. With `Scene.blown` `none`,
+as at first, that is `wind` times `time`, right for a steady wind; a wind that
+changes would then move every drop and flake at once. A program with such a wind
+adds `wind` times each step of `time` into `Scene.blown`, and they drift by that.
+Their lean and the way they fall at the moment still follow `wind`. *(ADR 1907)*
+
+```ail rules=std.gfx3d.155
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x101820)
+    scene.snow = 1.0
+    mut carried := gfx3d.v3(0.0, 0.0, 0.0)
+    for step in 0..60
+        wind := gfx3d.v3(1.0 + step.to_float() * 0.01, 0.0, 0.0)  # a rising gust
+        scene.wind = wind
+        scene.time += 0.1
+        carried = carried.plus(wind.times(0.1))
+        scene.blown = carried
+    print(scene.blown != none)  # true
 ```
 
 **std.gfx3d.144** — A `render.Renderer` is a handle to one state: a copy of it, held in another variable, a struct or a
