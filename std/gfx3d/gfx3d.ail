@@ -10494,6 +10494,16 @@ pub struct Smoothing
     ## (`shake_at`), so that a view that stands still is smoothed too: an edge
     ## and a thin line come to what many samples a pixel would give.
     pub shake bool = true
+    ## How far a pixel's place may move in a frame, as a share of the frame's
+    ## height, until nothing of the frame before is kept; less far, `keep`
+    ## falls evenly. What stands far off or still is smoothed, where flicker
+    ## shows, and what sweeps past stays as sharp as drawn. 0 for no end.
+    pub still_within float = 0.0
+    ## Nothing of the frame before is kept of what stands nearer than this,
+    ## all of `keep` from twice as far on. Only the camera's own moves are
+    ## followed: a figure that walks or waves close by would leave a pale
+    ## copy of itself. 0 smooths at every distance.
+    pub beyond float = 0.0
     ## A frame that takes nothing from the one before: the first after a cut.
     pub cut bool = false
 
@@ -10729,7 +10739,11 @@ pub fn Scene.smooth_block(self, before Mat4?, w int, h int) List[float]?
         return none
     mut out := self.back_to(was, w, h) else return none
     curve := curve_of(was)
-    out.extend([how.keep.min(0.98), w.to_float(), h.to_float(), 0.0, curve.0, curve.1, 0.0, 0.0])
+    # One over the pixels a place may move, 0 for no end.
+    ends := if how.still_within > 0.0 then 1.0 / (how.still_within * h.to_float()) else 0.0
+    out.extend([how.keep.min(0.98), w.to_float(), h.to_float(), ends, curve.0, curve.1])
+    # One over the distance from which a place is smoothed, 0 for every one.
+    out.extend([if how.beyond > 0.0 then 1.0 / how.beyond else 0.0, 0.0])
     out
 
 ## The 16 numbers that take a pixel's middle and depth in this frame to its
@@ -10835,6 +10849,36 @@ pub fn smooth_same(block List[float], found float, expected float) bool
     a := block[20] * found / (1.0 + block[21] * found)
     b := block[20] * expected / (1.0 + block[21] * expected)
     (a - b).abs() <= 0.05 * b.abs() + 0.02
+
+## How much of the frame before a pixel keeps whose place moved by `dx`, `dy`
+## pixels since (std.gfx3d.70), `block` from `Scene.smooth_block`.
+pub fn smooth_keep(block List[float], dx float, dy float) float
+    block[16] * (1.0 - (dx * dx + dy * dy).sqrt() * block[19]).max(0.0)
+
+## How much of `keep` holds for a place at depth `z` of the frame before
+## (std.gfx3d.70), by how far away it is: `Smoothing.beyond`.
+pub fn smooth_far(block List[float], z float) float
+    if block[22] <= 0.0 or z >= 1.0
+        return 1.0
+    (block[20] * z / (1.0 + block[21] * z) * block[22] - 1.0).max(0.0).min(1.0)
+
+## The shares of four pixels in a row at `t`, 0 to 1, of the way from the
+## second to the third, by Catmull and Rom's curve: what is sharp stays so
+## when it is read between pixels frame after frame, which the plain mean of
+## the two nearest blurs.
+pub fn smooth_shares(t float) List[float]
+    [
+        t * (-0.5 + t * (1.0 - 0.5 * t)),
+        1.0 + t * t * (-2.5 + 1.5 * t),
+        t * (0.5 + t * (2.0 - 1.5 * t)),
+        t * t * (-0.5 + 0.5 * t),
+    ]
+
+## What the sixteen pixels under `across` and `down`, each from
+## `smooth_shares`, weigh without the four corners. Without those a GPU has
+## them in five reads, not sixteen.
+pub fn smooth_whole(across List[float], down List[float]) float
+    1.0 - (across[0] + across[3]) * (down[0] + down[3])
 
 ## One color channel smoothed (std.gfx3d.70): `now` with `keep` of `before`
 ## held between `low` and `high`, all in 0 to 1.

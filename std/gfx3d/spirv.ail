@@ -12838,11 +12838,16 @@ pub fn smooth_fragment_words() List[int]
     minus := crease_int(mut m, c, 0xFFFFFFFF)
     half := crease_float(mut m, c, 0x3F000000)
     tiny := crease_float(mut m, c, float_bits32(1.0e-6))
+    curves := [[crease_float(mut m, c, float_bits32(k)) for k in row] for row in [
+        [0.0, -0.5, 1.0, -0.5],
+        [1.0, 0.0, -2.5, 1.5],
+        [0.0, 0.5, 2.0, -1.5],
+        [0.0, 0.0, -0.5, 0.5],
+    ]]
     m.op(54, [c.void_t, entry, 0, c.fn_t])
     m.op(248, [m.id()])
     to_before := emit(mut m, 61, c.mat4, [emit(mut m, 65, c.push_mat4, [c.push, c.c0])])
     how := crease_row(mut m, c, [c.c0, c.c1], 4)
-    keep := emit(mut m, 81, c.float_t, [how, 0])
     at := emit(mut m, 61, c.v4, [c.coord])
     cx := emit(mut m, 81, c.float_t, [at, 0])
     cy := emit(mut m, 81, c.float_t, [at, 1])
@@ -12866,6 +12871,7 @@ pub fn smooth_fragment_words() List[int]
     mut fits := emit(mut m, 186, c.bool_t, [qw, tiny])
     # For x and for y: the two texels of the frame before around the place,
     # and how far along; and the texels beside the pixel in this frame.
+    mut places := List[int]()
     mut low := List[int]()
     mut high := List[int]()
     mut along := List[int]()
@@ -12875,6 +12881,7 @@ pub fn smooth_fragment_words() List[int]
         size := emit(mut m, 81, c.float_t, [how, axis + 1])
         last := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [size]), c.c1])
         q := emit(mut m, 136, c.float_t, [emit(mut m, 81, c.float_t, [there, axis]), qw])
+        places.push(q)
         fits = emit(mut m, 167, c.bool_t, [fits, emit(mut m, 190, c.bool_t, [q, c.zero])])
         fits = emit(mut m, 167, c.bool_t, [fits, emit(mut m, 188, c.bool_t, [q, size])])
         # GLSL.std.450 FClamp 43, SClamp 45, Floor 8.
@@ -12931,8 +12938,26 @@ pub fn smooth_fragment_words() List[int]
                 last,
             ]),
         ])
-    rest_x := emit(mut m, 131, c.float_t, [c.one, along[0]])
-    rest_y := emit(mut m, 131, c.float_t, [c.one, along[1]])
+    # Less is kept the further the place moved (gfx3d.smooth_keep). GLSL.std.450
+    # Sqrt 31, FMax 40.
+    dx := emit(mut m, 131, c.float_t, [places[0], cx])
+    dy := emit(mut m, 131, c.float_t, [places[1], cy])
+    moved := emit(mut m, 12, c.float_t, [c.glsl, 31, emit(mut m, 129, c.float_t, [
+        emit(mut m, 133, c.float_t, [dx, dx]),
+        emit(mut m, 133, c.float_t, [dy, dy]),
+    ])])
+    left := emit(mut m, 131, c.float_t, [c.one, emit(mut m, 133, c.float_t, [moved, emit(
+        mut m,
+        81,
+        c.float_t,
+        [how, 3],
+    )])])
+    still := emit(mut m, 133, c.float_t, [emit(mut m, 81, c.float_t, [how, 0]), emit(
+        mut m,
+        12,
+        c.float_t,
+        [c.glsl, 40, left, c.zero],
+    )])
     # Only where the frame before showed this surface there
     # (gfx3d.smooth_same): the distances by that frame's curve, `more`.
     more := crease_row(mut m, c, [c.c0, c.c1], 5)
@@ -12953,6 +12978,22 @@ pub fn smooth_fragment_words() List[int]
     # One of the nine texels about the place: `about` for x and for y. A
     # depth of 1 is no surface, the same only as another such.
     gone := emit(mut m, 190, c.bool_t, [deep, c.one])
+    # None of it close by (gfx3d.smooth_far).
+    beyond := emit(mut m, 81, c.float_t, [more, 2])
+    ramp := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        43,
+        emit(mut m, 131, c.float_t, [emit(mut m, 133, c.float_t, [expected, beyond]), c.one]),
+        c.zero,
+        c.one,
+    ])
+    anywhere := emit(mut m, 166, c.bool_t, [gone, emit(mut m, 188, c.bool_t, [beyond, c.zero])])
+    keep := emit(mut m, 133, c.float_t, [still, emit(
+        mut m,
+        169,
+        c.float_t,
+        [anywhere, c.one, ramp],
+    )])
     mut same := 0
     for row in about[1]
         for column in about[0]
@@ -12988,23 +13029,67 @@ pub fn smooth_fragment_words() List[int]
                 near_enough,
             ])
             same = if same == 0 then alike else emit(mut m, 166, c.bool_t, [same, alike])
-    mut lines := List[int]()
-    for row in [low[1], high[1]]
-        mut pair := List[int]()
-        for column in [low[0], high[0]]
-            pair.push(emit(mut m, 95, c.v4, [
-                emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [before])]),
-                emit(mut m, 80, c.iv2, [column, row]),
-                0x2,
+    # The texels about the place by Catmull and Rom's curve without the four
+    # corners (gfx3d.smooth_whole), which keeps what is sharp: the plain mean of four blurs a little more in every frame
+    # that the view moves.
+    mut spots := List[List[int]]()
+    mut shares := List[List[int]]()
+    for axis in 0..2
+        size := emit(mut m, 81, c.float_t, [how, axis + 1])
+        last := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [size]), c.c1])
+        spots.push([
+            emit(mut m, 12, c.int_t, [
+                c.glsl,
+                45,
+                emit(mut m, 128, c.int_t, [low[axis], minus]),
                 c.c0,
-            ]))
-        lines.push(emit(mut m, 129, c.v4, [
-            emit(mut m, 142, c.v4, [pair[0], rest_x]),
-            emit(mut m, 142, c.v4, [pair[1], along[0]]),
-        ]))
-    was := emit(mut m, 129, c.v4, [
-        emit(mut m, 142, c.v4, [lines[0], rest_y]),
-        emit(mut m, 142, c.v4, [lines[1], along[1]]),
+                last,
+            ]),
+            low[axis],
+            high[axis],
+            emit(mut m, 12, c.int_t, [
+                c.glsl,
+                45,
+                emit(mut m, 128, c.int_t, [high[axis], c.c1]),
+                c.c0,
+                last,
+            ]),
+        ])
+        t := along[axis]
+        # Shares by powers of `t`: a + t (b + t (c + t d)).
+        mut own := List[int]()
+        for k in curves
+            inner := emit(mut m, 129, c.float_t, [k[2], emit(mut m, 133, c.float_t, [t, k[3]])])
+            outer := emit(mut m, 129, c.float_t, [k[1], emit(mut m, 133, c.float_t, [t, inner])])
+            own.push(emit(mut m, 129, c.float_t, [k[0], emit(mut m, 133, c.float_t, [t, outer])]))
+        shares.push(own)
+    mut lines := List[int]()
+    for row in 0..4
+        mut sum := 0
+        edge := row == 0 or row == 3
+        for column in 0..4
+            if edge and (column == 0 or column == 3)
+                continue
+            texel := emit(mut m, 142, c.v4, [
+                emit(mut m, 95, c.v4, [
+                    emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [before])]),
+                    emit(mut m, 80, c.iv2, [spots[0][column], spots[1][row]]),
+                    0x2,
+                    c.c0,
+                ]),
+                shares[0][column],
+            ])
+            sum = if sum == 0 then texel else emit(mut m, 129, c.v4, [sum, texel])
+        lines.push(emit(mut m, 142, c.v4, [sum, shares[1][row]]))
+    # What the twelve weigh: 1 less the corners.
+    ends := [emit(mut m, 129, c.float_t, [shares[k][0], shares[k][3]]) for k in 0..2]
+    whole := emit(mut m, 131, c.float_t, [c.one, emit(mut m, 133, c.float_t, ends)])
+    was := emit(mut m, 142, c.v4, [
+        emit(mut m, 129, c.v4, [
+            emit(mut m, 129, c.v4, [lines[0], lines[1]]),
+            emit(mut m, 129, c.v4, [lines[2], lines[3]]),
+        ]),
+        emit(mut m, 136, c.float_t, [c.one, whole]),
     ])
     fits = emit(mut m, 167, c.bool_t, [fits, same])
     # The least and the most of the nine pixels around: FMin 37, FMax 40.
