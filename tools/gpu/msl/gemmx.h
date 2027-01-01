@@ -45,7 +45,7 @@
 //     its own), 11 the activation of `ex_act` (experts.h), 12 hasb, 13 the rows from one expert to the next, 14 and 15 the
 //     first row of the gate and of the up matrix in an expert's. Pick `k`'s results go to `out[k * rows + r]`. Tiles go by row
 //     first (MF_ORDER 0). A tile of no picks ends at once.
-//   MX_CUT 1 (with MX_MOE): a tile that is not full multiplies only the rows of fragments that hold a pick
+//   MX_CUT 1: a tile that is not full multiplies only the rows of fragments that hold a token
 //   MX_STORE 1 (with MX_SGL): the results go through threadgroup memory (`simdgroup_store`), for the SPIR-V translation
 //     (std.gpu.61), which has no `thread_elements`
 // The step's loops are unrolled in full: on the M2 at 64 64 32 hmma nopf the products of a Q8_0 layer take 18.5 ms instead of
@@ -161,9 +161,6 @@ using namespace metal;
 #endif
 #if MX_MOE && (MX_FMT == 0 || MX_RES || MF_ORDER != 0)
 #error "MX_MOE takes a GGUF format, the plain or the gated epilogue, and tiles by row"
-#endif
-#if MX_CUT && !MX_MOE
-#error "MX_CUT is for the experts' tiles"
 #endif
 #define MX_WN (4 / MX_WM)
 #if MX_WM != 1 && MX_WM != 2 && MX_WM != 4
@@ -616,8 +613,8 @@ kernel void gemm_mx(
     int tm = 8 * (int(sg) / MX_WN);
     int tn = 8 * (int(sg) % MX_WN);
 #if MX_CUT
-    // the rows of fragments that hold a pick: the SIMD groups' rows are interleaved, so each has about its share of them
-    int ni = (ntok - tm + 8 * MX_WM - 1) / (8 * MX_WM);
+    // the rows of fragments that hold a token: the SIMD groups' rows are interleaved, so each has about its share of them
+    int ni = (ntok - t0 - tm + 8 * MX_WM - 1) / (8 * MX_WM);
 #define MX_IN(i) if ((i) < ni)
 #else
 #define MX_IN(i)
