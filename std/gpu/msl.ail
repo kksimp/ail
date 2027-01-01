@@ -47,6 +47,8 @@ struct Tok
     s str
     ## The macros that made this token, as `|NAME|`: they are not expanded in it again.
     hide str = ""
+    ## Its line in the source, 0 for a macro's.
+    line int = 0
 
 struct Macro
     params List[str]
@@ -82,20 +84,24 @@ fn is_space(c int) bool
 fn text(b bytes, a int, c int) str
     b[a..c].to_str() else ""
 
-## The source with comments removed and continued lines joined, as lines.
+## The source with comments removed and continued lines joined, as lines; empty ones follow a joined line, so each keeps its number.
 fn clean_lines(src str) List[str]
     b := src.to_bytes()
     mut out := List[u8]()
     mut i := 0
+    mut joined := 0
     while i < b.len()
         c := byte(b, i)
         if c == 92 and byte(b, i + 1) == 10
+            joined += 1
             i += 2
         elif c == 92 and byte(b, i + 1) == 13 and byte(b, i + 2) == 10
+            joined += 1
             i += 3
         elif c == 47 and byte(b, i + 1) == 47
             while i < b.len() and byte(b, i) != 10
                 if byte(b, i) == 92 and byte(b, i + 1) == 10
+                    joined += 1
                     i += 1
                 i += 1
         elif c == 47 and byte(b, i + 1) == 42
@@ -121,6 +127,9 @@ fn clean_lines(src str) List[str]
         else
             out.push(b[i])
             i += 1
+            while c == 10 and joined > 0
+                out.push(b[i - 1])
+                joined -= 1
     t := bytes.from_list(out).to_str() else ""
     t.split("\n")
 
@@ -150,8 +159,8 @@ PUNCT2 := [
     "##",
 ]
 
-## The tokens of one line from byte `at`.
-fn lex(line str, at int) List[Tok]
+## The tokens of one line from byte `at`; `ln` is the line's number.
+fn lex(line str, at int, ln int = 0) List[Tok]
     b := line.to_bytes()
     mut out := List[Tok]()
     mut i := at
@@ -163,7 +172,7 @@ fn lex(line str, at int) List[Tok]
             s := i
             while is_alnum(byte(b, i))
                 i += 1
-            out.push(Tok(k: TK_ID, s: text(b, s, i)))
+            out.push(Tok(k: TK_ID, s: text(b, s, i), line: ln))
         elif is_digit(c) or (c == 46 and is_digit(byte(b, i + 1)))
             s := i
             hex := c == 48 and (byte(b, i + 1) == 120 or byte(b, i + 1) == 88)
@@ -216,7 +225,7 @@ fn preprocess(src str) Pp ! MslError
         fnlike: false,
         body: [Tok(k: TK_NUM, s: "300")],
     )
-    for line in clean_lines(src)
+    for li, line in clean_lines(src).enumerate()
         b := line.to_bytes()
         mut i := 0
         while is_space(byte(b, i))
@@ -224,7 +233,7 @@ fn preprocess(src str) Pp ! MslError
         if byte(b, i) == 35
             pp.directive(line, i + 1)
         elif pp.active()
-            pp.pending.extend(lex(line, 0))
+            pp.pending.extend(lex(line, 0, ln: li + 1))
         if not pp.why.is_empty()
             return MslError(why: pp.why)
     pp.flush()
@@ -689,6 +698,8 @@ struct Node
     c int = -1
     d int = -1
     kids List[int] = []
+    ## A declarator's line in the source.
+    line int = 0
 
 struct Param
     ty int
@@ -698,6 +709,8 @@ struct Param
     slot int
     ## The default value's expression, else -1.
     def int = -1
+    ## Its line in the source.
+    line int = 0
 
 struct FnDef
     name str
@@ -922,6 +935,7 @@ fn P.fn_def(mut self, tps List[str])
     while self.at < self.toks.len() and self.peek() != ")"
         ty := self.type_spec()
         pname := self.peek()
+        pline := self.line()
         self.at += 1
         mut attr := ""
         mut slot := -1
@@ -952,7 +966,7 @@ fn P.fn_def(mut self, tps List[str])
         mut dflt := -1
         if self.eat("=")
             dflt = self.assign()
-        params.push(Param(ty: ty, name: pname, attr: attr, slot: slot, def: dflt))
+        params.push(Param(ty: ty, name: pname, attr: attr, slot: slot, def: dflt, line: pline))
         if not self.eat(",")
             break
     self.want(")")
@@ -1069,6 +1083,13 @@ fn P.ret_stmt(mut self) int
     self.want(";")
     self.node(Node(k: S_RET, a: e))
 
+## The source line the parser is at: of the last token that is not a macro's.
+fn P.line(self) int
+    mut i := self.at.min(self.toks.len() - 1)
+    while i >= 0 and self.toks[i].line == 0
+        i -= 1
+    if i < 0 then 0 else self.toks[i].line
+
 ## A declaration: one type and its declarators (`int a = 1, b[4];`).
 fn P.decl(mut self) int
     ty := self.type_spec()
@@ -1080,6 +1101,7 @@ fn P.decl(mut self) int
         name := self.peek()
         if self.kind() != TK_ID
             return self.fail("expected a name in a declaration")
+        line := self.line()
         self.at += 1
         mut dims := List[int]()
         while self.eat("[")
@@ -1097,7 +1119,7 @@ fn P.decl(mut self) int
         if extra > 0
             base := self.nodes[ty]
             t = self.node(Node(k: N_TYPE, s: base.s, a: base.a + extra, b: base.b, c: base.c))
-        decls.push(self.node(Node(k: N_DECLR, s: name, a: init, b: t, kids: dims)))
+        decls.push(self.node(Node(k: N_DECLR, s: name, a: init, b: t, kids: dims, line: line)))
         if not self.eat(",")
             break
     self.node(Node(k: S_DECL, a: ty, kids: decls))
@@ -1390,6 +1412,8 @@ struct Lw
     iface List[int]
     lvs List[Lv]
     scopes List[Map[str, Sym]]
+    ## The line of each declared name, by name and depth of its block.
+    lines Map[str, int]
     tmpl List[Map[str, int]]
     frames List[Frame]
     merges List[int]
@@ -2085,6 +2109,10 @@ fn Lw.push_scope(mut self)
 
 fn Lw.pop_scope(mut self)
     self.scopes.pop()
+
+fn Lw.param_lines(mut self, def FnDef)
+    for prm in def.params
+        self.lines["{prm.name} {self.scopes.len()}"] = prm.line
 
 fn Lw.bind(mut self, name str, s Sym)
     n := self.scopes.len()
@@ -3143,6 +3171,7 @@ fn Lw.inline(mut self, name str, defs List[FnDef], args List[int]) Val
         names.push(prm.name)
     self.tmpl.push(binds)
     self.push_scope()
+    self.param_lines(def)
     for k in 0..names.len()
         s := syms[k]
         if s.k == SY_VAL and self.is_ptr(s.val.ty) and self.assigns(def.body, names[k])
@@ -3974,6 +4003,12 @@ fn Lw.decl(mut self, n Node, rest List[int]?)
     group := tn.b == SP_GROUP and tn.a == 0
     for d in n.kids
         dn := self.p.nodes[d]
+        if self.scopes[self.scopes.len() - 1].contains(dn.s)
+            # Metal refuses it too; here the newer one would quietly stand for the older, a parameter say
+            was := self.lines.get("{dn.s} {self.scopes.len()}") else 0
+            self.fail("`{dn.s}` is declared twice in one block, on lines {was} and {dn.line}")
+            return
+        self.lines["{dn.s} {self.scopes.len()}"] = dn.line
         mut t := self.resolve(dn.b)
         if self.bcol.contains(dn.s) and self.is_mat(t) and self.tys[self.tys[t].el].bits == 16
             t = self.t_matc(self.tys[t].el)
@@ -4396,6 +4431,7 @@ fn new_lw(p P, nocontract bool) Lw
         iface: [],
         lvs: [],
         scopes: [],
+        lines: Map[str, int](),
         tmpl: [],
         frames: [],
         merges: [],
@@ -4472,6 +4508,7 @@ fn Lw.kernel_fn(mut self, def FnDef)
     self.dead = true
     self.label(run)
     self.push_scope()
+    self.param_lines(def)
     mut nb := 0
     for prm in def.params
         if prm.attr == "buffer" and self.p.nodes[prm.ty].a > 0
@@ -4665,7 +4702,8 @@ fn Lw.coop_fill(mut self, t int, args List[int]) Val
 
 ## `coop_load(m, src, stride, col_major)` and `coop_store(m, dst, stride, col_major)`: element (r, c) of the matrix at
 ## `src[r * stride + c]`, or with `col_major` at `src[c * stride + r]`, through a `threadgroup` pointer into an array of the
-## matrix's component type; `col_major` a constant.
+## matrix's component type; `col_major` a constant. The array's elements may also be vectors of it or of 32-bit numbers, whose
+## bytes are the matrix's elements one after the other: then `src[r * stride]` starts row r.
 fn Lw.coop_move(mut self, load bool, args List[int]) Val
     self.simd = true
     self.grouped = true
@@ -4688,15 +4726,25 @@ fn Lw.coop_move(mut self, load bool, args List[int]) Val
     if load
         li := self.lvalue(args[0])
         mt := self.lvs[li].ty
-        if not self.is_coop(mt) or self.tys[mt].el != l.ty
+        if not self.is_coop(mt) or not self.coop_cell(self.tys[mt].el, l.ty)
             return self.fail("a cooperative matrix load into a value that is not a matrix of the pointer's element type")
         self.store(li, Val(id: self.r(4457, mt, [l.id, layout, stride]), ty: mt))
     else
         m := self.expr(args[0])
-        if not self.is_coop(m.ty) or self.tys[m.ty].el != l.ty
+        if not self.is_coop(m.ty) or not self.coop_cell(self.tys[m.ty].el, l.ty)
             return self.fail("a cooperative matrix store of a value that is not a matrix of the pointer's element type")
         self.emit(4458, [l.id, m.id, layout, stride])
     Val(id: 0, ty: self.t_void())
+
+## Whether a matrix of `el` may be read from and written to an array of `t`.
+fn Lw.coop_cell(self, el int, t int) bool
+    if t == el
+        return true
+    x := self.tys[t]
+    x.k == TY_VEC
+        and x.sp == 0
+        and x.n != 3
+        and (x.el == el or self.size_of(x.el) == 4 and not self.is_bool(t))
 
 ## std.gpu.72: `coop_add(d, h)`: `d = d + float(h)` of every element, `d` a `float` accumulator and `h` a half one.
 fn Lw.coop_add(mut self, args List[int]) Val

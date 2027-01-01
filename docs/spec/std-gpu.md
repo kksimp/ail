@@ -1384,13 +1384,16 @@ modules use: the preprocessor (`#define` with parameters and `##`, `#if`, `#ifde
 statements, `static inline` functions (every call is inlined), structs, `typedef`, one-level templates, default
 parameters, scalar and vector types to 4 lanes (`half`, `packed_*`), `as_type`, pointer casts between buffer views,
 `threadgroup` arrays (also through a pointer cast to another element type; a 16- or 8-bit store through one rewrites its
-32-bit word, so threads must not store into the same word at once), barriers, the `metal_stdlib` math the modules call,
+32-bit word, so threads must not store into the same word at once), barriers (`simdgroup_barrier` waits for its
+own SIMD group alone: `bar.warp.sync` on CUDA), the `metal_stdlib` math the modules call,
 SIMD-group sums, maxima, minima, shuffles and broadcasts over 32 lanes, and 8 x 8 `simdgroup_float8x8` and
 `simdgroup_half8x8` matrices (`simdgroup_load`, `simdgroup_store`, `simdgroup_multiply`, `simdgroup_multiply_accumulate`,
 `make_filled_simdgroup_matrix`), made with shuffles, two elements a lane. An expression has the type and the value it
 has in Metal, also when it is known while translating: `uchar(511)` is 255, `c ? 1.5f : f(x)` is a `float`, and `uchar4 -
 uchar4` stays `uchar4`; `round` takes halves away from zero on every device. Anything else is a `GpuError` starting
-`std.gpu.61` that names the construct and kernel; `pipeline` reports it. Device pointers are buffer device addresses
+`std.gpu.61` that names the construct and kernel; `pipeline` reports it. So is a name declared twice in one block of a kernel
+(a parameter counts as in the body's block), which Metal refuses too: the message gives both lines. This is a rule of the MSL
+given to the device, not of AIL. Device pointers are buffer device addresses
 (`bufferDeviceAddress`), so the device needs Vulkan 1.2 with that feature, and `shaderFloat16`, `shaderInt8` and 8- and
 16-bit storage where a kernel uses them. A kernel with SIMD-group operations needs subgroups of 32 or 64 lanes, required
 through `subgroupSizeControl` where the device offers it; elsewhere its pipeline fails with `std.gpu.61`. lavapipe, Mesa's
@@ -1416,7 +1419,8 @@ tests/cases/std_gpu_gemmk.ail checks the K-quant product, exact in every form (k
 On Vulkan and CUDA the subset also has 16 x 16 cooperative matrices at subgroup scope
 (`SPV_KHR_cooperative_matrix`): `coop_half16x16_a`, `coop_half16x16_b` and `coop_float16x16_acc`, `coop_float16x16_acc(v)`,
 `coop_load(m, p, stride, col_major)` and `coop_store(m, p, stride, col_major)` through a pointer into a `threadgroup` array of
-the matrix's component type (`col_major` a constant), and `coop_multiply_accumulate(d, a, b, c)`; a kernel with them is
+the matrix's component type, or of vectors of it or of 32-bit numbers, whose bytes are then the elements one after the other
+and whose vectors the stride counts (`col_major` a constant), and `coop_multiply_accumulate(d, a, b, c)`; a kernel with them is
 `Kernel.coop`, never written for Metal, and runs only where `dev.coop_matrix()` is true: a CUDA device of compute
 capability 7.5 or more (`AIL_GPU_CUDA_COOP=0` turns it off), or a Vulkan device listing
 `VK_KHR_cooperative_matrix` with its `cooperativeMatrix` feature, half numbers and subgroups of 32, where `open` enabled
