@@ -113,7 +113,7 @@ fn new_scan(cx ref ParContext, var str, range bool) Scan
     )
 
 fn at_key(p ast.Pos) int
-    p.line * 100000 + p.col
+    ast.pos_key(p)
 
 ## conc.par.16: the receivers of the `xs.push(e)` statements at the top of a
 ## loop body, by name, with where each names it; a name pushed twice is left out.
@@ -762,11 +762,7 @@ struct Verdict
 fn first_problem(problems List[Problem]) Problem?
     if problems.len() == 0
         return none
-    problems.sorted(by: |p| problem_key(p))[0]
-
-fn problem_key(p Problem) int
-    rank := if p.provable then 0 else 1
-    rank * 4611686018427387904 + p.at.line * 100000 + p.at.col
+    problems.sorted(by: |p| (if p.provable then 0 else 1, ast.pos_key(p.at)))[0]
 
 fn is_whole(k WriteKind) bool
     match k
@@ -1123,9 +1119,9 @@ fn Checker.check_par(self) List[Diag]
     mut out := List[Diag]()
     # Loops already reported as errors (conc.par.5) get no second word.
     mut failed := Set[int]()
-    for v in verdicts.sorted(by: |v| v.pos.line * 100000 + v.pos.col)
+    for v in verdicts.sorted(by: |v| ast.pos_key(v.pos))
         if v.is_par and v.sequential
-            failed.add(v.pos.line * 100000 + v.pos.col)
+            failed.add(ast.pos_key(v.pos))
         if v.is_par and v.sequential
             mut d := new_diag(
                 "conc.par.5",
@@ -1142,7 +1138,7 @@ fn Checker.check_par(self) List[Diag]
         for s in loops(body)
             match s
                 For(is_par, var, _, mutable, iter, lbody, pos) =>
-                    if not is_par or mutable or failed.contains(pos.line * 100000 + pos.col)
+                    if not is_par or mutable or failed.contains(ast.pos_key(pos))
                         continue
                     why := native_refusal(iter, lbody)
                     if why != ""
@@ -1232,7 +1228,7 @@ fn Checker.parallel_rows(self) List[ParRow]
                     reason: v.reason,
                     at: v.at,
                 ))
-    out.sorted(by: |r| r.pos.line * 100000 + r.pos.col)
+    out.sorted(by: |r| ast.pos_key(r.pos))
 
 ## A `[e par for x in xs]` comprehension (conc.par.12).
 struct ParComp
@@ -1457,7 +1453,7 @@ fn Checker.check_par_comps(self) List[Diag]
     cx := self.par_context()
     verdicts := [judge_comp(cx, pc.elem, pc.clause, pc.fn_index) for pc in found]
     mut out := List[Diag]()
-    for v in verdicts.sorted(by: |v| v.pos.line * 100000 + v.pos.col)
+    for v in verdicts.sorted(by: |v| ast.pos_key(v.pos))
         if v.sequential
             mut d := new_diag(
                 "conc.par.12",
@@ -1650,7 +1646,7 @@ fn Checker.fork_rows(self) List[ForkRow]
         id := if f.owner == none
             and f.within == ast.Within.TopLevel then "fn:{f.name}" else "method:{display_name(prog, f)}"
         fork_block(cx, id, body, mut out)
-    out.sorted(by: |r| r.pos.line * 100000 + r.pos.col)
+    out.sorted(by: |r| ast.pos_key(r.pos))
 
 ## The calls of the runs conc.par.15 forks: their positions, the first of each
 ## run with mark `F`, the rest `C` (the lowering's keys).

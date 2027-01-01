@@ -1,0 +1,33 @@
+use std.gpu
+
+# Several tasks put their parts of one buffer at once (kksimp/ail#3730): every byte arrives.
+PART := 6 * 1024 * 1024
+TASKS := 4
+
+fn part(which int) bytes
+    mut out := List[u8]()
+    for i in 0..PART
+        out.push(((i + which * 37) % 251).to_u8())
+    bytes.from_list(out)
+
+fn put(buf gpu.Buffer, which int, data bytes)
+    buf.put_range(which * PART, data, 0, PART)
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("put from {TASKS} tasks: 0 bytes wrong")
+        return
+    buf := dev.buffer(PART * TASKS)?
+    parts := [part(w) for w in 0..TASKS]
+    mut wrong := 0
+    for _ in 0..4
+        g := TaskGroup()
+        for w in 0..TASKS
+            g.add(spawn put(buf, w, parts[w]))
+        g.wait_all() else return
+        back := buf.take(PART * TASKS)
+        for w in 0..TASKS
+            for i in 0..PART
+                if back[w * PART + i] != parts[w][i]
+                    wrong += 1
+    print("put from {TASKS} tasks: {wrong} bytes wrong")

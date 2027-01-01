@@ -58,7 +58,10 @@ and behaviour may change in a minor release. Each is tested like the others. The
 `std.net.sse`,
 `std.net.web`, `std.net.websocket`, `std.neural`, `std.oauth2`, `std.onnx`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`,
 `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.textdiff`, `std.textwrap`,
-`std.throttle`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm` and `std.xml`. The signing,
+`std.throttle`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.chains`,
+`std.font`, `std.image.avif`, `std.image.jxl`, `std.media.mp4`, `std.net.dns`, `std.net.psl`, `std.pick`,
+`std.plist`, `std.safetensors`, `std.sched`, `std.video.h264`, `std.gfx3d`, `std.kit` and every module under these
+two, and the modules under `std.audio` other than `std.audio.device` and `std.audio.opus`. The signing,
 key exchange and authenticated encryption of `std.crypto` (`std.crypto.5` to `std.crypto.11`) and the TLS
 server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and unaudited ([ADR
 1305](../decisions/1305-experimental-std-modules.md)).
@@ -397,10 +400,10 @@ fn main() !
 **std.fs.43** — `drop(view bytes, at int, n int)` lets the system take the pages of the range out of memory
 (`madvise` with `MADV_DONTNEED`; on Windows `VirtualUnlock`, which takes the pages out of the working set): the
 mapping is private and read-only, so a page touched again is read from the file again with the same contents. `lock(view bytes, at int, n int) ! IoError` pins the pages of the range in
-memory (`mlock`) so that the system does not page them out, and `unlock(view, at, n) ! IoError` releases the pin
+memory (`mlock`; on Windows `VirtualLock`) so that the system does not page them out, and `unlock(view, at, n) ! IoError` releases the pin
 (`munlock`). The range is clipped to the view and widened to whole pages as in `std.fs.42`, and an empty range
 does nothing, and on bytes that are not a view `drop` does nothing. A `lock` the system refuses (the limit on locked memory, no permission) fails with the kind of its
-error; on Windows `lock` and `unlock` fail with kind `other`. None changes what a view
+error; on Windows that kind is `other`. None changes what a view
 holds. They need `fs` like the other `fs` functions and are experimental in 0.3. *(ADR 1331)*
 
 ```ail norun rules=std.fs.43
@@ -853,6 +856,25 @@ fn main() !
     for p in fs.glob("examples/*.ail")
         m := fs.metadata(p)?
         print("{p} {m.size}")
+```
+
+**std.fs.62** — On Windows a file or directory whose full path is longer than
+the system's 260 characters works as a shorter one does in the calls of
+`std.fs`: the path is made absolute and given the `\\?\` prefix (up to about
+1,000 characters; a directory to be listed, about 400). Not yet covered:
+`fs.watch`, `fs.trash`, a running program's file and the directory a program
+starts in. *(ADR 1910)*
+
+```ail rules=std.fs.62
+use std.fs
+
+fn main() ! fs.IoError
+    mut dir := "long_paths"
+    for i in 0..8
+        dir = "{dir}/a_folder_with_a_rather_long_name_{i}"
+    fs.make_dir(dir)?
+    fs.write_text("{dir}/a.txt", "hello")?
+    print(fs.read_text("{dir}/a.txt")?)  # hello
 ```
 
 ## Environment: `std.env`
@@ -1711,7 +1733,9 @@ On Windows the search also tries each extension of `PATHEXT`, so `"npm"`
 starts `npm.cmd` (ADR 0504), and it looks in the system directory, in the
 Windows directory and then in the directories of `PATH` in order, so a tool's
 own `tar` on `PATH` never replaces the system's. The current directory is not
-searched: an entry of `PATH` that is not a full path is skipped. A batch file (`.cmd`, `.bat`) runs through the
+searched: an entry of `PATH` that is not a full path is skipped. A `cmd` with a
+path and no extension is tried with those extensions, and then as it is written
+when that file is a program (it begins `MZ`). A batch file (`.cmd`, `.bat`) runs through the
 system's command interpreter, which reads its command line as a shell does:
 an argument with `&`, `|`, `<`, `>`, `^`, `(` or `)` is passed between quotes,
 and one with `"`, `%` or a line break, which no quoting keeps from being read
@@ -2174,7 +2198,7 @@ fn main()
 **std.os.8** — `memory() int` is the machine's physical memory in bytes as the
 system reports it (`sysinfo` on Linux, `hw.memsize` on macOS,
 `GlobalMemoryStatusEx` on Windows), or 0 when it gives none. It is the
-machine's, not a limit set on the process (a container's or a job object's).
+machine's, not a limit set on the process (`memory_limit`, std.os.11).
 Needs the `env` capability. *(ADR 1576)*
 
 ```ail rules=std.os.8
@@ -2208,6 +2232,22 @@ use std.os
 
 fn main()
     print(os.memory_available() <= os.memory())  # true
+```
+
+**std.os.11** — `memory_limit() int` is the memory in bytes the system holds this
+program to where that is less than the machine's: on Linux the limit of its
+control group (a container's or a systemd slice's), the lowest of its own and
+those above it; on Windows that of its job. It is 0 when nothing holds it, and
+always on macOS. A program that sizes a cache takes the smaller of `memory()`
+and this. Needs the `env` capability. *(ADR 1908)*
+
+```ail rules=std.os.11
+use std.os
+
+fn main()
+    limit := os.memory_limit()
+    room := if limit > 0 then limit.min(os.memory()) else os.memory()
+    print(room > 0)                        # true
 ```
 
 ## Counting: `Map[K, int]`
@@ -2308,7 +2348,8 @@ carry, `std.net.6`), `Tls` (the TLS handshake or connection failed,
 cancelled, `std.net.9`), `Bind` (the address is in use or not permitted,
 `std.net.9`), `Protocol` (a malformed response, a response line over 64 KiB, or
 too many redirects) or
-`Other`. *(ADR 0283, ADR 0369, ADR 0418, ADR 0419, ADR 1068)*
+`Other`. When the system refused and none of these fits, the message ends with its own number for the error,
+`(system error N)`, on Windows the Winsock code. *(ADR 0283, ADR 0369, ADR 0418, ADR 0419, ADR 1068)*
 
 **std.net.5** — An `https` URL (default port 443) is fetched over TLS 1.3.
 The server's certificate chain **MUST** lead to a trusted root, be within
@@ -2434,11 +2475,17 @@ character across two reads (so it may return up to three bytes more), and
 without its `\n` or `\r\n`, or absent at the end of the stream;
 `c.write(text str) ! NetError`; `c.set_timeout(ms int)` (default 30000):
 how long a read, write or connect may make no progress before kind
-`timed_out`; `c.peer() str`; and `c.close()`. A `Conn` and a `Server`
+`timed_out`; `c.group_writes(on bool)` (default false): whether a write of a
+few KiB first lets the other ready tasks of its worker run, so that a server
+with many connections sends their replies close together and wakes its peers
+less often. The write still sends, and reports its failure, before it
+returns, but it waits for the task that is running: turn it on only when no
+task of the program computes for long, or blocks its thread, between two
+waits; `c.peer() str`; and `c.close()`. A `Conn` and a `Server`
 handle are used from one task at a time (`Server.accept` excepted; a `Conn`
 may be read in one task while another writes, `std.net.http2.19`; a read by a second task waits for the first to return). After
 `close`, every operation fails with kind `closed`. `read_bytes` and
-`write_bytes` are the undecoded forms (`std.net.16`). *(ADR 0421)*
+`write_bytes` are the undecoded forms (`std.net.16`). *(ADR 0421; `group_writes`: ADR 1516, amendment 2026-12-26)*
 
 **std.net.103** — `listen_with(addr str, opts ListenOptions) Listener ! NetError` is `listen` with options. `listen_options() ListenOptions` gives the defaults: `reuse_port` false, `backlog` 511, `fd` -1; `backlog` (1 to 65535, else kind `bad_request`) is how many connections the kernel queues before `accept` takes them, capped by the system's own limit; `listen` asks for 4096 ([ADR 1516](../decisions/1516-tasks-park-on-their-worker.md)); `reuse_port` true sets `SO_REUSEPORT`, so listeners of any process of the same user can bind the same address and port, each also asking for it; on Linux the kernel spreads new connections over them. It fails with kind `other` on Windows. `fd` 0 or more adopts an inherited listening socket instead of opening one, and `addr` then only names it in messages (`""` allowed); a descriptor that isn't a listening TCP socket fails with kind `bad_request`, and Windows fails with kind `other`. `l.fd() int` is the listener's descriptor (a socket handle on Windows), or -1 once it is closed. On Linux and macOS a listener's descriptor stays open in child processes (`std.proc`; a connection's does not, `std.proc.1`), so a program hands its listeners to a new version of itself by passing `l.fd()` to it, for upgrades with no refused connection. *(ADR 1537)*
 
@@ -3301,7 +3348,7 @@ fn main() !
 
 **std.net.109** — `connect_unix(path str) Conn ! NetError` and `connect_unix_within(path str, ms int) Conn ! NetError` connect to the Unix-domain stream socket at `path` (Linux, macOS, Windows 10 and later), giving up after `ms` or the default connect time. The `Conn` is the TCP one: reads, writes, `set_timeout` and `close` behave as std.net.12 says. Its `peer()` is `unix:PATH`; A path that is empty, holds a NUL byte, or is longer than the system's limit (107 bytes, 103 on macOS) fails with kind `bad_url`; no socket at the path is `not_found`, a socket nobody listens on `refused`. The call needs write access to `path` under the program's `fs` policy and has the `net`, `io` and `fs` effects. *(ADR 1508)*
 
-**std.net.110** — `listen_unix(path str) Listener ! NetError` creates a Unix-domain stream socket file at `path` and listens on it; `accept` gives `Conn`s as a TCP listener does, and `l.addr()` is `unix:PATH`. An accepted connection's `peer()` is `unix:` (the client has no name). The socket file stays after `close`; a later `listen_unix` replaces a socket file that nobody listens on (Linux and macOS), but never another kind of file or a live socket (kind `bind`). File permissions follow the umask. Path rules, policy and effects are those of std.net.109. *(ADR 1508)*
+**std.net.110** — `listen_unix(path str) Listener ! NetError` creates a Unix-domain stream socket file at `path` and listens on it; `accept` gives `Conn`s as a TCP listener does, and `l.addr()` is `unix:PATH`. An accepted connection's `peer()` is `unix:` (the client has no name). The socket file stays after `close`; a later `listen_unix` replaces a socket file that nobody listens on, but never another kind of file or a live socket (kind `bind`). File permissions follow the umask. Path rules, policy and effects are those of std.net.109. *(ADR 1508)*
 
 ```ail rules=std.net.109,std.net.110
 use std.fs
@@ -4071,9 +4118,10 @@ hi`. `float() float` returns a uniformly distributed float with `0 <= x <
 **std.random.3** — The functions draw from one generator. `seed(s int)`, or
 `ail run --seed S`, sets its state from `s`: the draws that follow are then a
 function of `s` and of the calls made, so a run repeats. Without a seed the
-generator starts from the clock. Tasks share the generator: no two draws use the same state of it. The sequence for a given seed is not
+generator starts from the system's random source, so programs started at the
+same moment draw different numbers. Tasks share the generator: no two draws use the same state of it. The sequence for a given seed is not
 specified across releases. `--seed` needs an integer (exit status 2
-otherwise). *(ADR 0206, ADR 0207)*
+otherwise). *(ADR 0206, ADR 0207, ADR 1906)*
 
 **std.random.4** — `shuffle(mut xs)` reorders any `List[T]` in place so that
 every order is equally likely (Fisher-Yates). The argument is marked `mut`

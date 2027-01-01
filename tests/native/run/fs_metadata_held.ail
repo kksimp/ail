@@ -1,20 +1,45 @@
 # fs.metadata (std.fs.10) needs no right to read the file (ADR 1387). On Windows it opened the file for reading, so it
 # failed while another handle shared nothing. CreateFileA below holds the file that way; elsewhere it is just written.
-extern c "kernel32" fn CreateFileA(name *u8, access u32, share u32, sec *u8, disp u32, flags u32, template *u8) *u8
+extern c "kernel32" fn CreateFileA(
+    name *u8,
+    access u32,
+    share u32,
+    sec *u8,
+    disp u32,
+    flags u32,
+    template *u8,
+) int
 
 fn main()
-    path := "ail_fs_metadata_held.txt"
+    dir := fs.make_temp_dir("ailheld") else err
+        print("dir {err.kind}")
+        return
+    path := "{dir}/held.txt"
     fs.write_text(path, "hello") else err
         print("write {err.kind}")
         return
     if (env.get("OS") else "") == "Windows_NT"
+        mut held := false
         unsafe
-            # GENERIC_READ, no sharing, OPEN_EXISTING.
-            CreateFileA(mem.cstr(path), 2147483648, 0, mem.null(), 3, 128, mem.null())
-        text := fs.read_text(path) else ""
-        if text != ""
+            # GENERIC_READ, no sharing, OPEN_EXISTING. The second open must fail: it shows that the first one holds the
+            # file. `fs.read_text` can't show it: it opens
+            # with backup semantics, which pass the hold for an account whose backup privilege is on (an elevated one).
+            for _ in 0..2
+                held = CreateFileA(
+                    mem.cstr(path),
+                    2147483648,
+                    0,
+                    mem.null(),
+                    3,
+                    128,
+                    mem.null(),
+                ) == -1
+        if not held
             print("the file is not held")
     m := fs.metadata(path) else err
         print("meta {err.kind}")
         return
     print("{m.size} {m.is_dir}")
+    # On Windows the file is held until the program ends, so it stays in the temporary folder.
+    fs.remove(path) else return
+    fs.remove(dir) else return

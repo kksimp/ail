@@ -391,7 +391,7 @@ timed `select`), gives its worker back as in conc.task.12, under the same except
 the channel changes or the limit passes. On Windows (with `AIL_PARK=1`) a wait for one socket to be readable,
 or for a listener's next connection, gives the worker back; the other waits, and a wait for a connect or a signal,
 give it back only while other tasks wait on or are queued for the worker, and a read of a console never does.
-A socket write of a few KiB may let the worker's other ready tasks run first; it still sends before it returns.
+A small write may also let other tasks of the worker run first, on a connection that asks for it (`c.group_writes`, std.net.12).
 Cancelling the task (`conc.cancel.1`) ends such a wait at once: a socket read or write fails with kind `closed`, as a channel wait does (#2525).
 *(ADR 1516, amendments 2026-12-04, 2026-12-09, 2026-12-10, 2026-12-21 (Windows) and 2026-12-26)*
 
@@ -1376,6 +1376,13 @@ fn main()
 
 A cap for one scope: read the cap, set the smaller one, run, and set the old one back
 (`old := task.threads()`, `task.set_threads(2)`, the work, `task.set_threads(old)`).
+
+A worker for a spawned task starts while fewer workers than the cap run, and the main thread is not one of them. A
+main thread that goes on computing after it spawned more long tasks than that therefore shares the cores with them,
+and loses its core for whole turns: 60 frames a second took 17 ms instead of 10 ms on four cores. A program that
+needs smooth frames beside such tasks lowers the cap by one before it spawns,
+`task.set_threads(task.threads() - 1)`. The default stays as it is: tasks are not preempted, so one core fewer would
+be idle in every program whose main thread sleeps or waits while its tasks compute (kksimp/ail#3665).
 
 **conc.par.19** — On Windows a waiting thread polls, so waking the workers and
 seeing them finish costs a parallel region about two timer ticks (31 ms). After

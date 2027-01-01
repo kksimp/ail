@@ -1,0 +1,83 @@
+## A parallel job: renders the Mandelbrot set with one row per task, on every
+## core, with no locks and no thread code.
+##   ./ail run examples/mandelbrot                  # render and print a preview
+##   ./ail run examples/mandelbrot mandelbrot.png   # also save the picture
+use std.image
+use std.image.png
+
+WIDTH := 900
+HEIGHT := 600
+LIMIT := 500
+
+## How many steps the point takes to escape, or `LIMIT` if it stays.
+@pure fn steps(cr float, ci float) int
+    mut x := 0.0
+    mut y := 0.0
+    mut n := 0
+    while n < LIMIT and x * x + y * y <= 4.0
+        t := x * x - y * y + cr
+        y = 2.0 * x * y + ci
+        x = t
+        n += 1
+    n
+
+@pure fn row(py int) List[int]
+    ci := 1.2 - 2.4 * py.to_float() / HEIGHT.to_float()
+    [steps(-2.4 + 3.6 * px.to_float() / WIDTH.to_float(), ci) for px in 0..WIDTH]
+
+struct Rgb
+    r int
+    g int
+    b int
+
+## Dark blue through orange to white, black inside the set.
+@pure fn color(n int) Rgb
+    if n == LIMIT
+        return Rgb(r: 0, g: 0, b: 0)
+    t := (n.to_float() / 40.0).min(1.0)
+    Rgb(
+        r: (255.0 * (t * 2.0).min(1.0)).to_int(),
+        g: (255.0 * t * t).to_int(),
+        b: (90.0 + 165.0 * t * t * t).to_int(),
+    )
+
+fn picture(rows List[List[int]]) bytes
+    mut out := List[u8]()
+    out.reserve(WIDTH * HEIGHT * 4)
+    for line in rows
+        for n in line
+            c := color(n)
+            out.push(c.r.to_u8())
+            out.push(c.g.to_u8())
+            out.push(c.b.to_u8())
+            out.push(255)
+    bytes.from_list(out)
+
+fn main() !
+    rows := [row(py) par for py in 0..HEIGHT]
+    # A small preview: every 25th row and every 12th column.
+    for py in 0..HEIGHT / 25
+        line := rows[py * 25]
+        print(["{shade(line[px * 12])}" for px in 0..WIDTH / 12].join(""))
+    inside := [line.count(|n| n == LIMIT) for line in rows].sum()
+    print("{WIDTH} x {HEIGHT} points, {inside} inside the set")
+    if file := env.args().first()
+        img := image.image(WIDTH, HEIGHT, picture(rows))?
+        fs.write_bytes(file, png.encode(img)?)?
+        print("saved {file}")
+
+@pure fn shade(n int) char
+    if n == LIMIT
+        '@'
+    elif n > 20
+        '*'
+    elif n > 5
+        '+'
+    elif n > 2
+        '.'
+    else
+        ' '
+
+@test fn the_origin_is_inside_and_a_far_point_is_not()
+    assert_eq(steps(0.0, 0.0), LIMIT)
+    assert_eq(steps(2.0, 2.0), 1)

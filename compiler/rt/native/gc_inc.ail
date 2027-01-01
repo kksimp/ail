@@ -57,6 +57,8 @@ H_IBUSY := 449
 
 ## 1 for a mark that began with a quiet pool, or found one later (ADR 1873): its debt is `gc_inc_due` (ADR 1764).
 H_IQUIET := 509
+## The last thread slot whose idle worker marks in the running mark (ADR 1903, `gc_inc_few`).
+H_IMOST := 532
 
 GI_TIMED := 16
 ## The least and most work of one slice. A pointer followed is mostly a cache
@@ -147,6 +149,21 @@ fn gc_inc_grow()
 
 # ---- start and finish ----
 
+## How many idle workers mark beside a quiet pool: the first quarter of the pool, at least three (ADR 1903).
+## More of them end the mark little sooner, and the thread that draws pays for it: they fill the shared
+## cache and the memory bus, and on a machine with two threads a core the later workers run on the second
+## one of a core in use (win_pin.ail).
+fn gc_inc_few() int
+    (gc_held_threads() / 4).max(3)
+
+## Whether the few workers fall behind (`gc_inc_pay`): at twice the schedule's pace, which ends the mark
+## by half of its room, more is left to mark than a sixteenth of all the work. That much is free, so that
+## the workers have time to wake.
+fn gc_inc_late() bool
+    since := hs(H_ALLOCD) + hs(HG_BLACK)
+    all := hs(H_THRESH) / 4 * hs(H_IRATIO) / 16
+    since * hs(H_IRATIO) / 8 - atomic_load(heap_state() + 8 * H_IWORK) > all / 16
+
 ## Count `bytes` allocated in a low-pause build (`heap_account`, the lock held;
 ## `a` is the allocation so far, already stored): a mark step while marking,
 ## else a start once the goal is reached, else a step of the paced sweep.
@@ -171,7 +188,7 @@ fn gc_inc_start(a int) bool
     # The wait for the others to park is part of the pause they all spend
     # (mem.gc.5), as in `gc_collect`.
     t0 := hg_now()
-    glog_open(t0)
+    glog_open()
     gc_stop_world()
     glog_phase(GP_WAIT)
     hset(HG_T0, t0)
@@ -207,6 +224,7 @@ fn gc_inc_start(a int) bool
     # threads still keep the mark on this schedule (ADR 1764).
     quiet := load64(global(MULTI)) != 0 and gc_pool_quiet()
     hset(H_IQUIET, if quiet then 1 else 0)
+    hset(H_IMOST, if quiet then gc_inc_few() else MAXW)
     hset(H_IRATIO, (work * (if quiet then 16 else 64) / room).max(16))
     hset(H_IOWED, 0)
     hset(H_IWORK, 0)
@@ -226,7 +244,7 @@ fn gc_inc_start(a int) bool
 ## shared one still hold, then starts the lazy sweep.
 fn gc_inc_finish()
     t0 := hg_now()
-    glog_open(t0)
+    glog_open()
     gc_stop_world()
     glog_phase(GP_WAIT)
     hg_begin()
@@ -240,7 +258,7 @@ fn gc_inc_finish()
 ## marking. True when the mark ended.
 fn gc_inc_try_end() bool
     t0 := hg_now()
-    glog_open(t0)
+    glog_open()
     gc_stop_world()
     glog_phase(GP_WAIT)
     hset(HG_T0, t0)
@@ -763,6 +781,10 @@ fn gc_inc_pay()
     m := heap_state()
     if hs(H_MARKING) == 0
         return
+    # The few workers do not keep up, or all have a task: every idle one marks from here on (ADR 1903).
+    most := atomic_load(m + 8 * H_IMOST)
+    if most < MAXW and gc_inc_late() and atomic_cas(m + 8 * H_IMOST, most, MAXW) == most
+        gc_inc_wake_helpers()
     # A mark that began with a busy pool goes on as a quiet one once workers are idle (ADR
     # 1873): from here the work all threads have done counts, and the schedule is a quarter
     # as steep (`gc_inc_start`). One thread wins the swap; another that reads the old ratio
@@ -848,16 +870,23 @@ fn gc_inc_help(head int) bool
         return gc_bg_step()
     if hv_owed() and load64(head) == 0
         if atomic_load(global(GC_REQ)) != 0
+            glog_turn(1)
             gc_park()
+            glog_turn(0)
             return true
         return hv_step()
     if hs(H_MARKING) == 0 or hs(H_TBLK) == 0 or load64(head) != 0
+        return false
+    # Past the few that mark: back to sleep (`gc_inc_few`).
+    if thread_slot() > atomic_load(heap_state() + 8 * H_IMOST)
         return false
     c := gc_inc_local()
     if c == 0
         return false
     if atomic_load(global(GC_REQ)) != 0
+        glog_turn(1)
         gc_park()
+        glog_turn(0)
         return true
     if gc_inc_timed(c, GI_HELP_WORK) == 0
         if gc_inc_idle()
@@ -902,7 +931,7 @@ fn gc_inc_share_all()
     atomic_store(global(ALLOC_OWNER), thread_id())
     if hs(H_MARKING) != 0
         t0 := hg_now()
-        glog_open(t0)
+        glog_open()
         gc_stop_world()
         glog_phase(GP_WAIT)
         hset(HG_T0, t0)

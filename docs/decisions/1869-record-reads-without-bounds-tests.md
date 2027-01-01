@@ -11,7 +11,7 @@
 
 Programs that talk to a graphics card, a file or a socket keep their records in one flat buffer:
 
-```ail fragment
+```ail excerpt
 for k in 0..bones.len() / 64
     o := k * 64
     ax := bones.f32_le(o)

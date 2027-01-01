@@ -1,6 +1,7 @@
 # eff.use.1: thrown-away values that stay legal: a call that prints, one
 # that changes a `mut` argument or receiver (`pop`, `add`), a call through a
-# function value, `_ :=`, and a value that is the block's own.
+# function value, one that writes through a `ref` itself or in a function it
+# calls, `_ :=`, and a value that is the block's own.
 
 fn noisy(n int) int
     print("noisy {n}")
@@ -18,6 +19,16 @@ fn apply(f fn(int) int, n int)
 fn last(n int) int
     twice(n)
 
+struct Count
+    n int
+
+fn step(c ref Count) int
+    c.n += 1
+    c.n
+
+fn twice_step(c ref Count) int
+    step(c) + step(c)
+
 fn main()
     mut xs := [1, 2, 3]
     mut seen := Set[int]()
@@ -28,3 +39,7 @@ fn main()
     apply(twice, 5)
     _ := twice(6)
     print("{xs} {seen} {last(7)}")
+    c := ref Count(n: 0)
+    step(c)
+    twice_step(c)
+    print(c.n)

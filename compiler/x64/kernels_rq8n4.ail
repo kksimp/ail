@@ -1,0 +1,231 @@
+## `rt.vec_rq8nfa`'s and `rt.vec_rq80fa`'s run of four rows (type.bytes.98, `rows_iq4_nl_s` and `rows_q8_0_s` for 9 to 16 tokens with AVX2; `blk[56]` 32, the
+## other words `vec_rq8nf`'s with `tw` 16, `blk[72]` 0 and `blk[80]` a scratch of `RQ8N4_SCR` bytes on a cache line,
+## compiler/rt/native/rows_q8f.ail). Eight blocks of every row (at most 32) are decoded once into the scratch, then four
+## rows share each load of their 4 KiB of activations: the sizes of the activations (`vpabsb`, 128 for -128) by
+## `vpmaddubsw` against the weights with the activations' signs (`vpsignb`), a word at most
+## `2 * 128 * 127`, so the sums are exact for every activation and no scan for -128 comes first. No weight of IQ4_NL is
+## -128, whose sign would wrap; the decoding looks for one in Q8_0's (llama.cpp's quantizer writes none) and with one
+## the call starts again in the one-row form. The fold is `rq80f_fold`'s in
+## singles, each row's `acc` in the scratch between blocks: the same bits.
+## The scratch: 256 bytes of weights a row, from 8192 eight singles `d` a row (and 64 spare), from 9280 a row's 16 `acc`.
+## Registers in the products: ymm1 and ymm2 the activations and their sizes, ymm3 to ymm6 the rows' weights, ymm7 words
+## of 1, ymm8 to ymm15 the sums (`8 + 2 r + c`), ymm0 scratch; rsi the activations, rdx `sx`, r9 `cx`, rcx the weights,
+## rax `d`, r11 `acc`, rbx the blocks left, r8 the rows left, r10 the scratch.
+use codegen
+
+RQ8N4_D := 8192
+
+RQ8N4_ACC := 9280
+
+## The run mode's entry, from `gen_rq80_kernel` (its frame made, `rq80_consts` loaded, rdi = blk); ends in `ret`, or for
+## Q8_0 (`kind` 1) with a weight of -128 falls through with everything as it was and `blk[56]` 16.
+fn rq8n4_run(mut a Asm, kind int)
+    wrap := a.label()
+    a.mov_mr(at(RSP, 80), RBX)
+    a.mov_rm(RAX, at(RDI, 0))
+    a.mov_mr(at(RSP, 16), RAX)
+    a.vmovdqu_mr(1, at(RSP, 160), 4)
+    a.vmovdqu_mr(1, at(RSP, 192), 7)
+    a.vmovdqu_mr(1, at(RSP, 224), 12)
+    a.mov_rm(R10, at(RDI, 80))
+    # Every `acc` from 0.
+    a.vpxor(1, 0, 0, 0)
+    a.lea(R11, at(R10, RQ8N4_ACC))
+    a.mov_rm(R8, at(RDI, 16))
+    zero := a.label()
+    a.bind(zero)
+    a.vmovdqu_mr(1, at(R11, 0), 0)
+    a.vmovdqu_mr(1, at(R11, 32), 0)
+    a.alu_ri("add", R11, 64)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, zero)
+    a.mov_rm(RSI, at(RDI, 24))
+    a.mov_rm(RDX, at(RDI, 32))
+    a.mov_rm(R9, at(RDI, 40))
+    chunk := a.label()
+    a.bind(chunk)
+    # The frame's 40: the chunk's blocks, up to eight of those left (the frame's 32).
+    a.mov_rm(RAX, at(RSP, 32))
+    a.mov_ri(RBX, 8)
+    a.alu_rr("cmp", RAX, RBX)
+    a.cmov_rr(CC_G, RAX, RBX)
+    a.mov_mr(at(RSP, 40), RAX)
+    rq8n4_dec(mut a, kind, wrap)
+    qmoe_splat(mut a, 7, 281479271743489)
+    a.mov_rm(R10, at(RDI, 80))
+    a.mov_rr(RCX, R10)
+    a.lea(RAX, at(R10, RQ8N4_D))
+    a.lea(R11, at(R10, RQ8N4_ACC))
+    a.mov_rm(R8, at(RDI, 16))
+    four := a.label()
+    rest := a.label()
+    done := a.label()
+    a.alu_ri("cmp", R8, 4)
+    a.jcc(CC_L, rest)
+    a.bind(four)
+    rq8n4_rows(mut a, 4)
+    a.alu_ri("sub", R8, 4)
+    a.alu_ri("cmp", R8, 4)
+    a.jcc(CC_GE, four)
+    a.bind(rest)
+    for nr in [3, 2, 1]
+        less := a.label()
+        a.alu_ri("cmp", R8, nr)
+        a.jcc(CC_L, less)
+        rq8n4_rows(mut a, nr)
+        a.jmp(done)
+        a.bind(less)
+    a.bind(done)
+    # The next blocks: 512 bytes of activations and 64 of `sx` and `cx` each, 18 (Q8_0 34) of every row.
+    a.mov_rm(RBX, at(RSP, 40))
+    a.mov_rr(RAX, RBX)
+    a.shift_ri("shl", RAX, 9)
+    a.alu_rr("add", RSI, RAX)
+    a.mov_rr(RAX, RBX)
+    a.shift_ri("shl", RAX, 6)
+    a.alu_rr("add", RDX, RAX)
+    a.alu_rr("add", R9, RAX)
+    a.mov_ri(RAX, rq80_stride(kind))
+    a.imul_rr(RAX, RBX)
+    a.alu_rm("add", RAX, at(RDI, 0))
+    a.mov_mr(at(RDI, 0), RAX)
+    a.mov_rm(RAX, at(RSP, 32))
+    a.alu_rr("sub", RAX, RBX)
+    a.mov_mr(at(RSP, 32), RAX)
+    a.jcc(CC_NE, chunk)
+    # The sums out as doubles.
+    a.lea(R10, at(R10, RQ8N4_ACC))
+    a.mov_rm(R11, at(RDI, 48))
+    a.mov_rm(R8, at(RDI, 16))
+    out := a.label()
+    a.bind(out)
+    a.vmovdqu_rm(1, 8, at(R10, 0))
+    a.vmovdqu_rm(1, 9, at(R10, 32))
+    rq80f_store(mut a, 1, 2)
+    a.alu_ri("add", R10, 64)
+    a.alu_ri("add", R11, 128)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, out)
+    a.mov_rm(RBX, at(RSP, 80))
+    a.alu_ri("add", RSP, RQ80_FRAME)
+    a.vzeroupper()
+    a.ret()
+    a.bind(wrap)
+    if kind == 1
+        a.mov_rm(RAX, at(RSP, 16))
+        a.mov_mr(at(RDI, 0), RAX)
+        a.mov_rm(RAX, at(RDI, 8))
+        a.mov_mr(at(RSP, 32), RAX)
+        a.mov_ri(RAX, 16)
+        a.mov_mr(at(RDI, 56), RAX)
+        a.mov_rm(RBX, at(RSP, 80))
+        qmoe_splat(mut a, 15, -9187201950435737472)
+
+## The chunk's blocks (the frame's 40) of every row into the scratch: 32 weights and the half as a single a block. Jumps
+## to `wrap` when a weight of Q8_0 is -128. Uses ymm0 to ymm4, ymm7, ymm12, rax, rbx, rcx, r8, r10, r11.
+fn rq8n4_dec(mut a Asm, kind int, wrap int)
+    if kind == 1
+        qmoe_splat(mut a, 3, -9187201950435737472)
+        a.vpxor(1, 2, 2, 2)
+    else
+        a.vmovdqu_rm(1, 4, at(RSP, 160))
+        a.vmovdqu_rm(1, 7, at(RSP, 192))
+        a.vmovdqu_rm(1, 12, at(RSP, 224))
+    a.mov_rm(RCX, at(RDI, 80))
+    a.lea(R11, at(RCX, RQ8N4_D))
+    a.mov_rm(R8, at(RDI, 16))
+    a.mov_rm(R10, at(RDI, 0))
+    row := a.label()
+    a.bind(row)
+    a.mov_mr(at(RSP, 256), R10)
+    a.mov_rm(RBX, at(RSP, 40))
+    # The row's next chunk.
+    for i in 0..(if kind == 1 then 5 else 3)
+        a.prefetch(at(R10, (if kind == 1 then 320 else 192) + 64 * i), 1)
+    blk := a.label()
+    a.bind(blk)
+    if kind == 1
+        a.vmovdqu_rm(1, 0, at(R10, 2))
+        a.vint_rr(1, 1, 116, 1, 3, 0)
+        a.vpor(1, 2, 2, 1)
+    else
+        a.vbroadcasti128_rm(0, at(R10, 2))
+        a.vpsrlvd256(0, 0, 7)
+        a.vint_rr(1, 1, 219, 0, 0, 4)
+        a.vint_rr(1, 2, 0, 0, 12, 0)
+    a.vmovdqu_mr(1, at(RCX, 0), 0)
+    a.movzx16_rm(RAX, at(R10, 0))
+    a.vmovd_xr(0, RAX)
+    a.vcvtph2ps_y(0, 0)
+    # Sixteen bytes, the next blocks' place among them (the last row's fall in the spare).
+    a.vmovdqu_mr(0, at(R11, 0), 0)
+    a.alu_ri("add", R10, rq80_stride(kind))
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("add", R11, 4)
+    a.alu_ri("sub", RBX, 1)
+    a.jcc(CC_NE, blk)
+    # To the next row's places, 256 and 32 bytes from this one's.
+    a.mov_ri(RBX, 8)
+    a.alu_rm("sub", RBX, at(RSP, 40))
+    a.shift_ri("shl", RBX, 2)
+    a.alu_rr("add", R11, RBX)
+    a.shift_ri("shl", RBX, 3)
+    a.alu_rr("add", RCX, RBX)
+    a.mov_rm(R10, at(RSP, 256))
+    a.alu_rm("add", R10, at(RDI, 64))
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, row)
+    if kind == 1
+        a.vptest(1, 2, 2)
+        a.jcc(CC_NE, wrap)
+
+## `nr` decoded rows (1 to 4) at rcx against the chunk's activations at rsi, added to their `acc` at r11; rcx, rax and r11
+## move past the rows, rsi, rdx and r9 are kept.
+fn rq8n4_rows(mut a Asm, nr int)
+    a.mov_mr(at(RSP, 264), RSI)
+    a.mov_mr(at(RSP, 272), RDX)
+    a.mov_mr(at(RSP, 280), R9)
+    a.mov_mr(at(RSP, 0), RCX)
+    a.mov_mr(at(RSP, 8), RAX)
+    a.mov_rm(RBX, at(RSP, 40))
+    blk := a.label()
+    a.bind(blk)
+    for i in 0..2 * nr
+        a.vpxor(1, 8 + i, 8 + i, 8 + i)
+    for m in 0..8
+        for r in 0..nr
+            a.vpbroadcastd_m(1, 3 + r, at(RCX, 256 * r + 4 * m))
+        for c in 0..2
+            a.vmovdqu_rm(1, 1, rq80_x(RSI, m, 16, c))
+            a.vpabsb_r(1, 2, 1)
+            for r in 0..nr
+                a.vint_rr(1, 2, 8, 0, 3 + r, 1)
+                a.vpmaddubsw(1, 0, 2, 0)
+                a.vpmaddwd(1, 0, 0, 7)
+                a.vpaddd(1, 8 + 2 * r + c, 8 + 2 * r + c, 0)
+    for r in 0..nr
+        a.vbroadcastss_m(1, 3 + r, at(RAX, 32 * r))
+    for c in 0..2
+        a.vmovdqu_rm(1, 1, at(RDX, 32 * c))
+        a.vmovdqu_rm(1, 2, at(R9, 32 * c))
+        for r in 0..nr
+            s := 8 + 2 * r + c
+            a.rqf_cvtdq2ps(1, s, s)
+            a.rqf_fmadd213ps_rr(1, s, 1, 2)
+            a.rqf_fmadd213ps_rm(1, s, 3 + r, at(R11, 64 * r + 32 * c))
+            a.vmovdqu_mr(1, at(R11, 64 * r + 32 * c), s)
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("add", RAX, 4)
+    a.alu_ri("add", RSI, 512)
+    a.alu_ri("add", RDX, 64)
+    a.alu_ri("add", R9, 64)
+    a.alu_ri("sub", RBX, 1)
+    a.jcc(CC_NE, blk)
+    a.mov_rm(RSI, at(RSP, 264))
+    a.mov_rm(RDX, at(RSP, 272))
+    a.mov_rm(R9, at(RSP, 280))
+    a.mov_rm(RCX, at(RSP, 0))
+    a.mov_rm(RAX, at(RSP, 8))
+    a.alu_ri("add", RCX, 256 * nr)
+    a.alu_ri("add", RAX, 32 * nr)
+    a.alu_ri("add", R11, 64 * nr)

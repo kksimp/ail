@@ -1,0 +1,50 @@
+## The edge of a lamp's shadow (std.gfx3d.58) runs evenly from lit to dark:
+## the texels around a place count by how much of them a square of two texels
+## covers, so a board's shadow on the ground has no stairs in it.
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    floor := r.add_mesh(gfx3d.box(20.0, 0.2, 20.0))
+    board := r.add_mesh(gfx3d.box(2.0, 0.1, 2.0))
+    # Straight down on the ground beside the board, across the shadow's edge.
+    cam := gfx3d.camera(gfx3d.v3(2.0, 0.9, 0.01), gfx3d.v3(2.0, 0.0, 0.0), 6.0, 4.0)
+    mut scene := gfx3d.scene(
+        cam,
+        [
+            gfx3d.Instance(mesh: floor, at: gfx3d.v3(0.0, -0.1, 0.0), color: 0xffffff),
+            gfx3d.Instance(mesh: board, at: gfx3d.v3(0.0, 1.5, 0.0), color: 0xffffff),
+        ],
+        0x000000,
+    )
+    scene.light = gfx3d.Light(
+        dir: gfx3d.v3(0.2, -0.9, 0.3),
+        ambient: 0.1,
+        diffuse: 0.0,
+        shadows: true,
+        points: [gfx3d.PointLight(
+            at: gfx3d.v3(0.0, 3.0, 0.0),
+            color: 0xffffff,
+            strength: 2.0,
+            reach: 9.0,
+        )],
+        lamp_shadows: 1,
+    )
+    w := 240
+    seen := r.render(scene, w, 60)?
+    level := |x int| seen.pixels[(30 * w + x) * 4].to_int()
+    # Along one row, from the shadow on the left into the light.
+    mut most := 0
+    mut between := 0
+    mut falls := 0
+    dark := level(0)
+    lit := [level(x) for x in 0..w].max() else 0
+    for x in 1..w
+        most = most.max(level(x) - level(x - 1))
+        if level(x) > dark + 2 and level(x) < lit - 20
+            between += 1
+        if level(x) < level(x - 1) - 1
+            falls += 1
+    print("dark {dark}, lit {lit}")
+    print("many pixels between {between > 15}, no step above 12 {most <= 12}, falling back {falls}")

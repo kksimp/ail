@@ -1,0 +1,160 @@
+## The list of operations a shader becomes (std.gfx3d.41) gives the color the function itself gives: nested `if`s,
+## writes inside an `if` that gives a value, arguments by name, a struct named like one of std.gfx3d's, powers of
+## numbers below 0. The expected colors are a Python twin's.
+use std.gfx3d
+
+BASE := 0.25
+TWICE := BASE * 2.0
+
+struct Vec3
+    x float
+
+fn Vec3.dot(self, o Vec3) float
+    99.0 + o.x
+
+struct Disc
+    at Vec3
+    size float
+
+fn less(a float, b float) float
+    a - b
+
+fn lift(a float, by float = 0.25) float
+    a + by
+
+fn nested(s gfx3d.Surface) gfx3d.Color
+    mut x := s.u
+    mut y := 0.0
+    if s.u > 0.5
+        if s.v > 0.5
+            x = 1.0
+        else
+            x = 2.0
+            if s.v < 0.25
+                y = 0.5
+    gfx3d.Color(r: x, g: y, b: TWICE)
+
+fn inside(s gfx3d.Surface) gfx3d.Color
+    mut c := 0.0
+    y := if s.u > 0.5
+        c = 1.0
+        if s.v > 0.5
+            c += 0.5
+            2.0
+        else
+            4.0
+    else
+        3.0
+    gfx3d.Color(r: c, g: y, b: 0.0)
+
+fn named(s gfx3d.Surface) gfx3d.Color
+    mut d := Disc(at: Vec3(x: s.u), size: 0.5)
+    d.at.x += 1.0
+    gfx3d.Color(r: less(b: s.u, a: s.v), g: s.at.dot(s.normal), b: d.at.dot(d.at) + lift(d.size))
+
+fn loops(s gfx3d.Surface) gfx3d.Color
+    mut x := 0.0
+    for i in 0..2
+        part := i.to_float()
+        x += part
+    if s.u > 0.5
+        for i in 0..3
+            part := i.to_float()
+            x += part
+        x += 0.5
+    far := s.u > 0.5
+    high := s.v > 0.5
+    gfx3d.Color(r: x, g: if far == high then 1.0 else 0.0, b: if far != high then 1.0 else 0.0)
+
+fn powers(s gfx3d.Surface) gfx3d.Color
+    low := s.u - 1.0
+    gfx3d.Color(r: low.pow(2.0), g: low.pow(5.0), b: low.pow((s.v * 4.0).floor()))
+
+## The color that the operations `code` give where `inputs` are u, v, the place, the normal, the color and the time.
+fn worked(code List[int], inputs List[float]) str
+    mut v := List[float]()
+    for n in 0..code[0]
+        at := 1 + n * 4
+        a := code[at + 1]
+        b := code[at + 2]
+        c := code[at + 3]
+        one := if code[at] > 1 and code[at] != 30 then v[a] else 0.0
+        two := if [
+            6, 11, 12, 13, 27,
+        ].contains(code[at]) or code[at] < 2 or code[at] == 30 then 0.0 else v[b]
+        made := match code[at]
+            0 =>
+                mut bits := List[u8]()
+                bits.push_u32_le(a)
+                bits.f32_le(0)
+            1 => inputs[a]
+            2 => one + two
+            3 => one - two
+            4 => one * two
+            6 => 0.0 - one
+            12 => one.abs()
+            13 => one.floor()
+            # As a GPU may: no number below 0, whatever the power.
+            14 => if one < 0.0 then -1000.0 else one.pow(two)
+            21 => if one < two then 1.0 else 0.0
+            22 => if one <= two then 1.0 else 0.0
+            23 => if one == two then 1.0 else 0.0
+            24 => if one != two then 1.0 else 0.0
+            25 => one * two
+            26 => one.max(two)
+            27 => 1.0 - one
+            28 | 31 => if one == 1.0 then two else v[c]
+            30 => a.to_float()
+            _ => -2000.0
+        v.push(made)
+    last := 1 + code[0] * 4
+    [shown(v[code[last + k]]) for k in 0..3].join(" ")
+
+fn shown(x float) str
+    "{x:.3}"
+
+fn main()
+    shaders := [
+        ("nested", gfx3d.shader(nested)),
+        ("inside", gfx3d.shader(inside)),
+        ("named", gfx3d.shader(named)),
+        ("loops", gfx3d.shader(loops)),
+        ("powers", gfx3d.shader(powers)),
+    ]
+    for name, sh in shaders
+        for u, v in [(0.75, 0.125), (0.75, 0.875), (0.25, 0.875), (0.25, 0.25)]
+            at := gfx3d.v3(1.0, 2.0, 3.0)
+            normal := gfx3d.v3(0.5, 0.25, 0.125)
+            s := gfx3d.Surface(
+                u: u,
+                v: v,
+                at: at,
+                normal: normal,
+                color: gfx3d.Color(r: 0.1, g: 0.2, b: 0.3),
+                time: 0.0,
+                p0: 0.0,
+                p1: 0.0,
+                p2: 0.0,
+                p3: 0.0,
+            )
+            run := sh.run
+            c := run(s)
+            inputs := [
+                u,
+                v,
+                1.0,
+                2.0,
+                3.0,
+                0.5,
+                0.25,
+                0.125,
+                0.1,
+                0.2,
+                0.3,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ]
+            print("{name}: {shown(c.r)} {shown(c.g)} {shown(c.b)} = {worked(sh.code, inputs)}")

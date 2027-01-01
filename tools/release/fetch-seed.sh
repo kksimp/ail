@@ -33,11 +33,27 @@ mirror_get() {
     done
     return 1
 }
+# Any other download: one that gets no byte for 60 s is stopped and tried again from where it was, three times in all.
+# A server that answers with an error (curl's status 22) is not asked again.
+get() { # OUT URL [curl options]
+    local out="$1" url="$2" i rc
+    shift 2
+    for i in 1 2 3; do
+        rc=0
+        curl -fsSL --connect-timeout 20 --speed-limit 1 --speed-time 60 -C - "$@" -o "$out" "$url" || rc=$?
+        [ "$rc" != 0 ] || return 0
+        [ "$rc" != 22 ] || return "$rc"
+        [ "$rc" != 33 ] || rm -f "$out" # the server does not resume: start again
+        [ "$i" = 3 ] || echo "fetch-seed: download stopped (curl status $rc, try $i of 3); trying again" >&2
+    done
+    return "$rc"
+}
+echo "fetch-seed: downloading $asset ($tag)" >&2
 # A mirror copy that fails the pinned hash is discarded, and the next source is tried.
 if command -v curl >/dev/null 2>&1 && [ -n "$host" ] && mirror_get && [ "$(sum256 "$tmp/$asset")" = "$want" ]; then
     :
 elif rm -f "$tmp/$asset"; command -v curl >/dev/null 2>&1 &&
-    curl -fsSL -o "$tmp/$asset" "https://github.com/$repo/releases/download/$tag/$asset" 2>/dev/null; then
+    get "$tmp/$asset" "https://github.com/$repo/releases/download/$tag/$asset"; then
     :
 elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
     id="$(gh api "repos/$repo/releases/tags/$tag" --jq ".assets[] | select(.name == \"$asset\") | .id")"
@@ -45,10 +61,11 @@ elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
     gh api -H "Accept: application/octet-stream" "repos/$repo/releases/assets/$id" > "$tmp/$asset"
 elif [ -n "${GITHUB_TOKEN:-}" ]; then
     api="https://api.github.com/repos/$repo/releases/tags/$tag"
-    id="$(curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" "$api" |
+    id="$(curl -fsS --connect-timeout 20 --speed-limit 1 --speed-time 60 -H "Authorization: Bearer $GITHUB_TOKEN" "$api" |
         python3 -c 'import json,sys; print(next(a["id"] for a in json.load(sys.stdin)["assets"] if a["name"]==sys.argv[1]))' "$asset")"
-    curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/octet-stream" \
-        -o "$tmp/$asset" "https://api.github.com/repos/$repo/releases/assets/$id"
+    rm -f "$tmp/$asset"
+    get "$tmp/$asset" "https://api.github.com/repos/$repo/releases/assets/$id" \
+        -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/octet-stream"
 else
     echo "fetch-seed: can't download $asset for $tag: the mirror failed and there is no GitHub release (interim seeds are on the mirror only; check the network, or AIL_SEED_HOST)" >&2; exit 2
 fi

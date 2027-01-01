@@ -20,7 +20,7 @@ fn stride(kind int) int
         _ => 18
 
 ## `n` blocks of `kind` (IQ4_XS: super-blocks of eight), with finite scales; `mode` 1: every weight byte 0x80 (-128, the
-## largest size), else noise.
+## largest size), 2: noise with 129 for 0x80, 3: the same with 0x80 as the last byte, else noise.
 fn blocks(kind int, n int, seed int, mode int) bytes
     pool := [0.0625, -0.5, 0.000001, 0.0, 600.0, 1.5, -0.0009765625, 0.3333]
     unit := stride(kind)
@@ -30,7 +30,9 @@ fn blocks(kind int, n int, seed int, mode int) bytes
     for u in 0..count
         out.push_f16_le(pool[(u * 5 + seed) % pool.len()])
         for i in 2..unit
-            out.push_u8(if mode == 1 then 128 else body.u8(u * unit + i))
+            b := body.u8(u * unit + i)
+            last := u == count - 1 and i == unit - 1
+            out.push_u8(if mode == 1 or (mode == 3 and last) then 128 elif mode >= 2 and b == 128 then 129 else b)
     bytes.from_list(out)
 
 ## `n` activation bytes: noise with 1 for -128 (`mode` 0), or -127 and 127 (1).
@@ -159,3 +161,17 @@ fn main()
                             ok = false
                             print("kind {kind}: {k} tokens, {nb} blocks, mode {mode}, -128 at {at} differ")
         print("kind {kind} {ok}")
+    # Rows in fours with one to three left, more than 32 rows, and blocks that are no multiple of eight; Q8_0 with no
+    # weight of -128 (`mode` 2), one in the last block (3) or any (0).
+    for kind in [9, 1]
+        mut ok := true
+        for nrows in [2, 3, 5, 6, 8, 36, 40]
+            for nb in [1, 7, 8, 19]
+                for k in [9, 16]
+                    mode := if kind == 9 then nb % 2 elif nb == 8 then 0 else 2 + k % 2
+                    w := blocks(kind, nrows * nb, nrows + k + nb, mode)
+                    acts := with_min(plain(32 * nb * k, 50 + nrows, 0), 31 * nb)
+                    if not same(kind, w, acts, k, nrows, nb)
+                        ok = false
+                        print("kind {kind}: {nrows - 1} rows, {k} tokens, {nb} blocks differ")
+        print("kind {kind} shapes {ok}")

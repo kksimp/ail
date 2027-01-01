@@ -21,6 +21,7 @@ final class GpuView: NSView {
         wantsLayer = true
         layer?.contentsGravity = .resize
         layer?.isOpaque = true
+        layer?.backgroundColor = Backdrop.color?.cgColor // std.app.57: until the first picture
     }
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -106,16 +107,19 @@ enum GpuSurfaces {
     }
 
     /// `{"t":"viewoff","id":I,"surfaces":[N,...]}`: called on the reader thread.
-    /// Lets go of the program's old surfaces and of the views under the ops.
+    /// Lets go of the program's old surfaces and of the views under the ops. With `"keep":true` the view
+    /// comes back at another size: the layer holds its last picture, stretched over the canvas, until
+    /// the first one of the new size takes its place (ADR 1902).
     static func off(_ obj: [String: Any]) {
         let id = obj["id"] as? String ?? ""
         let numbers = (obj["surfaces"] as? [NSNumber] ?? []).map { $0.uint32Value }
+        let keep = obj["keep"] as? Bool ?? false
         DispatchQueue.main.async {
             // The old ones go first: macOS gives a new surface the number of one that is gone, and the
             // program has sent its new surfaces before this line, so taking them in first threw them away.
             for n in numbers { surfaces[n] = nil }
             receive()
-            uncover(id)
+            if keep { forget(id) } else { uncover(id) }
         }
     }
 
@@ -126,11 +130,16 @@ enum GpuSurfaces {
         DispatchQueue.main.async { uncover(id) }
     }
 
-    /// Takes the views of the direct route off canvas `id`, which draws for itself again. Main thread.
-    private static func uncover(_ id: String) {
+    /// No frame of canvas `id` waits to be shown or answered any more. Main thread.
+    private static func forget(_ id: String) {
         waiting[id] = nil
         early[id] = nil
         last[id] = nil
+    }
+
+    /// Takes the views of the direct route off canvas `id`, which draws for itself again. Main thread.
+    private static func uncover(_ id: String) {
+        forget(id)
         guard let canvas = CanvasView.registry[id], let views = canvas.gpu else { return }
         views.surface.layer?.contents = nil
         views.surface.removeFromSuperview()

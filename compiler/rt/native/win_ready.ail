@@ -14,7 +14,8 @@
 ## promises. `rdy_listen` keeps its record and issues the request again at
 ## the start of each wait; a request on a socket that is already readable
 ## completes at once, so that is level-triggered. A socket closed while armed
-## completes with `AFD_POLL_LOCAL_CLOSE` and is dropped without a report.
+## completes with `AFD_POLL_LOCAL_CLOSE` and is dropped without a report, unless a
+## parked task owns the request.
 ## Arming an armed socket issues a second request and may report it twice;
 ## the server treats a report as a hint (`serve_idle_take`).
 ##
@@ -287,8 +288,9 @@ fn wrdy_take(set int, out int, max int, ms int) int
         status := load64(e).bit_and(4294967295)
         found := win_u32(e + WE_EVENTS)
         if load64(e + WE_KEEP) == 2
-            # A parked task's: reported, and kept until `wrdy_release`.
-            if not closed and status == 0 and found.bit_and(WR_LOCAL_CLOSE) == 0 and out != 0
+            # A parked task's: reported, and kept until `wrdy_release`. A socket closed here is
+            # reported too: the task looks again and fails with `closed` (std.net.12).
+            if not closed and status == 0 and out != 0
                 store64(out + 8 * n, load64(e + WE_TAG))
                 n += 1
             continue

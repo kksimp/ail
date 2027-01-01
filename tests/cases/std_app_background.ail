@@ -1,0 +1,40 @@
+## std.app.57: an app's window color goes out with every view line, and only when it has one.
+use std.app
+
+struct Night
+    color int?
+
+impl app.App for Night
+    fn update(mut self, ev app.Event)
+        if ev.kind == app.EventKind.Click
+            self.color = if self.color == none then 0x05070a else none
+
+    fn view(self) app.Node
+        app.canvas("sky", 0.0, 0.0, [])
+
+    fn background(self) int?
+        self.color
+
+struct Plain
+    n int
+
+impl app.App for Plain
+    fn update(mut self, ev app.Event)
+        self.n += 1
+
+    fn view(self) app.Node
+        app.label("plain")
+
+fn main()
+    assert(not app.frame(Plain(n: 0)).contains("background"))
+    mut a := Night(color: none)
+    assert(not app.frame(a).contains("background"))
+    a.update(app.event(app.EventKind.Click))
+    print(app.frame(a))
+    # Only the 24 bits of a color are sent.
+    a.color = 0x1ff8040
+    assert(app.frame(a).contains(",\"background\":16744512,\"tree\":"))
+    a.color = 0
+    assert(app.frame(a).contains(",\"background\":0,"))
+    a.update(app.event(app.EventKind.Click))
+    assert(not app.frame(a).contains("background"))

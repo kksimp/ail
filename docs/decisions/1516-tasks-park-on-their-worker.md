@@ -402,29 +402,88 @@ A worker that goes idle with tasks parked on descriptors is counted where it is 
 (`PK_IOIDLE`), and a queued task is left only to the other idle workers. The hand-over wakes a sleeper on the queue's
 word and no readiness set. Test: `task_park_net` under `strace` with 24 workers (suite `misc`).
 
+## Amendment 2026-12-30 (Windows): a write to a child's input takes what fits
+
+A write to the pipe of a child's input waited in `WriteFile` while the pipe was full, keeping the thread, also with
+`AIL_PARK=1`: with one thread, a server task the child was waiting for never ran. The parent's end of the pipe is now
+in no-wait mode (`PIPE_NOWAIT`), so a full pipe takes nothing, and the writer reads the child's output and parks for 1
+to 16 ms before it looks again, as it does after `EAGAIN` elsewhere. `proc.run` writes its
+input the same way, beside its reads, so a child that answers before it has read more than 16 MiB of input no longer
+stops both, and the time limit holds while the input waits. Tests: `tests/native/run/proc_stdin_unread` and
+`proc_run_big_input`.
+
+Rejected: **named pipes with overlapped writes**, the better answer for latency, and a larger change to `win_launch`
+(ADR 1516, 2026-12-21).
+
+## Amendment 2026-12-30: a cancel and a close wake a socket read however it waits
+
+A socket wait that keeps its thread (`AIL_PARK=0`, Windows without `AIL_PARK=1`, a mutex held) did not look for a
+cancel, so a cancelled read waited out its timeout (30 s by default), against conc.cancel.2. It waits in 100 ms
+slices now and looks between them, so a cancel ends it within a slice.
+
+With `AIL_PARK=1` on Windows, `close` did not wake a task parked in a read of the connection: the readiness request
+ends with `AFD_POLL_LOCAL_CLOSE`, and that result was dropped for a parked task's request too. It is reported now,
+and the read fails with `closed`.
+
+Rejected: **wake the thread at once** from `cancel`: it needs a second descriptor in every such wait and a
+per-thread wake object on Windows, for at most 100 ms on a path that is not the default on Linux and macOS.
+
 Decided by: AI (delegated, ADR 0076).
 
-## Amendment 2026-12-26: small sends of one worker go out together
+## Amendment 2027-01-01: a close that comes as a wait begins
+
+Two waits on a connection did not see a close from another task and ended only at the connection's time limit (#3547,
+std.net.12). A read that had just emptied the socket waits before it reads again; when the close came first, it waited
+on descriptor -1, which `poll` passes over. It fails with `closed` now. And a task could mark its descriptor as waited
+on after `net_close` had looked for marks, so `close` took the readiness event away with the descriptor. After it marks,
+the task now reads the handle's descriptor word again and does not park when it changed; `net_close` writes the word
+before it looks for marks, so one of the two sees the other.
+
+The second was shown with delays put into `park_now` and `net_close`: 50 of 50 waits were missed without the look,
+none with it.
+
+Rejected: **keeping the descriptor open until every task that read its number is done**, a count on every read and write.
+
+Decided by: AI (delegated, ADR 0076).
+
+## Amendment 2026-12-26: small sends of one worker can go out together (`c.group_writes`)
 
 Decided by: AI (delegated, ADR 0076).
 
 In a proxy with 256 connections a request costs two small sends, and about half of each send is the kernel waking the
-peer's thread: the peer handles the bytes and sleeps again before the worker's next task sends. A socket write of up to
-4 KiB (`PARK_SEND_MAX`) by a task whose worker has other ready tasks now parks the task first. It goes on, and sends,
-once those have run, so the worker's sends follow each other closely and one wake serves several. A proxy on two cores
-went from 43 to 35 microseconds of processor time per request (about 15% more requests in turn, 32 to 1,000
-connections; no change with one connection or when requests need no second task).
+peer's thread: the peer handles the bytes and sleeps again before the worker's next task sends. After
+`c.group_writes(true)`, a write of up to 4 KiB (`PARK_SEND_MAX`) by a task whose worker has other ready tasks parks the
+task first. It goes on, and sends, once those have run, so the worker's sends follow each other closely and one wake
+serves several.
 
-The gain is the peer's saved wakes, so there is none when the peer never sleeps. A relay that does no work of its own
-between two busy peers did about as many requests as before, for about 8% more processor time each; with 7 to 18
-microseconds of work per request it did 20 to 29% more. The second is what a real proxy looks like.
+Two server cores, 256 connections, cloud Linux x86-64, medians of five runs in turn (2027-01-01):
+
+| | Off | On |
+|---|---:|---:|
+| Allium's proxy before nginx: requests a second | 52,400 | 68,600 |
+| the same: processor time a request | 38.0 us | 28.6 us |
+| a relay that hashes 16 KB a request: requests a second | 57,900 | 71,900 |
+| the same with 4 KB | 91,400 | 106,000 |
+| the same with no work of its own | 115,000 | 122,000 (within noise) |
+
+The gain is the peer's saved wakes, so there is none when the peer never sleeps: the relay with no work spent up to 8%
+more processor time a request on a faster host.
 
 The write itself is unchanged: it still sends, and reports its error, before it returns. The task gives way before the
-connection's descriptor is read, so a connection closed meanwhile reads as `closed`. Limits keep the wait short: a task
-that has already run 100 microseconds in its turn sends at once, since the tasks beside it are likely as long; a send
-that has waited 500 microseconds goes before any ready task; and the descriptors are looked at again after each round
-of waiting sends, so tasks that write to each other without end hold nobody up.
+connection's descriptor is read, so a connection closed meanwhile reads as `closed`. A task that has already run 100
+microseconds in its turn sends at once, since the tasks beside it are likely as long. Once the first waiting send has
+waited 500 microseconds, all of them go before the ready tasks, oldest first, and a task that writes in a loop gives way
+to them, however long its turn. The descriptors are looked at again after each round of waiting sends, so tasks that
+write to each other without end hold nobody up.
 
-Rejected: **keeping the bytes and sending them later**, about 5% faster still, but a write would report success before
-it was sent, and every close, shutdown, file send and read would have to flush first; **a public call for it**, since a
-program can't know which other tasks share its worker.
+**Why a connection has to ask for it.** A task that gives way can't know how long the next one will run, and a worker
+can't take its turn back. With 400 tasks that each write once beside one that hashes for 0.4 seconds, a reply waited up
+to 0.5 seconds for that task, where it had left within 3 milliseconds before. If the next task blocks its thread until
+the held reply is answered, neither goes on. A server whose handlers all run for microseconds has neither case, and only
+its author knows that. With the option off, which is the default, a write does what it did before.
+
+Rejected: **doing it for every small write**, for the reason above (the first form of this change); **letting another
+thread send what has waited too long**, which would bound the wait, but needs a thread that wakes every 500 microseconds
+while a server is busy, and a close on another task would have to take the send back from it first; **keeping the bytes
+and sending them later**, about 5% faster still, but a write would report success before it was sent, and every close,
+shutdown, file send and read would have to flush first.

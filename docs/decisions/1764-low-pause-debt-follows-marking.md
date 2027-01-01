@@ -1,6 +1,6 @@
 # 1764. Native low-pause: with a quiet pool the debt follows the marking that happened
 
-- **Status:** Accepted (a mark can become quiet later: amended by [ADR 1873](1873-low-pause-quiet-pool-with-idle-workers.md))
+- **Status:** Accepted (a mark can become quiet later: amended by [ADR 1873](1873-low-pause-quiet-pool-with-idle-workers.md); which workers mark: [ADR 1903](1903-a-quarter-of-the-pool-marks.md))
 - **Date:** 2026-12-24
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 23 — Compiler architecture

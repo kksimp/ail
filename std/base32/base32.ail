@@ -21,6 +21,11 @@ STD_ALPHA := "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 HEX_ALPHA := "0123456789ABCDEFGHIJKLMNOPQRSTUV"
 CROCKFORD_ALPHA := "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
+## `text` with a to z raised. `to_upper` would also make letters of the alphabet from others,
+## such as `SS` from `ß`.
+fn raised(text str) str
+    [if c >= 'a' and c <= 'z' then c.to_upper() else c for c in text.chars()].join("")
+
 fn bad(k Base32Kind, why str) Base32Error
     Base32Error(kind: k, why: why)
 
@@ -98,7 +103,7 @@ pub fn encode(data bytes) str
 ## The bytes of RFC 4648 Base32 text. Upper or lower case; the `=` padding may
 ## be left off, but if present it must be complete (std.base32.2).
 pub fn decode(text str) bytes ! Base32Error
-    decode_padded(text.to_upper(), STD_ALPHA)
+    decode_padded(raised(text), STD_ALPHA)
 
 ## The RFC 4648 section 7 "extended hex" text: digits then `A` to `V`, which
 ## keeps the sort order of the bytes (std.base32.3).
@@ -107,7 +112,7 @@ pub fn encode_hex(data bytes) str
 
 ## The bytes of extended-hex Base32 text (std.base32.3).
 pub fn decode_hex(text str) bytes ! Base32Error
-    decode_padded(text.to_upper(), HEX_ALPHA)
+    decode_padded(raised(text), HEX_ALPHA)
 
 ## Crockford's Base32: upper case, no padding, no `I`, `L`, `O` or `U`
 ## (std.base32.4).
@@ -117,5 +122,5 @@ pub fn encode_crockford(data bytes) str
 ## The bytes of Crockford text. Any case; `-` is ignored; `O` reads as `0` and
 ## `I` and `L` as `1` (std.base32.5).
 pub fn decode_crockford(text str) bytes ! Base32Error
-    t := text.to_upper().replace("-", "").replace("O", "0").replace("I", "1").replace("L", "1")
+    t := raised(text).replace("-", "").replace("O", "0").replace("I", "1").replace("L", "1")
     decode_with(t.chars(), CROCKFORD_ALPHA)

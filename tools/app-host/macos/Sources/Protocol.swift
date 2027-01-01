@@ -245,8 +245,9 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 return true
             }
             if kind == "viewoff" {
-                // std.gfx3d.35, std.gfx3d.37: take away what lies under the canvas's ops.
-                Surfaces.remove(text(obj, "id"))
+                // std.gfx3d.35, std.gfx3d.37: take away what lies under the canvas's ops. Copied frames that
+                // come back at another size stay until the next `surface` line replaces them (ADR 1902).
+                if !flag(obj, "keep") { Surfaces.remove(text(obj, "id")) }
                 GpuSurfaces.off(obj)
                 return true
             }
@@ -345,12 +346,14 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
             let drops = flag(obj, "drops")
             // Only the newest waiting view is shown (std.app.40): an app that sends views faster than the
             // main thread shows them must not build a queue that key presses and closing wait behind.
-            let job = WaitingView(title: title, focus: focus, tree: tree, drops: drops, seq: seq, least: least, full: full)
+            let job = WaitingView(title: title, focus: focus, tree: tree, drops: drops, seq: seq, least: least, full: full,
+                                  back: (obj["background"] as? NSNumber)?.intValue)
             if WaitingViews.shared.offer(job) {
                 // On the main queue like every other line, so the lines keep their order.
                 DispatchQueue.main.async {
                     guard let job = WaitingViews.shared.take() else { return }
                     Drops.set(job.drops)
+                    Backdrop.set(job.back)
                     onView(job.title, job.focus, job.tree)
                     WindowSize.shape(job.least, job.full)
                     // std.app.40: tell the app when the frame of this view line has been committed to the screen.
@@ -382,6 +385,7 @@ struct WaitingView {
     let seq: Int
     let least: (Int, Int)?
     let full: Bool
+    let back: Int?
 }
 
 /// The newest `view` line that waits for the main thread (std.app.40). One that was still waiting when a
@@ -488,6 +492,7 @@ enum Edge {
         win.isReleasedWhenClosed = false
         win.minSize = NSSize(width: 320, height: 200)
         win.backgroundColor = .windowBackgroundColor
+        Backdrop.apply(win)
         let hosting = NSHostingView(rootView: Root(model: model))
         hosting.autoresizingMask = [.width, .height]
         // The tree fills the whole window, title bar included, whenever SwiftUI lays it out:

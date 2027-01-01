@@ -67,7 +67,10 @@ fn Lower.struct_decls(self) Map[str, Map[str, str]]
         out[k] = fields
         # A struct of another module is keyed `module.Name`; a signature names it `Name`.
         parts := k.split(".")
-        out[parts[parts.len() - 1]] = fields
+        last := parts[parts.len() - 1]
+        here := "{self.prefix}{last}"
+        if k == here or (not structs.contains(here) and not structs.contains(last))
+            out[last] = fields
     out
 
 fn Lower.gpu_scalar(
@@ -86,17 +89,15 @@ fn Lower.gpu_scalar(
                 name_pos: expr_pos(args[i].value),
                 args: [],
             )
-        if p.kind == "scalar" and params[i].name == p.name
+        if p.kind == "scalar" and p.of == "" and params[i].name == p.name
             return args[i].value
-    if p.kind == "scalar"
-        for i in 0..params.len()
-            pre := "{params[i].name}_"
-            if p.name.starts_with(pre)
-                return ast.Expr.Member(
-                    recv: args[i].value,
-                    name: p.name.slice(pre.len(), p.name.len()),
-                    name_pos: expr_pos(args[i].value),
-                )
+    for i in 0..params.len()
+        if p.of != "" and params[i].name == p.of
+            return ast.Expr.Member(
+                recv: args[i].value,
+                name: p.field,
+                name_pos: expr_pos(args[i].value),
+            )
     none
 
 fn Lower.try_gpu_comp(
@@ -340,6 +341,13 @@ fn Lower.gpu_offload(
             e := self.gpu_scalar(p, f.params, args, c.var) else return none
             v := self.lower_expr(e, none) else return none
             call(if p.ty == "float" then "rt.gpu_arg_f32" else "rt.gpu_arg_int", [h, v.id], Ty.Unit)
+    if put_vec != ""
+        mut own := 0
+        for p in kernel.params
+            if p.kind == "in" and p.name == into
+                own = 1
+        o := self.lower_expr(ast.Expr.Int(value: "{own}", pos: pos), Ty.Int) else return none
+        call("rt.gpu_put_apart", [h, o.id], Ty.Unit)
     nvars += 1
     # A fallback loop reads each `v.to_list()` once, before the loop: on the host path it is a copy at most once.
     mut lets := List[ast.Stmt]()

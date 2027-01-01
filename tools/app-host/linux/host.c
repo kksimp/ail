@@ -732,6 +732,7 @@ static void paint_ops(const Node *n, GtkWidget *wd, cairo_t *cr);
 static void gpu_stale(const char *id);
 static void gpu_due(const char *id);
 static GHashTable *gpus; /* id -> Gpu* (std.gfx3d) */
+static int back = -1;    /* the window's background colour (std.app.57), -1 for the theme's */
 
 static void shot_arm(void);
 
@@ -1587,14 +1588,16 @@ static gboolean first_fill(const Node *n, int *c) {
     return FALSE;
 }
 
-/* A dark first fill (luma under 50 %) puts GTK in its dark theme, so the window frame matches. */
+/* A dark window background (std.app.57), or else a dark first fill (luma under 50 %), puts GTK in its dark theme, so the window frame matches. */
 static int dark = -1; /* the edge controls draw their glyphs to match (kksimp/ail#2303) */
 static GtkWidget *ctl_btn[3];
+static gboolean is_dark(int c) {
+    return (0.2126 * ((c >> 16) & 0xff) + 0.7152 * ((c >> 8) & 0xff) + 0.0722 * (c & 0xff)) / 255.0 < 0.5;
+}
 static void follow_dark(const Node *tree) {
-    int c;
-    if (!first_fill(tree, &c)) return;
-    double luma = (0.2126 * ((c >> 16) & 0xff) + 0.7152 * ((c >> 8) & 0xff) + 0.0722 * (c & 0xff)) / 255.0;
-    int want = luma < 0.5;
+    int c = back;
+    if (c < 0 && !first_fill(tree, &c)) return;
+    int want = is_dark(c);
     if (want == dark) return;
     dark = want;
     g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", want ? TRUE : FALSE, NULL);
@@ -2123,12 +2126,52 @@ static void gpu_place(Gpu *g, GtkWidget *cv) {
     gdk_window_move_resize(g->child, a.x, a.y, a.width, a.height);
 }
 
+/* std.app.57: what the X server shows in `w` where nothing was drawn yet, as in the room a window has
+   just gained. A program's GPU draws the child window, so until its first picture this is all there is. */
+static void back_window(GdkWindow *w) {
+    GdkRGBA c = { ((back >> 16) & 0xff) / 255.0, ((back >> 8) & 0xff) / 255.0, (back & 0xff) / 255.0, 1 };
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS /* GTK draws widgets by CSS; this is about windows it does not draw */
+    if (back >= 0) gdk_window_set_background_rgba(w, &c);
+    else gdk_window_set_background_pattern(w, NULL);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+}
+
+/* The app's own window. One with rounded corners and a shadow has pixels outside them that must stay clear. */
+static void back_top(void) {
+    if (!csd_bar && gtk_widget_get_window(window)) back_window(gtk_widget_get_window(window));
+}
+
+/* std.app.57: `c` behind everything the app draws, or the theme's own look again for -1. */
+static void set_back(int c) {
+    static GtkCssProvider *css = NULL;
+    if (c == back) return;
+    back = c;
+    if (c < 0) { /* the desktop's own choice again, until a fill says otherwise */
+        dark = -1;
+        gtk_settings_reset_property(gtk_settings_get_default(), "gtk-application-prefer-dark-theme");
+    }
+    if (!css) {
+        css = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    char rule[200] = "";
+    /* The canvases are the only widgets of class `view`. Labels take the text's colour from the window: not
+       every theme has a dark form for `follow_dark` to ask for. */
+    if (c >= 0) snprintf(rule, sizeof rule, "window.ail-app, window.ail-app .view { background-image: none; background-color: #%06x; }\nwindow.ail-app { color: %s; }", c, is_dark(c) ? "#eeeeec" : "#2e3436");
+    gtk_css_provider_load_from_data(css, rule, -1, NULL);
+    back_top();
+    GHashTableIter it;
+    gpointer v;
+    if (gpus) g_hash_table_iter_init(&it, gpus);
+    while (gpus && g_hash_table_iter_next(&it, NULL, &v)) if (((Gpu *)v)->child) back_window(((Gpu *)v)->child);
+}
+
 /* Makes the child once the canvas is on screen at its size, and tells the program. */
 static gboolean gpu_open(gpointer data) {
     char *id = data;
     Gpu *g = gpu_of(id);
     GtkWidget *cv = g ? g_hash_table_lookup(by_id, id) : NULL;
-    if (g && g->child) { g_free(id); return G_SOURCE_REMOVE; }
+    if (g && g->told) { g_free(id); return G_SOURCE_REMOVE; }
     gboolean ready = cv && gtk_widget_get_mapped(cv) && gtk_widget_get_allocated_width(cv) > 1;
     if (g && !ready && g->asked++ < 200) return G_SOURCE_CONTINUE;
     if (!g || !ready) {
@@ -2142,15 +2185,19 @@ static gboolean gpu_open(gpointer data) {
     at.wclass = GDK_INPUT_OUTPUT;
     at.width = g->w;
     at.height = g->h;
-    g->child = gdk_window_new(parent, &at, 0);
-    if (!g->child || !gdk_window_ensure_native(g->child)) {
-        gpu_reply(id, 0, "nowindow");
-        g_free(id);
-        return G_SOURCE_REMOVE;
-    }
-    cairo_region_t *nothing = cairo_region_create();
-    gdk_window_input_shape_combine_region(g->child, nothing, 0, 0);
-    cairo_region_destroy(nothing);
+    g->told = TRUE;
+    if (!g->child) {
+        g->child = gdk_window_new(parent, &at, 0);
+        if (!g->child || !gdk_window_ensure_native(g->child)) {
+            gpu_reply(id, 0, "nowindow");
+            g_free(id);
+            return G_SOURCE_REMOVE;
+        }
+        cairo_region_t *nothing = cairo_region_create();
+        gdk_window_input_shape_combine_region(g->child, nothing, 0, 0);
+        cairo_region_destroy(nothing);
+        if (back >= 0) back_window(g->child);
+    } else if (gdk_window_get_parent(g->child) != parent) gdk_window_reparent(g->child, parent, 0, 0); /* it was set aside */
     gpu_place(g, cv);
     gdk_window_show(g->child);
     gdk_display_sync(gdk_display_get_default());
@@ -2232,6 +2279,12 @@ static void gpu_attach(const JVal *obj) {
     g->w = w; g->h = h; g->stride = stride;
     g->scale = jnum(obj, "scale") > 0 ? jnum(obj, "scale") : 1;
     g->want = -1;
+    /* A view that comes back at another size keeps its window, and with it the picture (ADR 1902). */
+    Gpu *old = gpu_of(id);
+    if (old) {
+        g->child = old->child;
+        old->child = NULL;
+    }
     if (!gpus) gpus = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, (GDestroyNotify)gpu_free);
     g_hash_table_replace(gpus, g->id, g);
     GtkWidget *cv = g_hash_table_lookup(by_id, id);
@@ -2342,9 +2395,12 @@ static void gpu_asked(const JVal *obj) {
     gpu_due(g->id);
 }
 
-/* `{"t":"viewoff","id":I}` (std.gfx3d.35, std.gfx3d.37): takes away what lies under the canvas's ops. */
+/* `{"t":"viewoff","id":I}` (std.gfx3d.35, std.gfx3d.37): takes away what lies under the canvas's ops. With
+ * `"keep":true` the view comes back at another size: its picture stays until the lines that follow
+ * replace it (ADR 1902). */
 static void view_off(const JVal *obj) {
     const char *id = jstr(obj, "id");
+    if (jflag(obj, "keep")) return;
     if (gpus) g_hash_table_remove(gpus, id);
     Surf *m = g_hash_table_lookup(surfs, id);
     if (m) {
@@ -3041,6 +3097,10 @@ static void handle_line(const char *line) {
             if (!size_from_env && zw >= 320 && zh >= 200 && zw <= 16384 && zh <= 16384) gtk_window_resize(GTK_WINDOW(window), zw, zh);
         }
         set_least(jget(obj, "min"));
+        {
+            JVal *b = jget(obj, "background");
+            set_back(b && b->kind == J_NUM ? (int)b->num & 0xffffff : -1);
+        }
         set_fullscreen(jflag(obj, "fullscreen"));
         Node *tree = decode_node(jget(obj, "tree"));
         show_view(title && title->kind == J_STR && *title->str ? title->str : app_name ? app_name : "AIL", jstr(obj, "focus"), tree, jflag(obj, "edge"));
@@ -3100,6 +3160,7 @@ static void show_window(gboolean want_csd) {
     window_shown = TRUE;
     if (want_csd) use_csd();
     gtk_widget_show(window);
+    if (back >= 0) back_top();
 }
 static gboolean show_late(gpointer d) { (void)d; show_window(FALSE); return G_SOURCE_REMOVE; }
 
@@ -3152,6 +3213,7 @@ int main(int argc, char **argv) {
         else fprintf(stderr, "AIL App Host: AIL_APP_SIZE must be WIDTHxHEIGHT, at least 320x200; using 1000x720\n");
     }
     gtk_window_set_default_size(GTK_WINDOW(window), win_w, win_h);
+    gtk_style_context_add_class(gtk_widget_get_style_context(window), "ail-app");
     const char *icon = g_getenv("AIL_APP_ICON"); /* a PNG; run.sh sets it for Garlic */
     if (icon && *icon) {
         /* X11 takes no icon that does not fit one request, so a large picture is shrunk first. */

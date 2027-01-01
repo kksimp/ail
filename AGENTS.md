@@ -9,7 +9,7 @@ discovers it.
 
 **AIL** (AI-First Language, pronounced "ale", by **Voltare**) is a native,
 garbage-collected, memory-safe systems programming language designed so that
-humans and AI agents are both first-class programmers. Source files use `.ail`.
+AI agents and humans are both first-class programmers. Source files use `.ail`.
 The CLI is `ail` (`ail build`, `ail run`, `ail test`, `ail fmt`, `ail check`).
 
 The project is in **Stage 2: native self-hosting**. The Rust bootstrap and its
@@ -41,14 +41,15 @@ Per [ADR 0028](docs/decisions/0028-git-workflow.md):
   (`build`), runs the suites as N shards in N cloud containers (`shard I`), and `merge` gives the verdict. Same suites as `mac-gate.sh`.
 - **Seeds:** `tools/release/seed.sh TAG --voltare` on the Mac cuts a seed from `main`
   (fixed point checked) and uploads it to `seeds.voltare.us/ail/TAG/` (a Cloudflare R2
-  bucket, credentials in the Mac Keychain only). Pins in `tools/release/seeds.sha256` and
+  bucket, credentials in the Mac Keychain only). TAG is the release's (`v0.3.1`); a dated seed is for between
+  releases ([ADR 1904](docs/decisions/1904-a-release-is-its-own-seed.md)). Pins in `tools/release/seeds.sha256` and
   `SEED_TAG` change only through a pin commit via the integrator. `fetch-seed` tries the
   mirror, then the GitHub release, and always checks the pinned hash. The designer's
   standing approval covers seeds from `main` after green batches that add language
   features; tagged releases and GitHub releases still need his OK.
 - **Windows release rule ([ADR 0925](docs/decisions/0925-windows-release-gate.md)):**
   before every release (published seed or tag) the full gate must be green on
-  ail-win: `tools\gate\win-gate.ps1` runs the suites of `tools/gate/suites.txt`,
+  ail-win or Evas-PC: `tools\gate\win-gate.ps1` runs the suites of `tools/gate/suites.txt`,
   the same list as the Mac and Linux gate, built with the tree's own stage-2
   compiler, and `tools\self-host\run.ps1` must reach the fixed point.
 - **Merging ([ADR 0109](docs/decisions/0109-merge-via-pull-requests.md)):** when
@@ -149,7 +150,7 @@ Style:
 
 ## Repository layout
 
-This repository is the language only. Every app lives in its own repository and project (AGPL-3.0, private): [garlic](https://github.com/kksimp/garlic) (browser), [garlic-press](https://github.com/kksimp/garlic-press) (PDF viewer), [ail-edit](https://github.com/kksimp/ail-edit) (code editor), [clove](https://github.com/kksimp/clove) (compressor), [Husk](https://github.com/kksimp/Husk) (Mac disk analyzer), [Gridrun](https://github.com/kksimp/Gridrun) (game) and [ail-kernel](https://github.com/kksimp/ail-kernel) (kernel proof of concept). Each pins an ail commit in `.ail-version`. This repo does not test them, and app bugs and features are filed there; a missing language or std feature is filed here.
+This repository is the language only. Every app lives in its own repository and project (AGPL-3.0): [garlic](https://github.com/kksimp/garlic) (browser), [garlic-press](https://github.com/kksimp/garlic-press) (PDF viewer), [ail-edit](https://github.com/kksimp/ail-edit) (code editor), [clove](https://github.com/kksimp/clove) (compressor), [Husk](https://github.com/kksimp/Husk) (Mac disk analyzer) and [ail-kernel](https://github.com/kksimp/ail-kernel) (kernel proof of concept). Each pins an ail commit in `.ail-version`. This repo does not test them, and app bugs and features are filed there; a missing language or std feature is filed here.
 
 ```
 AGENTS.md                 this file
@@ -171,10 +172,12 @@ docs/
   design/                 non-normative design notes, research, and constraints
 ail                       command-line entry point; builds the native CLI from the published seed (ADR 0855)
 ail.ps1                   the same entry point for Windows
+install.sh, install.ps1   install the ready-built release with one command (ADR 1898)
 compiler/                 the front end, checker and native backend written in AIL (ADR 0022)
 examples/                 example programs; NAME.out holds the expected output
 corpus/                   the public corpus: programs with Python twins and expected output, in sets; the mistakes pairs (ADR 1174)
 tools/
+  release/package.sh       the release's ready-built archives and SHA256SUMS (ADR 1898); test-install.sh and .ps1 test the installers
   gate/mac-gate.sh         the Mac gate; prints only failures (ADR 0842)
   gate/win-gate.ps1        the same gate on Windows (ADR 0925)
   gate/suites.txt          the suites both gates run, one per line
@@ -189,7 +192,7 @@ tools/
   check-doc-links.py      checks that relative links in the Markdown docs resolve
   check-grammar.py        checks docs/spec/grammar.ebnf accepts every .ail file that compiles (ADR 1108)
   guide/                  gen-grammar.py: copies grammar.ebnf into compiler/guide, the stable library a model runner links to ask what may follow (ADR 1472)
-  check-msl.py            type-checks the Metal source of std.gfx3d with clang, for machines with no Metal compiler
+  check-msl.py            type-checks the Metal source of std.gfx3d with clang, for machines with no Metal compiler; checks the lists of effects (ADR 1896)
   check-doc-snippets.py   runs `ail check` on every `ail` and `ail fragment` block in the docs, outside `docs/spec/`
   card-spec-audit.py      audits the std functions against the spec (ADR 0698)
   card-wording-audit.py   checks the language card's calls against the spec (ADR 0698)

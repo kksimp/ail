@@ -118,6 +118,30 @@ fn simd_breaks(stmts List[ast.Stmt]) bool
             _ => continue
     false
 
+## Whether `stmts` have a `break` or a `continue` at any depth.
+fn simd_jumps(stmts List[ast.Stmt]) bool
+    for s in stmts
+        match s
+            Break(_, _) | Continue(_, _) => return true
+            While(_, b, _) =>
+                if simd_jumps(b)
+                    return true
+            For(_, _, _, _, _, b, _) =>
+                if simd_jumps(b)
+                    return true
+            Eval(e) =>
+                match e
+                    If(branches, els, _, _) =>
+                        for br in branches
+                            if simd_jumps(br.body)
+                                return true
+                        if e2 := els
+                            if simd_jumps(e2)
+                                return true
+                    _ => continue
+            _ => continue
+    false
+
 ## Whether `stmts` assign to the name `x` anywhere.
 fn simd_assigns(x str, stmts List[ast.Stmt]) bool
     for s in stmts
@@ -257,6 +281,7 @@ fn simd_kernel(
     var str,
     types Map[str, str],
     decls Map[str, Map[str, str]],
+    syms Map[str, str],
     body List[ast.Stmt],
 ) Kernel?
     if (env.get("AIL_GPU_SIMD") else "") == "0"
@@ -266,6 +291,7 @@ fn simd_kernel(
         return none
     ret := f.ret else return none
     mut em := new_em(var, types, decls)
+    em.syms = syms
     n := body.len()
     # The one-thread form, for groups whose rows are short.
     narrow := em.block(body[0..n - 1], 1)
@@ -290,6 +316,12 @@ fn simd_kernel(
     for c in sh.counters
         vary.add(c)
     simd_declared(sh.body, mut vary)
+    # The ends of the range are read once, and a counter's step counts whole turns only.
+    for c in sh.counters
+        if not simd_assigns(c, sh.body)
+            continue
+        if simd_words("{lo} {hi}").contains(c) or simd_jumps(sh.body)
+            return none
     mut sets := List[str]()
     mut saves := List[str]()
     for c in sh.counters

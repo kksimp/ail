@@ -14,7 +14,8 @@ Chapter key: `mod`
 module. Every top-level name declared in any of its files is visible in all of
 them without import. Duplicate top-level names within a module are a
 compile-time error, and so is an item of any module with the name of a prelude
-type or trait. *(ADR 0097, ADR 1868)*
+type or trait. A file whose name starts with `.` is part of no module; it is read
+only when a command names it. *(ADR 0097, ADR 1868, ADR 1906)*
 
 ```ail pkg=dupes tool=check,DIR status=2 expect=mod.unit.1 rules=mod.unit.1
 ```
@@ -92,6 +93,11 @@ method are taken. *(ADR 1868)*
 
 ```ail pkg=one_answer_errors tool=check,DIR status=2 expect=ct.derive.4 rules=mod.unit.7
 ```
+
+**mod.unit.8** — A program has at most 65,535 files, code that a derive
+generator wrote for an `impl` (`ct.derive.2`) and package manifests together,
+the standard modules it uses included. A file has at most 1,048,575 lines and
+67,108,863 bytes. Past any of these the error says so, and nothing is built. *(ADR 1897)*
 
 ```ail pkg=one_answer_items tool=check,DIR status=2 expect=MyDrop rules=mod.unit.1,mod.unit.7
 ```
@@ -329,7 +335,7 @@ and prints `locked NAME COMMIT` for each git dependency. Naming a dependency
 that no manifest of the program declares with `git` is an error.
 *(ADR 0357)*
 
-**mod.pkg.10** — A manifest may hold one line `ail MAJOR.MINOR` (`ail 0.2`),
+**mod.pkg.10** — A manifest may hold one line `ail MAJOR.MINOR` (`ail 0.3`),
 before or after `package`, naming the language version its sources are
 written for. `ail new` writes it. Without the line, and for a single file with
 no manifest, the version is the compiler's own, so only the line makes a tree
@@ -337,8 +343,9 @@ declare one. Anything but two numbers separated by `.`, a missing version and
 a second `ail` line are compile-time errors at the line. A tree whose version
 is lower than the compiler's is accepted and prints nothing; a 0.1 program
 that names a type `Add`, `Sub`, `Mul`, `Div`, `Rem` or `Neg`, or reads
-`BigInt.cmp` as an `int`, needs a change (`mod.unit.1`, `std.bigint.4`).
-*(ADR 1084, ADR 1171)*
+`BigInt.cmp` as an `int`, needs a change (`mod.unit.1`, `std.bigint.4`), and so
+does a 0.1 or 0.2 program with a module that names an item like a prelude trait
+or type (`mod.unit.7`). *(ADR 1084, ADR 1171, ADR 1899)*
 
 ```ail pkg=version_ok tool=run,DIR expect=ok rules=mod.pkg.10
 ```
@@ -359,14 +366,14 @@ saying to update the toolchain. *(ADR 1084)*
 
 **mod.pkg.12** — `ail fix --migrate [DIR]` reads the language version of the
 tree at `DIR` (the current directory by default, as `mod.pkg.10`) and brings it
-up to the compiler's version, one release step at a time. The step from 0.1 to 0.2 only rewrites the
-`ail` line and prints `migrated 0.1 to 0.2`; a
+up to the compiler's version, one release step at a time. From 0.1 and from 0.2 it only rewrites the
+`ail` line and prints, say, `migrated 0.2 to 0.3`; a
 tree already at the compiler's version prints `nothing to migrate from VERSION`.
 Both exit 0; a version newer than the compiler's is `mod.pkg.11` with exit
 status 2. `ail doctor` shows the version of the project in the current
-directory. *(ADR 1084)*
+directory. *(ADR 1084, ADR 1899)*
 
-```ail pkg=version_ok tool=fix,--migrate,DIR expect=0.2 rules=mod.pkg.12
+```ail pkg=version_ok tool=fix,--migrate,DIR expect=0.3 rules=mod.pkg.12
 ```
 
 **mod.pkg.13** — `gc low-pause` or `gc default` on the root `package` line chooses the

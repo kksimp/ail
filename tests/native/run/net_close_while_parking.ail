@@ -1,0 +1,34 @@
+# A task that talks on a connection learns at once when another task closes it (std.net.12, conc.task.13), also when
+# the close comes as the read is about to wait (#3547): no wait ends only at the time limit. Before the repair about
+# 1 close in 300 was missed.
+fn talk(c net.Conn, slow Atomic[int])
+    while true
+        c.write("x\n") else return
+        line := c.read_line() else e
+            if e.kind == net.NetKind.TimedOut
+                slow.add(1)
+            return
+        if line == none
+            return
+
+fn main() ! net.NetError | Trapped
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    slow := Atomic(0)
+    for _ in 0..3000
+        a := net.connect("127.0.0.1", port)?
+        b := l.accept()?
+        a.set_timeout(500)
+        b.set_timeout(500)
+        g := TaskGroup()
+        g.add(spawn talk(a, slow))
+        g.add(spawn talk(b, slow))
+        x := time.mono_ns()
+        while time.mono_ns() - x < 60000
+            continue
+        b.close()
+        g.wait_all()?
+        a.close()
+        if slow.load() > 0
+            break
+    print("waits that ended only at the time limit: {slow.load()}")

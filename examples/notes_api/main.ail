@@ -1,0 +1,97 @@
+## A small web service: a JSON API for notes, with its routes, its shared state
+## and its tests in one file.
+##   ./ail run examples/notes_api          # serve, call itself, print, stop
+##   ./ail run examples/notes_api serve    # stay up on http://127.0.0.1:8080
+use std.net
+use std.net.http
+
+struct Note
+    id int
+    text str
+    done bool = false
+
+impl ToJson for Note
+
+struct Store
+    notes List[Note] = []
+    next_id int = 1
+
+fn Store.add(mut self, text str) Note
+    note := Note(id: self.next_id, text: text)
+    self.next_id += 1
+    self.notes.push(note)
+    note
+
+fn Store.finish(mut self, id int) Note?
+    for i in 0..self.notes.len()
+        if self.notes[i].id == id
+            self.notes[i].done = true
+            return self.notes[i]
+    none
+
+## `GET /notes`
+fn list(db Mutex[Store]) net.Response
+    http.json(200, db.get().notes.to_json())
+
+## `POST /notes` with the note's text as the body.
+fn create(req http.Req, db Mutex[Store]) net.Response
+    text := req.body.trim()
+    if text == ""
+        return http.text(400, "a note needs some text")
+    mut body := Json.Null
+    with db as mut store
+        body = store.add(text).to_json()
+    http.json(201, body)
+
+## `POST /notes/:id/done`
+fn done(req http.Req, db Mutex[Store]) net.Response
+    id := (req.param("id") else "").to_int() else
+        return http.text(400, "the id must be a number")
+    mut found := Json.Null
+    with db as mut store
+        if note := store.finish(id)
+            found = note.to_json()
+    if found == Json.Null
+        return http.not_found()
+    http.json(200, found)
+
+fn routes(db Mutex[Store]) http.Router
+    mut r := http.router()
+    r.get("/notes", |req| list(db))
+    r.post("/notes", |req| create(req, db))
+    r.post("/notes/:id/done", |req| done(req, db))
+    r
+
+fn serve(r http.Router, server net.Server) ! Trapped
+    r.run(server)?
+
+## Sends a few requests to the running service and prints what comes back.
+fn demo(base str) !
+    for text in ["buy milk", "write the report", ""]
+        reply := net.post("{base}/notes", text, "text/plain")?
+        print("POST /notes {reply.status} {reply.body}")
+    for id in [1, 9]
+        reply := net.post("{base}/notes/{id}/done", "", "text/plain")?
+        print("POST /notes/{id}/done {reply.status} {reply.body}")
+    reply := net.get("{base}/notes")?
+    print("GET /notes {reply.status} {reply.body}")
+
+fn main() !
+    stay_up := env.args().contains("serve")
+    server := net.serve(if stay_up then "127.0.0.1:8080" else "127.0.0.1:0")?
+    db := Mutex(Store())
+    task := spawn serve(routes(db), server)
+    if stay_up
+        print("serving on http://{server.addr()}  (Ctrl-C stops it)")
+        print("try: curl -d 'buy milk' http://{server.addr()}/notes")
+    else
+        demo("http://{server.addr()}")?
+        server.close()
+    task.wait()?
+
+@test fn numbers_and_finishes_notes()
+    mut store := Store()
+    store.add("a")
+    store.add("b")
+    assert(store.finish(2)?.done)
+    assert(store.finish(3) == none)

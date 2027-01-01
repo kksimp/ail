@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Rebuild https://seeds.voltare.us/ail/index.json: every published seed tag with its manifest, newest first.
+# Rebuild https://seeds.voltare.us/ail/index.json: every published seed with its manifest: the releases' (v0.3.1), newest first,
+# then the dated ones between releases, newest first (ADR 1904).
 #   tools/release/seed-index.sh
 # seed-publish.sh runs this after each publish, so the download page on voltare.us lists a new seed with no site
 # redeploy. Run it by hand once to create the first index. It reads ail/TAG/manifest.json for every tag in the bucket;
@@ -17,15 +18,17 @@ acct="${R2_ACCOUNT_ID:-$(kc account-id)}"; key="${R2_ACCESS_KEY_ID:-$(kc access-
 ep="${R2_ENDPOINT:-https://$acct.r2.cloudflarestorage.com}/$bucket"
 s3() { curl -fsS --aws-sigv4 "aws:amz:auto:s3" --user "$key:$secret" "$@"; }
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-# Tags, newest first. Tag names start with the date, so a reverse sort puts 2026.10.25b before 2026.10.25.
-s3 "$ep?list-type=2&prefix=ail/seed-&delimiter=/" > "$tmp/list.xml"
-tags="$(grep -o '<Prefix>ail/seed-[^<]*</Prefix>' "$tmp/list.xml" | sed 's#<Prefix>ail/##;s#/</Prefix>##' | grep -E '^seed-[0-9][A-Za-z0-9._-]*$' | LC_ALL=C sort -r)"
-[ -n "$tags" ] || { echo "seed-index: no seed tags found in $bucket" >&2; exit 1; }
+# A dated tag starts with the date, so a reverse sort puts 2026.10.25b before 2026.10.25. Version parts sort as numbers.
+s3 "$ep?list-type=2&prefix=ail/&delimiter=/" > "$tmp/list.xml"
+grep -o '<Prefix>ail/[^<]*/</Prefix>' "$tmp/list.xml" | sed 's#<Prefix>ail/##;s#/</Prefix>##' > "$tmp/all" || true
+tags="$(grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' "$tmp/all" | cut -c2- | sort -t. -k1,1nr -k2,2nr -k3,3nr | sed 's/^/v/' || true)
+$(grep -E '^seed-[0-9][A-Za-z0-9._-]*$' "$tmp/all" | sort -r || true)"
+[ -n "$(printf '%s' "$tags" | tr -d '\n')" ] || { echo "seed-index: no seed tags found in $bucket" >&2; exit 1; }
 {
     printf '{"updated":"%s","seeds":[' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     sep=""
     for t in $tags; do
-        [[ "$t" < "$floor" ]] && continue
+        case "$t" in seed-*) if [[ "$t" < "$floor" ]]; then continue; fi ;; esac
         if m="$(curl -fsSL "$host/ail/$t/manifest.json" 2>/dev/null)" && [ -n "$m" ]; then
             printf '%s%s' "$sep" "$(printf '%s' "$m" | tr -d '\n')"; sep=","
         else

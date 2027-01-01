@@ -108,7 +108,8 @@ fn is_member(id str) bool
 fn Snap.texts_by_id(self, members bool) Map[str, str]
     mut out := Map[str, str]()
     for d in self.decls
-        if (if members then not is_member(d.1) else not is_top_decl(d.1)) or d.0.line >= 1073741824
+        if (if members then not is_member(d.1) else not is_top_decl(d.1))
+            or d.0.line >= ast.PRELUDE_LINE
             continue
         mut at := -1
         for i in 0..self.prog.files.len()
@@ -315,7 +316,7 @@ pub fn impact_between(
     mut reaches := List[(str, List[str])]()
     for i in 0..after.api.fn_ids.len()
         id := after.api.fn_ids[i]
-        if affected.contains(id) and after.prog.fns[i].pos.line < 1073741824
+        if affected.contains(id) and after.prog.fns[i].pos.line < ast.PRELUDE_LINE
             ordered.push(id)
             if n := next.get(id)
                 via.push((id, n))
@@ -333,14 +334,14 @@ pub fn impact_between(
         if was := old_fx.get(id)
             if not same_set(was, now)
                 effects.push(EffectChange(id: id, old: was, new: now))
-        elif now.len() > 0 and after.prog.fns[i].pos.line < 1073741824
+        elif now.len() > 0 and after.prog.fns[i].pos.line < ast.PRELUDE_LINE
             effects.push(EffectChange(id: id, old: [], new: now))
     mut untested := List[str]()
     for i in 0..after.api.fn_ids.len()
         id := after.api.fn_ids[i]
         if not changed.contains(id) or id == "fn:main" or after.is_test(i)
             continue
-        if after.prog.fns[i].pos.line >= 1073741824
+        if after.prog.fns[i].pos.line >= ast.PRELUDE_LINE
             continue
         if not reaches_test(id, users, test_ids)
             untested.push(id)

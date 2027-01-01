@@ -1,0 +1,170 @@
+# A `mut` argument and a `mut self` receiver are the place itself (expr.call.3, own.param.2, own.val.1): its indexes are
+# evaluated once, in their turn, and it is reached after the arguments that follow. Expected output: a Python twin in which
+# each place is a container and a key.
+
+enum Lamp
+    On(n int)
+    Off
+
+fn Lamp.up(mut self, k int)
+    self = match self
+        On(n) => Lamp.On(n + k)
+        Off => Lamp.On(k)
+
+fn Lamp.reset(mut self) int
+    self = Lamp.On(100)
+    5
+
+struct Box
+    lamp Lamp
+    o int?
+    s str
+
+struct A
+    xs List[int]
+    rows List[List[int]]
+    i int
+
+struct C
+    a A
+
+fn A.next(mut self) int
+    self.i += 1
+    self.i - 1
+
+fn A.up(mut self) int
+    self.i += 10
+    self.xs[0] += 10
+    5
+
+fn up(c ref C) int
+    c.a.up()
+
+fn reset(c ref C) int
+    c.a = A(xs: [50, 51], rows: [[50], [51]], i: 50)
+    5
+
+fn next(c ref C) int
+    c.a.i += 1
+    c.a.i - 1
+
+fn a3() A
+    A(xs: [1, 2, 3], rows: [[1], [2], [3]], i: 0)
+
+fn one(mut n int) int
+    n += 1
+    n - 1
+
+fn bump(mut x int, k int)
+    x += k
+
+fn both(mut i int, mut x int)
+    i += 1
+    x += 100
+
+fn grow(mut x List[int], k int)
+    x.push(k)
+
+fn put[T](mut x T, y T)
+    x = y
+
+fn add_to[T](mut x List[T], y T)
+    x.push(y)
+
+fn set(mut o int?)
+    o = 9
+
+fn mark(mut s str)
+    s = "{s}!"
+
+struct Pile[T]
+    v List[T]
+    n int
+
+fn Pile.take(mut self, mut x int, k int)
+    x += k
+    self.n += 1
+
+struct H
+    g Pile[int]
+    k int
+
+fn H.go(mut self) int
+    self.k += 1
+    self.k
+
+fn H.give(mut self, mut xs List[int], k int)
+    xs.push(k)
+    self.k += 100
+
+fn main()
+    print("one evaluation")
+    mut a := a3()
+    mut n := 0
+    bump(mut a.xs[one(mut n)], 100)
+    print("{a.xs} {n}")
+    grow(mut a.rows[one(mut n)], 7)
+    print("{a.rows} {n}")
+    put(mut a.xs[one(mut n)], 50)
+    print("{a.xs} {n}")
+    put(mut a.rows[one(mut n) - 3], [9])
+    print("{a.rows} {n}")
+    put(mut a.rows[one(mut n) - 4][one(mut n) - 5], 8)
+    print("{a.rows} {n}")
+    mut i := 0
+    both(mut i, mut a.xs[i])
+    print("{a.xs} {i}")
+    mut m := {"0": 1, "1": 2}
+    n = 0
+    put(mut m["{one(mut n)}"], 30)
+    bump(mut m["{one(mut n)}"], 30)
+    print("{m} {n}")
+    mut bs := [Box(lamp: Lamp.Off, o: none, s: "{k}") for k in 0..3]
+    n = 0
+    bs[one(mut n)].lamp.up(3)
+    set(mut bs[one(mut n)].o)
+    mark(mut bs[one(mut n)].s)
+    print("{bs} {n}")
+    mut es := [Lamp.Off, Lamp.Off, Lamp.Off]
+    n = 0
+    es[one(mut n)].up(one(mut n))
+    print("{es} {n}")
+    bump(mut a.xs[a.next()], 1)
+    grow(mut a.rows[a.next()], 1)
+    print("{a.xs} {a.rows} {a.i}")
+    c := ref C(a: a3())
+    bump(mut c.a.xs[next(c)], 100)
+    grow(mut c.a.rows[next(c)], 7)
+    print("{c.a}")
+
+    print("after the other arguments")
+    a = a3()
+    bump(mut a.i, a.up())
+    print(a)
+    bump(mut a.xs[0], a.up())
+    print(a)
+    n = 1
+    bump(mut n, one(mut n))
+    print(n)
+    c.a = a3()
+    bump(mut c.a.i, up(c))
+    print(c.a)
+    bump(mut c.a.xs[0], reset(c))
+    print(c.a)
+    c.a = a3()
+    grow(mut c.a.xs, reset(c))
+    print(c.a)
+    c.a = a3()
+    add_to(mut c.a.xs, reset(c))
+    add_to(mut c.a.rows[next(c) - 50], reset(c))
+    print(c.a)
+    mut e := Lamp.Off
+    e.up(e.reset())
+    es[2].up(es[2].reset())
+    print("{e} {es}")
+    mut h := H(g: Pile(v: [1, 2, 3], n: 0), k: 0)
+    h.g.take(mut h.k, h.go())
+    print("{h.g.n} {h.k}")
+    mut ys := [0]
+    h.give(mut ys, h.go())
+    print("{ys} {h.k}")

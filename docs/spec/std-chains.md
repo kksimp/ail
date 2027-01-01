@@ -56,7 +56,8 @@ millimetre. *(ADR 1803)*
 are; what is left of `dt` is kept for the next call. One call takes at most
 `chains.STEPS_MOST` (4) steps, and time beyond them is dropped. What `set`
 gave is spread over a call's steps, from where it was the frame before to
-where it is now. So a garment moves alike at 30 and at 60 frames a second, to
+where it is now. With more than 120 frames a second some calls take no step, and
+the next step has what all the frames since gave. So a garment moves alike at 30 and at 60 frames a second, to
 a centimetre after a second of walking. *(ADR 1803)*
 
 **std.chains.6** — A body is a capsule: the two ends of its middle line, then

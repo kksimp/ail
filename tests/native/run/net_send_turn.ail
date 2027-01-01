@@ -1,7 +1,8 @@
-## conc.task.13: a small socket write lets the worker's other ready tasks go first (ADR 1516,
+## std.net.12: after `c.group_writes(true)` a small write lets the worker's other ready tasks go first (ADR 1516,
 ## amendment 2026-12-26). Every byte still arrives in order, a connection closed while a write
 ## waits its turn is `closed` and never another connection's, and tasks that write to each other
-## without end hold back neither a reader nor a sleeper.
+## without end hold back neither a reader nor a sleeper, nor does one that writes in a loop.
+use std.hash
 use std.net
 use std.task
 use std.time
@@ -10,6 +11,7 @@ CONNS := 60
 ROUNDS := 50
 
 fn echo(c net.Conn)
+    c.group_writes(true)
     while true
         line := c.read_line() else return
         text := line else return
@@ -24,6 +26,7 @@ fn serve(l net.Listener, n int) !
 
 fn ask(port int, id int) int
     c := net.connect("127.0.0.1", port) else return -1
+    c.group_writes(true)
     mut good := 0
     for i in 0..ROUNDS
         c.write("{id} {i}\n") else return -2
@@ -45,6 +48,7 @@ fn echoes() !
 
 ## Writes a line, reads the answer, and again, until the connection closes.
 fn talk(c net.Conn)
+    c.group_writes(true)
     while true
         c.write("old\n") else return
         line := c.read_line() else return
@@ -53,6 +57,7 @@ fn talk(c net.Conn)
 
 ## Answers each line after 1 ms of work, in which the other tasks of its worker wait.
 fn work(c net.Conn)
+    c.group_writes(true)
     while true
         line := c.read_line() else return
         if line == none
@@ -126,6 +131,7 @@ fn closing() !
     print("bytes on another connection: {bad}")
 
 fn ping(c net.Conn, stop Atomic[bool])
+    c.group_writes(true)
     while not stop.load()
         c.write("x\n") else return
         _ := c.read_line() else return
@@ -148,10 +154,71 @@ fn busy() !
     g.wait_all() else return
     s.wait()?
 
+## Once a line has come, work a little and write one line.
+fn single(c net.Conn, data bytes, waiting Atomic[int])
+    c.group_writes(true)
+    _ := c.read_line() else return
+    if hash.sha256(data) == ""
+        return
+    waiting.add(1)
+    c.write("x\n") else return
+    waiting.add(-1)
+
+## Once a line has come, write lines in a loop for 300 ms, then give how many of the others'
+## writes were still waiting.
+fn stream(c net.Conn, data bytes, waiting Atomic[int]) int
+    c.group_writes(true)
+    _ := c.read_line() else return -1
+    began := time.mono_ns()
+    while time.since_ms(began) < 300
+        if hash.sha256(data) == ""
+            return -2
+        c.write("s\n") else return -3
+    waiting.load()
+
+fn drain(c net.Conn)
+    while true
+        line := c.read_line() else return
+        if line == none
+            return
+
+## One task writes in a loop among 100 that write once: none of them waits for it to end.
+fn looping() !
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    waiting := Atomic(0)
+    data := bytes.zeros(16384)
+    mut far := List[net.Conn]()
+    mut near := List[net.Conn]()
+    for _ in 0..101
+        far.push(net.connect("127.0.0.1", port)?)
+        near.push(l.accept()?)
+    g := TaskGroup()
+    for i in 0..50
+        g.add(spawn single(near[i], data, waiting))
+    s := spawn stream(near[100], data, waiting)
+    for i in 50..100
+        g.add(spawn single(near[i], data, waiting))
+    time.sleep_ms(20)
+    for i in 0..50
+        far[i].write("go\n")?
+    far[100].write("go\n")?
+    for i in 50..100
+        far[i].write("go\n")?
+    d := spawn drain(far[100])
+    print("waiting beside a loop of writes: {s.wait()?}")
+    g.wait_all()?
+    for c in near
+        c.close()
+    d.wait()?
+    for c in far
+        c.close()
+
 fn main() !
     task.set_threads(1)
     closing()?
     busy()?
+    looping()?
     task.set_threads(4)
     echoes()?
     print("done")

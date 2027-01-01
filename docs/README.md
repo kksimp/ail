@@ -17,7 +17,7 @@ Documents are written for people and for AI agents. They follow the usual order 
 | Document | What it's for |
 |---|---|
 | [how-to.md](how-to.md) | Checked answers to common tasks; `ail ask how WORDS` searches them |
-| [quick-reference.md](quick-reference.md) | AIL on one page, for people and AI agents writing programs (non-normative) |
+| [quick-reference.md](quick-reference.md) | AIL on one page, for AI agents and people writing programs (non-normative) |
 | [vision.md](vision.md) | Identity, goals, and design philosophy |
 
 ## Language reference
@@ -135,7 +135,7 @@ Design notes:
   where AIL's tokens go per construct against Python, and the round-3 changes.
 
 Tools:
-- Apps (Garlic, Garlic Press, ail-edit, Clove, Husk, Gridrun, ail-kernel) live in their own repositories: see the repository layout in AGENTS.md.
+- Apps (Garlic, Garlic Press, ail-edit, Clove, Husk, ail-kernel) live in their own repositories: see the repository layout in AGENTS.md.
 - [tools/perfbench/](../tools/perfbench/run.sh): drag-race programs (AIL, C and
   Python twins). Run `tools/perfbench/run.sh [RUNS]`; the older interpreter
   results are history in

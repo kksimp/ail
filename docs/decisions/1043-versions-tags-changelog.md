@@ -1,6 +1,6 @@
 # 1043. Pre-1.0 versions, release tags and the changelog
 
-- **Status:** Accepted
+- **Status:** Accepted (a release's seed has the release's name: [ADR 1904](1904-a-release-is-its-own-seed.md))
 - **Date:** 2026-11-09
 - **Decided by:** AI (delegated, ADR 0076). Tagging `v0.1.0` needs the designer's own OK.
 - **Topic:** 23 — Compiler architecture

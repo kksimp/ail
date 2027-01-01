@@ -117,9 +117,11 @@ struct Gen
     a Asm
     ## What the function needs from the image and the module, without a copy
     ## of either per function: the sites (shared), the globals' size, and the
-    ## requests `gen_func` replays on the image afterwards, in order.
+    ## requests `place_func` replays on the image afterwards, in order.
     sites ref codegen.Sites
     nglobals int
+    ## `AIL_OPT_OFF`.
+    off List[str]
     calls List[codegen.CallRow]
     imports List[str]
     f mir.Func
@@ -161,7 +163,7 @@ pub fn generate(mut m mir.Module, os int) codegen.Image
     img.globals = m.globals_used()
     for i in 0..m.strs.len()
         codegen.add_str(mut img, "d:s{i}", m.strs[i])
-    sites := ref codegen.Sites(list: m.sites)
+    sites := ref codegen.Sites(list: m.sites, takes: codegen.takes_params(m))
     mut a := new_asm()
     # The entry: pass argc and argv to `rt.init`, run `main`, exit 0. The
     # stack is 16-byte aligned on entry. Linux leaves argc at `sp` and argv
@@ -183,14 +185,24 @@ pub fn generate(mut m mir.Module, os int) codegen.Image
         a.brk()
     add_code(mut img, a, "")
     mut late := mir.take_late(mut m)
-    for i in 0..m.funcs.len()
-        late.finish(mut m, i)
-        codegen.add_sites(sites, m)
-        if is_kernel(m.funcs[i].name)
-            gen_kernel(mut img, m.funcs[i].name)
-        else
-            gen_func(mut img, m, sites, m.funcs[i], os)
-        m.funcs[i] = codegen.emitted(m.funcs[i])
+    globals := img.globals
+    off := mir.opts_off()
+    mut i := 0
+    while i < m.funcs.len()
+        to := m.funcs.len().min(i + GEN_BATCH)
+        for k in i..to
+            late.finish(mut m, k)
+            codegen.add_sites(sites, m)
+            # Only a function that asks for the target changes here. The passes that follow it read
+            # `AIL_OPT_OFF`, which the parallel part below may not.
+            m.funcs[k] = mir.fold_target(m.funcs[k], os)
+        # A function's code depends on no other's, so a batch is made on all cores and placed in order (conc.par.1).
+        pieces := [emit_func(m, sites, globals, off, k, os) par for k in i..to]
+        for piece in pieces
+            place_func(mut img, m, sites, piece)
+        for k in i..to
+            m.funcs[k] = codegen.emitted(m.funcs[k])
+        i = to
     codegen.add_call_table(mut img, m)
     mir.build_phase("code generated")
     img
@@ -203,10 +215,29 @@ fn add_code(mut img codegen.Image, a Asm, name str)
     for fx in a.fixups
         img.relocs.push(codegen.Reloc(at: fx.at + base, kind: fx.kind, sym: fx.sym, tail: 0))
 
-fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir.Func, os int)
-    ft := mir.fold_target(f0, os)
+## How many functions are finished, then generated at once: the MIR of a batch is alive together.
+GEN_BATCH := 256
+
+## One function's code before it has a place in the image.
+struct Piece
+    name str
+    kernel bool
+    a Asm
+    imports List[str]
+    stubs List[Stub]
+    calls List[codegen.CallRow]
+
+## The code of function `k` of `m`, or only its name when it is a kernel (`place_func` adds that).
+fn emit_func(m mir.Module, sites ref codegen.Sites, globals int, off List[str], k int, os int) Piece
+    name := m.funcs[k].name
+    if is_kernel(name)
+        return Piece(name: name, kernel: true, a: new_asm(), imports: [], stubs: [], calls: [])
+    emit_body(sites, globals, off, m.funcs[k], os)
+
+fn emit_body(sites ref codegen.Sites, globals int, off List[str], ft mir.Func, os int) Piece
     f := codegen.split_for_calls(codegen.split_edges(mir.split_vec4(mir.remat_branch_compares(
-        mir.hold_consts(mir.pin_consts(ft), free_masks(ft)),
+        mir.hold_consts(mir.pin_consts(ft), free_masks(ft), off),
+        off,
     ))))
     al := codegen.allocate(f, registers())
     mut remat := [mir.inst(-1, "", []) for _ in 0..f.vals.len()]
@@ -223,7 +254,8 @@ fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir
     mut g := Gen(
         a: new_asm(),
         sites: sites,
-        nglobals: img.globals,
+        nglobals: globals,
+        off: off,
         calls: [],
         imports: [],
         f: f,
@@ -261,13 +293,20 @@ fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir
     g.gen_stubs()
     g.emit_pool()
     g.a.resolve_labels()
+    Piece(name: f.name, kernel: false, a: g.a, imports: g.imports, stubs: g.stubs, calls: g.calls)
+
+## Add a function's code and what it refers to at the end of the image.
+fn place_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, g Piece)
+    if g.kernel
+        gen_kernel(mut img, g.name)
+        return
     for sym in g.imports
         codegen.import_slot(mut img, sym)
     for s in g.stubs
-        codegen.add_trap_texts(mut img, m, s.site, s.op)
+        codegen.add_trap_texts(mut img, m, sites.takes, s.site, s.op)
     for c in g.calls
         img.calls.push(codegen.CallRow(off: c.off + img.code.len(), pos: c.pos, func: c.func))
-    add_code(mut img, g.a, f.name)
+    add_code(mut img, g.a, g.name)
 
 # ---- frame ----
 
@@ -299,7 +338,7 @@ fn Gen.prologue(mut self)
     # From the top down, the order the stack grows in; `stp` reaches 504
     # bytes up.
     # The saved registers' place, at the bottom, is written next.
-    if not mir.opt_off("framezero")
+    if not self.off.contains("framezero")
         low := if self.wrap < 0 then 8 * self.saved.len() else 0
         mut k := self.frame - 16
         while k >= low
@@ -682,7 +721,7 @@ fn Gen.gen_block(mut self, b int)
     mut by_madd := Set[int]()
     mut madd_of := Map[int, int]()
     # `opt_off` reads the environment: once per block, not per instruction.
-    if not mir.opt_off("madd")
+    if not self.off.contains("madd")
         for k in 1..n
             j := self.madd_shape(blk, k)
             if j >= 0
@@ -764,7 +803,7 @@ fn Gen.switch_jump(mut self, t mir.Term)
 ## just before it, read by nothing else; 2 from that comparison with zero of
 ## the `band` before it (one `tst`); 0 from the `bool` itself.
 fn Gen.pick_shape(self, blk mir.Block, k int) int
-    if k < 1 or mir.opt_off("selfuse")
+    if k < 1 or self.off.contains("selfuse")
         return 0
     s := blk.insts[k]
     c := blk.insts[k - 1]
@@ -806,7 +845,10 @@ fn Gen.madd_shape(self, blk mir.Block, k int) int
     mut shifted := false
     for f in [m.arg(0), m.arg(1)]
         if c := self.imm(f)
-            if c >= 2 and c.bit_and(c - 1) == 0 and s.op == "add" and not mir.opt_off("addshift")
+            if c >= 2
+                and c.bit_and(c - 1) == 0
+                and s.op == "add"
+                and not self.off.contains("addshift")
                 shifted = true
             elif c == 3 or c == 5 or c == 9 or c < 2 or c.bit_and(c - 1) == 0
                 return -1
@@ -1030,7 +1072,7 @@ fn Gen.dispatch_chain(self, to int) bool
             cost := 8 * count + 4 * h.term.targets.len()
             if h.term.targets.len() > DISPATCH_ENTRIES + 1 or cost > self.dup_left
                 return false
-            return not mir.opt_off("taildup")
+            return not self.off.contains("taildup")
         if h.term.kind != "jump" or h.term.targets[0] == b
             return false
         b = h.term.targets[0]
@@ -1366,7 +1408,7 @@ fn Gen.double_checked(mut self, i mir.Inst) bool
         if self.imm(i.arg(0)) != 2
             return false
         n = i.arg(1)
-    if mir.opt_off("mul2")
+    if self.off.contains("mul2")
         return false
     r := self.gpr(n, S0)
     d := self.out_checked(i.dst, i)
@@ -1488,7 +1530,7 @@ fn Gen.mul_by_power(mut self, i mir.Inst) bool
         k = self.imm(i.arg(0))
         other = i.arg(1)
     n := k else return false
-    if (n == 3 or n == 5 or n == 9) and not mir.opt_off("mul3")
+    if (n == 3 or n == 5 or n == 9) and not self.off.contains("mul3")
         # `x * (2^s + 1)` is `x + (x << s)`: one `add` with a shifted operand.
         r := self.gpr(other, S0)
         d := self.out_gpr(i.dst, S1)

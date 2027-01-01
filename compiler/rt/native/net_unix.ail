@@ -129,13 +129,16 @@ fn net_connect_unix_within(path str, ms int, at str) int
     if ms <= 0
         return net_fail(url, "other", "a timeout is at least 1 millisecond, not {ms}", at)
     pol_fs(path, true, "net.connect_unix")
-    fd := nu_dial(path, ms)
+    mut fd := nu_dial(path, ms)
+    if fd == -111 and target() == 3 and os_access(os_cstr(OS_PATH_A, path)) == -2
+        # Winsock refuses a connect to a path with no file, too.
+        fd = -2
     if fd == NU_TIMEOUT
         return net_fail(url, "timed_out", "can't connect to {url}: connection timed out", at)
     if fd == -2
         return net_fail(url, "not_found", "can't connect to {url}: no such socket", at)
     if fd < 0
-        return net_fail(url, net_errno_kind(-fd), "can't connect to {url}", at)
+        return net_os_fail(url, -fd, "can't connect to {url}", at)
     net_count(NS_OPENED, 1)
     net_wrap(net_add(fd, NET_CONN, url, ""))
 
@@ -156,7 +159,7 @@ fn net_listen_unix(path str, at str) int
     sa := nu_sockaddr(path, lenp)
     fd := nu_socket()
     if fd < 0
-        return net_fail(url, net_errno_kind(-fd), "can't listen on {url}", at)
+        return net_os_fail(url, -fd, "can't listen on {url}", at)
     mut r := nu_bind_sys(fd, sa, load64(lenp))
     if (r == -98 or r == -48) and nu_stale(path)
         n := load64(str_addr(path))
@@ -166,21 +169,21 @@ fn net_listen_unix(path str, at str) int
         r = nu_bind_sys(fd, sa, load64(lenp))
     if r < 0
         net_sys_close(fd)
-        return net_fail(url, net_errno_kind(-r), "can't listen on {url}", at)
+        return net_os_fail(url, -r, "can't listen on {url}", at)
     r2 := net_sys_listen(fd)
     if r2 < 0
         net_sys_close(fd)
-        return net_fail(url, net_errno_kind(-r2), "can't listen on {url}", at)
+        return net_os_fail(url, -r2, "can't listen on {url}", at)
     net_wrap(net_add(fd, NET_LISTENER, "", url))
 
 ## Whether `path` is a socket nobody listens on: a socket file (never a regular
-## file) that refuses a connect. Windows never replaces a file.
+## file) that refuses a connect.
 fn nu_stale(path str) bool
-    if target() == 3
-        return false
     n := load64(str_addr(path))
     c := alloc_z(n + 8, KIND_BYTES, 1)
     copy_bytes(c, str_addr(path) + 16, n)
+    if target() == 3
+        return nu_win_stale(path, c)
     st := alloc_z(256, KIND_BYTES, 1)
     if os_stat(c, st) < 0
         return false
@@ -192,5 +195,29 @@ fn nu_stale(path str) bool
     if fd >= 0
         net_sys_close(fd)
         return false
-    # ECONNREFUSED (Linux 111, macOS 61; Winsock's maps to 111).
+    # ECONNREFUSED (Linux 111, macOS 61).
     fd == -111 or fd == -61
+
+## `nu_stale` on Windows, where a socket file is a reparse point with the tag `IO_REPARSE_TAG_AF_UNIX`. Winsock may also
+## refuse a connect to a live listener whose queue is full, so three refusals over 100 ms count, not one.
+fn nu_win_stale(path str, c int) bool
+    w := os_scratch(OS_WIN_A)
+    if not win_wide(w, WIN_PATH_UNITS, c)
+        return false
+    # WIN32_FIND_DATAW: the attributes at 0, the reparse tag at 36.
+    data := alloc_z(600, KIND_BYTES, 1)
+    f := import_call("FindFirstFileW", w, data, 0, 0)
+    if f == -1
+        return false
+    import_call("FindClose", f, 0, 0, 0)
+    if win_u32(data).bit_and(1024) == 0 or win_u32(data + 36) != 2147483683
+        return false
+    for i in 0..3
+        if i > 0
+            time_sleep_ms(50)
+        fd := nu_dial(path, 200)
+        if fd >= 0
+            net_sys_close(fd)
+        if fd != -111
+            return false
+    true

@@ -15,12 +15,13 @@ fn doctor.first_line(p str) str [fs io]
 fn doctor.windows() bool [env]
 fn doctor.os_of(target str) str  ## The OS word of a target (`aarch64-macos` is `macos`).
 fn doctor.writable(dir str) bool [fs io]  ## A directory `ail` can write to: made if it is missing, probed with a file.
-fn doctor.path_line(root str) str [env]  ## The line for a shell profile (tool.path.1): it adds the toolchain's directory, where `ail` is, to PATH.
-fn doctor.same_toolchain(found str, root str) bool [env io proc]  ## Is `found`, the first `ail` on PATH, this toolchain's? Its directory is `root` (and so is a symlink's
+fn doctor.install_bin(root str) str [fs io]  ## The installer's `DIR/bin` when `root` is a release it installed, `DIR/versions/vX.Y.Z` (ADR 1898), else "".
+fn doctor.path_line(root str) str [env fs io]  ## The line for a shell profile (tool.path.1): it adds the folder where `ail` is to PATH.
+fn doctor.same_toolchain(found str, root str) bool [env fs io proc]  ## Is `found`, the first `ail` on PATH, this toolchain's? Its directory is `root` (and so is a symlink's
 fn doctor.check_root(root str) doctor.Check [fs io]
 fn doctor.check_version(root str) doctor.Check [fs io]
 fn doctor.check_language() doctor.Check [fs io]  ## The language version of the project in the current directory (mod.pkg.10).
-fn doctor.check_path(root str) doctor.Check [env io proc]
+fn doctor.check_path(root str) doctor.Check [env fs io proc]
 fn doctor.check_git() doctor.Check [io proc]
 fn doctor.check_curl() doctor.Check [env io proc]
 fn doctor.check_hash() doctor.Check [env io proc]

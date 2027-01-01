@@ -1,6 +1,6 @@
 # 1210. Seeds are mirrored on seeds.voltare.us; the GitHub release stays the fallback
 
-- **Status:** Accepted
+- **Status:** Accepted (seed names and the index's order amended by [ADR 1904](1904-a-release-is-its-own-seed.md))
 - **Date:** 2026-11-26
 - **Decided by:** Designer (Kaleb, 2026-11-26: a seed mirror on seeds.voltare.us; standing approval to cut a seed after each green batch that adds language features, tagged releases still need his approval); detail by AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** 23 — Compiler architecture

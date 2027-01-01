@@ -143,27 +143,30 @@ Current release: v0.2.0. v0.1.0 (2026-11-15) was the first public tag; its list 
 
 ## Toward 0.3
 
-Each item is a plan, not a promise; status.md says what exists. The changelog's "Unreleased (0.3)" entry is the
+Each item is a plan, not a promise; status.md says what exists. The changelog's "v0.3.0" entry is the
 user-facing list of what has landed.
 
 Landed since 0.2.0:
 
 - **Windows:** the `collatz` slowdown with default threads is fixed ([benchmark-gaps](design/benchmark-gaps.md)).
 - **Agents:** more first-draft mistakes are certain fixes or card lines (ADRs 1173, 1175, 1202, 1203, 1206, 1211); the public corpus of correct programs and mistake/fix pairs is in `corpus/` (ADR 1174); `ail ask NAME`, `ail eval`, `ail mv`, the edit oracle and affected tests inside `ail check` (ADRs 1177, 1184, 1196, 1189, 1190).
-- **Standard library:** 62 new import paths, all experimental in 0.3 (ADR 1305), among them a TLS 1.3 server (ADR 1237), an HTTP/2 server and gRPC (ADRs 1285, 1286), an embedded SQL database (ADR 1207) and database clients.
+- **Standard library:** more than 130 new import paths, all experimental in 0.3 (ADR 1305), among them a TLS 1.3 server (ADR 1237), an HTTP/2 server and gRPC (ADRs 1285, 1286), an embedded SQL database (ADR 1207) and database clients.
 - **Numeric kernels:** exact integer dot products on `bytes` for quantized weights (ADRs 1324, 1326, 1333, 1336, 1344), `std.lane` byte lanes (ADR 1332) and float `dot` and `mul_add` (ADR 1316).
 - **Hardware:** GPU compute, step 1: the Metal host and `--accel` offload of parallel comprehensions on macOS (ADRs 1319, 1322); integer kernels for quantized weights on Metal and, on Linux, on Vulkan with SPIR-V the module builds itself (ADRs 1349, 1352, 1354, 1364).
-- **Runtime:** an adaptive heap goal with pages returned to the system (ADR 1187), parallel regions that learn their cost (ADR 1317), descriptor file handles (ADR 1341).
+- **Graphics and sound:** a 3D renderer, a widget kit and an audio toolkit in std (ADRs 1709, 1637, 1622).
+- **GPU on Linux and Windows:** `--accel` and the `std.gpu` kernels run on CUDA and Vulkan (std.gpu.58, std.gpu.60).
+- **Toolchain:** ready-built packages and installers per release (ADR 1898), `ail package` (ADR 1691).
+- **Runtime:** waits that park, a low-pause collector (ADRs 1516, 1541), an adaptive heap goal with pages returned to the system (ADR 1187), parallel regions that learn their cost (ADR 1317), descriptor file handles (ADR 1341).
 
 Still planned, not in 0.3 unless a later line of status.md says so:
 
-- **Speed:** the gaps in [benchmarks.md](benchmarks.md#known-gaps) (`fasta`, `lzr`, and the text rows `floatparse`, `charat`, `charwalk`), and on Windows `WaitOnAddress` in place of the polling waits.
+- **Speed:** the gaps in [benchmarks.md](benchmarks.md#known-gaps) (`fasta`, `lzr`, and the text rows `floatparse`, `charat`, `charwalk`), and on Windows parked waits by default.
 - **Agents:** agent-specific kits (`ail new --agent NAME`); a new agent benchmark run.
 - **Language:** const expressions (`N + 1`), `Array[T, N]`, SIMD vectors on const generics (`std.lane` is not that design), `export c` library output, methods on distinct types (OQ-144).
-- **Toolchain:** debug info (`ail build -g`, DWARF and PDB, ADR 0021) and profile-guided optimisation; one native launcher, so routing leaves `ail` and `ail.ps1` and the scripts only fetch the seed and build; a prebuilt `ail` per release.
+- **Toolchain:** debug info (`ail build -g`, DWARF and PDB, ADR 0021) and profile-guided optimisation; one native launcher, so routing leaves `ail` and `ail.ps1` and the scripts only fetch the seed and build.
 - **Gate:** a gate suite for `ail merge`, and a Linux ARM64 and a Windows ARM64 machine in the gate.
-- **Hardware:** GPU compute on Linux and Windows (Vulkan, ADRs 0958 and 1073), Linux ARM64 on hardware, Windows ARM64.
-- **Apps** are in their own repositories and projects, not planned here: Garlic, Garlic Press, ail-edit, Clove, Husk, Gridrun and ail-kernel. What they need from the language and std (video, canvas, a window path) is planned here.
+- **Hardware:** Linux ARM64 on hardware, Windows ARM64.
+- **Apps** are in their own repositories and projects, not planned here: Garlic, Garlic Press, ail-edit, Clove, Husk and ail-kernel. What they need from the language and std (video, canvas, a window path) is planned here.
 
 ## Documentation roadmap
 

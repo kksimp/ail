@@ -141,7 +141,8 @@ KICK_TAG := 4294967294
 ## A task that has run this long in its turn sends at once (`park_send_turn`): the tasks beside
 ## it are likely as long, and its send would wait for one. In nanoseconds.
 PARK_SEND_TURN_NS := 100000
-## How long a send may wait for ready tasks before it goes first, in nanoseconds.
+## How long a send may wait before it goes ahead of the ready tasks, in nanoseconds; the one
+## that is running then still ends its turn first.
 PARK_SEND_WAIT_NS := 500000
 ## A parked task's block (`KIND_ENV`, so the collector scans every word of it, the copied
 ## stack too): its context, when it wakes (`time_mono_ns`, 0 never), the next and the
@@ -298,7 +299,7 @@ fn park_sleep(ms int) bool
     if task_cancelled()
         park_unblock(rec)
         return true
-    got := park_now(w, time_mono_ns() + ms * 1000000, 0, 0, 0, 0)
+    got := park_now(w, time_mono_ns() + ms * 1000000, 0, 0, 0, 0, 0)
     park_unblock(rec)
     got != 0
 
@@ -324,7 +325,7 @@ fn park_futex(a int, v int)
         if ms != 0 and atomic_load(q) != 0
             ms = 0
         if ms == 0
-            park_now(w, 0, a, v, 0, 0)
+            park_now(w, 0, a, v, 0, 0, 0)
             return
         park_keep(a, v, ms, true)
         if ms < 0
@@ -405,7 +406,7 @@ fn park_timed_here(w int, a int, v int, ms int, count bool)
             park_keep(a, v, left, count)
             return
         if keep == 0
-            park_now(w, due, a, v, 0, 0)
+            park_now(w, due, a, v, 0, 0, 0)
             return
         park_keep(a, v, keep, count)
 
@@ -448,32 +449,42 @@ fn park_turn(ms int) bool
     w := park_here()
     if w == 0 or ms <= 0 or park_alone(w)
         return false
-    park_now(w, time_mono_ns() + ms * 1000000, 0, 0, 0, 0) != 0
+    park_now(w, time_mono_ns() + ms * 1000000, 0, 0, 0, 0, 0) != 0
 
-## The running task is about to send a little on a socket: while other tasks of its worker are
+## The running task is about to send a little on a connection that groups its writes
+## (`c.group_writes(true)`): while other tasks of its worker are
 ## ready, let them go first, and go on when none is left. A worker's sends then follow each
 ## other closely, and a peer (or the thread that serves many of them) is woken once for
 ## several, not once for each: the wake is about half of a small send's cost (ADR 1516).
 fn park_send_turn()
     w := park_here()
-    if w == 0 or load64(w + PW_RDY) == 0
+    if w == 0
+        return
+    rdy := load64(w + PW_RDY)
+    snd := load64(w + PW_SND)
+    if rdy == 0 and snd == 0
         return
     now := time_mono_ns()
-    if now - load64(w + PW_BEGAN) >= PARK_SEND_TURN_NS
+    # A task that writes in a loop gives way to sends that have waited too long, however long
+    # its turn and whether or not a task is ready: they can't go before its turn ends.
+    late := snd != 0 and now - load64(w + PW_SNDW) >= PARK_SEND_WAIT_NS
+    if not late and (rdy == 0 or now - load64(w + PW_BEGAN) >= PARK_SEND_TURN_NS)
         return
-    if load64(w + PW_SND) == 0
+    if snd == 0
         store64(w + PW_SNDW, now)
-    park_now(w, -1, 0, 0, 0, 0)
+    park_now(w, -1, 0, 0, 0, 0, 0)
 
 ## A wait of up to `ms` (negative: no limit) for one of the `n` pollfds at `pf` in a task:
 ## parks the task until one is ready or the time is up, then polls them once; the count of
 ## ready ones (0 when the time ran out) or a negative `errno`. `PARK_NO` when the task can't
 ## park here: the caller waits itself, holding the thread.
 fn park_poll(pf int, n int, ms int) int
-    park_poll_with(pf, n, ms, 0)
+    park_poll_with(pf, n, ms, 0, 0)
 
-## `park_poll` with `flags` (`PARK_UNREADY`, `PARK_TRUST`, ready.ail).
-fn park_poll_with(pf int, n int, ms int, flags int) int
+## `park_poll` with `flags` (`PARK_UNREADY`, `PARK_TRUST`, ready.ail). `guard`, when not 0, is a
+## word that holds the first descriptor while it is open (`net_wait_again`): once it holds
+## something else the wait is over and counts as ready, for the caller to see the close.
+fn park_poll_with(pf int, n int, ms int, flags int, guard int) int
     if ms == 0
         return PARK_NO
     # Windows' readiness set can't answer for every wait. Sockets it can't answer for are
@@ -502,6 +513,9 @@ fn park_poll_with(pf int, n int, ms int, flags int) int
     mut look := flags.bit_and(PARK_UNREADY) == 0 or target() == 3 or park_fds_taken(w, pf, n)
     trust := flags.bit_and(PARK_TRUST) != 0 and n == 1 and target() != 3
     while true
+        if park_closed(guard, pf)
+            park_unblock(rec)
+            return 1
         if look
             r := park_poll_now(pf, n, ts)
             if r != 0 and r != -4
@@ -525,20 +539,29 @@ fn park_poll_with(pf int, n int, ms int, flags int) int
             mut wake := now + nap * 1000000
             if due != 0 and due < wake
                 wake = due
-            if park_now(w, wake, 0, 0, 0, 0) == 0
+            if park_now(w, wake, 0, 0, 0, 0, 0) == 0
                 park_unblock(rec)
                 return PARK_NO
             if nap < 16
                 nap *= 2
         else
-            got := park_now(w, due, 0, 0, pf, n)
+            got := park_now(w, due, 0, 0, pf, n, guard)
             if got == 0
                 park_unblock(rec)
                 return PARK_NO
+            if got == 3
+                park_unblock(rec)
+                return 1
             if got == 2 and trust and not task_cancelled()
                 park_unblock(rec)
                 return 1
     0
+
+## Whether the descriptor of the first pollfd at `pf` was closed: the word `guard` (0: none)
+## no longer holds it. The read-modify-write orders the look after the caller's earlier
+## stores, which an atomic load alone would not on x86-64.
+fn park_closed(guard int, pf int) bool
+    guard != 0 and atomic_add(guard, 0) != park_fd(pf, 0)
 
 ## The task `rec` is no longer parked on a descriptor: a cancel has nothing to poke.
 fn park_unblock(rec int)
@@ -635,15 +658,15 @@ fn park_fds_taken(w int, pf int, n int) bool
 
 ## `park_poll` for one descriptor and its poll events; 1 when it is ready.
 fn park_poll_one(fd int, events int, ms int) int
-    park_wait_one(fd, events, ms, 0)
+    park_wait_one(fd, events, ms, 0, 0)
 
 ## `park_poll_one` with `park_poll_with`'s flags.
-fn park_wait_one(fd int, events int, ms int, flags int) int
+fn park_wait_one(fd int, events int, ms int, flags int, guard int) int
     if ms == 0 or park_here_as(true) == 0
         return PARK_NO
     pf := alloc_raw(8, KIND_BYTES)
     store64(pf, fd.bit_and(4294967295).bit_or(events.shl(32)))
-    r := park_poll_with(pf, 1, ms, flags)
+    r := park_poll_with(pf, 1, ms, flags, guard)
     if r > 0
         return 1
     r
@@ -738,8 +761,11 @@ fn park_lock_wait(a int, v int, ms int)
 ## `a` and `pf` are 0; on the word `a` while it holds `v`; on the `nfd` pollfds at `pf`;
 ## the last two also until `due` unless it is 0; with a `due` of -1 alone, until its turn to
 ## send (`park_send_turn`). Returns 0 when it could not park, 1 when it is resumed, 2 when it
-## is resumed because its readiness set reported a descriptor.
-fn park_now(w int, due int, a int, v int, pf int, nfd int) int
+## is resumed because its readiness set reported a descriptor, 3 when it did not park because
+## `guard` says the descriptor was closed (`park_closed`). That look comes after the
+## descriptor is marked, and `net_close` changes the word before it looks for marks: one of
+## the two sees the other.
+fn park_now(w int, due int, a int, v int, pf int, nfd int, guard int) int
     k := worker_index()
     p := load64(global(TASKS))
     base := load64(w + PW_BASE)
@@ -761,7 +787,10 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) int
     store64(buf + PB_OWNER, k)
     store64(buf + PB_SIG, 0)
     if pf != 0 and not park_arm(w, buf)
-        return 0
+        return if park_closed(guard, pf) then 3 else 0
+    if pf != 0 and park_closed(guard, pf)
+        park_disarm(w, buf)
+        return 3
     if pf == 0 and a != 0
         # A wake finds the task by its word (`park_words_wake`) and names it to this
         # worker by its tag, through the ring.
@@ -969,12 +998,13 @@ fn park_due(p int, idx int) int
     0
 
 ## Take the first parked task of worker part `w` that may go on off its list, or 0: one
-## whose time is up; one whose send has waited `PARK_SEND_WAIT_NS`; then, in turns, one whose
+## whose time is up; then, in turns, one whose
 ## descriptors are ready (looked at without waiting while the worker is busy) and one a wake
 ## named in the ring; then one whose word changed or whose time is up, found by looking
 ## through the word list, which is done at most every `PARK_WORDS_SCAN_NS`, and for at most
 ## 1/16 of the time, unless the ring overflowed. Once no ready task is left, the waiting
-## sends (`park_send_turn`) become the ready ones, then the descriptors are looked at again.
+## sends (`park_send_turn`) become the ready ones, then the descriptors are looked at again;
+## once the first has waited `PARK_SEND_WAIT_NS`, they all go before the ready tasks.
 fn park_take(w int) int
     now := time_mono_ns()
     store64(w + PW_BEGAN, now)
@@ -986,9 +1016,15 @@ fn park_take(w int) int
         return buf
     snd := load64(w + PW_SND)
     if snd != 0 and now - load64(w + PW_SNDW) >= PARK_SEND_WAIT_NS
-        store_wb_put(w + PW_SND, load64(snd + PB_NEXT))
-        store_wb_put(snd + PB_NEXT, 0)
-        return snd
+        # All of them go before the ready tasks, the oldest first (the list is newest first).
+        # Taking one at a time would take a task that writes in a loop again and again.
+        mut at := snd
+        while at != 0
+            next := load64(at + PB_NEXT)
+            store_wb_put(at + PB_NEXT, load64(w + PW_RDY))
+            store_wb_put(w + PW_RDY, at)
+            at = next
+        store_wb_put(w + PW_SND, 0)
     if load64(w + PW_RDY) == 0
         if load64(w + PW_IO) > 0 and (snd == 0 or load64(w + PW_SNDT) != 0)
             park_collect(w, 0)

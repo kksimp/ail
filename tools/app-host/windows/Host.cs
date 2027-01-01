@@ -1001,6 +1001,12 @@ class CanvasView : Control
         All.Add(this);
     }
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Backdrop.Add(Handle);
+    }
+
     protected override void Dispose(bool disposing)
     {
         All.Remove(this);
@@ -1591,8 +1597,19 @@ class GpuWindow : Control
         Dock = DockStyle.Fill;
     }
 
-    // The swapchain owns these pixels.
-    protected override void OnPaint(PaintEventArgs e) { }
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Backdrop.Add(Handle);
+    }
+
+    // The swapchain owns these pixels. Only room it has not reached yet is asked for here: the whole window
+    // when it opens, and the strip it gained when it grew (std.app.57).
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (!Backdrop.Chosen.HasValue) return;
+        using (var b = new SolidBrush(Backdrop.Chosen.Value)) e.Graphics.FillRectangle(b, e.ClipRectangle);
+    }
     protected override void OnPaintBackground(PaintEventArgs e) { }
 
     static void Reply(string id, double dt, string text) { Outbox.Send("vsync", "id", id, "dx", dt, "text", text); }
@@ -1616,9 +1633,12 @@ class GpuWindow : Control
         }
         if (view == IntPtr.Zero) { Reply(id, 0, "nowindow"); return; }
         double sc = Json.Num(Json.Get(obj, "scale"));
-        var g = new GpuWindow { pixels = (IntPtr)(view.ToInt64() + offset), view_ = view, scale = sc > 0 ? sc : 1, w = w, h = h, stride = stride };
-        v.Gpu = g;
-        v.Controls.Add(g);
+        // A view that comes back at another size keeps its window, and with it the picture (ADR 1902).
+        GpuWindow g = v.Gpu ?? new GpuWindow();
+        if (g.view_ != IntPtr.Zero) UnmapViewOfFile(g.view_);
+        g.pixels = (IntPtr)(view.ToInt64() + offset); g.view_ = view; g.scale = sc > 0 ? sc : 1;
+        g.w = w; g.h = h; g.stride = stride; g.buf = 0; g.gen = 0; g.Want = -1;
+        if (v.Gpu == null) { v.Gpu = g; v.Controls.Add(g); }
         IntPtr hwnd = g.Handle; // makes the window
         g.Overlay(v);
         Reply(id, 0, "win32 " + hwnd.ToInt64().ToString(CultureInfo.InvariantCulture) + " " + g.buf + " -");
@@ -1713,7 +1733,7 @@ static class Surfaces
     [DllImport("dwmapi.dll")] static extern int DwmFlush();
 
     public static bool Has(string id) { lock (maps) return maps.ContainsKey(id); }
-    static Mapped Get(string id) { lock (maps) { Mapped m; return maps.TryGetValue(id, out m) ? m : null; } }
+    internal static Mapped Get(string id) { lock (maps) { Mapped m; return maps.TryGetValue(id, out m) ? m : null; } }
 
     /// `{"t":"surface","id":I,"w":W,"h":H,"stride":S,"offset":O,"count":N,"name":NAME}`: map it.
     /// False when it cannot be mapped; the program then sees no `vsync` and fails with `no_host`.
@@ -1734,16 +1754,13 @@ static class Surfaces
         return true;
     }
 
-    /// Drops the mapping of canvas `id`. Runs on the form's thread, so no draw is reading it.
-    public static void Remove(string id)
+    /// Drops the mapping `old` of canvas `id`, which a newer one may have replaced by now. Runs on the form's thread, so no draw is reading it.
+    public static void Remove(string id, Mapped old)
     {
-        lock (maps)
-        {
-            Mapped m;
-            if (!maps.TryGetValue(id, out m)) return;
-            maps.Remove(id);
-            UnmapViewOfFile(m.View);
-        }
+        if (old == null) return;
+        lock (maps) { Mapped m; if (maps.TryGetValue(id, out m) && m == old) maps.Remove(id); }
+        if (old.View != IntPtr.Zero) UnmapViewOfFile(old.View);
+        old.View = IntPtr.Zero;
     }
 
     [DllImport("kernel32.dll")] static extern bool UnmapViewOfFile(IntPtr view);
@@ -1994,8 +2011,47 @@ static class Pads
 
 // ---- Look ----------------------------------------------------------------
 
-/// The window's colors, taken from the app's own first canvas fill (its bar or page
-/// background) so native controls and the title bar match what the app draws.
+/// The background the app chose for its window (std.app.57), or none.
+///
+/// Room a window has just gained is on screen before the program that owns it has drawn there, and Windows
+/// fills it with the brush of the window's class: white, in every class Windows Forms makes. So the brush
+/// is the chosen color too.
+static class Backdrop
+{
+    public static Color? Chosen;
+    static IntPtr brush = IntPtr.Zero;
+    static readonly List<IntPtr> windows = new List<IntPtr>();
+
+    const int GCLP_HBRBACKGROUND = -10;
+    const int COLOR_WINDOW = 5;
+    [DllImport("user32.dll", EntryPoint = "SetClassLongPtrW")] static extern IntPtr SetClassLongPtr(IntPtr hwnd, int index, IntPtr value);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateSolidBrush(int bgr);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr thing);
+
+    /// A window that shows room it has not drawn: the form, a canvas, a GPU's child window.
+    public static void Add(IntPtr hwnd)
+    {
+        windows.RemoveAll(delegate (IntPtr w) { return !IsWindow(w); });
+        windows.Add(hwnd);
+        if (Chosen.HasValue) SetClassLongPtr(hwnd, GCLP_HBRBACKGROUND, brush);
+    }
+
+    public static void Set(Color? c)
+    {
+        if (c == Chosen) return;
+        Chosen = c;
+        IntPtr old = brush;
+        brush = c.HasValue ? CreateSolidBrush(c.Value.R | (c.Value.G << 8) | (c.Value.B << 16)) : IntPtr.Zero;
+        // Windows Forms' own classes have the window color's brush, which is given as its number plus one.
+        foreach (IntPtr w in windows)
+            if (IsWindow(w)) SetClassLongPtr(w, GCLP_HBRBACKGROUND, c.HasValue ? brush : (IntPtr)(COLOR_WINDOW + 1));
+        if (old != IntPtr.Zero) DeleteObject(old);
+    }
+}
+
+/// The window's colors, taken from the background the app chose (std.app.57), else from its own first
+/// canvas fill (its bar or page background), so native controls and the title bar match what the app draws.
 class Look
 {
     public Color Bg, Fg, FieldBg, FieldHot, Accent;
@@ -2003,7 +2059,7 @@ class Look
 
     public static Look From(Node tree)
     {
-        Color? bg = FirstFill(tree);
+        Color? bg = Backdrop.Chosen ?? FirstFill(tree);
         return Over(bg.HasValue ? bg.Value : Color.FromArgb(0xf3, 0xf3, 0xf3));
     }
 
@@ -2216,6 +2272,7 @@ static class Views
         public List<object> Menus; // a `menus` line from before the first view
         public int W, H, LeastW, LeastH;
         public bool Full;
+        public Color? Back;
         public Node Tree;
         public long Seq;
     }
@@ -2301,6 +2358,7 @@ static class Views
         lock (gate) { job = waiting; waiting = null; }
         if (job == null) return;
         if (job.Menus != null) form.ShowMenus(job.Menus);
+        Backdrop.Set(job.Back);
         form.ApplySize(job.W, job.H);
         form.ShowView(job.Title.Length > 0 ? job.Title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", job.Focus, job.Tree, job.Hover, job.Edge, job.Drops);
         form.SetLeast(job.LeastW, job.LeastH); form.SetFullScreen(job.Full);
@@ -3261,7 +3319,8 @@ static class Program
                     string sid = Json.Text(Json.Get(obj, "id"));
                     int sw = (int)Json.Num(Json.Get(obj, "w")), sh = (int)Json.Num(Json.Get(obj, "h"));
                     bool sfit = !false.Equals(Json.Get(obj, "fit")), sfocus = !false.Equals(Json.Get(obj, "focus"));
-                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { Views.Now(form); form.DropGpu(sid); form.FitSurface(sid, sw, sh, sfit, sfocus); });
+                    Mapped was = Surfaces.Get(sid); // unmapped on the form's thread, where it may be being drawn
+                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { Views.Now(form); Surfaces.Remove(sid, was); form.DropGpu(sid); form.FitSurface(sid, sw, sh, sfit, sfocus); });
                     else Console.Error.WriteLine("AIL App Host: cannot map the surface");
                     continue;
                 }
@@ -3271,19 +3330,23 @@ static class Program
                     string gid = Json.Text(Json.Get(obj, "id"));
                     int gw = (int)Json.Num(Json.Get(obj, "w")), gh = (int)Json.Num(Json.Get(obj, "h"));
                     bool gfit = !false.Equals(Json.Get(obj, "fit")), gfocus = !false.Equals(Json.Get(obj, "focus"));
-                    form.BeginInvoke((Action)delegate { Views.Now(form); form.FitSurface(gid, gw, gh, gfit, gfocus); form.DropGpu(gid); GpuWindow.Attach(form.CanvasFor(gid), win); });
+                    form.BeginInvoke((Action)delegate { Views.Now(form); form.FitSurface(gid, gw, gh, gfit, gfocus); GpuWindow.Attach(form.CanvasFor(gid), win); });
                     continue;
                 }
                 if (kind == "viewoff")
                 {
                     // std.gfx3d.35, std.gfx3d.37: take away what lies under the canvas's ops, on the form's thread, where it is drawn.
+                    // With "keep" the view comes back at another size: its picture stays until the lines that follow
+                    // replace it (ADR 1902).
+                    if (Json.Flag(Json.Get(obj, "keep"))) continue;
                     string oid = Json.Text(Json.Get(obj, "id"));
+                    Mapped old = Surfaces.Get(oid); // a `surface` line read before the form gets here has made a new one
                     form.BeginInvoke((Action)delegate
                     {
                         Views.Now(form);
                         CanvasView c = form.CanvasFor(oid);
                         form.DropGpu(oid);
-                        Surfaces.Remove(oid);
+                        Surfaces.Remove(oid, old);
                         if (c != null) c.Invalidate();
                     });
                     continue;
@@ -3380,13 +3443,17 @@ static class Program
                 job.Title = title; job.Focus = focus; job.Hover = hover; job.Edge = edge; job.Drops = drops;
                 job.Menus = early; job.W = zw; job.H = zh; job.Tree = tree; job.Seq = viewSeq;
                 job.LeastW = lw; job.LeastH = lh; job.Full = full;
+                object back = Json.Get(obj, "background");
+                if (back is double) job.Back = CanvasView.Rgb((int)(double)back);
                 // Only the newest waiting view is drawn (std.app.40).
                 Views.Offer(form, job);
             }
             form.BeginInvoke((Action)delegate { Application.Exit(); });
         });
         reader.IsBackground = true;
-        reader.Start();
+        // A program sends its first view at once, and a line is handed to the window's thread, so there must be a window by then.
+        bool reading = false; // the window can be made again
+        form.HandleCreated += delegate { if (!reading) { reading = true; reader.Start(); } };
         Application.Run(form);
     }
 }
