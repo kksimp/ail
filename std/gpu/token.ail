@@ -477,7 +477,8 @@ fn moe_bufs(
         y: dev.buffer(4 * ntok * c.dim)?,
     )]
 
-## The jobs of the experts `m` for `ntok` tokens' inputs `x` after the router's product (logits in `b.lg`): their sum into `out`.
+## The jobs of the experts `m` for `ntok` tokens' inputs `x` after the router's product (logits in `b.lg`), or with `picked` after the
+## picks too: their sum into `out`.
 fn moe_jobs(
     b MoeBufs,
     m TokenMoe,
@@ -487,39 +488,46 @@ fn moe_jobs(
     ntok int,
     res List[gpu.Buffer] = [],
     res_scale float = 1.0,
+    picked bool = false,
 ) List[gpu.Job]
     e := m.shape
     g := m.gate.kparts[0]
     d := m.down.kparts[0]
     bm := b.ks.tile(e, g.fmt, d.fmt, ntok)
+    pick := if picked then List[gpu.Job]() else [b.ks.pick_job(
+        e,
+        b.lg,
+        sel,
+        not m.sel_bias.is_empty(),
+        b.ids,
+        b.wt,
+        ntok,
+    )]
     if bm.0 > 0
-        return [b.ks.pick_job(e, b.lg, sel, not m.sel_bias.is_empty(), b.ids, b.wt, ntok)].concat(
-            b.ks.batch_jobs(
-                e,
-                bm,
-                g.fmt,
-                g.w,
-                m.up.kparts[0].w,
-                m.gate.bias,
-                m.up.bias,
-                m.gate.has_bias,
-                d.fmt,
-                d.w,
-                m.down.bias,
-                m.down.has_bias,
-                x,
-                b.ids,
-                b.wt,
-                b.a,
-                b.g,
-                out,
-                ntok,
-                res: res,
-                res_scale: res_scale,
-            ),
-        )
-    [
-        b.ks.pick_job(e, b.lg, sel, not m.sel_bias.is_empty(), b.ids, b.wt, ntok),
+        return pick.concat(b.ks.batch_jobs(
+            e,
+            bm,
+            g.fmt,
+            g.w,
+            m.up.kparts[0].w,
+            m.gate.bias,
+            m.up.bias,
+            m.gate.has_bias,
+            d.fmt,
+            d.w,
+            m.down.bias,
+            m.down.has_bias,
+            x,
+            b.ids,
+            b.wt,
+            b.a,
+            b.g,
+            out,
+            ntok,
+            res: res,
+            res_scale: res_scale,
+        ))
+    pick.concat([
         b.ks.gu_job(
             e,
             g.fmt,
@@ -547,7 +555,7 @@ fn moe_jobs(
             res: res,
             res_scale: res_scale,
         ),
-    ]
+    ])
 
 ## The buffers a packing writes: the digit planes (one buffer for the three, or the first only), the scale of each group,
 ## the sum of its inputs and the correction of one digit.
@@ -1123,7 +1131,29 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
         # input; else the attention's output added), or without `ln2` that sum, or in a parallel block the attention's
         # normed input (`h`, still there).
         fin := if c.parallel then self.x else self.x2
-        if l.pre2
+        # the norm, the router's product and the picks in one job
+        routed := l.pre2
+            and not c.norm_ln
+            and l.moe.len() == 1
+            and not l.moe[0].raw
+            and not l.moe[0].router.has_bias
+            and l.moe[0].router.kparts.len() == 1
+            and o.moe[0].ks.routes(l.moe[0].shape, l.moe[0].router.kparts[0].fmt)
+        if routed
+            m := l.moe[0]
+            jobs.push(o.moe[0].ks.route_job(
+                m.shape,
+                fin,
+                l.ln2,
+                epsb,
+                m.router.kparts[0].w,
+                lo.sel,
+                not m.sel_bias.is_empty(),
+                o.h,
+                o.moe[0].ids,
+                o.moe[0].wt,
+            ))
+        elif l.pre2
             jobs.push(self.opt_norm(fin, l.ln2, lo.ln2b, not l.ln2b.is_empty(), o.h, 1))
         fx := if l.pre2 or (c.parallel and l.pre1) then o.h else fin
         shared := l.gu.rows > 0
@@ -1132,13 +1162,14 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
         moe_res := not shared and l.post2.is_empty() and o.moe.any(|b| not b.ks.metal.is_empty())
         for m in l.moe
             b := o.moe[0]
-            jobs.extend(self.kjobs(
-                m.router,
-                if m.raw then self.x else fx,
-                b.lg,
-                m.router.bias,
-                m.router.has_bias,
-            ))
+            if not routed
+                jobs.extend(self.kjobs(
+                    m.router,
+                    if m.raw then self.x else fx,
+                    b.lg,
+                    m.router.bias,
+                    m.router.has_bias,
+                ))
             jobs.extend(moe_jobs(
                 b,
                 m,
@@ -1148,6 +1179,7 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
                 1,
                 res: if moe_res then [self.x2] else [],
                 res_scale: c.res_scale,
+                picked: routed,
             ))
         if shared
             jobs.extend(self.kjobs(l.gu, fx, self.gu, l.gu.bias, l.gu.has_bias))

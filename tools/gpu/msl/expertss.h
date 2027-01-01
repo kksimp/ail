@@ -4,34 +4,17 @@
 // expert's matrices are read once for a tile of its tokens by gemmx.h's `MX_MOE` product; `experts_sum` adds the experts'
 // outputs of each token. A "pick" is a token's expert in a slot, number `token * used + slot`.
 
-// `experts_pick` with a threadgroup of 64 a token: the same picks, weights and bits. Each expert counts the experts before it.
-kernel void experts_pick_g(
-    device const float *lg [[buffer(0)]],
-    device const float *sel [[buffer(1)]],
-    device int *ids [[buffer(2)]],
-    device float *wt [[buffer(3)]],
-    constant int &n [[buffer(4)]],
-    constant int &used [[buffer(5)]],
-    constant int &gating [[buffer(6)]],
-    constant int &has_sel [[buffer(7)]],
-    constant int &norm [[buffer(8)]],
-    constant int &scale_bits [[buffer(9)]],
-    uint gid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]])
+// The picks of one token from its logits `l`, by the `nt` threads of a threadgroup: `experts_pick`'s picks, weights and bits. Each
+// expert counts the experts before it. `p` and `w` are scratch; `l` and the slots' first values are written before the call, which
+// starts with the barrier.
+static inline void ex_pick(
+    threadgroup const float *l, threadgroup float *p, threadgroup float *w, device const float *sel, device int *id,
+    device float *wt, int n, int used, int gating, int has_sel, int norm, float k, int lid, int nt)
 {
-    threadgroup float p[512];
-    threadgroup float w[512];
-    device const float *l = lg + int(gid) * n;
-    device int *id = ids + int(gid) * used;
-    // a slot no expert claims (only with a logit that is not a number) still names an expert
-    for (int s = int(lid); s < used; s += 64) {
-        id[s] = s;
-        w[s] = 0.0f;
-    }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     float mx = l[0];
     for (int e = 1; e < n; e++) mx = l[e] > mx ? l[e] : mx;
-    for (int e = int(lid); e < n; e += 64)
+    for (int e = lid; e < n; e += nt)
         p[e] = gating == 0 ? exp(l[e] - mx) : gating == 1 ? 1.0f / (1.0f + exp(-l[e])) : l[e];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float sum = 1.0f;
@@ -39,7 +22,7 @@ kernel void experts_pick_g(
         sum = 0.0f;
         for (int e = 0; e < n; e++) sum = sum + p[e];
     }
-    for (int e = int(lid); e < n; e += 64) {
+    for (int e = lid; e < n; e += nt) {
         float pe = gating == 0 ? p[e] / sum : p[e];
         float v = has_sel != 0 ? pe + sel[e] : pe;
         int before = 0;
@@ -56,10 +39,93 @@ kernel void experts_pick_g(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float tot = 0.0f;
     for (int s = 0; s < used; s++) tot = tot + w[s];
-    float k = as_type<float>(scale_bits);
     if (gating == 2) k = k / tot;
     else if (norm != 0) k = k / (tot < 6.103515625e-05f ? 6.103515625e-05f : tot);
-    for (int s = int(lid); s < used; s += 64) wt[int(gid) * used + s] = w[s] * k;
+    for (int s = lid; s < used; s += nt) wt[s] = w[s] * k;
+}
+
+// `experts_pick` with a threadgroup of 64 a token.
+kernel void experts_pick_g(
+    device const float *lg [[buffer(0)]],
+    device const float *sel [[buffer(1)]],
+    device int *ids [[buffer(2)]],
+    device float *wt [[buffer(3)]],
+    constant int &n [[buffer(4)]],
+    constant int &used [[buffer(5)]],
+    constant int &gating [[buffer(6)]],
+    constant int &has_sel [[buffer(7)]],
+    constant int &norm [[buffer(8)]],
+    constant int &scale_bits [[buffer(9)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]])
+{
+    threadgroup float l[512];
+    threadgroup float p[512];
+    threadgroup float w[512];
+    device int *id = ids + int(gid) * used;
+    for (int e = int(lid); e < n; e += 64) l[e] = lg[int(gid) * n + e];
+    // a slot no expert claims (only with a logit that is not a number) still names an expert
+    for (int s = int(lid); s < used; s += 64) {
+        id[s] = s;
+        w[s] = 0.0f;
+    }
+    ex_pick(l, p, w, sel, id, wt + int(gid) * used, n, used, gating, has_sel, norm, as_type<float>(scale_bits), int(lid), 64);
+}
+
+// For one token the RMSNorm before the feed-forward, the product of an f32 router and the picks in one threadgroup of 8 SIMD
+// groups: `y = x * w / rms(x)` (`dim` numbers, at most 4,096), the logits `rw y` of `n` experts (at most 256), then `ex_pick`.
+kernel void experts_route(
+    device const float *x [[buffer(0)]],
+    device const float *nw [[buffer(1)]],
+    device const float *rw [[buffer(2)]],
+    device const float *sel [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    device int *ids [[buffer(5)]],
+    device float *wt [[buffer(6)]],
+    constant int &dim [[buffer(7)]],
+    constant int &eps_bits [[buffer(8)]],
+    constant int &n [[buffer(9)]],
+    constant int &used [[buffer(10)]],
+    constant int &gating [[buffer(11)]],
+    constant int &has_sel [[buffer(12)]],
+    constant int &norm [[buffer(13)]],
+    constant int &scale_bits [[buffer(14)]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float v[4096];
+    threadgroup float l[256];
+    threadgroup float p[256];
+    threadgroup float w[256];
+    float ss = 0.0f;
+    for (int j = int(lid); j < dim; j += 256) ss = fma(x[j], x[j], ss);
+    ss = simd_sum(ss);
+    if (lane == 0u) p[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int i = 0; i < 8; i++) tot = tot + p[i];
+    float k = 1.0f / sqrt(tot / float(dim) + as_type<float>(eps_bits));
+    for (int j = int(lid); j < dim; j += 256) {
+        float a = x[j] * k * nw[j];
+        y[j] = a;
+        v[j] = a;
+    }
+    for (int s = int(lid); s < used; s += 256) {
+        ids[s] = s;
+        w[s] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = int(sg); e < n; e += 8) {
+        float a = 0.0f;
+        for (int j = int(lane) * 4; j < dim; j += 128) {
+            float4 q = *(device const packed_float4 *)(rw + e * dim + j);
+            a = a + ((q.x * v[j] + q.y * v[j + 1]) + (q.z * v[j + 2] + q.w * v[j + 3]));
+        }
+        a = simd_sum(a);
+        if (lane == 0u) l[e] = a;
+    }
+    ex_pick(l, p, w, sel, ids, wt, n, used, gating, has_sel, norm, as_type<float>(scale_bits), int(lid), 256);
 }
 
 // How many of the `npick` picks are each expert's (`cnt`, `n` numbers), and after them how many each lane found (32 an expert).
