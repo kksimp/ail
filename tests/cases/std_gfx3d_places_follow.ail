@@ -1,0 +1,168 @@
+## Items added to a scene, taken out of it or put in another order leave what
+## is kept of the others (std.gfx3d.20): `Scene.place` places only the new
+## ones, what it keeps is what a first call works out, and of the kept shadow
+## squares (std.gfx3d.58, std.gfx3d.104) only those near them are drawn again.
+use std.gfx3d
+
+fn next(mut seed int) int
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    seed / 256
+
+fn thing(n int) gfx3d.Instance
+    gfx3d.Instance(
+        mesh: if n % 7 == 6 and (n < 900 or n >= 1100) then 5 else n % 7,
+        at: gfx3d.v3((n % 50).to_float() * 3.0, 0.0, (n / 50).to_float() * 3.0),
+        color: 0x808080,
+        turn: n.to_float() * 0.1,
+        alpha: if n % 11 == 0 then 0.5 else 1.0,
+        sway: if n % 13 == 0 then 0.3 else 0.0,
+    )
+
+## What casts a shadow in a lamp's reach.
+fn near(items List[gfx3d.Instance], at gfx3d.Vec3) List[str]
+    mut out := List[str]()
+    for item in items
+        if item.alpha >= 1.0 and item.at.minus(at).length() < 12.0
+            out.push("{item.mesh} {item.at.x} {item.at.z}")
+    out
+
+fn main()
+    mut seed := 5
+    meshes := [gfx3d.box(1.0, 1.0 + n.to_float(), 2.0) for n in 0..7]
+    boxes := [mesh.bounds() for mesh in meshes]
+    bent := [n == 6 for n in 0..7]
+    joints := [0 for _ in meshes]
+    cam := gfx3d.camera(gfx3d.v3(20.0, 9.0, 60.0), gfx3d.v3(40.0, 0.0, 0.0), 60.0, 1.5)
+    mut scene := gfx3d.scene(cam, [thing(n) for n in 0..2000], 0)
+    scene.light.shadows = true
+    scene.light.points = [
+        gfx3d.PointLight(at: gfx3d.v3(20.0, 3.0, 20.0), reach: 12.0),
+        gfx3d.PointLight(at: gfx3d.v3(120.0, 3.0, 90.0), reach: 12.0),
+    ]
+    scene.light.lamp_shadows = 2
+    mut kept := gfx3d.Places()
+    mut plan := gfx3d.Plan(map: [], main: [], records: [], joints: [])
+    mut keep := gfx3d.LampKeep()
+    mut same := 0
+    mut few := 0
+    mut truth := 0
+    mut lamps_kept := 0
+    mut before := List[gfx3d.Instance]()
+    for step in 0..48
+        mut added := 0
+        kind := step % 8
+        if step == 0
+            added = 2000
+        elif kind == 1
+            scene.items.push(thing(2000 + step))
+            added = 1
+        elif kind == 2
+            _ := scene.items.pop()
+        elif kind == 3
+            # A whole tile in the middle.
+            head := scene.items[0..700]
+            tail := scene.items[700..]
+            scene.items = head
+            for k in 0..60
+                scene.items.push(thing(3000 + step * 60 + k))
+            scene.items.extend(tail)
+            added = 60
+        elif kind == 4
+            for _ in 0..30
+                _ := scene.items.remove_at(next(mut seed) % scene.items.len())
+        elif kind == 5
+            # The last one in the place of another, as a list is often emptied.
+            n := next(mut seed) % (scene.items.len() - 1)
+            last := scene.items[scene.items.len() - 1]
+            _ := scene.items.pop()
+            scene.items[n] = last
+        elif kind == 6
+            # As many as before, all but one under another number.
+            _ := scene.items.remove_at(0)
+            scene.items.push(thing(20000 + step))
+            added = 1
+        scene.place(mut kept, boxes, bent)
+        scene.reach(mut kept, meshes, held: 0)
+        mut fresh := gfx3d.Places()
+        scene.place(mut fresh, boxes, bent)
+        scene.reach(mut fresh, meshes)
+        order := [n for n in 0..scene.items.len()]
+        seen := [n for n in order if n % 3 == 0]
+        scene.plan_kept_into(mut plan, mut kept, order, seen, joints, [])
+        again := scene.plan_kept(mut fresh, order, seen, joints, [])
+        if kept.at == fresh.at
+            and kept.reach == fresh.reach
+            and kept.casting == fresh.casting
+            and kept.marks == fresh.marks
+            and plan.records == again.records
+            same += 1
+        else
+            print("step {step} differs")
+        if step == 0
+            or (not kept.fresh and kept.moved <= added + scene.items.count(|one| one.mesh == 6))
+            few += 1
+        else
+            print("step {step}: {kept.moved} placed, {added} added")
+        # A lamp is held exactly when nothing near it is another than before.
+        lamps := scene.lamps_in_order()
+        held := scene.held_lamps(mut keep, kept, order, lamps, meshes.len())
+        for slot in 0..2
+            mut still := step > 0
+            mut old := near(before, lamps[slot].at)
+            mut now := near(scene.items, lamps[slot].at)
+            old.sort()
+            now.sort()
+            if old != now
+                still = false
+            if not (held[slot] and not still)
+                truth += 1
+            else
+                print("step {step}: lamp {slot} is held, and something near it changed")
+            if held[slot]
+                lamps_kept += 1
+        before = scene.items
+    print("the same as placed anew: {same} of 48")
+    print("only what was added: {few} of 48")
+    print("no lamp kept that should not be: {truth} of 96; kept {lamps_kept}")
+    squares(meshes, boxes, bent)
+
+## With squares in turns, one that is not due is drawn when a caster was added
+## over it or taken from it, and kept when that was elsewhere.
+fn squares(meshes List[gfx3d.Mesh], boxes List[(gfx3d.Vec3, gfx3d.Vec3)], bent List[bool])
+    cam := gfx3d.camera(gfx3d.v3(75.0, 9.0, 60.0), gfx3d.v3(75.0, 0.0, 0.0), 60.0, 1.5)
+    mut scene := gfx3d.scene(cam, [thing(n) for n in 1..600 if n % 7 != 6], 0)
+    scene.light.shadows = true
+    scene.light.shadow_reach = 90.0
+    scene.light.shadow_steps = 3
+    scene.light.shadow_turns = 3
+    mut kept := gfx3d.Places()
+    mut keep := gfx3d.SquareKeep()
+    for step in 0..14
+        what := if step
+            == 0 then "first" elif step
+            == 5 then "one more beside the eye" elif step
+            == 8 then "one more far from it" elif step
+            == 11 then "the near one taken out" else ""
+        if step == 5
+            scene.items.insert(3, gfx3d.Instance(
+                mesh: 1,
+                at: gfx3d.v3(75.0, 0.0, 58.0),
+                color: 0x808080,
+            ))
+        elif step == 8
+            scene.items.insert(3, gfx3d.Instance(
+                mesh: 1,
+                at: gfx3d.v3(0.0, 0.0, -2.0),
+                color: 0x808080,
+            ))
+        elif step == 11
+            _ := scene.items.remove_at(4)
+        scene.place(mut kept, boxes, bent)
+        scene.hold_sun(mut keep, mut kept)
+        scene.reach(mut kept, meshes, held: 0)
+        lm := scene.light_matrix(meshes, boxes: boxes, placed: kept, spans: kept.reach)
+        steps := scene.shadow_squares(lm, meshes, boxes: boxes, placed: kept, spans: kept.reach)
+        order := [n for n in 0..scene.items.len()]
+        casters := scene.casters(order, boxes, bent, placed: kept)
+        _ := scene.turn_squares(mut keep, lm, steps, kept, casters, meshes.len())
+        print("frame {step}: {keep.draw} {what}")
