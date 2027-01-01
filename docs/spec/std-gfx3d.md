@@ -734,8 +734,10 @@ light's lamps cast shadows: at most `MAX_LAMP_SHADOWS` (4), at most the lamps
 there are, and none without `Light.shadows`; `scene.lamp_shadows()` gives the
 number. They are the lamps nearest the camera's eye, the nearest first
 (`scene.lamps_in_order()`; without an eye, the first in the list), and the
-other lamps light as before. Such a lamp lights a surface by the share of the
-9 texels around its place that hold nothing nearer the lamp, in the lamp's six
+other lamps light as before. Such a lamp lights a surface by the share of a
+square of two texels around its place whose texels hold nothing nearer the
+lamp, each of the 9 texels it may touch counted by how much of it the square
+covers *(ADR 1915)*, in the lamp's six
 squares of the shadow map, one for each side of a cube around it
 (`cube_side`): 256 texels a side for one or two lamps and 170 for more, in the
 map's last quarter (`lamp_face_side`, `lamp_face_at`). What casts into them is
@@ -762,8 +764,15 @@ other squares are kept.
 Where the camera is and what it sees play no part: `keep.settled(lamps,
 casting)` puts each lamp that still casts where it was among the casting ones,
 whichever is nearest now. `Scene.plan_kept` with `lamps_held` gives a held
-lamp no draws. Metal does this; `AIL_3D_LAMP_KEEP=0` draws every lamp's
-squares every frame. *(ADR 1725)*
+lamp no draws. Metal and Vulkan do this; `AIL_3D_LAMP_KEEP=0` draws every
+lamp's squares every frame.
+A side of a lamp draws only the items whose box may reach into it:
+`placed.lamp_faces(n, at)` gives those sides of a lamp at `at` for item `n` as
+bits, never fewer than the box touches. With `faces`, the sides to draw of
+each lamp, `Scene.plan_kept` makes the draws so: `Run.faces` holds the sides
+that draw a run, and alike items that reach into different sides are a run for
+each side. With `split` false, as `AIL_3D_SQUARE_CULL=0` (std.gfx3d.96) has it,
+every side draws them all. Neither changes a pixel. *(ADR 1725, ADR 1914)*
 
 **std.gfx3d.59** — `PointLight.halo`, 0 by default, makes the air around a lamp
 glow, for each of the first `MAX_POINT_LIGHTS` lamps and a camera with an eye.

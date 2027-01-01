@@ -1637,3 +1637,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1908](1908-memory-limit-of-a-container.md) | `os.memory_limit()` tells a program its container's or job's memory limit (std.os.11) *(delegated)* | Accepted | 2027-01-01 |
 | [1909](1909-time-limit-for-each-test.md) | `ail test --timeout MS` sets the time limit for each test (test.time.1) *(delegated)* | Accepted | 2027-01-01 |
 | [1910](1910-long-paths-on-windows.md) | Long paths work in `std.fs` on Windows (std.fs.62) *(delegated)* | Accepted | 2027-01-01 |
+| [1914](1914-gfx3d-lamp-sides.md) | A lamp's shadow squares draw only what reaches them, and Vulkan keeps those where nothing changed (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
+| [1915](1915-gfx3d-lamp-shadow-edges.md) | The edge of a lamp's shadow runs evenly: texels count by how much of them is covered (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
