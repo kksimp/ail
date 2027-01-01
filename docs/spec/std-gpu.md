@@ -1054,9 +1054,11 @@ of the feed-forward's output before each is added to the residual) and `swa`. Th
 All default to none. `Decoder.plain()` is whether a model has none of them and `nh * hd` is `dim`. A model that is not runs in the float modes
 with K-quant matrices only: `Decoder.step` then runs its own plan (the products with `f32` inputs, the q and k norms before
 RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the options' scores, the post norms, GeGLU),
-and `Prefiller.run` the same options over a batch (no tree pass, no `STEP_AHEAD`). On Metal the attention is the plain model's, `attn_fmx` for a batch
+and `Prefiller.run` the same options over a batch (no tree pass). `STEP_AHEAD` works on Metal for a model whose layers all have the plain attention below and one table of rotations. On Metal the attention is the plain model's, `attn_fmx` for a batch
 and `attn_two_h` or its split form for a step, where the options leave it plain scores: at most a scale of its own (`att_scale`),
-no cap and no window; else it is the generic one (`AIL_GPU_OPT_ATTN=0` keeps that for a step). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
+no cap and no window; else it is the generic one (`AIL_GPU_OPT_ATTN=0` keeps that for a step). Metal also joins small steps: the scaled add before a norm
+and the RMSNorm (`add_norm_tok_f32`, the squares summed in its own order), and a batch's RoPE and cache write (`rope_kv_tok_f32`, the
+bits of std.gpu.30 and std.gpu.31); `AIL_GPU_OPT_JOIN=0` keeps them apart. `Prefiller.read_logits()` is the last token's logits after a run without `all`.
 The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR 1677)*
 
 `TokenLayer.moe` (one `TokenMoe`, or none) makes the feed-forward a mixture of experts: the router's product, then for each
@@ -1069,7 +1071,8 @@ then the shared expert's, times the sigmoid of `sh_gate`'s product with the inpu
 may differ from `TokenCfg.ffn`, the widest. `raw`: the router reads the layer's input. The kernels (`kquant.open_experts`,
 tools/gpu/msl/experts.h) are one thread a number with no SIMD-group operations, for a step and for a batch. On Metal
 `ExpertShape`'s products use SIMD groups instead (ADR 1912): a step's picked experts in the lanes of std.gpu.53
-(`tools/gpu/msl/expertss.h`), and a batch's tokens grouped by expert. `experts_pick_g` picks for each token, `experts_count` and
+(`tools/gpu/msl/expertss.h`), the parts of the gate's and the up product's row, or of all the picks' rows of the down product, one
+list for the 32 lanes, so none waits while a short row is made; and a batch's tokens grouped by expert. `experts_pick_g` picks for each token, `experts_count` and
 `experts_tiles` sort the tokens' picks by expert and cut each expert's list into tiles of 64 and of 16 tokens, and `gemm_mx` with `MX_MOE` runs one
 threadgroup a tile and output block, as many as the picks could ever need, one without picks ending at once: a weight is read once for a
 tile, not once for each token. Gate and up are made together with the activation between them; `experts_sum` adds each token's outputs in pick order. The

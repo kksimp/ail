@@ -158,8 +158,10 @@ EXPERTS_SUM(experts_sum_h, half4)
 // `experts_gu_FMT` and `experts_down_FMT` by SIMD groups, for a few tokens: `RPS` rows of one pick's gate and up products and
 // their activation, or `RPS` rows of a token's down products over all its picks, a SIMD group. `LANEFN` is a stream lane of
 // gemvk.h or gemvb.h, its blocks `BN` weights and `BB` bytes, `PB` parts a block. The activations `a` are halves, and with `XH` 1 the
-// inputs `x` (`XT` half), else f32. The up product's parts start at the lane after the gate's last, and in the down product a
-// pick's at the lane after the last pick's, so short rows keep every lane busy.
+// inputs `x` (`XT` half), else f32. The parts of the gate's and then the up product's row are one list, and in the down product
+// those of all the picks' rows; lane `l` takes parts `l`, `l + 32`, ... of it, one a call (the stride `EX_ONE` is past every
+// row's end), so the lanes are all at work at once however short a row is.
+#define EX_ONE (1 << 24)
 #define EXPERTS_S(NAME, LANEFN, BN, BB, PB, RPS, XH, XT)                                                              \
 kernel void experts_gu_##NAME(                                                                                        \
     device const uchar *wg [[buffer(0)]],                                                                             \
@@ -189,9 +191,18 @@ kernel void experts_gu_##NAME(                                                  
     int row = ids[ts] * stride, nb = dim / BN;                                                                        \
     device const XT *xt = x + ts / used * dim;                                                                        \
     float g[RPS], v[RPS];                                                                                             \
-    LANEFN(wg + (ulong)(row + goff) * (ulong)(nb * BB), xt, XH, ffn, nb, r0, int(lane), 32, g);                       \
-    LANEFN(wu + (ulong)(row + uoff) * (ulong)(nb * BB), xt, XH, ffn, nb, r0,                                          \
-           (int(lane) + 32 - nb * PB % 32) % 32, 32, v);                                                              \
+    for (int r = 0; r < RPS; r++) g[r] = v[r] = 0.0f;                                                                 \
+    device const uchar *pg = wg + (ulong)(row + goff) * (ulong)(nb * BB);                                             \
+    device const uchar *pu = wu + (ulong)(row + uoff) * (ulong)(nb * BB);                                             \
+    for (int q = int(lane); q < 2 * nb * PB; q += 32) {                                                               \
+        bool up = q >= nb * PB;                                                                                       \
+        float d[RPS];                                                                                                 \
+        LANEFN(up ? pu : pg, xt, XH, ffn, nb, r0, up ? q - nb * PB : q, EX_ONE, d);                                   \
+        for (int r = 0; r < RPS; r++) {                                                                               \
+            g[r] += up ? 0.0f : d[r];                                                                                 \
+            v[r] += up ? d[r] : 0.0f;                                                                                 \
+        }                                                                                                             \
+    }                                                                                                                 \
     for (int r = 0; r < RPS; r++) {                                                                                   \
         float a = simd_sum(g[r]), b = simd_sum(v[r]);                                                                 \
         if (lane != 0u || r0 + r >= ffn) continue;                                                                    \
@@ -227,11 +238,10 @@ kernel void experts_down_##NAME(                                                
     int nb = ffn / BN, np = nb * PB;                                                                                  \
     float y[RPS];                                                                                                     \
     for (int r = 0; r < RPS; r++) y[r] = 0.0f;                                                                        \
-    for (int s = 0; s < used; s++) {                                                                                  \
-        int k = t * used + s;                                                                                         \
+    for (int q = int(lane); q < used * np; q += 32) {                                                                 \
+        int k = t * used + q / np;                                                                                    \
         float d[RPS];                                                                                                 \
-        LANEFN(w + (ulong)(ids[k] * dim) * (ulong)(nb * BB), a + k * ffn, 1, dim, nb, r0,                             \
-               (int(lane) + 32 - s * np % 32) % 32, 32, d);                                                           \
+        LANEFN(w + (ulong)(ids[k] * dim) * (ulong)(nb * BB), a + k * ffn, 1, dim, nb, r0, q % np, EX_ONE, d);         \
         for (int r = 0; r < RPS; r++) y[r] = fma(wt[k], d[r], y[r]);                                                  \
     }                                                                                                                 \
     for (int r = 0; r < RPS; r++) {                                                                                   \
