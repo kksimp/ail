@@ -138,7 +138,7 @@ fn net_connect_unix_within(path str, ms int, at str) int
     if fd == -2
         return net_fail(url, "not_found", "can't connect to {url}: no such socket", at)
     if fd < 0
-        return net_fail(url, net_errno_kind(-fd), "can't connect to {url}", at)
+        return net_os_fail(url, -fd, "can't connect to {url}", at)
     net_count(NS_OPENED, 1)
     net_wrap(net_add(fd, NET_CONN, url, ""))
 
@@ -159,7 +159,7 @@ fn net_listen_unix(path str, at str) int
     sa := nu_sockaddr(path, lenp)
     fd := nu_socket()
     if fd < 0
-        return net_fail(url, net_errno_kind(-fd), "can't listen on {url}", at)
+        return net_os_fail(url, -fd, "can't listen on {url}", at)
     mut r := nu_bind_sys(fd, sa, load64(lenp))
     if (r == -98 or r == -48) and nu_stale(path)
         n := load64(str_addr(path))
@@ -169,11 +169,11 @@ fn net_listen_unix(path str, at str) int
         r = nu_bind_sys(fd, sa, load64(lenp))
     if r < 0
         net_sys_close(fd)
-        return net_fail(url, net_errno_kind(-r), "can't listen on {url}", at)
+        return net_os_fail(url, -r, "can't listen on {url}", at)
     r2 := net_sys_listen(fd)
     if r2 < 0
         net_sys_close(fd)
-        return net_fail(url, net_errno_kind(-r2), "can't listen on {url}", at)
+        return net_os_fail(url, -r2, "can't listen on {url}", at)
     net_wrap(net_add(fd, NET_LISTENER, "", url))
 
 ## Whether `path` is a socket nobody listens on: a socket file (never a regular
