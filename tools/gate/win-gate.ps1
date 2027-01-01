@@ -157,6 +157,8 @@ function Finish-Suite($r) {
     if ($rc -eq 0 -and $redLines.Count -eq 0) { return }
     $script:fails++
     "RED $($r.Name)"
+    # A suite that ended without a word (#2748): the exit status is all there is to tell a crash from a start-up failure.
+    if (-not (@($lines) -match '\S')) { '  no output; exit status 0x{0:X8} after {1} s' -f $rc, $script:times[-1].Seconds }
     # Every failing case of the suite in one pass (GATE_SHOW lines, default 60), so one round fixes them all.
     $show = if ("$env:GATE_SHOW" -match '^[1-9]\d*$') { [int]$env:GATE_SHOW } else { 60 }
     $lines | Where-Object { $_ -match $pattern } | Select-Object -First $show | ForEach-Object { $_.Substring(0, [Math]::Min(200, $_.Length)) }

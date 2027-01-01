@@ -136,6 +136,7 @@ Seeds keep their dated tags (`seed-YYYY.MM.DD[a-z]`) and are not releases.
 - `std.file` handles hold a descriptor: a file renamed or removed while a handle is open is still the file the handle reads and writes, and a read after `close` fails with `fs.IoError` ([ADR 1341](docs/decisions/1341-descriptor-file-handles.md)).
 
 **Known limits.**
+- **On Windows `ail run` fails when it is typed in PowerShell 7**, with "New-TemporaryFile ... is not recognized". `ail new`, `check`, `test` and `build` work there. Use the built-in Windows PowerShell or a `cmd` window, or type `$env:PSModulePath = ''` in the PowerShell 7 window first. The repair comes with the next version.
 - No debug info yet (`ail build -g`, DWARF and PDB): no debugger can step an AIL program. Profile-guided optimisation is not included either.
 - GPU offload of `par` loops is off unless `--accel` is given. `Device.pipeline` with MSL source is Metal only, and `std.neural` runs models on macOS only.
 - On Windows, waiting tasks still hold a thread each (`AIL_PARK=1` turns parking on), `proc.run` finds a program by its path only when the name has an extension ([#3664](https://github.com/kksimp/ail/issues/3664)), and paths over about 260 characters can't be opened ([#3681](https://github.com/kksimp/ail/issues/3681)).
@@ -147,6 +148,10 @@ Seeds keep their dated tags (`seed-YYYY.MM.DD[a-z]`) and are not releases.
 - The 3D, audio, widget and media modules are young. VP9 profiles 1-3 are not included.
 - A window with a 3-D view that is resized quickly can lose its picture: for a moment on macOS and Linux, and on Windows until the program makes a new one. The repair is ready and comes with the next version.
 - On a busy Windows machine a windowed app may not open: its window host can end at the start when the first picture comes too early (3 of 80 starts under Wine, not seen on Windows itself). Start it again; the repair comes with the next version.
+- On Windows `ail check`, `ail run`, `ail test` and `ail build` with no argument print the usage text in place of using the package in the current folder. Write `ail test .`. The repair comes with the next version.
+- Two `ail test` runs at the same time on one package can disturb each other ("declared more than once", "can't write", or a good test reported as failed with "no such test"). Run them one after the other, or give each its own copy of the folder. The repair comes after v0.3.1.
+- `std.random` starts from the clock in milliseconds, so programs started in the same millisecond draw the same numbers. Use `crypto.random_bytes` for names and ids that must differ between programs. The repair comes after v0.3.1.
+- On a GPU used through Vulkan, in `std.gpu` kernels and with `--accel`, the remainder of a negative number can be wrong: on an NVIDIA card `-1 % 8` gave 7 in place of -1. Write `a - a / b * b` there. Metal and the CPU are right. The repair comes with v0.3.1.
 - On Windows a `net.connect` to the same machine failed once, in over 350,000, with kind `Other` and no cause we could find ([#3696](https://github.com/kksimp/ail/issues/3696)).
 - No editor extension is on a marketplace yet.
 - Agent benchmark: no new run was made for 0.3. On unseen tasks agents needed more tries in AIL than in C in both 0.2.0 runs; see [docs/agent-benchmark.md](docs/agent-benchmark.md).

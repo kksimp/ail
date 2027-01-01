@@ -16,7 +16,7 @@ an ADR disagree, the ADR wins.
 ## Mission
 
 A modern, native, AI-first programming language and toolchain, designed from
-the ground up for humans **and** AI agents. It is not an existing language with
+the ground up for AI agents **and** humans. It is not an existing language with
 an AI assistant bolted on: the language, compiler, runtime, standard library
 and tooling all treat AI as a first-class user.
 

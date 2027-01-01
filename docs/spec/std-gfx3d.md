@@ -3831,7 +3831,7 @@ the eye. Each streak has a strength of its own, from 0.55 of that up, and
 comes and goes over the outer thirds of its length (`rain_along`). Its color is the sky's light and half the sun's, and that of the
 first `RAIN_LAMPS` (4) of `lamps_in_order` where it is, so that a brighter
 light for a moment is lightning. The scene's fog dims it as it does anything
-else; the rain adds no haze of its own. With `Scene.rain_cover`,
+else; the rain adds no haze of its own. How far they have drifted is std.gfx3d.155. With `Scene.rain_cover`,
 `Light.shadows` and a camera with an eye (`covered()`), a drop under
 something that casts shadows is not drawn, by the one texel of the rain's
 square (std.gfx3d.85) over it, at the drop's own height, so rain falls in
@@ -4326,7 +4326,8 @@ and drawn after the streaks of `rain` (std.gfx3d.116), in the same draw, and
 lit, hidden by `rain_cover` and faded by fog as those are. With both it is
 sleet; `fallen()` counts the two. Flakes fall in boxes 40 units wide at most,
 a third of them in smaller ones near the eye. A flake falls `SNOW_FALL` (1.1)
-a second, drifts with the wind times `SNOW_DRIFT` (2) and wanders up to
+a second, drifts with the wind (std.gfx3d.155) times
+`SNOW_DRIFT` (2) and wanders up to
 `SNOW_WANDER` (0.3) along each axis at one of two slow paces. It is 0.3 to 1.7
 of `SNOW_SIZE` (0.035) across, at least 1.5 pixels and at most a fiftieth of
 the picture's height, up to 1.7 times as long along its way, and
@@ -4730,6 +4731,30 @@ fn main()
     print("by distance: {scene.draw_order()}")
     scene.items[0].order = -1
     print("the lake first: {scene.draw_order()}")
+```
+
+**std.gfx3d.155** — Rain (std.gfx3d.116) and snow (std.gfx3d.129) drift as far
+as the wind has carried the air since `time` was 0. With `Scene.blown` `none`,
+as at first, that is `wind` times `time`, right for a steady wind; a wind that
+changes would then move every drop and flake at once. A program with such a wind
+adds `wind` times each step of `time` into `Scene.blown`, and they drift by that.
+Their lean and the way they fall at the moment still follow `wind`. *(ADR 1907)*
+
+```ail rules=std.gfx3d.155
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x101820)
+    scene.snow = 1.0
+    mut carried := gfx3d.v3(0.0, 0.0, 0.0)
+    for step in 0..60
+        wind := gfx3d.v3(1.0 + step.to_float() * 0.01, 0.0, 0.0)  # a rising gust
+        scene.wind = wind
+        scene.time += 0.1
+        carried = carried.plus(wind.times(0.1))
+        scene.blown = carried
+    print(scene.blown != none)  # true
 ```
 
 **std.gfx3d.144** — A `render.Renderer` is a handle to one state: a copy of it, held in another variable, a struct or a

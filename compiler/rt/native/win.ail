@@ -130,6 +130,53 @@ fn win_wide(w int, cap int, p int) bool
     win_put16(w, o, 0)
     true
 
+## `win_wide` for a path a file call opens: one that would be too long for Windows
+## is made absolute and given the `\\?\` prefix (std.fs.62).
+fn win_wide_path(w int, cap int, p int) bool
+    win_wide(w, cap, p) and win_long(w, cap)
+
+## The wide path at `w`, in place, made usable past Windows' 260 characters:
+## `\\?\C:\...`, or `\\?\UNC\server\share\...`. A short one is left as it is.
+fn win_long(w int, cap int) bool
+    mut n := 0
+    while win_unit(w, n) != 0
+        n += 1
+    if n < 2
+        return true
+    slashes := win_unit(w, 0) == 92 and win_unit(w, 1) == 92
+    # `\\?\` and `\\.\` paths go to the system as they are written.
+    if slashes and n >= 4 and (win_unit(w, 2) == 63 or win_unit(w, 2) == 46) and win_unit(
+        w,
+        3,
+    ) == 92
+        return true
+    mut whole := n
+    if not slashes and not (n >= 3 and win_unit(w, 1) == 58 and win_unit(w, 2) == 92)
+        whole += import_call("GetCurrentDirectoryW", 0, 0, 0, 0)
+    # A directory name must leave room for an 8.3 file name: 248 units (CreateDirectoryW).
+    if whole < 248
+        return true
+    full := alloc(2 * cap, KIND_BYTES)
+    got := import_call("GetFullPathNameW", w, cap, full, 0)
+    if got <= 0 or got >= cap
+        return false
+    unc := win_unit(full, 0) == 92 and win_unit(full, 1) == 92
+    skip := if unc then 2 else 0
+    head := if unc then 8 else 4
+    if head + got - skip >= cap
+        return false
+    win_put16(w, 0, 92)
+    win_put16(w, 1, 92)
+    win_put16(w, 2, 63)
+    win_put16(w, 3, 92)
+    if unc
+        win_put16(w, 4, 85)
+        win_put16(w, 5, 78)
+        win_put16(w, 6, 67)
+        win_put16(w, 7, 92)
+    copy_bytes(w + 2 * head, full + 2 * skip, 2 * (got - skip + 1))
+    true
+
 ## The NUL-terminated UTF-16 string at `w` as UTF-8 at `dst`, ended by a NUL;
 ## the number of bytes before it.
 fn win_narrow(w int, dst int) int
@@ -210,7 +257,7 @@ fn win_dir_drop(s int)
 ## 512, append 1024, directory 65536).
 fn win_open(path int, flags int, mode int) int
     w := os_scratch(OS_WIN_A)
-    if not win_wide(w, WIN_PATH_UNITS, path)
+    if not win_wide_path(w, WIN_PATH_UNITS, path)
         return -36
     acc := flags.bit_and(3)
     access := if acc == 0 then 2147483648 else if acc == 1 then 1073741824 else 3221225472
@@ -307,7 +354,7 @@ fn win_lseek(fd int, off int, whence int) int
 
 fn win_access(path int) int
     w := os_scratch(OS_WIN_A)
-    if not win_wide(w, WIN_PATH_UNITS, path)
+    if not win_wide_path(w, WIN_PATH_UNITS, path)
         return -36
     if win_attrs(w) < 0
         return win_err_at(w)
@@ -315,7 +362,7 @@ fn win_access(path int) int
 
 fn win_mkdir(path int) int
     w := os_scratch(OS_WIN_A)
-    if not win_wide(w, WIN_PATH_UNITS, path)
+    if not win_wide_path(w, WIN_PATH_UNITS, path)
         return -36
     if import_call("CreateDirectoryW", w, 0, 0, 0) == 0
         return win_err_at(w)
@@ -325,7 +372,7 @@ fn win_mkdir(path int) int
 ## `EISDIR`, as on Linux.
 fn win_unlink(path int, dir bool) int
     w := os_scratch(OS_WIN_A)
-    if not win_wide(w, WIN_PATH_UNITS, path)
+    if not win_wide_path(w, WIN_PATH_UNITS, path)
         return -36
     if dir
         if import_call("RemoveDirectoryW", w, 0, 0, 0) == 0
@@ -357,7 +404,7 @@ fn win_unlink(path int, dir bool) int
 fn win_rename(from int, to int) int
     a := os_scratch(OS_WIN_A)
     b := os_scratch(OS_WIN_B)
-    if not win_wide(a, WIN_PATH_UNITS, from) or not win_wide(b, WIN_PATH_UNITS, to)
+    if not win_wide_path(a, WIN_PATH_UNITS, from) or not win_wide_path(b, WIN_PATH_UNITS, to)
         return -36
     if import_call("MoveFileExW", a, b, 1, 0) == 0
         return win_err_at(a)
@@ -434,7 +481,7 @@ fn win_fstat(fd int, buf int) int
 ## no access and shares all, so a file another program holds open for itself still answers.
 fn win_stat(path int, buf int) int
     w := os_scratch(OS_WIN_A)
-    if not win_wide(w, WIN_PATH_UNITS, path)
+    if not win_wide_path(w, WIN_PATH_UNITS, path)
         return -36
     # FILE_FLAG_BACKUP_SEMANTICS, so a directory opens too.
     h := import_call("CreateFileW", w, 0, 7, 0, 3, 33554432, 0)
@@ -451,7 +498,7 @@ fn win_stat(path int, buf int) int
 ## count and kind (0 file, 1 directory, 2 reparse point). 0, or `-errno`.
 fn win_scan_stat(path int, out int) int
     w := os_scratch(OS_WIN_A)
-    if not win_wide(w, WIN_PATH_UNITS, path)
+    if not win_wide_path(w, WIN_PATH_UNITS, path)
         return -36
     # No access, share all; FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
     h := import_call("CreateFileW", w, 0, 7, 0, 3, 35651584, 0)
@@ -527,7 +574,7 @@ fn win_getcwd(buf int) int
 ## wants a directory, so a file is asked by its parent.
 fn win_volume(path int, out int) int
     w := os_scratch(OS_WIN_A)
-    if not win_wide(w, WIN_PATH_UNITS, path)
+    if not win_wide_path(w, WIN_PATH_UNITS, path)
         return -36
     a := win_attrs(w)
     if a < 0
@@ -724,6 +771,9 @@ fn win_find(name str) int
                 at2 := win_attrs(a)
                 if at2 >= 0 and at2.bit_and(16) == 0
                     return d
+        # A program file that really has no extension (std.proc.1): it begins `MZ`, which a script does not.
+        if not dot and win_wide(a, WIN_PATH_UNITS, c) and win_is_program(a)
+            return c
         return 0
     if not win_wide(a, WIN_PATH_UNITS, c)
         return 0
@@ -749,6 +799,19 @@ fn win_find(name str) int
             win_narrow(b, out)
             return out
     0
+
+## Whether the file at wide path `w` begins with `MZ`, as every Windows program does.
+fn win_is_program(w int) bool
+    # GENERIC_READ, share all, OPEN_EXISTING; a directory does not open so.
+    h := import_call("CreateFileW", w, 2147483648, 7, 0, 3, 128, 0)
+    if h == -1
+        return false
+    t := win_tmp()
+    store64(t, 0)
+    store64(t + 8, 0)
+    ok := import_call("ReadFile", h, t + 8, 2, t, 0) != 0 and win_u32(t) == 2
+    import_call("CloseHandle", h, 0, 0, 0)
+    ok and load8(t + 8) == 77 and load8(t + 9) == 90
 
 ## Whether the C string `p` ends in `.cmd` or `.bat` (any case). Windows drops the spaces and dots a file
 ## name ends with, so `x.bat.` names the batch file too.
