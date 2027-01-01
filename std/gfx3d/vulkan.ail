@@ -4680,14 +4680,15 @@ fn Vulkan.fill_order(mut self, scene gfx3d.Scene)
     mut laid := List[int]()
     mut clear := List[int]()
     for n in 0..scene.items.len()
+        mark := self.places[0].marks[n]
         on := scene.items[n].mesh
-        if on < 0 or on >= known or scene.items[n].alpha <= 0.0
+        if on < 0 or on >= known or (mark & gfx3d.MARK_GONE) != 0
             continue
         if self.loaded[on].count <= 0
             continue
         if self.pictures_late and not scene.items[n].pictured(pictures)
             continue
-        if scene.items[n].clear()
+        if (mark & gfx3d.MARK_CLEAR) != 0
             # A mark has a veil: only here is it asked, not of every item.
             if scene.is_laid(n)
                 laid.push(n)
@@ -4792,7 +4793,7 @@ fn Vulkan.plan(
     self.fill_order(scene)
     self.seen.clear()
     self.places[0].seen_into(mut self.seen, self.order, scene.camera.sight())
-    scene.eyed_into(mut self.seen)
+    self.places[0].eyed_into(mut self.seen)
     # Shadows are planned from `self.order`: a hidden item still casts one.
     self.hider[0].hide(scene, mut self.seen, self.places[0], meshes)
     # `self.places[0].reach` goes as it is, with no copy (see `squares_of`).
@@ -7812,7 +7813,7 @@ pub fn Vulkan.draw(
     c2 := time.mono_ns()
     self.mark()
     self.walls_now = scene.walls_in(textures)
-    self.uses_now = scene.item_uses()
+    self.uses_now = self.places[0].uses
     self.mark()
     self.plan(scene, meshes, lm, squares, h.to_float())?
     # Which squares are drawn this frame, the others read as they were.
@@ -11276,7 +11277,7 @@ pub fn Vulkan.present(
     self.slow_cast = scene.lamp_shadows()
     self.mark()
     self.walls_now = scene.walls_in(textures)
-    self.uses_now = scene.item_uses()
+    self.uses_now = self.places[0].uses
     self.mark()
     self.plan(scene, meshes, lm, squares, win.h.to_float())?
     # Which squares are drawn this frame, the others read as they were.
