@@ -1933,6 +1933,7 @@ static GHashTable *surfs;       /* id -> Surf* */
 static GHashTable *surf_texts;  /* id -> JVal* (an array of {x, y, s, size, color}) */
 
 static void pads_poll(void);
+static void pad_rumble(int i, double low, double high, int ms);
 
 static void surface_draw(cairo_t *cr, GtkWidget *wd) {
     const char *id = cid(wd);
@@ -2433,6 +2434,8 @@ typedef struct {
     int buttons, hatx, haty;
     int ax[6], lo[6], hi[6];   /* ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ: value and range (hi == lo: absent) */
     gboolean trig_l, trig_r;   /* digital triggers (BTN_TL2, BTN_TR2) */
+    gboolean rumbles;          /* opened for writing and has FF_RUMBLE */
+    int effect;                /* the uploaded force-feedback effect, -1 before the first */
     char last[128];
 } Pad;
 static Pad pads[MAX_PADS];
@@ -2463,6 +2466,45 @@ static int pad_bit_of(int code) {
     return 0;
 }
 
+/* Sends the `pad` event of slot `i` with `text`. */
+static void pad_say(int i, const char *text) {
+    char id[8];
+    snprintf(id, sizeof id, "%d", i);
+    Ev ev = ev_new("pad");
+    ev_str(&ev, "id", id);
+    ev_str(&ev, "text", text);
+    ev_send(&ev);
+}
+
+/* std.gfx.17: by the USB or Bluetooth vendor; the name for Xbox-like pads of other makers. */
+static const char *pad_kind_of(int vendor, const char *name) {
+    if (vendor == 0x054c) return "kind,playstation";
+    if (vendor == 0x057e) return "kind,nintendo";
+    if (vendor == 0x045e || strstr(name, "X-Box") || strstr(name, "Xbox")) return "kind,xbox";
+    return "kind,other";
+}
+
+/* std.gfx.17: one uploaded effect a pad, replaced by the next. */
+static void pad_rumble(int i, double low, double high, int ms) {
+    if (!pads_ready || i < 0 || i >= MAX_PADS || pads[i].fd < 0 || !pads[i].rumbles) return;
+    Pad *p = &pads[i];
+    struct ff_effect e;
+    memset(&e, 0, sizeof e);
+    e.type = FF_RUMBLE;
+    e.id = (short)p->effect;
+    e.u.rumble.strong_magnitude = (__u16)(CLAMP(low, 0.0, 1.0) * 0xffff);
+    e.u.rumble.weak_magnitude = (__u16)(CLAMP(high, 0.0, 1.0) * 0xffff);
+    e.replay.length = (__u16)CLAMP(ms, 0, 0x7fff);
+    if (ioctl(p->fd, EVIOCSFF, &e) < 0) return;
+    p->effect = e.id;
+    struct input_event play;
+    memset(&play, 0, sizeof play);
+    play.type = EV_FF;
+    play.code = (__u16)e.id;
+    play.value = ms > 0;
+    if (write(p->fd, &play, sizeof play) < 0) p->rumbles = FALSE;
+}
+
 static void pad_close(int i) {
     if (pads[i].fd < 0) return;
     close(pads[i].fd);
@@ -2480,7 +2522,9 @@ static void pad_close(int i) {
 
 /* Opens `path` as a gamepad if it looks like one (a south button and a left stick); returns whether it did. */
 static gboolean pad_open(const char *path, int slot) {
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    gboolean writes = TRUE;
+    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) { writes = FALSE; fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); }
     if (fd < 0) return FALSE;
     unsigned long ev[EV_MAX / BITS_LONG + 1] = { 0 }, key[KEY_MAX / BITS_LONG + 1] = { 0 }, abs_[ABS_MAX / BITS_LONG + 1] = { 0 };
     if (ioctl(fd, EVIOCGBIT(0, sizeof ev), ev) < 0 || !test_bit(ev, EV_KEY) || !test_bit(ev, EV_ABS) ||
@@ -2493,6 +2537,15 @@ static gboolean pad_open(const char *path, int slot) {
     memset(p, 0, sizeof *p);
     p->fd = fd;
     snprintf(p->path, sizeof p->path, "%s", path);
+    p->effect = -1;
+    unsigned long ff[FF_MAX / BITS_LONG + 1] = { 0 };
+    p->rumbles = writes && test_bit(ev, EV_FF) && ioctl(fd, EVIOCGBIT(EV_FF, sizeof ff), ff) >= 0 && test_bit(ff, FF_RUMBLE);
+    /* std.gfx.17: the kind, before the first state. */
+    struct input_id iid = { 0 };
+    char name[128] = "";
+    ioctl(fd, EVIOCGID, &iid);
+    ioctl(fd, EVIOCGNAME(sizeof name - 1), name);
+    pad_say(slot, pad_kind_of(iid.vendor, name));
     for (int a = 0; a < 6; a++) {
         struct input_absinfo ai;
         if (test_bit(abs_, a) && ioctl(fd, EVIOCGABS(a), &ai) == 0) { p->ax[a] = ai.value; p->lo[a] = ai.minimum; p->hi[a] = ai.maximum; }
@@ -3035,7 +3088,7 @@ static void handle_line(const char *line) {
     JVal *obj = jparse(&p);
     if (!obj || obj->kind != J_OBJ) { jfree(obj); return; }
     const char *t = jstr(obj, "t");
-    if (strcmp(t, "view") && strcmp(t, "measure") && strcmp(t, "menus")) show_window(FALSE);
+    if (strcmp(t, "view") && strcmp(t, "measure") && strcmp(t, "menus") && strcmp(t, "rumble")) show_window(FALSE);
     if (!strcmp(t, "measure")) {
         answer_measure(jget(obj, "runs"));
     } else if (!strcmp(t, "clipboard")) {
@@ -3065,6 +3118,9 @@ static void handle_line(const char *line) {
         show_popup(obj);
     } else if (!strcmp(t, "surface")) {
         surface_attach(obj);
+    } else if (!strcmp(t, "rumble")) {
+        /* std.gfx.17 */
+        pad_rumble((int)jnum(obj, "pad"), jnum(obj, "low"), jnum(obj, "high"), (int)jnum(obj, "ms"));
     } else if (!strcmp(t, "present")) {
         surface_present(obj);
     } else if (!strcmp(t, "text")) {

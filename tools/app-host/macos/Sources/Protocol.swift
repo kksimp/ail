@@ -230,6 +230,12 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
                 Surfaces.setText(obj)
                 return true
             }
+            if kind == "rumble" {
+                // std.gfx.17
+                let n = Int(num(obj, "pad")), low = Double(num(obj, "low")), high = Double(num(obj, "high")), ms = Int(num(obj, "ms"))
+                DispatchQueue.main.async { Pads.rumble(n, low, high, ms) }
+                return true
+            }
             if kind == "present" {
                 Surfaces.present(obj)
                 return true
