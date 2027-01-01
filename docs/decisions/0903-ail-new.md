@@ -23,7 +23,7 @@ existing path is never touched (tool.new.1-2). Native only, no Rust (ADR 0873).
 ## Rejected alternatives
 
 - **Templates (`ail new --lib`, `--cli`).** More choices before the first
-  program; add them when a second shape is wanted.
+  program; add them when a second shape is wanted. Added by [ADR 1900](1900-starter-projects.md).
 - **Interactive prompts.** Agents cannot answer them.
 - **Git init and a README.** `ail new` makes a package, not a repository.
 - **A launcher-script verb.** The native CLI is the product (integrator note).

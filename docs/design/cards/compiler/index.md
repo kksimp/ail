@@ -11,7 +11,7 @@ checktests  30 items
 codegen  101 items
 derive  45 items
 doc  18 items
-doctor  25 items
+doctor  26 items
 edit  100 items
 explain  54 items
 fix  129 items
@@ -24,7 +24,7 @@ msl  55 items
 obj  73 items
 pkg  79 items
 ptx  81 items
-scaffold  9 items
+scaffold  22 items
 shader  25 items
 spirv  16 items
 std.args  40 items

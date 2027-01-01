@@ -63,6 +63,6 @@ is "no checksum, a newer file" "$(run)" "built-from F S2"; is "rebuilt" "$(build
 # Another checkout's compiler folder in the environment, and settings meant for the program: the CLI's own build sees neither.
 echo G > "$t/compiler/mark.ail"
 is "another checkout's AIL_COMPILER" "$(run AIL_ROOT=/elsewhere AIL_COMPILER=/elsewhere/compiler AIL_INSTRUMENT=trace AIL_MAX_MEMORY_MB=1)" "built-from G S2"
-is "the build's environment" "$(cat "$t/.native/build-env")" "$(cd "$t" && pwd)/compiler plain free"
+is "the build's environment" "$(cat "$t/.native/build-env")" "$(cd -P "$t" && pwd)/compiler plain free" # -P as in `ail`: a Mac's temporary folder is behind a link
 if [ "$fails" = 0 ]; then echo "STALE-CLI GREEN"; else echo "STALE-CLI RED ($fails)"; fi
 [ "$fails" = 0 ]

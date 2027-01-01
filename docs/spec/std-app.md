@@ -113,8 +113,11 @@ file). *(ADR 0838, ADR 1068)*
 **std.app.10** — `run` finds the host with `host_path() str ! AppError`:
 the environment variable `AIL_APP_HOST`, else `AIL_ROOT/tools/app-host/
 macos/build/AIL App Host.app/Contents/MacOS/AILAppHost`, `AIL_ROOT/tools/app-host/linux/build/ail-app-host`, or `AIL_ROOT/tools/app-host/windows/build/AILAppHost.exe` when that exists,
-where the `ail` command sets `AIL_ROOT` to its own directory. The host is started with
-`proc.start` (`std.proc.4`). *(ADR 0838)*
+where the `ail` command sets `AIL_ROOT` to its own directory. `ail run` also sets
+`AIL_APP_HOST`, when it is unset, to this system's path above, so a program whose
+`caps` keep it to its own files need not look for the host. The host is started with
+`proc.start` (`std.proc.4`); a host that can't be started is `AppKind.Start`, and
+the message says how to build one. *(ADR 0838, ADR 1900)*
 
 **std.app.11** — `script(mut a T, events List[Event]) List[str]`
 passes each event to `update` in order, with no host, and returns

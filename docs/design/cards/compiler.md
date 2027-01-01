@@ -26,7 +26,7 @@ tests: 16 (`ail test` lists them)
 
 ## doc (18 items)
 
-## doctor (25 items)
+## doctor (26 items)
 
 ## edit (100 items)
 
@@ -52,7 +52,7 @@ tests: 16 (`ail test` lists them)
 
 ## ptx (81 items)
 
-## scaffold (9 items)
+## scaffold (22 items)
 
 ## shader (25 items)
 
