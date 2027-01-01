@@ -1302,7 +1302,7 @@ before it (the argument blocks and buffer writes go on the legacy stream; `AIL_G
 Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`, or
 `ptx.from_spirv_for(words, cc)` for the device's compute capability, which picks its tensor-core instructions) into PTX that
 the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
-sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
+sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. PTX computes in no fewer than 16 bits, so arithmetic, shifts, bit operations, comparisons, `min`, `max`, `clamp` and `abs` of 8-bit numbers run in 32 bits and keep the low 8 of the result. `dev.cuda()` is true for
 this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
 no MSL. `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
 tests/cases/std_gpu_cuda.ail translates every kernel and, with a device, compares `block_u4i8` with the CPU, launched and replayed. *(ADR 1494, ADR 1661)*
