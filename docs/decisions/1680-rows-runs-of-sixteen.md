@@ -27,6 +27,17 @@ super-block of the weights again. For the I-quants that decode was about 22% of 
 For `rows_q4_k_s` and `rows_q5_k_s` this was a correction, not a speed-up: a longer call passed the checks and, from reading
 the code, reached a kernel made for 16 tokens.
 
+## Amendment, 2027-01-01: the 8-bit and 4-bit block formats in singles
+
+`rows_q8_0_s`, `rows_q4_0_s`, `rows_q5_0_s`, `rows_mxfp4_s` and `rows_iq4_nl_s` take more than 16 tokens as well. With
+Intel AMX a tile of 32 rows by 8 blocks has its weights unpacked and its scales made once for all the runs; on every other
+processor, and for Q5_0, each run is a call of its own.
+
+Their floats, `sx` and `cx` lie run after run, not `row * k + token` as the methods of decision 1 have them. Measured with
+the `row * k + token` layout first: a wide layer's run then writes and reads far apart, and the caller copied every run
+out again, which cost more than the shared unpacking gave. Run after run, a caller that held one list a run holds the
+same lists end to end.
+
 ## Measured
 
 From the pull requests:

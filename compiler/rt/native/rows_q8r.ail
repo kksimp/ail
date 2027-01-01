@@ -1,0 +1,224 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `rows_q8_0_s`, `rows_q4_0_s`, `rows_q5_0_s`, `rows_mxfp4_s` and `rows_iq4_nl_s` (type.bytes.98) for more than 16
+## tokens: `xt` is the tokens in runs of 16 one after the other, each run `block_i8(32 * nb)` of its own tokens, the
+## last run's lanes those of its count (1, 4, 8 or 16), as `rows_q4_k_s` takes them (rows_q4kr.ail). With Intel AMX
+## (`amx_on`) the full runs of rows in sixteens (not Q5_0's) have each block's weights and scales made once for all the
+## runs (`rt.vec_rq80tp` and its kin, `rt.vec_rq8tr`: compiler/x64/kernels_rq8kr.ail); the rest goes a run at a time to
+## `rows_q8f`. Every float is the one its token gives alone.
+
+## The checks of a call of more than 16 tokens (`rows_q_check`'s results), `kind` 0, 1, 7, 8 or 9 and `cx` as long as
+## `sx`.
+fn rows_q8r_check(kind int, wn int, n int, sn int, nb int, r0 int, r1 int) int
+    if nb > 1048576
+        return 1
+    if r0 < 0 or r1 < r0 or r1 > 2147483647 or r1 * nb * bq_stride(kind) > wn
+        return 2
+    k := sn / nb
+    if sn % nb != 0
+        return 4
+    if k > 1048576
+        return 5
+    if not q4kr_bytes_ok(n, 32 * nb, k)
+        return 3
+    if (r1 - r0) * k > 134217728
+        return 6
+    0
+
+## Pushes rows `r0..r1` of `w` (from byte `wo`, `nb` blocks of `kind` a row) against `k` tokens in runs: each run's
+## floats as its own call pushes them, run after run (room made by the caller).
+fn rows_q8r(
+    kind int,
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    k int,
+    r0 int,
+    r1 int,
+)
+    full := k / 16
+    rows := r1 - r0
+    yq := list_addr(ys)
+    y0 := load64(yq)
+    rb := bq_stride(kind) * nb
+    wa := str_addr(w) + 16 + wo + r0 * rb
+    xa := str_addr(xt) + 16
+    sd := load64(list_addr(sx) + 16)
+    cd := load64(list_addr(cx) + 16)
+    am := if kind != 7 and rows >= 16 and rq80_ok(16) and amx_on() then rows / 16 * 16 else 0
+    if am > 0
+        # As many runs at a time as keep their activations in the second cache while the rows go by.
+        step := (1048576 / (512 * nb)).max(4)
+        mut g := 0
+        while g < full
+            n := (full - g).min(step)
+            q8r_amx(
+                kind,
+                load64(yq + 16) + 8 * (y0 + 16 * g * rows),
+                wa,
+                rb,
+                xa + 512 * nb * g,
+                sd + 128 * nb * g,
+                cd + 128 * nb * g,
+                nb,
+                n,
+                am,
+                rows,
+            )
+            g += n
+    mut t := 0
+    while t < k
+        c := (k - t).min(16)
+        # The rows of this run that are not made yet, pushed where they belong.
+        a := if c == 16 then am else 0
+        if a < rows
+            store64(yq, y0 + rows * t + c * a)
+            rows_qs_at(
+                kind,
+                ys,
+                wa + a * rb,
+                rb,
+                xa + 32 * nb * t,
+                sd + 8 * nb * t,
+                cd + 8 * nb * t,
+                nb,
+                c,
+                q4kr_lanes(c),
+                rows - a,
+            )
+        t += c
+    store64(yq, y0 + rows * k)
+
+## The `full` runs of the first `am` rows (a multiple of 16) with Intel AMX, run `g`'s floats at `yd + 128 g rows`, 32
+## rows at a time and eight blocks of them at a time: the weights and scales of that tile made once, then every run.
+fn q8r_amx(
+    kind int,
+    yd int,
+    wa int,
+    rb int,
+    xa int,
+    sd int,
+    cd int,
+    nb int,
+    full int,
+    am int,
+    rows int,
+)
+    # `blk`'s words, the kernels' scratch, the tile's weights (4096 bytes a sixteen rows) and scales (512), the runs' `acc` (64 bytes a
+    # row), `sx` and `cx` as singles, each a multiple of 64.
+    sn := 64 * nb * full
+    wo := 128 + RQ8KZ_SCR
+    ao := wo + 9216
+    so := ao + 2048 * full
+    need := so + 2 * sn + 64
+    mut base := rows_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    blk := (base + 63) / 64 * 64
+    wp := blk + wo
+    dp := wp + 8192
+    vec_narrow(blk + so, sd, 16 * nb * full)
+    vec_narrow(blk + so + sn, cd, 16 * nb * full)
+    store64(blk + 48, blk + ao)
+    store64(blk + 80, blk + 128)
+    store64(blk + 88, full)
+    st := bq_stride(kind)
+    mut a := 0
+    while a < am
+        n := (am - a).min(32)
+        fill(blk + ao, 8 * n * full, 0, 8)
+        mut b := 0
+        while b < nb
+            store64(blk + 8, (nb - b).min(8))
+            store64(blk + 64, rb)
+            for h in 0..n / 16
+                store64(blk, wa + (a + 16 * h) * rb + b * st)
+                store64(blk + 24, wp + 4096 * h)
+                store64(blk + 32, dp + 512 * h)
+                match kind
+                    0 => vec_rq84tp(blk)
+                    8 => vec_rqmxtp(blk)
+                    9 => vec_rq8ntp(blk)
+                    _ => vec_rq80tp(blk)
+            store64(blk, wp)
+            store64(blk + 16, n)
+            store64(blk + 24, xa + 512 * b)
+            store64(blk + 32, blk + so + 64 * b)
+            store64(blk + 40, blk + so + sn + 64 * b)
+            store64(blk + 56, 64 * nb)
+            store64(blk + 64, 512 * nb)
+            store64(blk + 72, dp)
+            # The tile after this one: these rows' next blocks, or the next rows' first.
+            store64(blk + 96, if b + 8 < nb then wa + a * rb + (b + 8) * st else wa + (a + n) * rb)
+            store64(blk + 104, rb)
+            store64(blk + 112, (n + full - 1) / full)
+            vec_rq8tr(blk)
+            b += 8
+        for g in 0..full
+            vec_widen(yd + 128 * (rows * g + a), blk + ao + 64 * n * g, 16 * n)
+        a += n
+
+## Sixteen rows of `blk[8]` blocks from `blk[0]`, `blk[64]` bytes a row: the weights as bytes at `blk[24]` (block `b` of
+## row `r` at `512 b + 32 r`) and the scales as singles at `blk[32]` (`64 b + 4 r`). `blk[80]` is the kernels' scratch.
+## These bodies are the kernels' definition.
+fn vec_rq80tp(blk int)
+    rq8tp_def(1, blk)
+
+fn vec_rq84tp(blk int)
+    rq8tp_def(0, blk)
+
+fn vec_rqmxtp(blk int)
+    rq8tp_def(8, blk)
+
+fn vec_rq8ntp(blk int)
+    rq8tp_def(9, blk)
+
+fn rq8tp_def(kind int, blk int)
+    for b in 0..load64(blk + 8)
+        for r in 0..16
+            rp := load64(blk) + load64(blk + 64) * r
+            storef32(load64(blk + 32) + 64 * b + 4 * r, rows_q_scale(kind, rp, b, bq_stride(kind)))
+            for i in 0..32
+                store8(
+                    load64(blk + 24) + 512 * b + 32 * r + i,
+                    rows_qs_w(kind, rp, b, i).bit_and(255),
+                )
+
+## `blk[8]` blocks (up to 8) of `blk[16]` rows (a multiple of 16) made by them at `blk[0]` and `blk[72]` (4096 and 512
+## bytes a sixteen rows) against `blk[88]` runs of 16 tokens: a run's activations at `blk[24]`, `blk[64]` bytes a run;
+## `sx` and `cx` singles at `blk[32]` and `blk[40]`, 64 bytes a block and `blk[56]` a run; each `acc` a single at
+## `blk[48]`, 64 bytes a row, run after run, read and written. Words 96, 104 and 112 are what the kernel prefetches: a
+## tile to come, its row's bytes and the rows a run.
+fn vec_rq8tr(blk int)
+    rows := load64(blk + 16)
+    for g in 0..load64(blk + 88)
+        for r in 0..rows
+            for l in 0..16
+                ap := load64(blk + 48) + 64 * (g * rows + r) + 4 * l
+                mut acc := loadf32(ap)
+                for b in 0..load64(blk + 8)
+                    h := 8 * (r / 16) + b
+                    mut v := 0
+                    for i in 0..32
+                        v += rows_q8_i8(load8(load64(blk) + 512 * h + 32 * (r % 16) + i)) * bmq_x(
+                            load64(blk + 24) + load64(blk + 64) * g,
+                            16,
+                            l,
+                            32 * b + i,
+                        )
+                    at := load64(blk + 56) * g + 64 * b + 4 * l
+                    acc = fma32(
+                        loadf32(load64(blk + 72) + 64 * h + 4 * (r % 16)),
+                        fma32(
+                            loadf32(load64(blk + 32) + at),
+                            v.to_float(),
+                            loadf32(load64(blk + 40) + at),
+                        ),
+                        acc,
+                    )
+                storef32(ap, acc)

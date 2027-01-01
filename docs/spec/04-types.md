@@ -2124,7 +2124,10 @@ super-block as `acc = fma(sx, fma(d, f32(sumi), -f32(dmin * summs)), acc)`, `d` 
 exactly) and `f32(x)` `x` rounded once to a single; Q6_K (`sx` and `cx` one number a group of 16, `cx` as long as `sx`) adds
 each group as `acc = fma(s, fma(sx, v, cx), acc)`, `s = d * scale` the half times the group's `i8` (a single exactly).
 `rows_q4_k_s` and `rows_q5_k_s` also take more than 16 tokens (up to 2^20) in runs of 16 as `rows_q4_k` takes them
-(`type.bytes.33`), each float the one its token gives alone. *(ADR 1636, ADR 1680)*
+(`type.bytes.33`), each float the one its token gives alone. `rows_q8_0_s`, `rows_q4_0_s`, `rows_q5_0_s`, `rows_mxfp4_s` and
+`rows_iq4_nl_s` take more than 16 tokens (up to 2^20) too, but each run of 16 keeps its own lists, run after run: `xt` is the
+runs' `block_i8`, `sx` and `cx` the lists each run alone would have, and the call pushes what those calls would push, in
+order (token `t` of run `g` of `c` tokens at row `r`: `16 * g * (r1 - r0) + r * c + t`). *(ADR 1636, ADR 1680)*
 
 ```ail rules=type.bytes.98
 fn main()

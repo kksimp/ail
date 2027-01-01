@@ -1,0 +1,103 @@
+## type.bytes.98: `rows_q8_0_s`, `rows_q4_0_s`, `rows_q5_0_s`, `rows_mxfp4_s` and `rows_iq4_nl_s` for more than 16 tokens, `xt` in runs of 16 one
+## after the other (`sx`, `cx` and the floats too): every float is the one its token gives alone (the definition is checked by bytes_rows_q8sg).
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+fn stride(kind int) int
+    match kind
+        1 => 34
+        0 => 18
+        7 => 22
+        8 => 17
+        _ => 18
+
+## `n` blocks of `kind`: noise, with finite scales.
+fn blocks(kind int, n int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 600.0, 1.5, -0.0009765625, 0.3333]
+    unit := stride(kind)
+    body := noise(n * unit, seed)
+    mut out := List[u8]()
+    for u in 0..n
+        mut from := 2
+        if kind == 8
+            # Among them 2^-128 and 2^-127, subnormal singles.
+            out.push_u8(if u % 9 == 4 then u / 9 % 3 else 118 + (u * 5 + seed) % 20)
+            from = 1
+        else
+            out.push_f16_le(pool[(u * 5 + seed) % pool.len()])
+        for i in from..unit
+            # Every sixth block the largest weights (MXFP4: 12 or -12), so a block's sum is as large as it gets.
+            out.push_u8(if u % 12 == 5 then 119 elif u % 12 == 11 then 255 else body.u8(u * unit + i))
+    bytes.from_list(out)
+
+fn call(
+    kind int,
+    mut ys List[float],
+    w bytes,
+    xt bytes,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
+    if kind == 1
+        ys.rows_q8_0_s(w, xt, sx, cx, nb, r0, r1)
+    elif kind == 0
+        ys.rows_q4_0_s(w, xt, sx, cx, nb, r0, r1)
+    elif kind == 7
+        ys.rows_q5_0_s(w, xt, sx, cx, nb, r0, r1)
+    elif kind == 8
+        ys.rows_mxfp4_s(w, xt, sx, cx, nb, r0, r1)
+    else
+        ys.rows_iq4_nl_s(w, xt, sx, cx, nb, r0, r1)
+
+## `k` tokens in runs against rows 1 to `nrows - 1` of `nb` blocks: each float its token's alone.
+fn case(kind int, k int, nrows int, nb int) bool
+    w := blocks(kind, nrows * nb, 3 + nrows + nb)
+    lanes := [noise(32 * nb, 100 + t) for t in 0..k]
+    mut acts := noise(0, 1)
+    mut t0 := 0
+    while t0 < k
+        mut run := noise(0, 1)
+        for t in t0..k.min(t0 + 16)
+            run = run.concat(lanes[t])
+        acts = acts.concat(run.block_i8(32 * nb))
+        t0 += 16
+    sx := fl(nb * k, 2)
+    cx := fl(nb * k, 6)
+    mut ys := List[float]()
+    call(kind, mut ys, w, acts, sx, cx, nb, 1, nrows)
+    mut ok := ys.len() == (nrows - 1) * k
+    for t in 0..k
+        # Token `t`'s run starts at token `s` and has `n`.
+        s := t / 16 * 16
+        n := (k - s).min(16)
+        sx1 := [sx[s * nb + b * n + t - s] for b in 0..nb]
+        cx1 := [cx[s * nb + b * n + t - s] for b in 0..nb]
+        mut y1 := List[float]()
+        call(kind, mut y1, w, lanes[t].block_i8(32 * nb), sx1, cx1, nb, 1, nrows)
+        for r in 0..nrows - 1
+            if y1[r] != ys[s * (nrows - 1) + r * n + t - s]
+                ok = false
+    ok
+
+fn main()
+    for kind in [1, 0, 7, 8, 9]
+        mut ok := true
+        for k in [17, 18, 32, 41, 64]
+            for nrows in [2, 17, 29, 57]
+                for nb in [1, 8, 19]
+                    if not case(kind, k, nrows, nb)
+                        ok = false
+                        print("kind {kind}: {k} tokens, {nrows - 1} rows, {nb} blocks differ")
+        print("kind {kind} {ok}")
