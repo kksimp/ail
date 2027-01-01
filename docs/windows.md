@@ -13,10 +13,6 @@ To use AIL without a checkout, run `irm https://raw.githubusercontent.com/kksimp
 installs the ready-built release ([ADR 1898](decisions/1898-ready-built-toolchain-and-installers.md)). The rest
 of this page is about a source checkout.
 
-With v0.3.0, `ail run` fails in PowerShell 7 ("New-TemporaryFile ... is not recognized") and `ail check`, `run`, `test` or
-`build` needs the folder named, as in `ail test .`. Use the built-in Windows PowerShell or `cmd`, or set
-`$env:PSModulePath = ''` first. The next version repairs both.
-
 ## What you need
 
 - Windows PowerShell 5.1 or PowerShell 7, and `git`. Nothing needs
