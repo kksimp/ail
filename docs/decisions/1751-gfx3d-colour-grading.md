@@ -42,3 +42,9 @@ and they come from many shaders.
 One more full-frame pass and a frame-sized picture when a look is set. The
 frame holds 8 bits a channel, so a strong contrast can show steps in a
 smooth sky.
+
+## Amendment, 2027-01-01: split and fringe (kksimp/ail#3660)
+
+`Look.split` and `Look.fringe` were carried as a patch by a game and are
+offered by it for the std. Both are 0 by default, need no new pass, and cost a
+few instructions (`split`) or two reads (`fringe`) a pixel in the look's pass.

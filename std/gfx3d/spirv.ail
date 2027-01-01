@@ -12315,13 +12315,14 @@ fn float_bits32(v float) int
 
 ## The fragment shader of colour grading (std.gfx3d.76): the frame's texel
 ## under the pixel (set 0) through `gfx3d.looked`, with `Scene.look_block` as
-## the first eight floats of the push block. Alpha is not changed.
+## the first twelve floats of the push block. Alpha is not changed.
 pub fn look_fragment_words() List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     c := crease_start(mut m, entry, false)
     half := crease_float(mut m, c, 0x3F000000)
     two := crease_float(mut m, c, 0x40000000)
+    c2 := crease_int(mut m, c, 2)
     wr := crease_float(mut m, c, float_bits32(0.2126))
     wg := crease_float(mut m, c, float_bits32(0.7152))
     wb := crease_float(mut m, c, float_bits32(0.0722))
@@ -12329,32 +12330,15 @@ pub fn look_fragment_words() List[int]
     m.op(248, [m.id()])
     first := crease_row(mut m, c, [c.c0, c.c1], 0)
     second := crease_row(mut m, c, [c.c0, c.c1], 1)
+    third := crease_row(mut m, c, [c.c0, c.c1, c2], 2)
     saturation := emit(mut m, 81, c.float_t, [first, 3])
     contrast := emit(mut m, 81, c.float_t, [second, 0])
     vignette := emit(mut m, 81, c.float_t, [second, 1])
     at := emit(mut m, 61, c.v4, [c.coord])
     cx := emit(mut m, 81, c.float_t, [at, 0])
     cy := emit(mut m, 81, c.float_t, [at, 1])
-    now := crease_texel(
-        mut m,
-        c,
-        false,
-        emit(mut m, 110, c.int_t, [cx]),
-        emit(mut m, 110, c.int_t, [cy]),
-    )
-    mut tinted := List[int]()
-    for k in 0..3
-        tinted.push(emit(mut m, 133, c.float_t, [
-            emit(mut m, 81, c.float_t, [now, k]),
-            emit(mut m, 81, c.float_t, [first, k]),
-        ]))
-    grey := emit(mut m, 129, c.float_t, [
-        emit(mut m, 129, c.float_t, [
-            emit(mut m, 133, c.float_t, [wr, tinted[0]]),
-            emit(mut m, 133, c.float_t, [wg, tinted[1]]),
-        ]),
-        emit(mut m, 133, c.float_t, [wb, tinted[2]]),
-    ])
+    # How far out the pixel is, each way, and the two squared.
+    mut out := List[int]()
     mut far := List[int]()
     for k, own in [cx, cy].enumerate()
         d := emit(mut m, 131, c.float_t, [
@@ -12364,17 +12348,66 @@ pub fn look_fragment_words() List[int]
             ]),
             c.one,
         ])
+        out.push(d)
         far.push(emit(mut m, 133, c.float_t, [d, d]))
+    round := emit(mut m, 129, c.float_t, [far[0], far[1]])
+    off := emit(mut m, 133, c.float_t, [
+        emit(mut m, 133, c.float_t, [emit(mut m, 81, c.float_t, [third, 1]), round]),
+        half,
+    ])
+    # Green and alpha are the pixel's own; red and blue lie nearer the middle.
+    now := crease_texel(
+        mut m,
+        c,
+        false,
+        emit(mut m, 110, c.int_t, [cx]),
+        emit(mut m, 110, c.int_t, [cy]),
+    )
+    mut seen := List[int]()
+    for share in [half, c.one]
+        mut at_k := List[int]()
+        for k, own in [cx, cy].enumerate()
+            aside := emit(mut m, 133, c.float_t, [
+                emit(mut m, 133, c.float_t, [out[k], off]),
+                share,
+            ])
+            at_k.push(emit(mut m, 110, c.int_t, [emit(mut m, 131, c.float_t, [own, aside])]))
+        seen.push(crease_texel(mut m, c, false, at_k[0], at_k[1]))
+    mut tinted := List[int]()
+    for k, from in [seen[0], now, seen[1]].enumerate()
+        tinted.push(emit(mut m, 133, c.float_t, [
+            emit(mut m, 81, c.float_t, [from, k]),
+            emit(mut m, 81, c.float_t, [first, k]),
+        ]))
+    grey := emit(mut m, 129, c.float_t, [
+        emit(mut m, 129, c.float_t, [
+            emit(mut m, 133, c.float_t, [wr, tinted[0]]),
+            emit(mut m, 133, c.float_t, [wg, tinted[1]]),
+        ]),
+        emit(mut m, 133, c.float_t, [wb, tinted[2]]),
+    ])
+    parted := emit(mut m, 133, c.float_t, [emit(mut m, 81, c.float_t, [third, 0]), emit(
+        mut m,
+        131,
+        c.float_t,
+        [emit(mut m, 133, c.float_t, [two, grey]), c.one],
+    )])
+    ways := [
+        emit(mut m, 129, c.float_t, [c.one, parted]),
+        c.one,
+        emit(mut m, 131, c.float_t, [c.one, parted]),
+    ]
     dim := emit(mut m, 131, c.float_t, [c.one, emit(mut m, 133, c.float_t, [
-        emit(mut m, 133, c.float_t, [vignette, emit(mut m, 129, c.float_t, [far[0], far[1]])]),
+        emit(mut m, 133, c.float_t, [vignette, round]),
         half,
     ])])
     mut parts := List[int]()
     for k in 0..3
-        colored := emit(mut m, 129, c.float_t, [grey, emit(mut m, 133, c.float_t, [
+        plain := emit(mut m, 129, c.float_t, [grey, emit(mut m, 133, c.float_t, [
             emit(mut m, 131, c.float_t, [tinted[k], grey]),
             saturation,
         ])])
+        colored := emit(mut m, 133, c.float_t, [plain, ways[k]])
         pushed := emit(mut m, 129, c.float_t, [
             emit(mut m, 133, c.float_t, [emit(mut m, 131, c.float_t, [colored, half]), contrast]),
             half,
