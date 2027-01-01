@@ -1626,6 +1626,51 @@ SHADERS := """
                 for (int i = -1; i <= 1; i++)
                     seen += near <= map.read(uint2(clamp(x + i, ends.x, ends.z), clamp(y + j, ends.y, ends.w))) ? across[i + 1] * down[j + 1] : 0.0;
             share = seen * 0.25;
+            // Edges that grow with the distance to what casts them
+            // (std.gfx3d.159), as soft.ail's `softened`.
+            if ((fx_more & 1) != 0 && f.steps[k + 2].w > 0.0) \{
+                float held = min(deep, 1.0);
+                float caster = held - (held - near) * 4.0;
+                float found = 0.0;
+                float sum = 0.0;
+                for (int j = -2; j <= 2; j++)
+                    for (int i = -2; i <= 2; i++) \{
+                        float at = map.read(uint2(clamp(x + i * 8, ends.x, ends.z), clamp(y + j * 8, ends.y, ends.w)));
+                        if (at < caster) \{
+                            found += 1.0;
+                            sum += at;
+                        }
+                    }
+                float wide = found > 0.0 ? min((held - sum / found) * f.steps[k + 2].w, 16.0) : 0.0;
+                if (wide > 1.5 && found == 25.0) \{
+                    share = 0.0;
+                } else if (wide > 1.5) \{
+                    float far_near = held - (held - near) * max(wide * 0.5, 1.0);
+                    int cx = int(in.pos.x);
+                    int cy = int(in.pos.y);
+                    int cm = cx ^ cy;
+                    int cturn = ((cm & 1) << 3) | ((cy & 1) << 2) | (cm & 2) | ((cy & 2) >> 1);
+                    float start = (float(cturn) + 0.5) / 16.0;
+                    float2 jitter = float2(start - 0.5, fract(start * 5.0) - 0.5);
+                    float apart = wide * 2.0 / 5.0;
+                    float lit_of = 0.0;
+                    for (int j = 0; j < 5; j++) \{
+                        for (int i = 0; i < 5; i++) \{
+                            float2 p = max(place + (float2(i - 2, j - 2) + jitter) * apart - 0.5, 0.0);
+                            int2 base = int2(p);
+                            float2 over = p - float2(float(base.x), float(base.y));
+                            uint a = uint(clamp(base.x, ends.x, ends.z));
+                            uint b = uint(clamp(base.x + 1, ends.x, ends.z));
+                            uint c = uint(clamp(base.y, ends.y, ends.w));
+                            uint d = uint(clamp(base.y + 1, ends.y, ends.w));
+                            float upper = (far_near <= map.read(uint2(a, c)) ? 1.0 - over.x : 0.0) + (far_near <= map.read(uint2(b, c)) ? over.x : 0.0);
+                            float lower = (far_near <= map.read(uint2(a, d)) ? 1.0 - over.x : 0.0) + (far_near <= map.read(uint2(b, d)) ? over.x : 0.0);
+                            lit_of += upper * (1.0 - over.y) + lower * over.y;
+                        }
+                    }
+                    share = lit_of / 25.0;
+                }
+            }
         }
         if ((fx_set & 262144) != 0 && veil == 0 && cut <= 0.0 && in.color.w >= 0.0 && f.glass[5].w > 0.0 && sun_facing > 0.0 && share > 0.0) \{
             // The small shadows the map cannot hold (std.gfx3d.90); where
@@ -9277,15 +9322,6 @@ fn Metal.run(
     self.places[0].eyed_into(mut self.seen)
     # Shadows are planned from `self.order`: a hidden item still casts one.
     self.hider[0].hide(scene, mut self.seen, self.places[0], meshes)
-    # `self.places[0].reach` goes as it is: `spans := if shadows then self.places[0].reach else none`
-    # made a copy of it, 48 bytes an item, every frame.
-    casters := if shadows then scene.casters(
-        self.order,
-        self.boxes,
-        self.bent,
-        placed: self.places[0],
-        spans: self.places[0].reach,
-    ) else scene.casters(self.order, self.boxes, self.bent, placed: self.places[0])
     self.lamps_now = scene.lamps_in_order()
     if shadows and self.keeps_lamps
         # A lamp that still casts keeps its squares of the map.
@@ -9329,6 +9365,18 @@ fn Metal.run(
     self.hold_sparks()?
     if scene.soft_particles()
         self.soft_ready()?
+    # `self.places[0].reach` goes as it is: `spans := if shadows then self.places[0].reach else none`
+    # made a copy of it, 48 bytes an item, every frame.
+    # With the far square waiting, what only it would hold is left out.
+    near := scene.far_cast() and scene.far_waits(mut self.square_keep, lm, squares)
+    casters := if shadows then scene.casters(
+        self.order,
+        self.boxes,
+        self.bent,
+        placed: self.places[0],
+        spans: self.places[0].reach,
+        near: near,
+    ) else scene.casters(self.order, self.boxes, self.bent, placed: self.places[0])
     plan := scene.plan_kept(
         mut self.places[0],
         self.order,

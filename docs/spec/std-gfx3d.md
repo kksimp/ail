@@ -3313,6 +3313,59 @@ fn main()
     print(gfx3d.mesh_shape(gfx3d.box(1.0, 1.0, 1.0)).short)
 ```
 
+**std.gfx3d.158** — `Light.far_shadows`, 0 by default, above `shadow_reach`
+(itself above 0) gives the shadow map one square more, the last, that reaches
+that far each way from the eye, so that what lies beyond `shadow_reach` has its
+shadow too. It needs a camera with an eye. The square is a quarter of the map,
+like the others: `shadow_steps` is then at most 3, and 2 with lamps' shadows or
+rain. Its texels are `2 * far_shadows / 1024` wide, so a shadow far off is
+coarse. A GPU renderer draws it every 32nd frame (`gfx3d.FAR_TURNS`), and
+sooner when the sun's held direction (std.gfx3d.104) changes, the camera has
+gone an eighth of `far_shadows` from its middle, or the map is laid out anew; a
+thing that moves or is added far off has its shadow that much late. The CPU's
+renderer draws it every frame. `scene.far_cast()` says whether there is one,
+`scene.map_reach()` how far the map goes, and `scene.shadow_steps()` counts it.
+*(ADR 1932)*
+
+```ail rules=std.gfx3d.158
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 30.0
+    light.far_shadows = 500.0
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0)
+    scene.light = light
+    print("{scene.far_cast()} {scene.shadow_steps()} {scene.map_reach()}")
+```
+
+**std.gfx3d.159** — `Light.shadow_soft`, 0 by default, above 0 makes the edge
+of the sun's shadow wider the farther what casts it is from the surface: about
+`shadow_soft` for each unit between them, so the foot of a pole is sharp and
+its end soft. The sun itself is 0.009; 0.02 shows it better. The map is read at
+5 by 5 places 8 texels apart for what casts; where nothing casts far enough
+off, and where everything looked at casts, the edge is as without it. Else the
+edge is the share of 5 by 5 places over its width, moved from pixel to pixel in
+a 4 by 4 pattern (`gfx3d.shaft_start`), which `Scene.smoothing` evens out. It
+reaches 16 texels (`gfx3d.SOFT_MOST`) each way at most, so near the eye, where
+texels are small, the widest edge is a few hundredths of a unit; a thing much
+thinner than 8 texels may keep a hard end. It is the sun's alone, on surfaces:
+lamps, the air's shafts (std.gfx3d.62) and grass are as before, and see-through
+veils keep the hard edge. `light.softened()` says whether it is on, and a frame
+without it runs none of its code. *(ADR 1932)*
+
+```ail rules=std.gfx3d.159
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_soft = 0.02
+    print(light.softened())
+```
+
 **std.gfx3d.94** — `std.gfx3d.probes` holds light that has bounced. `grid(origin,
 spacing, nx, ny, nz)` is a box of evenly spaced probes and `probes(grids)` the
 probes of at most 4 boxes. `inside(lo, hi, spacing)` is the box for the room
@@ -4602,7 +4655,9 @@ that `name`, or `none`. It is a plain value; any field may be changed.
   `prepare_shrinks` (std.gfx3d.133).
 - Of the light, `shadows` stays on only where both have it, `shadow_reach` is
   multiplied, `shadow_turns` is at least the level's and `lamp_shadows` at most
-  the level's. `contact` false makes `Light.contact` 0.
+  the level's. `far_shadows` is multiplied, 0 taking the far square away
+  (std.gfx3d.158), `soft_shadows` false makes `Light.shadow_soft` 0, and
+  `contact` false makes `Light.contact` 0.
 - `occlusion`, `bloom`, `smoothing`, `probes` and `mirror` false make the
   scene's field `none`. `occlusion_half` sets `Occlusion.half`, and
   `mirror_solids` false clears `MirrorFrame.solids`.

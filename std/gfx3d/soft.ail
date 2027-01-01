@@ -161,7 +161,13 @@ fn byte_of(v float, grain float = 0.5) u8
 ## light adds `lambert` to the surface there (std.gfx3d.14). `slots` is
 ## `gfx3d.shadow_slots`: the map's squares, of which the surface reads the
 ## first it lies in (std.gfx3d.43).
-fn visible(map List[float], slots List[float], s gfx3d.Vec3, lambert float) float
+fn visible(
+    map List[float],
+    slots List[float],
+    s gfx3d.Vec3,
+    lambert float,
+    start float = 0.0,
+) float
     n := gfx3d.SHADOW_SIZE
     mut k := gfx3d.MAX_SHADOW_STEPS - 1
     for slot in 0..gfx3d.MAX_SHADOW_STEPS - 1
@@ -182,8 +188,9 @@ fn visible(map List[float], slots List[float], s gfx3d.Vec3, lambert float) floa
     right := slots[o + 6].to_int()
     bottom := slots[o + 7].to_int()
     # Past the far end of the casters counts as at it.
-    near := (s.z * slots[o + 8] + slots[o + 9]).min(1.0) -
-        (0.0015 + 0.006 * (1.0 - lambert).max(0.0)) * slots[o + 10]
+    held := (s.z * slots[o + 8] + slots[o + 9]).min(1.0)
+    less := (0.0015 + 0.006 * (1.0 - lambert).max(0.0)) * slots[o + 10]
+    near := held - less
     # The 2 by 2 texels around the place, each texel by its share of them: an
     # edge that moves by part of a texel changes the share by as much.
     fx := (s.x * slots[o] + slots[o + 2] - x.to_float()).max(0.0).min(1.0)
@@ -195,7 +202,83 @@ fn visible(map List[float], slots List[float], s gfx3d.Vec3, lambert float) floa
         for i in -1..2
             if near <= map[(y + j).max(top).min(bottom) * n + (x + i).max(left).min(right)]
                 seen += across[i + 1] * down[j + 1]
-    seen * 0.25
+    if slots[o + 11] <= 0.0
+        return seen * 0.25
+    softened(
+        map,
+        s.x * slots[o] + slots[o + 2],
+        s.y * slots[o + 1] + slots[o + 3],
+        held,
+        less,
+        slots[o + 11],
+        (left, top, right, bottom),
+        start,
+        seen * 0.25,
+    )
+
+## The sun's share at `tx`, `ty` of the map with an edge that grows with the
+## distance to what casts it (std.gfx3d.159): `hard` where nothing casts from
+## far enough to widen the edge, none where all of what is looked at casts,
+## and else the share of 25 places spread over the edge's width, moved a little
+## from pixel to pixel by `start`.
+fn softened(
+    map List[float],
+    tx float,
+    ty float,
+    held float,
+    less float,
+    spread float,
+    ends (int, int, int, int),
+    start float,
+    hard float,
+) float
+    n := gfx3d.SHADOW_SIZE
+    left, top, right, bottom := ends
+    x := pixel(tx, n)
+    y := pixel(ty, n)
+    # Farther from the place than `visible` looks, a surface that the light
+    # grazes differs more from itself.
+    behind := held - less * 4.0
+    mut count := 0.0
+    mut sum := 0.0
+    half := gfx3d.SOFT_SIDE / 2
+    for j in 0..gfx3d.SOFT_SIDE
+        row := (y + (j - half) * gfx3d.SOFT_STRIDE).max(top).min(bottom) * n
+        for i in 0..gfx3d.SOFT_SIDE
+            at := map[row + (x + (i - half) * gfx3d.SOFT_STRIDE).max(left).min(right)]
+            if at < behind
+                count += 1.0
+                sum += at
+    if count == 0.0
+        return hard
+    wide := ((held - sum / count) * spread).min(gfx3d.SOFT_MOST)
+    if wide <= 1.5
+        return hard
+    if count == (gfx3d.SOFT_SIDE * gfx3d.SOFT_SIDE).to_float()
+        return 0.0
+    near := held - less * (wide * 0.5).max(1.0)
+    jx := start - 0.5
+    jy := start * 5.0 - (start * 5.0).floor() - 0.5
+    apart := wide * 2.0 / gfx3d.SOFT_SIDE.to_float()
+    mut seen := 0.0
+    for j in 0..gfx3d.SOFT_SIDE
+        py := (ty + ((j - half).to_float() + jy) * apart - 0.5).max(0.0)
+        v := py.to_int()
+        fy := py - v.to_float()
+        upper := v.max(top).min(bottom) * n
+        lower := (v + 1).max(top).min(bottom) * n
+        for i in 0..gfx3d.SOFT_SIDE
+            px := (tx + ((i - half).to_float() + jx) * apart - 0.5).max(0.0)
+            u := px.to_int()
+            fx := px - u.to_float()
+            a := u.max(left).min(right)
+            b := (u + 1).max(left).min(right)
+            one := if near <= map[upper + a] then 1.0 - fx else 0.0
+            two := if near <= map[upper + b] then fx else 0.0
+            three := if near <= map[lower + a] then 1.0 - fx else 0.0
+            four := if near <= map[lower + b] then fx else 0.0
+            seen += (one + two) * (1.0 - fy) + (three + four) * fy
+    seen / (gfx3d.SOFT_SIDE * gfx3d.SOFT_SIDE).to_float()
 
 ## Whether the sun reaches the place `s` of the shadow map's space: `visible`
 ## with one texel, for the air (std.gfx3d.62).
@@ -569,7 +652,7 @@ fn shade(
         # A sun stronger than 1 counts as 1: the bias goes by how the surface
         # is turned (std.gfx3d.14).
         strength := (light.diffuse * light.dir.length()).max(1.0)
-        lambert = lambert * visible(map, slots, moved, lambert / strength)
+        lambert = lambert * visible(map, slots, moved, lambert / strength, start: start)
     mut near_open := 1.0
     # A cut-out takes none: its many thin edges would speckle. Nor does an
     # item with `shade` off (std.gfx3d.112).
@@ -625,7 +708,7 @@ fn shade(
     if widest > 0.0 and facing > 0.0 - widest
         mut seen := light.diffuse
         if map.len() > 0
-            seen = seen * visible(map, slots, moved, bare)
+            seen = seen * visible(map, slots, moved, bare, start: start)
         seen = seen * near_open
         lit = gfx3d.v3(
             lit.x

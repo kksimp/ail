@@ -4856,14 +4856,17 @@ fn Vulkan.plan(
     # Shadows are planned from `self.order`: a hidden item still casts one.
     self.hider[0].hide(scene, mut self.seen, self.places[0], meshes)
     # `self.places[0].reach` goes as it is, with no copy (see `squares_of`).
+    # With the far square waiting, what only it would hold is left out.
+    near := scene.far_cast() and scene.far_waits(mut self.square_keep, lm, squares)
     casters := if scene.light.shadows then scene.casters(
         self.order,
         self.boxes,
         self.bent,
         placed: self.places[0],
         spans: self.places[0].reach,
+        near: near,
     ) else scene.casters(self.order, self.boxes, self.bent, placed: self.places[0])
-    if scene.shadow_turns() > 1
+    if scene.squares_kept()
         self.cast_now = casters
     # A lamp's squares of the shadow map are kept while nothing changes within
     # its reach (std.gfx3d.58), and a lamp that still casts keeps its own.
@@ -7152,6 +7155,7 @@ fn Vulkan.record(
         sky_item := self.sky else gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0)
         # Asked once, not for every run: it works out where the eye is.
         one_step := scene.shadow_steps() == 1
+        hard_edged := not scene.light.softened()
         lawned := scene.lawned()
         mut held_alpha := -1.0
         # What goes between the see-through runs, and how much of it is drawn.
@@ -7395,6 +7399,7 @@ fn Vulkan.record(
                 and scene.haze() == none
                 and scene.grade == none
                 and one_step
+                and hard_edged
                 and scene.light.ground_color == none
                 and scene.probes == none
                 and scene.light.bounce <= 0.0

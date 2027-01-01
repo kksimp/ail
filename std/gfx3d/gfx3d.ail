@@ -210,6 +210,16 @@ pub struct Light
     ## is too dear, give trees a `shadow_mesh`, shorten `shadow_reach` or take
     ## a step away while the sun is low.
     pub shadow_turns int = 1
+    ## Above `shadow_reach`, one square more of the shadow map reaches this far
+    ## each way around the eye, so that far woods and hills have their shadows.
+    ## It is drawn only now and then (std.gfx3d.158), takes a quarter of the map
+    ## and leaves `shadow_steps` one square less.
+    pub far_shadows float = 0.0
+    ## How wide the edge of the sun's shadows grows for each unit between what
+    ## casts one and where it falls: sharp at the foot of a pole and soft at its
+    ## end. The sun is 0.009; 0.02 shows it better. 0 keeps every edge alike
+    ## (std.gfx3d.159).
+    pub shadow_soft float = 0.0
     ## How many of `points` cast shadows too, `MAX_LAMP_SHADOWS` at most: those
     ## nearest the camera. It needs `shadows`, takes a quarter of the shadow
     ## map, and leaves the sun three `shadow_steps` (std.gfx3d.58).
@@ -1756,6 +1766,8 @@ pub fn Scene.live_side(self, items List[Instance], at Vec3, side int, near float
     )
     out.light.shafts = 0.0
     out.light.shadow_steps = 1
+    out.light.far_shadows = 0.0
+    out.light.shadow_soft = 0.0
     out.light.contact = 0.0
     # Water shows its color but not its bed, which takes a copy of the side.
     for k in 0..out.veils.len()
@@ -3100,6 +3112,9 @@ pub EXTRA_SNOW := 1073741824
 ## Cut-outs left out where they are seen edge-on (std.gfx3d.128): the last
 ## bit of Metal's first word, whose shaders ask for it as `fx_set < 0`.
 pub EXTRA_EDGE := 2147483648
+## Shadows that grow soft with distance (std.gfx3d.159): the first bit of
+## Metal's second word.
+pub EXTRA_SOFT := 4294967296
 
 ## A grade with `Tone.AgX` or `Tone.Neutral` (std.gfx3d.100).
 pub EXTRA_CURVES := 8388608
@@ -3146,6 +3161,7 @@ pub EXTRA_ALL := EXTRA_LAMP_SHADOWS
     + EXTRA_BEADS
     + EXTRA_SNOW
     + EXTRA_EDGE
+    + EXTRA_SOFT
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -3224,6 +3240,8 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_MATERIAL
     if self.light.contact_walk() > 0.0
         out += EXTRA_CONTACT
+    if self.light.softened()
+        out += EXTRA_SOFT
     if self.wetness > 0.0 or self.snow_cover > 0.0
         out += EXTRA_WET
         if self.snow_cover > 0.0
@@ -3570,6 +3588,20 @@ pub fn Light.contact_walk(self) float
     if self.contact <= 0.0 or self.diffuse <= 0.0 or self.contact_steps < 1
         return 0.0
     self.contact_steps.min(CONTACT_MOST).to_float() + self.contact.min(CONTACT_REACH - 0.01) / 8.0
+
+## Whether the edges of the sun's shadows grow with distance (std.gfx3d.159).
+pub fn Light.softened(self) bool
+    self.shadows and self.shadow_soft > 0.0 and self.diffuse > 0.0
+
+# ---- Edges soft by distance (std.gfx3d.159) ----
+
+## The farthest a soft edge reaches each way from its middle, in texels of the
+## shadow map.
+pub SOFT_MOST := 16.0
+## What casts a soft shadow is looked for at 5 by 5 places this many texels
+## apart, and the edge is then the share of 5 by 5 places over its width.
+pub SOFT_STRIDE := 8
+pub SOFT_SIDE := 5
 
 ## How many places a walk that covers `pixels` pixels asks, with `walk` from
 ## `contact_walk`, and how much of its shadow counts (std.gfx3d.90).
@@ -3971,6 +4003,7 @@ pub fn sky_mirror(facing float, up float, sight_up float, gloss float)(float, fl
 ## `uses` is `item_uses()`, when the caller has it.
 pub fn Scene.needs_lamps(self, uses int? = none) bool
     self.light.points.len() > 0
+        or self.light.softened()
         or self.light.ground_color != none
         or self.light.bounce > 0.0
         or self.probes != none
@@ -8587,7 +8620,7 @@ fn Scene.map_frame(self, placed Places?)(Vec3, Vec3, Vec3)
 ## as the camera moves; `none` for a map that fits every item. The square is
 ## `across` texels wide.
 fn Scene.map_middle(self, side Vec3, up Vec3, along Vec3, across float) Vec3?
-    reach := self.light.shadow_reach
+    reach := self.map_reach()
     if reach <= 0.0
         return none
     eye := self.camera.eye() else return none
@@ -8612,6 +8645,7 @@ pub fn Scene.casters(
     bent List[bool],
     placed Places? = none,
     spans List[float]? = none,
+    near bool = false,
 ) List[int]
     mut out := List[int]()
     if not self.light.shadows
@@ -8621,7 +8655,12 @@ pub fn Scene.casters(
     # every nearer square lies inside it.
     across := (if self.shadow_quarters() then SHADOW_SIZE / 2 else SHADOW_SIZE).to_float()
     middle := self.map_middle(side, up, along, across)
-    reach := self.light.shadow_reach
+    # With the far square waiting (`far_waits`) only what is over the nearer
+    # squares, and a little more for its coarser middle.
+    reach := if near and self.far_cast()
+        self.light.shadow_reach + 4.0 * self.map_reach() / across
+    else
+        self.map_reach()
     # Bound once: a list bound to a name inside the loop is copied there.
     have := spans != none
     kept := spans else []
@@ -8818,7 +8857,7 @@ pub fn Scene.light_matrix(
     side, up, along := self.map_frame(placed)
     mut low := v3(1.0e30, 1.0e30, 1.0e30)
     mut high := v3(-1.0e30, -1.0e30, -1.0e30)
-    reach := self.light.shadow_reach
+    reach := self.map_reach()
     # With steps the square has a quarter of the map (std.gfx3d.43).
     across := (if self.shadow_quarters() then SHADOW_SIZE / 2 else SHADOW_SIZE).to_float()
     spare := 1.0 + 8.0 / across
@@ -8902,6 +8941,10 @@ pub struct ShadowStep
     ## 1 for a map of one square, and with steps what makes it a texel of the
     ## square, in the world, and up to four more on a surface the light grazes.
     pub bias float = 1.0
+    ## With `Light.shadow_soft`, how many texels a soft edge reaches each way
+    ## for each unit of this square's depth between the caster and the surface
+    ## (std.gfx3d.159).
+    pub soft float = 0.0
 
 ## How many squares the scene's shadow map is shared by: `Light.shadow_steps`,
 ## from 1 to `MAX_SHADOW_STEPS`, and 1 without a `shadow_reach` or for a camera
@@ -8912,7 +8955,25 @@ pub fn Scene.shadow_steps(self) int
     # The lamps' squares and the rain's have the map's last quarter.
     most := if self.lamp_shadows() > 0
         or self.covered() then MAX_SHADOW_STEPS - 1 else MAX_SHADOW_STEPS
-    self.light.shadow_steps.max(1).min(most)
+    far := if self.far_cast() then 1 else 0
+    self.light.shadow_steps.max(1).min(most - far) + far
+
+## Whether the shadow map has the far square of `Light.far_shadows`, its last
+## (std.gfx3d.158).
+pub fn Scene.far_cast(self) bool
+    self.light.shadows
+        and self.light.shadow_reach > 0.0
+        and self.light.far_shadows > self.light.shadow_reach
+        and self.camera.eye() != none
+
+## How far the shadow map's farthest square reaches each way: 0 for a map that
+## fits every item.
+pub fn Scene.map_reach(self) float
+    if self.far_cast() then self.light.far_shadows else self.light.shadow_reach
+
+## Whether a renderer keeps a square of the map from one frame to the next.
+pub fn Scene.squares_kept(self) bool
+    self.shadow_turns() > 1 or self.far_cast()
 
 ## Whether the sun's squares are quarters of the shadow map: with steps, and
 ## with lamps' shadows, which have the last quarter (std.gfx3d.58).
@@ -8931,6 +8992,11 @@ pub struct SquareKeep
     ## Each square as it was last drawn, and what the map was like then.
     pub drawn List[ShadowStep] = []
     pub key List[float] = []
+    ## The same of the far square (std.gfx3d.158), which asks less.
+    pub far_key List[float] = []
+    ## What `Scene.far_waits` said of the frame being made, until
+    ## `turn_squares` has used it.
+    pub waits bool? = none
     ## Whether the last call of `turn_squares` wants each square drawn.
     pub draw List[bool] = []
 
@@ -8938,6 +9004,10 @@ pub struct SquareKeep
 ## or a picture or lost its map.
 pub fn SquareKeep.forget(mut self)
     self.drawn = []
+
+## Every how many frames the far square is drawn while nothing else asks for
+## it (std.gfx3d.158).
+pub FAR_TURNS := 32
 
 ## Every how many frames a farther square is drawn: `Light.shadow_turns`, and 1
 ## with one square.
@@ -8952,13 +9022,13 @@ pub fn Scene.shadow_turns(self) int
 ## nearest square away (std.gfx3d.104).
 pub fn Scene.hold_sun(self, mut keep SquareKeep, mut placed Places)
     placed.sun = none
-    if self.shadow_turns() < 2
+    if not self.squares_kept()
         keep.sun = none
         keep.forget()
         return
     now := self.light.dir.unit()
     mut nearest := self.light.shadow_reach
-    for _ in 1..self.shadow_steps()
+    for _ in 1..(self.shadow_steps() - (if self.far_cast() then 1 else 0))
         nearest = nearest / 3.0
     # A shadow's far end moves 10 / sin(e)^2 for each radian the sun sinks or
     # climbs at `e` over the ground, so a low sun is held far less.
@@ -8969,6 +9039,36 @@ pub fn Scene.hold_sun(self, mut keep SquareKeep, mut placed Places)
             return
     keep.sun = now
     placed.sun = now
+
+## Whether the far square (std.gfx3d.158) is read as it was drawn in the frame
+## about to be made, so that `casters` may leave out what only it would hold: a
+## renderer asks before it chooses the casters, and `turn_squares` keeps to the
+## answer. `ahead` is how far `keep.frame` is behind that frame.
+pub fn Scene.far_waits(
+    self,
+    mut keep SquareKeep,
+    lm Mat4,
+    squares List[ShadowStep],
+    ahead int = 1,
+) bool
+    keep.waits = false
+    count := squares.len()
+    if not self.far_cast() or count < 2
+        return false
+    # The far square is not drawn anew for a mesh or an item more or less:
+    # only when the map is laid out another way, and in its own turn.
+    key := [
+        count.to_float(),
+        self.light.shadow_reach,
+        self.light.far_shadows,
+        self.light.shadow_soft,
+    ]
+    fresh := keep.drawn.len() != count or key != keep.far_key
+    keep.far_key = key
+    keep.waits = not fresh
+        and (keep.frame + ahead) % FAR_TURNS != 0
+        and as_drawn(keep.drawn[count - 1], lm, squares[count - 1]) != none
+    keep.waits else false
 
 ## `squares`, from `Scene.shadow_squares` for `lm`, with those that keep their
 ## drawing this frame read as they were drawn, and in `keep.draw` which are to
@@ -8990,7 +9090,8 @@ pub fn Scene.turn_squares(
     count := squares.len()
     turns := self.shadow_turns()
     keep.draw = [true for _ in 0..count]
-    if turns < 2 or count < 2
+    far := self.far_cast()
+    if not self.squares_kept() or count < 2
         keep.forget()
         return squares
     keep.frame += 1
@@ -8999,19 +9100,34 @@ pub fn Scene.turn_squares(
         self.light.shadow_reach,
         self.lamp_shadows().to_float(),
         if self.covered() then 1.0 else 0.0,
+        self.light.shadow_soft,
         meshes.to_float(),
         self.items.len().to_float(),
     ]
     fresh := keep.drawn.len() != count or key != keep.key or placed.fresh
     keep.key = key
-    if fresh
+    waits := far and (keep.waits else self.far_waits(mut keep, lm, squares, ahead: 0))
+    keep.waits = none
+    held := waits and keep.drawn.len() == count
+    # Its casters were left out and it has to be drawn after all: again next
+    # frame, with them.
+    if waits and not held
+        keep.far_key = []
+    if fresh and not held
         keep.drawn = squares
         return squares
     rects := self.square_rects(lm, squares)
     mut out := List[ShadowStep]()
     for k in 0..count
         q := squares[k]
-        if k > 0 and (keep.frame + k) % turns != 0
+        if far and k == count - 1
+            if held
+                if old := as_drawn(keep.drawn[k], lm, q)
+                    keep.draw[k] = false
+                    out.push(old)
+                    continue
+                keep.far_key = []
+        elif not fresh and k > 0 and (keep.frame + k) % turns != 0
             if old := as_drawn(keep.drawn[k], lm, q)
                 if k == count - 1 or not self.stirred(k, rects, placed, casters)
                     keep.draw[k] = false
@@ -9063,6 +9179,7 @@ fn as_drawn(old ShadowStep, lm Mat4, now ShadowStep) ShadowStep?
         deep: scale[2],
         shift_z: shift[2],
         bias: old.bias,
+        soft: old.soft,
     )
 
 ## Whether a caster over square `k` of `rects` moved since the last frame, or
@@ -10235,6 +10352,24 @@ pub fn Scene.shadow_squares(
     placed Places? = none,
     spans List[float]? = none,
 ) List[ShadowStep]
+    mut out := self.squares_over(lm, meshes, boxes: boxes, placed: placed, spans: spans)
+    if self.light.softened()
+        for k in 0..out.len()
+            m := out[k].matrix.m
+            across := v3(m[0], m[4], m[8]).length() * out[k].side.to_float() * 0.5
+            deep := v3(m[2], m[6], m[10]).length()
+            out[k].soft = if deep > 0.0 then self.light.shadow_soft * 0.5 * across / deep else 0.0
+    out
+
+## `Scene.shadow_squares` before the softness is set.
+fn Scene.squares_over(
+    self,
+    lm Mat4,
+    meshes List[Mesh],
+    boxes List[(Vec3, Vec3)] = [],
+    placed Places? = none,
+    spans List[float]? = none,
+) List[ShadowStep]
     count := self.shadow_steps()
     eye := self.camera.eye() else v3(0.0, 0.0, 0.0)
     m := lm.m
@@ -10270,7 +10405,12 @@ pub fn Scene.shadow_squares(
     reaches := spans else self.cast_spans(meshes, boxes, lm, placed: placed)
     texels := 2.0 / (side.to_float() * sx * 0.0015)
     mut out := List[ShadowStep]()
-    mut scale := 1.0
+    # The nearest square against the farthest: a third for each step, and
+    # what the far square reaches beyond `shadow_reach`.
+    mut scale := if self.far_cast()
+        self.light.far_shadows / self.light.shadow_reach / 3.0
+    else
+        1.0
     for _ in 1..count
         scale = scale * 3.0
     for i in 0..count
@@ -10365,7 +10505,7 @@ pub fn shadow_slots(squares List[ShadowStep], flip bool = false) List[float]
         out.push(q.deep)
         out.push(q.shift_z)
         out.push(q.bias)
-        out.push(0.0)
+        out.push(q.soft)
     out
 
 # ---- Ambient occlusion (std.gfx3d.45) ----
@@ -14027,6 +14167,10 @@ pub struct Level
     pub shadows bool = true
     pub shadow_reach float = 1.0
     pub shadow_turns int = 1
+    ## Multiplies `Light.far_shadows`: 0 for none.
+    pub far_shadows float = 1.0
+    ## Whether shadows grow soft with distance (`Light.shadow_soft`).
+    pub soft_shadows bool = true
     ## The most lamps that cast shadows. Every lamp shines at every level.
     pub lamp_shadows int = 4
     ## The shade where surfaces meet, and whether it is worked out for every
@@ -14073,6 +14217,8 @@ pub fn low() Level
         quality: 0.7,
         shadow_reach: 0.5,
         shadow_turns: 3,
+        far_shadows: 0.0,
+        soft_shadows: false,
         lamp_shadows: 0,
         occlusion: false,
         contact: false,
@@ -14098,6 +14244,7 @@ pub fn medium() Level
         quality: 0.85,
         shadow_reach: 0.75,
         shadow_turns: 2,
+        soft_shadows: false,
         lamp_shadows: 1,
         occlusion_half: true,
         contact: false,
@@ -14168,6 +14315,9 @@ pub fn Scene.at_level(mut self, level Level)
     self.light.shadows = self.light.shadows and level.shadows
     self.light.shadow_reach = self.light.shadow_reach * level.shadow_reach
     self.light.shadow_turns = self.light.shadow_turns.max(level.shadow_turns)
+    self.light.far_shadows = self.light.far_shadows * level.far_shadows
+    if not level.soft_shadows
+        self.light.shadow_soft = 0.0
     self.light.lamp_shadows = self.light.lamp_shadows.min(level.lamp_shadows)
     if not level.contact
         self.light.contact = 0.0
