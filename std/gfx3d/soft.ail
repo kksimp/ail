@@ -161,7 +161,7 @@ fn byte_of(v float, grain float = 0.5) u8
 ## light adds `lambert` to the surface there (std.gfx3d.14). `slots` is
 ## `gfx3d.shadow_slots`: the map's squares, of which the surface reads the
 ## first it lies in (std.gfx3d.43).
-fn visible(map List[float], slots List[float], s gfx3d.Vec3, lambert float) float
+fn visible(map List[float], slots List[float], s gfx3d.Vec3, lambert float, start float = 0.0) float
     n := gfx3d.SHADOW_SIZE
     mut k := gfx3d.MAX_SHADOW_STEPS - 1
     for slot in 0..gfx3d.MAX_SHADOW_STEPS - 1
@@ -182,8 +182,9 @@ fn visible(map List[float], slots List[float], s gfx3d.Vec3, lambert float) floa
     right := slots[o + 6].to_int()
     bottom := slots[o + 7].to_int()
     # Past the far end of the casters counts as at it.
-    near := (s.z * slots[o + 8] + slots[o + 9]).min(1.0) -
-        (0.0015 + 0.006 * (1.0 - lambert).max(0.0)) * slots[o + 10]
+    held := (s.z * slots[o + 8] + slots[o + 9]).min(1.0)
+    less := (0.0015 + 0.006 * (1.0 - lambert).max(0.0)) * slots[o + 10]
+    near := held - less
     # The 2 by 2 texels around the place, each texel by its share of them: an
     # edge that moves by part of a texel changes the share by as much.
     fx := (s.x * slots[o] + slots[o + 2] - x.to_float()).max(0.0).min(1.0)
@@ -195,7 +196,83 @@ fn visible(map List[float], slots List[float], s gfx3d.Vec3, lambert float) floa
         for i in -1..2
             if near <= map[(y + j).max(top).min(bottom) * n + (x + i).max(left).min(right)]
                 seen += across[i + 1] * down[j + 1]
-    seen * 0.25
+    if slots[o + 11] <= 0.0
+        return seen * 0.25
+    softened(
+        map,
+        s.x * slots[o] + slots[o + 2],
+        s.y * slots[o + 1] + slots[o + 3],
+        held,
+        less,
+        slots[o + 11],
+        (left, top, right, bottom),
+        start,
+        seen * 0.25,
+    )
+
+## The sun's share at `tx`, `ty` of the map with an edge that grows with the
+## distance to what casts it (std.gfx3d.159): `hard` where nothing casts from
+## far enough to widen the edge, none where all of what is looked at casts,
+## and else the share of 25 places spread over the edge's width, moved a little
+## from pixel to pixel by `start`.
+fn softened(
+    map List[float],
+    tx float,
+    ty float,
+    held float,
+    less float,
+    spread float,
+    ends (int, int, int, int),
+    start float,
+    hard float,
+) float
+    n := gfx3d.SHADOW_SIZE
+    left, top, right, bottom := ends
+    x := pixel(tx, n)
+    y := pixel(ty, n)
+    # Farther from the place than `visible` looks, a surface that the light
+    # grazes differs more from itself.
+    behind := held - less * 4.0
+    mut count := 0.0
+    mut sum := 0.0
+    half := gfx3d.SOFT_SIDE / 2
+    for j in 0..gfx3d.SOFT_SIDE
+        row := (y + (j - half) * gfx3d.SOFT_STRIDE).max(top).min(bottom) * n
+        for i in 0..gfx3d.SOFT_SIDE
+            at := map[row + (x + (i - half) * gfx3d.SOFT_STRIDE).max(left).min(right)]
+            if at < behind
+                count += 1.0
+                sum += at
+    if count == 0.0
+        return hard
+    wide := ((held - sum / count) * spread).min(gfx3d.SOFT_MOST)
+    if wide <= 1.5
+        return hard
+    if count == (gfx3d.SOFT_SIDE * gfx3d.SOFT_SIDE).to_float()
+        return 0.0
+    near := held - less * (wide * 0.5).max(1.0)
+    jx := start - 0.5
+    jy := start * 5.0 - (start * 5.0).floor() - 0.5
+    apart := wide * 2.0 / gfx3d.SOFT_SIDE.to_float()
+    mut seen := 0.0
+    for j in 0..gfx3d.SOFT_SIDE
+        py := (ty + ((j - half).to_float() + jy) * apart - 0.5).max(0.0)
+        v := py.to_int()
+        fy := py - v.to_float()
+        upper := v.max(top).min(bottom) * n
+        lower := (v + 1).max(top).min(bottom) * n
+        for i in 0..gfx3d.SOFT_SIDE
+            px := (tx + ((i - half).to_float() + jx) * apart - 0.5).max(0.0)
+            u := px.to_int()
+            fx := px - u.to_float()
+            a := u.max(left).min(right)
+            b := (u + 1).max(left).min(right)
+            one := if near <= map[upper + a] then 1.0 - fx else 0.0
+            two := if near <= map[upper + b] then fx else 0.0
+            three := if near <= map[lower + a] then 1.0 - fx else 0.0
+            four := if near <= map[lower + b] then fx else 0.0
+            seen += (one + two) * (1.0 - fy) + (three + four) * fy
+    seen / (gfx3d.SOFT_SIDE * gfx3d.SOFT_SIDE).to_float()
 
 ## Whether the sun reaches the place `s` of the shadow map's space: `visible`
 ## with one texel, for the air (std.gfx3d.62).
@@ -569,7 +646,7 @@ fn shade(
         # A sun stronger than 1 counts as 1: the bias goes by how the surface
         # is turned (std.gfx3d.14).
         strength := (light.diffuse * light.dir.length()).max(1.0)
-        lambert = lambert * visible(map, slots, moved, lambert / strength)
+        lambert = lambert * visible(map, slots, moved, lambert / strength, start: start)
     mut near_open := 1.0
     # A cut-out takes none: its many thin edges would speckle. Nor does an
     # item with `shade` off (std.gfx3d.112).
@@ -625,7 +702,7 @@ fn shade(
     if widest > 0.0 and facing > 0.0 - widest
         mut seen := light.diffuse
         if map.len() > 0
-            seen = seen * visible(map, slots, moved, bare)
+            seen = seen * visible(map, slots, moved, bare, start: start)
         seen = seen * near_open
         lit = gfx3d.v3(
             lit.x
@@ -1167,12 +1244,21 @@ fn highest(a float, b float, c float) float
     if high > c then high else c
 
 ## Where on the texture the triangle `a b c` is at the pixel position `x`, `y`.
-fn mapped(a Dot, b Dot, c Dot, area float, x float, y float)(float, float)
+## `lay` is how far the picture is moved and how many times it repeats there.
+fn mapped(
+    a Dot,
+    b Dot,
+    c Dot,
+    area float,
+    x float,
+    y float,
+    lay (float, float, float) = (0.0, 0.0, 1.0),
+)(float, float)
     pa := edge(b, c, x, y) / area * a.iw
     pb := edge(c, a, x, y) / area * b.iw
     pc := edge(a, b, x, y) / area * c.iw
     sum := pa + pb + pc
-    ((a.u * pa + b.u * pb + c.u * pc) / sum, (a.v * pa + b.v * pb + c.v * pc) / sum)
+    (((a.u * pa + b.u * pb + c.u * pc) / sum + lay.0) * lay.2, ((a.v * pa + b.v * pb + c.v * pc) / sum + lay.1) * lay.2)
 
 ## The size of copy to read for a footprint `wide` texels squared.
 fn level_of(wide float) float
@@ -1180,8 +1266,17 @@ fn level_of(wide float) float
 
 ## Where on the texture a pixel is, and which size of copy to read: how far the
 ## place moves to the next pixel right and down.
-fn placed(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float)(float, float, float)
-    placed_on(tex.levels[0].width, tex.levels[0].height, a, b, c, area, x, y)
+fn placed(
+    tex gfx3d.Texture,
+    a Dot,
+    b Dot,
+    c Dot,
+    area float,
+    x float,
+    y float,
+    lay (float, float, float) = (0.0, 0.0, 1.0),
+)(float, float, float)
+    placed_on(tex.levels[0].width, tex.levels[0].height, a, b, c, area, x, y, lay: lay)
 
 ## The same for a texture `wide` by `tall` pixels.
 fn placed_on(
@@ -1193,10 +1288,11 @@ fn placed_on(
     area float,
     x float,
     y float,
+    lay (float, float, float) = (0.0, 0.0, 1.0),
 )(float, float, float)
-    u, v := mapped(a, b, c, area, x, y)
-    ur, vr := mapped(a, b, c, area, x + 1.0, y)
-    ud, vd := mapped(a, b, c, area, x, y + 1.0)
+    u, v := mapped(a, b, c, area, x, y, lay: lay)
+    ur, vr := mapped(a, b, c, area, x + 1.0, y, lay: lay)
+    ud, vd := mapped(a, b, c, area, x, y + 1.0, lay: lay)
     w := wide.to_float()
     h := tall.to_float()
     right := (ur - u) * w * ((ur - u) * w) + (vr - v) * h * ((vr - v) * h)
@@ -1206,13 +1302,22 @@ fn placed_on(
 ## The texture's color at a pixel. With anisotropy, a pixel stretched one way on
 ## the texture is read at several places along that way, each from the sharper
 ## copy the narrow way calls for (std.gfx3d.31).
-fn textured(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float) gfx3d.Vec3
+fn textured(
+    tex gfx3d.Texture,
+    a Dot,
+    b Dot,
+    c Dot,
+    area float,
+    x float,
+    y float,
+    lay (float, float, float) = (0.0, 0.0, 1.0),
+) gfx3d.Vec3
     if tex.anisotropy <= 1
-        u, v, level := placed(tex, a, b, c, area, x, y)
+        u, v, level := placed(tex, a, b, c, area, x, y, lay: lay)
         return sample(tex, u, v, level)
-    u, v := mapped(a, b, c, area, x, y)
-    ur, vr := mapped(a, b, c, area, x + 1.0, y)
-    ud, vd := mapped(a, b, c, area, x, y + 1.0)
+    u, v := mapped(a, b, c, area, x, y, lay: lay)
+    ur, vr := mapped(a, b, c, area, x + 1.0, y, lay: lay)
+    ud, vd := mapped(a, b, c, area, x, y + 1.0, lay: lay)
     w := tex.levels[0].width.to_float()
     h := tex.levels[0].height.to_float()
     right := (ur - u) * w * ((ur - u) * w) + (vr - v) * h * ((vr - v) * h)
@@ -1237,9 +1342,19 @@ fn textured(tex gfx3d.Texture, a Dot, b Dot, c Dot, area float, x float, y float
 ## dyed picture's two nearest sizes would look, of which the largest is not
 ## kept but worked out here. Its four nearest slots are looked up first and
 ## their colors blended.
-fn dyed(cut gfx3d.Texture, row int, a Dot, b Dot, c Dot, area float, x float, y float) gfx3d.Vec3
-    held := cut.dyes else return textured(cut, a, b, c, area, x, y)
-    u, v, level := placed(cut, a, b, c, area, x, y)
+fn dyed(
+    cut gfx3d.Texture,
+    row int,
+    a Dot,
+    b Dot,
+    c Dot,
+    area float,
+    x float,
+    y float,
+    lay (float, float, float) = (0.0, 0.0, 1.0),
+) gfx3d.Vec3
+    held := cut.dyes else return textured(cut, a, b, c, area, x, y, lay: lay)
+    u, v, level := placed(cut, a, b, c, area, x, y, lay: lay)
     far := if level > 0.0 then sample_of(
         held.far[row],
         u,
@@ -1303,23 +1418,15 @@ fn mixed(
         u, v, level := placed(w, a, b, c, area, x, y)
         rgb := sample(w, u, v, level)
         share = [rgb.x, rgb.y, rgb.z, sample_alpha(w, u, v, level)]
-    mut near := a
-    mut mid := b
-    mut far := c
-    near.u = a.u * tile
-    near.v = a.v * tile
-    mid.u = b.u * tile
-    mid.v = b.v * tile
-    far.u = c.u * tile
-    far.v = c.v * tile
+    often := (0.0, 0.0, tile)
     mut sum := gfx3d.v3(0.0, 0.0, 0.0)
     mut total := 0.0
     mut first := gfx3d.v3(0.0, 0.0, 0.0)
     for k in 0..gfx3d.LAYERS
         levels := if k == 0 then ground.levels else ground.more[k - 1]
         slice := gfx3d.Texture(levels: levels, anisotropy: ground.anisotropy)
-        color := textured(slice, near, mid, far, area, x, y)
-        u, v, level := placed(slice, near, mid, far, area, x, y)
+        color := textured(slice, a, b, c, area, x, y, lay: often)
+        u, v, level := placed(slice, a, b, c, area, x, y, lay: often)
         weigh := share[k] * sample_alpha(slice, u, v, level)
         if k == 0
             first = color
@@ -1438,11 +1545,9 @@ fn fill_triangle(
     mut plane := gfx3d.v3(0.0, 0.0, 0.0)
     if edge_on > 0
         plane = b.p.minus(a.p).cross(c.p.minus(a.p)).unit()
-    # The corners the pictures are read by, moved in each pixel by a relief.
-    mut ta := a
-    mut tb := b
-    mut tc := c
-    mut crests := [a, b, c]
+    # How far the pictures are moved in a pixel by a relief, and at its front.
+    mut lay := (0.0, 0.0, 1.0)
+    mut crest := (0.0, 0.0, 1.0)
     bedded := if item.sunk() then maps.normals else none
     veiled := if _ := veil then true else false
     mirrors := if v := veil then v.mirror else false
@@ -1509,17 +1614,9 @@ fn fill_triangle(
                 )
                 covers = front
                 if front > 0.0
-                    for which, one in [a, b, c].enumerate()
-                        crests[which] = one
-                        crests[which].u = one.u + front_u
-                        crests[which].v = one.v + front_v
+                    crest = (front_u, front_v, 1.0)
                 unshaded = kept + (1.0 - kept) * front
-                ta.u = a.u + over
-                tb.u = b.u + over
-                tc.u = c.u + over
-                ta.v = a.v + down
-                tb.v = b.v + down
-                tc.v = c.v + down
+                lay = (over, down, 1.0)
             mut at_map := gfx3d.v3(0.0, 0.0, 0.0)
             if map.len() > 0
                 sum := a.s.times(pa).plus(b.s.times(pb)).plus(c.s.times(pc))
@@ -1556,34 +1653,33 @@ fn fill_triangle(
                 tint = if row := item.dye_row then dyed(
                     picture,
                     row,
-                    ta,
-                    tb,
-                    tc,
+                    a,
+                    b,
+                    c,
                     area,
                     cx,
                     cy,
-                ) else textured(picture, ta, tb, tc, area, cx, cy)
+                    lay: lay,
+                ) else textured(picture, a, b, c, area, cx, cy, lay: lay)
                 if covers > 0.0
                     edged := if row := item.dye_row then dyed(
                         picture,
                         row,
-                        crests[0],
-                        crests[1],
-                        crests[2],
+                        a,
+                        b,
+                        c,
                         area,
                         cx,
                         cy,
-                    ) else textured(picture, crests[0], crests[1], crests[2], area, cx, cy)
+                        lay: crest,
+                    ) else textured(picture, a, b, c, area, cx, cy, lay: crest)
                     tint = tint.plus(edged.minus(tint).times(covers))
                 if patches > 0.0
                     # The same picture `PATCH_SPAN` times larger (std.gfx3d.66).
-                    mut wide := [ta, tb, tc]
-                    for k in 0..3
-                        wide[k].u = wide[k].u / gfx3d.PATCH_SPAN
-                        wide[k].v = wide[k].v / gfx3d.PATCH_SPAN
+                    wide := (lay.0, lay.1, 1.0 / gfx3d.PATCH_SPAN)
                     tint = gfx3d.patch_tint(
                         tint,
-                        textured(picture, wide[0], wide[1], wide[2], area, cx, cy),
+                        textured(picture, a, b, c, area, cx, cy, lay: wide),
                         texel(picture.levels[picture.levels.len() - 1], 0, 0),
                         patches,
                     )
@@ -1601,9 +1697,9 @@ fn fill_triangle(
             lies := normal.unit().y
             flat_normal := normal.unit()
             if bumps := maps.normals
-                mut turn := textured(bumps, ta, tb, tc, area, cx, cy)
+                mut turn := textured(bumps, a, b, c, area, cx, cy, lay: lay)
                 if covers > 0.0
-                    edged := textured(bumps, crests[0], crests[1], crests[2], area, cx, cy)
+                    edged := textured(bumps, a, b, c, area, cx, cy, lay: crest)
                     turn = turn.plus(edged.minus(turn).times(covers))
                 normal = bumped(maps, normal.unit(), turn)
             mut shine := item.shine
@@ -1621,13 +1717,13 @@ fn fill_triangle(
                 shine = item.metalled()
                 gloss = -1.0 - item.roughed()
                 if rough := maps.roughness
-                    held := textured(rough, ta, tb, tc, area, cx, cy)
+                    held := textured(rough, a, b, c, area, cx, cy, lay: lay)
                     shine = item.metalled() * held.z
                     gloss = -1.0 - item.roughed() * held.y
                     red = held.x
                     lying = held.y
             elif rough := maps.roughness
-                held := textured(rough, ta, tb, tc, area, cx, cy)
+                held := textured(rough, a, b, c, area, cx, cy, lay: lay)
                 smooth := 1.0 - held.y
                 red = held.x
                 lying = held.y
@@ -1674,7 +1770,7 @@ fn fill_triangle(
                     much, power := gfx3d.strand_in(finishes, item, red, detail / far)
                     if much > 0.0
                         if rough := maps.roughness
-                            u, v, level := placed(rough, ta, tb, tc, area, cx, cy)
+                            u, v, level := placed(rough, a, b, c, area, cx, cy, lay: lay)
                             shiny = sample_alpha(rough, u, v, level)
                     combed = much * shiny
                     strand_powered = power
@@ -1684,12 +1780,9 @@ fn fill_triangle(
                     if small := maps.fine
                         often, tips := gfx3d.fine_in(finishes, item, red, detail / far)
                         if tips > 0.0
-                            mut close := [ta, tb, tc]
-                            for k in 0..3
-                                close[k].u = close[k].u * often
-                                close[k].v = close[k].v * often
+                            close := (lay.0, lay.1, often)
                             su, sv := gfx3d.fine_slope(
-                                textured(small, close[0], close[1], close[2], area, cx, cy),
+                                textured(small, a, b, c, area, cx, cy, lay: close),
                                 tips,
                             )
                             normal = tipped(maps, normal.unit(), su, sv)
@@ -1740,7 +1833,7 @@ fn fill_triangle(
                 mut alpha := 1.0
                 if item.rain_by_alpha
                     if picture := tex
-                        u, v, level := placed(picture, ta, tb, tc, area, cx, cy)
+                        u, v, level := placed(picture, a, b, c, area, cx, cy, lay: lay)
                         alpha = sample_alpha(picture, u, v, level)
                 open = open * item.rain_taken(alpha)
             # Lying snow (std.gfx3d.130): where it lies it wins over water,
@@ -1802,9 +1895,9 @@ fn fill_triangle(
             mut beaded := 0.0
             mut bead_rough := 1.0
             if beads.0 > 0.0 and beads.1 * open > 0.0
-                u, v := mapped(ta, tb, tc, area, cx, cy)
-                ur, vr := mapped(ta, tb, tc, area, cx + 1.0, cy)
-                ud, vd := mapped(ta, tb, tc, area, cx, cy + 1.0)
+                u, v := mapped(a, b, c, area, cx, cy, lay: lay)
+                ur, vr := mapped(a, b, c, area, cx + 1.0, cy, lay: lay)
+                ud, vd := mapped(a, b, c, area, cx, cy + 1.0, lay: lay)
                 right := (ur - u) * (ur - u) + (vr - v) * (vr - v)
                 down := (ud - u) * (ud - u) + (vd - v) * (vd - v)
                 moves := right.max(down).sqrt() * beads.0
@@ -1866,7 +1959,7 @@ fn fill_triangle(
                     grain = gfx3d.grain(x, y)
             if grade != none
                 if picture := maps.emissive
-                    given = textured(picture, ta, tb, tc, area, cx, cy)
+                    given = textured(picture, a, b, c, area, cx, cy, lay: lay)
             mut painted := none
             # Foam where the water is not deep (std.gfx3d.120): how deep it
             # is straight down, from how far behind the ground lies.
@@ -1893,7 +1986,7 @@ fn fill_triangle(
                     )
                     shine = shine * (1.0 - foam)
             if shading := painter
-                u, v := mapped(ta, tb, tc, area, cx, cy)
+                u, v := mapped(a, b, c, area, cx, cy, lay: lay)
                 kept := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
                 green := (item.color / 256 % 256).to_float() / 255.0 * tint.y
                 blue := (item.color % 256).to_float() / 255.0 * tint.z
@@ -1962,7 +2055,7 @@ fn fill_triangle(
             # A graded frame has added what the surface gives off already.
             if grade == none
                 if picture := maps.emissive
-                    own_light := textured(picture, ta, tb, tc, area, cx, cy)
+                    own_light := textured(picture, a, b, c, area, cx, cy, lay: lay)
                     r = byte_of(r.to_float() / 255.0 + own_light.x)
                     g = byte_of(g.to_float() / 255.0 + own_light.y)
                     bl = byte_of(bl.to_float() / 255.0 + own_light.z)
@@ -2856,7 +2949,6 @@ pub fn settled(
 ) List[u8]
     requires before.len() == px.len() and before_depth.len() == depth.len()
     mut out := px
-    keep := block[16]
     for y in 0..h
         for x in 0..w
             at := y * w + x
@@ -2869,16 +2961,20 @@ pub fn settled(
             qx, qy, qz := spot
             if qx < 0.0 or qy < 0.0 or qx > w.to_float() or qy > h.to_float()
                 continue
-            # The four pixels of the frame before around the place, by how
-            # near each is; past the edge the edge's own.
+            still := gfx3d.smooth_keep(block, qx - x.to_float() - 0.5, qy - y.to_float() - 0.5)
+            keep := still * gfx3d.smooth_far(block, qz)
+            if keep <= 0.0
+                continue
+            # The pixels of the frame before around the place, by Catmull and
+            # Rom's curve without the four corners, which weigh next to
+            # nothing; past the edge the edge's own.
             fx := (qx - 0.5).max(0.0).min((w - 1).to_float())
             fy := (qy - 0.5).max(0.0).min((h - 1).to_float())
             x0 := fx.to_int().min(w - 1)
             y0 := fy.to_int().min(h - 1)
-            x1 := (x0 + 1).min(w - 1)
-            y1 := (y0 + 1).min(h - 1)
-            tx := fx - x0.to_float()
-            ty := fy - y0.to_float()
+            across := gfx3d.smooth_shares(fx - x0.to_float())
+            down := gfx3d.smooth_shares(fy - y0.to_float())
+            whole := gfx3d.smooth_whole(across, down)
             # Only where the frame before showed this surface there, in one
             # of the nine pixels about the place: not what has moved away or
             # come into view since.
@@ -2899,11 +2995,16 @@ pub fn settled(
                         v := px[(j * w + i) * 4 + c].to_int()
                         low = low.min(v)
                         high = high.max(v)
-                top := before[(y0 * w + x0) * 4 + c].to_int().to_float() * (1.0 - tx)
-                    + before[(y0 * w + x1) * 4 + c].to_int().to_float() * tx
-                bottom := before[(y1 * w + x0) * 4 + c].to_int().to_float() * (1.0 - tx)
-                    + before[(y1 * w + x1) * 4 + c].to_int().to_float() * tx
-                was := (top * (1.0 - ty) + bottom * ty) / 255.0
+                mut was := 0.0
+                for j in 0..4
+                    row := (y0 + j - 1).max(0).min(h - 1) * w
+                    mut line := 0.0
+                    for i in 0..4
+                        if (i == 0 or i == 3) and (j == 0 or j == 3)
+                            continue
+                        spot_x := (x0 + i - 1).max(0).min(w - 1)
+                        line += before[(row + spot_x) * 4 + c].to_int().to_float() * across[i]
+                    was += line * down[j] / 255.0 / whole
                 out[at * 4 + c] = byte_of(gfx3d.smooth_mix(
                     px[at * 4 + c].to_int().to_float() / 255.0,
                     was,
@@ -3003,6 +3104,8 @@ pub fn draw_deep(
                 laid = scene.heap_over(w, h, adapted: eye) else []
     # Creases are shaded once the solid items are drawn (std.gfx3d.45).
     mut creases := scene.occlusion_block(w, h)
+    # And what is near lights them (std.gfx3d.93).
+    mut near := scene.near_block(w, h)
     # The frame as the solid items left it, for water to show (std.gfx3d.137).
     mut solid := List[u8]()
     looks := scene.looked_through()
@@ -3045,6 +3148,9 @@ pub fn draw_deep(
             if block := creases
                 occlude(mut px, depth, block, w, h, before: shaded_depth)
                 creases = none
+            if block := near
+                bounce_near(mut px, depth, block, w, h, before: shaded_depth)
+                near = none
             if heaps.len() > 0
                 if shape := heaped
                     heap_clouds(mut px, depth, heaps, laid, shape.levels[0], w, h, graded)
@@ -3150,6 +3256,8 @@ pub fn draw_deep(
         grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm, cover)
     if block := creases
         occlude(mut px, depth, block, w, h, before: shaded_depth)
+    if block := near
+        bounce_near(mut px, depth, block, w, h, before: shaded_depth)
     if heaps.len() > 0
         if shape := heaped
             heap_clouds(mut px, depth, heaps, laid, shape.levels[0], w, h, graded)
@@ -3335,6 +3443,9 @@ fn sparkle(
     m := seen.m
     group := swarm.groups[part.group]
     tex := picture_of(textures, group.texture)
+    # std.gfx3d.156; a camera with no curve leaves them hard.
+    curve := scene.camera.depth_curve()
+    soft := if curve.0 != 0.0 then group.soft else 0.0
     for n in part.first..part.first + part.count
         values := [swarm.records.f32_le(n * gfx3d.PARTICLE_BYTES + k * 4) for k in 0..12]
         half := values[3] * 0.5
@@ -3371,6 +3482,8 @@ fn sparkle(
                 if picture := tex
                     texel = sample(picture, u, v, level)
                     alpha *= sample_alpha(picture, u, v, level)
+                if soft > 0.0
+                    alpha *= gfx3d.soft_share(curve, depth[at], z, soft)
                 keep := values[11]
                 shown := [
                     byte_of(texel.x * values[4] * keep + values[8]),
@@ -3864,6 +3977,149 @@ fn occlude_half(
             share := sum / total / 255.0
             at := (y * w + x) * 4
             for c in 0..3
+                px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 * share)
+
+## The light of the pixel at `at` of `px`, as `near_bounce` reads it.
+fn near_light(px List[u8], at int, block List[float]) gfx3d.Vec3
+    gfx3d.v3(
+        (px[at].to_int().to_float() / 255.0).pow(block[21]) / block[22],
+        (px[at + 1].to_int().to_float() / 255.0).pow(block[21]) / block[22],
+        (px[at + 2].to_int().to_float() / 255.0).pow(block[21]) / block[22],
+    )
+
+## How much brighter the pixel `x`, `y` comes out by what is near it
+## (std.gfx3d.93): what each channel is multiplied by, less 1.
+fn near_gain(
+    px List[u8],
+    depth List[float],
+    block List[float],
+    w int,
+    h int,
+    x int,
+    y int,
+    turn_x int,
+    turn_y int,
+) gfx3d.Vec3
+    none_at := gfx3d.v3(0.0, 0.0, 0.0)
+    d := depth[y * w + x]
+    if d >= 1.0
+        return none_at
+    radius := block[16]
+    p := unprojected(block, x, y, d)
+    per := unprojected(block, x + 1, y, d).minus(p).length()
+    if not (per > 0.0)
+        return none_at
+    reach := (radius / per).min(gfx3d.NEAR_REACH)
+    fade := ((reach - 2.0) / 4.0).max(0.0).min(1.0)
+    if fade <= 0.0
+        return none_at
+    left := if x > 0 then depth[y * w + x - 1] else 2.0
+    right := if x < w - 1 then depth[y * w + x + 1] else 2.0
+    up := if y > 0 then depth[(y - 1) * w + x] else 2.0
+    down := if y < h - 1 then depth[(y + 1) * w + x] else 2.0
+    across := if (left - d).abs() < (right - d).abs()
+        p.minus(unprojected(block, x - 1, y, left))
+    else
+        unprojected(block, x + 1, y, right).minus(p)
+    along := if (up - d).abs() < (down - d).abs()
+        p.minus(unprojected(block, x, y - 1, up))
+    else
+        unprojected(block, x, y + 1, down).minus(p)
+    turned := along.cross(across)
+    size := turned.length()
+    if not (size > 0.0)
+        return none_at
+    n := turned.times(1.0 / size)
+    # Four walks a quarter turn apart, the first at one of sixteen angles.
+    first := ((turn_x % 4 * 4 + turn_y % 4).to_float() / 16.0) * 1.57079633
+    start := gfx3d.horizon_start(turn_x, turn_y)
+    mut got := none_at
+    for side in 0..4
+        angle := first + side.to_float() * 1.57079633
+        ax := angle.cos()
+        ay := angle.sin()
+        # The highest the walk has seen, as the sine of its height.
+        mut top := 0.0
+        for j in 0..gfx3d.NEAR_STEPS
+            t := gfx3d.horizon_step(j, reach, start: start)
+            tx := (x.to_float() + 0.5 + ax * t).floor().to_int()
+            ty := (y.to_float() + 0.5 + ay * t).floor().to_int()
+            if tx < 0 or ty < 0 or tx >= w or ty >= h
+                continue
+            there := depth[ty * w + tx]
+            if there >= 1.0
+                continue
+            seen := unprojected(block, tx, ty, there).minus(p)
+            far := seen.length()
+            if not (far > 0.0)
+                continue
+            close := ((radius - far) / (gfx3d.HORIZON_FALL * radius)).max(0.0).min(1.0)
+            high := (seen.dot(n) / far - gfx3d.NEAR_FLAT).max(0.0) * close
+            if high > top
+                got = got.plus(
+                    near_light(px, (ty * w + tx) * 4, block).times(high * high - top * top),
+                )
+                top = high
+    own := near_light(px, (y * w + x) * 4, block)
+    bright := own.x.max(own.y).max(own.z)
+    much := block[17] * 0.25 * fade / block[20].max(bright)
+    gfx3d.v3(
+        ((1.0 + got.x * much).pow(1.0 / block[21]) - 1.0).min(1.0),
+        ((1.0 + got.y * much).pow(1.0 / block[21]) - 1.0).min(1.0),
+        ((1.0 + got.z * much).pow(1.0 / block[21]) - 1.0).min(1.0),
+    )
+
+## Lights each surface by what is near it on screen (std.gfx3d.93): the gain
+## of every second pixel each way, as bytes, then for each pixel the mean of the
+## 4 by 4 of them around it that lie at its distance.
+fn bounce_near(
+    mut px List[u8],
+    depth List[float],
+    block List[float],
+    w int,
+    h int,
+    before List[float] = [],
+)
+    hw := (w + 1) / 2
+    hh := (h + 1) / 2
+    mut gains := [0.to_u8() for _ in 0..hw * hh * 3]
+    for y in 0..hh
+        for x in 0..hw
+            gain := near_gain(px, depth, block, w, h, x * 2, y * 2, x, y)
+            at := (y * hw + x) * 3
+            gains[at] = byte_of(gain.x)
+            gains[at + 1] = byte_of(gain.y)
+            gains[at + 2] = byte_of(gain.z)
+    for y in 0..h
+        for x in 0..w
+            d := depth[y * w + x]
+            # An item that takes no shade takes no such light either
+            # (std.gfx3d.112).
+            if d >= 1.0 or (before.len() > 0 and d < before[y * w + x])
+                continue
+            own := block[26] * d / (1.0 + block[27] * d)
+            mut r := 0.0
+            mut g := 0.0
+            mut b := 0.0
+            mut total := 0.0
+            for j in -1..3
+                for i in -1..3
+                    hx := (x / 2 + i).max(0).min(hw - 1)
+                    hy := (y / 2 + j).max(0).min(hh - 1)
+                    there := depth[hy * 2 * w + hx * 2]
+                    if there >= 1.0
+                        continue
+                    fit := gfx3d.shaft_fit(own, block[26] * there / (1.0 + block[27] * there))
+                    at := (hy * hw + hx) * 3
+                    r += fit * gains[at].to_int().to_float()
+                    g += fit * gains[at + 1].to_int().to_float()
+                    b += fit * gains[at + 2].to_int().to_float()
+                    total += fit
+            if not (total > 0.0)
+                continue
+            at := (y * w + x) * 4
+            for c, gain in [r, g, b].enumerate()
+                share := 1.0 + gain / total / 255.0
                 px[at + c] = byte_of(px[at + c].to_int().to_float() / 255.0 * share)
 
 ## The byte `under` with the light `added` laid over it (std.gfx3d.46, .59,

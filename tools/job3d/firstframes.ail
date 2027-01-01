@@ -1,0 +1,145 @@
+## Whether a renderer that was not prepared draws its first pictures as it draws later ones
+## (kksimp/ail#3632: on an RTX 3070 cut-outs' edges differed). Off screen:
+##
+##     ./ail run tools/job3d/firstframes.ail
+##
+## Each of the first eight pictures, then the same scene again after one with reflections, is compared
+## with the last. Every count should be 0.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+W := 320
+H := 200
+## How many items stand.
+MANY := 40
+
+struct Dice
+    state int
+
+fn Dice.roll(mut self, most int) int
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    self.state / 256 % most
+
+## A strip of land of `n` by `m` points; an odd `kind` has colors.
+fn land(n int, m int, kind int) gfx3d.Mesh
+    mut at := List[float]()
+    mut up := List[float]()
+    mut uv := List[float]()
+    mut tint := List[float]()
+    mut tris := List[int]()
+    for z in 0..m
+        for x in 0..n
+            u := x.to_float() / (n - 1).to_float()
+            v := z.to_float() / (m - 1).to_float()
+            for one in [u - 0.5, ((x * 7 + z * 13 + kind) % 11).to_float() * 0.02, v - 0.5]
+                at.push(one)
+            for one in [0.0, 1.0, 0.0]
+                up.push(one)
+            uv.push(u)
+            uv.push(v)
+            if kind % 2 == 1
+                for one in [u, v, 0.5]
+                    tint.push(one)
+    for z in 0..m - 1
+        for x in 0..n - 1
+            a := z * n + x
+            for k in [a, a + n, a + 1, a + 1, a + n, a + n + 1]
+                tris.push(k)
+    gfx3d.Mesh(positions: at, normals: up, uvs: uv, indices: tris, colors: tint)
+
+fn some(mut dice Dice) gfx3d.Mesh
+    if dice.roll(6) == 0
+        return gfx3d.empty_mesh()
+    land(2 + dice.roll(29), 2 + dice.roll(31), dice.roll(100))
+
+## A picture of bars, some of them holes.
+fn bars(size int, seed int) image.Image ! render.RenderError
+    mut px := List[u8]()
+    for k in 0..size * size
+        for value in [(seed * 37) % 256, (seed * 91 + k) % 256, 120, if k % 8 < 5 then 255 else 0]
+            px.push(value.to_u8())
+    image.image(size, size, bytes.from_list(px)) else err
+        return render.RenderError(why: err.why)
+
+fn scene_of(mesh_of List[int], picture_of List[int]) gfx3d.Scene
+    mut items := List[gfx3d.Instance]()
+    for k in 0..MANY
+        mut item := gfx3d.Instance(
+            mesh: mesh_of[k],
+            at: gfx3d.v3((k % 8).to_float() * 1.1 - 4.0, 0.0, 0.0 - (k / 8).to_float() * 1.1),
+            color: 0x80a060 + k * 0x010203,
+        )
+        if k % 2 == 0
+            # Cut-outs enough for their depth to be drawn first.
+            item.texture = picture_of[k / 2 % picture_of.len()]
+            item.cutoff = 0.5
+        items.push(item)
+    # What mirrors the live environment, so that its sides are drawn.
+    items.push(gfx3d.Instance(
+        mesh: mesh_of[MANY],
+        at: gfx3d.v3(0.0, 1.0, 1.0),
+        color: 0xffffff,
+        metal: 1.0,
+        rough: 0.1,
+    ))
+    cam := gfx3d.camera(
+        gfx3d.v3(0.0, 5.0, 6.0),
+        gfx3d.v3(0.0, 0.0, -4.0),
+        60.0,
+        W.to_float() / H.to_float(),
+    )
+    mut scene := gfx3d.scene(cam, items, 0x8fb4d8)
+    scene.light.shadows = true
+    scene
+
+fn rgb(pixel int) str
+    "{pixel / 16777216}/{pixel / 65536 % 256}/{pixel / 256 % 256}"
+
+## Counts the pixels that differ, and says by how much and where the first are.
+fn apart(what str, a image.Image, b image.Image) int
+    mut off := 0
+    mut most := 0
+    mut places := List[str]()
+    for y in 0..H
+        for x in 0..W
+            p := a.pixel(x, y)
+            q := b.pixel(x, y)
+            if p == q
+                continue
+            off += 1
+            for by in [16777216, 65536, 256]
+                most = most.max((p / by % 256 - q / by % 256).abs())
+            if places.len() < 6
+                places.push("({x} {y}: {rgb(p)} {rgb(q)})")
+    print("{what}: {off} pixels differ, by at most {most} of 255 {places.join(" ")}")
+    off
+
+fn main() ! render.RenderError
+    mut r := render.open()
+    print("firstframes: {r.backend()}")
+    mut dice := Dice(state: 20261228)
+    mut handles := List[int]()
+    for _ in 0..MANY
+        handles.push(r.add_mesh(some(mut dice)))
+    handles.push(r.add_mesh(gfx3d.box(1.0, 1.0, 1.0)))
+    mut pictures := List[int]()
+    for seed in 0..12
+        pictures.push(r.add_texture(bars(16, seed)?))
+    plain := scene_of(handles, pictures)
+    mut shown := List[image.Image]()
+    for _ in 0..8
+        shown.push(r.render(plain, W, H)?)
+    street := r.add_live_environment(size: 32)
+    mut mirrored := scene_of(handles, pictures)
+    mirrored.reflections = street
+    for _ in 0..8
+        _ := r.refresh_environment(street, mirrored, gfx3d.v3(0.0, 1.0, 1.0), cut: true)?
+        _ := r.render(mirrored, W, H)?
+    for _ in 0..8
+        _ := r.render(plain, W, H)?
+    last := r.render(plain, W, H)?
+    mut total := 0
+    for i in 0..shown.len()
+        total += apart("picture {i + 1} and the last", shown[i], last)
+    print("in all {total} pixels differ")

@@ -1,0 +1,82 @@
+## `Light.far_shadows` gives what lies beyond `shadow_reach` its shadows (std.gfx3d.158): one square more of the
+## shadow map, drawn only now and then. The picture looks down at ground 300 away, in the shadow of a block.
+use std.gfx3d
+use std.gfx3d.render
+
+fn scene_of(far float, x float = 0.0) gfx3d.Scene
+    items := [
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(300.0, -0.5, 0.0), color: 0xffffff),
+        gfx3d.Instance(mesh: 1, at: gfx3d.v3(294.0, 5.0, 0.0), color: 0xffffff),
+    ]
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(302.0 + x, 60.0, 300.0), gfx3d.v3(302.0, 0.0, 0.0), 2.0, 1.0),
+        items,
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(1.0, -1.0, 0.0).unit(), ambient: 0.2, diffuse: 0.8)
+    scene.light.shadows = true
+    scene.light.shadow_reach = 30.0
+    scene.light.far_shadows = far
+    scene
+
+## Whether the ground in the middle of the picture is in shade.
+fn shaded(mut r render.Renderer, scene gfx3d.Scene) bool ! render.RenderError
+    shot := r.render(scene, 64, 64)?
+    ((shot.pixel(32, 32) >> 24) & 255) < 100
+
+## What a frame draws of the squares of `scene`, as a GPU renderer asks.
+fn squares(
+    mut keep gfx3d.SquareKeep,
+    mut placed gfx3d.Places,
+    scene gfx3d.Scene,
+    meshes List[gfx3d.Mesh],
+) List[bool]
+    boxes := [mesh.bounds() for mesh in meshes]
+    bent := [false for _ in meshes]
+    order := scene.draw_order()
+    scene.place(mut placed, boxes, bent)
+    scene.hold_sun(mut keep, mut placed)
+    scene.reach(mut placed, meshes)
+    lm := scene.light_matrix(meshes, boxes: boxes, placed: placed, spans: placed.reach)
+    all := scene.shadow_squares(lm, meshes, boxes: boxes, placed: placed, spans: placed.reach)
+    # Out of the far square's turn only what casts on the near squares is culled.
+    waits := scene.far_waits(mut keep, lm, all)
+    casters := scene.casters(order, boxes, bent, placed: placed, spans: placed.reach, near: waits)
+    _ := scene.turn_squares(mut keep, lm, all, placed, casters, 1)
+    keep.draw
+
+fn main() ! render.RenderError
+    meshes := [gfx3d.box(100.0, 1.0, 100.0), gfx3d.box(10.0, 10.0, 10.0)]
+    for far in [0.0, 400.0]
+        scene := scene_of(far)
+        print("far {far}: squares {scene.shadow_steps()}, far square {scene.far_cast()}, reach {scene.map_reach()}")
+        mut soft := render.software()
+        _ := soft.add_mesh(meshes[0])
+        _ := soft.add_mesh(meshes[1])
+        print("  software shaded: {shaded(mut soft, scene)?}")
+        mut gpu := render.open_gpu() else
+            print("  gpu shaded: {far > 0.0}")
+            continue
+        _ := gpu.add_mesh(meshes[0])
+        _ := gpu.add_mesh(meshes[1])
+        for k in 0..40
+            # Past the far square's turn and back: the held square reads as drawn.
+            if not (shaded(mut gpu, scene_of(far, x: 0.01 * k.to_float()))?) == (far > 0.0)
+                print("  gpu: frame {k} is not as the first")
+                break
+        print("  gpu shaded: {shaded(mut gpu, scene)?}")
+    mut keep := gfx3d.SquareKeep()
+    mut placed := gfx3d.Places()
+    mut drawn := 0
+    for _ in 0..gfx3d.FAR_TURNS * 2
+        now := squares(mut keep, mut placed, scene_of(400.0), meshes)
+        if now[now.len() - 1]
+            drawn += 1
+    print("far square drawn {drawn} times in {gfx3d.FAR_TURNS * 2} frames")
+    print("squares kept between frames: {scene_of(400.0).squares_kept()}, {scene_of(0.0).squares_kept()}")
+    # With steps, and with lamps: four squares, then three.
+    mut scene := scene_of(400.0)
+    scene.light.shadow_steps = 4
+    print("steps 4 and far: {scene.shadow_steps()}")
+    scene.light.shadow_reach = 400.0
+    print("far not beyond the reach: {scene.shadow_steps()}, {scene.far_cast()}")
