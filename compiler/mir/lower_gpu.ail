@@ -68,7 +68,8 @@ fn Lower.struct_decls(self) Map[str, Map[str, str]]
         # A struct of another module is keyed `module.Name`; a signature names it `Name`.
         parts := k.split(".")
         last := parts[parts.len() - 1]
-        if not structs.contains(last)
+        here := "{self.prefix}{last}"
+        if k == here or (not structs.contains(here) and not structs.contains(last))
             out[last] = fields
     out
 
@@ -88,17 +89,15 @@ fn Lower.gpu_scalar(
                 name_pos: expr_pos(args[i].value),
                 args: [],
             )
-        if p.kind == "scalar" and params[i].name == p.name
+        if p.kind == "scalar" and p.of == "" and params[i].name == p.name
             return args[i].value
-    if p.kind == "scalar"
-        for i in 0..params.len()
-            pre := "{params[i].name}_"
-            if p.name.starts_with(pre)
-                return ast.Expr.Member(
-                    recv: args[i].value,
-                    name: p.name.slice(pre.len(), p.name.len()),
-                    name_pos: expr_pos(args[i].value),
-                )
+    for i in 0..params.len()
+        if p.of != "" and params[i].name == p.of
+            return ast.Expr.Member(
+                recv: args[i].value,
+                name: p.field,
+                name_pos: expr_pos(args[i].value),
+            )
     none
 
 fn Lower.try_gpu_comp(
