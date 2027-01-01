@@ -391,8 +391,9 @@ timed `select`), gives its worker back as in conc.task.12, under the same except
 the channel changes or the limit passes. On Windows (with `AIL_PARK=1`) a wait for one socket to be readable,
 or for a listener's next connection, gives the worker back; the other waits, and a wait for a connect or a signal,
 give it back only while other tasks wait on or are queued for the worker, and a read of a console never does.
+A small write may also let other tasks of the worker run first, on a connection that asks for it (`c.group_writes`, std.net.12).
 Cancelling the task (`conc.cancel.1`) ends such a wait at once: a socket read or write fails with kind `closed`, as a channel wait does (#2525).
-*(ADR 1516, amendments 2026-12-04, 2026-12-09, 2026-12-10 and 2026-12-21 (Windows))*
+*(ADR 1516, amendments 2026-12-04, 2026-12-09, 2026-12-10, 2026-12-21 (Windows) and 2026-12-26)*
 
 ```ail rules=conc.task.13
 use std.net

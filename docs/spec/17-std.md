@@ -2475,11 +2475,17 @@ character across two reads (so it may return up to three bytes more), and
 without its `\n` or `\r\n`, or absent at the end of the stream;
 `c.write(text str) ! NetError`; `c.set_timeout(ms int)` (default 30000):
 how long a read, write or connect may make no progress before kind
-`timed_out`; `c.peer() str`; and `c.close()`. A `Conn` and a `Server`
+`timed_out`; `c.group_writes(on bool)` (default false): whether a write of a
+few KiB first lets the other ready tasks of its worker run, so that a server
+with many connections sends their replies close together and wakes its peers
+less often. The write still sends, and reports its failure, before it
+returns, but it waits for the task that is running: turn it on only when no
+task of the program computes for long, or blocks its thread, between two
+waits; `c.peer() str`; and `c.close()`. A `Conn` and a `Server`
 handle are used from one task at a time (`Server.accept` excepted; a `Conn`
 may be read in one task while another writes, `std.net.http2.19`; a read by a second task waits for the first to return). After
 `close`, every operation fails with kind `closed`. `read_bytes` and
-`write_bytes` are the undecoded forms (`std.net.16`). *(ADR 0421)*
+`write_bytes` are the undecoded forms (`std.net.16`). *(ADR 0421; `group_writes`: ADR 1516, amendment 2026-12-26)*
 
 **std.net.103** — `listen_with(addr str, opts ListenOptions) Listener ! NetError` is `listen` with options. `listen_options() ListenOptions` gives the defaults: `reuse_port` false, `backlog` 511, `fd` -1; `backlog` (1 to 65535, else kind `bad_request`) is how many connections the kernel queues before `accept` takes them, capped by the system's own limit; `listen` asks for 4096 ([ADR 1516](../decisions/1516-tasks-park-on-their-worker.md)); `reuse_port` true sets `SO_REUSEPORT`, so listeners of any process of the same user can bind the same address and port, each also asking for it; on Linux the kernel spreads new connections over them. It fails with kind `other` on Windows. `fd` 0 or more adopts an inherited listening socket instead of opening one, and `addr` then only names it in messages (`""` allowed); a descriptor that isn't a listening TCP socket fails with kind `bad_request`, and Windows fails with kind `other`. `l.fd() int` is the listener's descriptor (a socket handle on Windows), or -1 once it is closed. On Linux and macOS a listener's descriptor stays open in child processes (`std.proc`; a connection's does not, `std.proc.1`), so a program hands its listeners to a new version of itself by passing `l.fd()` to it, for upgrades with no refused connection. *(ADR 1537)*
 

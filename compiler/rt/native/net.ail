@@ -67,6 +67,8 @@ NET_SHUT := 2
 # The last read on a plain socket filled less than the room it had, so the kernel's receive
 # buffer was empty then: the next fill waits for readiness before it reads (`net_fill`).
 NET_DRAINED := 512
+# A small write may wait its turn (`c.group_writes(true)`, `park_send_turn`).
+NET_GROUP := 1024
 
 # `NET_KIND`: 0 a connection, 1 a listener, 2 a UDP socket (`NET_UDP`, net_udp.ail).
 NET_CONN := 0
@@ -1061,6 +1063,14 @@ fn net_set_timeout(h int, ms int, at str)
     if o != 0
         store64(o + NET_TIMEOUT, ms)
 
+## `c.group_writes(on)` (std.net.12): whether the connection's small writes let the worker's
+## other ready tasks run first.
+fn net_group_writes(h int, on bool)
+    o := net_obj(h)
+    if o != 0
+        f := load64(o + NET_FLAGS)
+        store64(o + NET_FLAGS, if on then f.bit_or(NET_GROUP) else f.bit_and(-1 - NET_GROUP))
+
 # ---- reading ----
 
 ## Make room to read: compact the buffer, or double it.
@@ -1413,6 +1423,9 @@ fn net_write(h int, text str, at str)
         return
     t := str_addr(text)
     n := load64(t)
+    # Before the descriptor is read: another task may close the connection meanwhile.
+    if n <= PARK_SEND_MAX and load64(o + NET_FLAGS).bit_and(NET_GROUP) != 0
+        park_send_turn()
     fd := load64(o + NET_FD)
     if load64(o + NET_TLS) != 0
         e := tc_write(o, t + 16, n)

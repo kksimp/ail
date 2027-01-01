@@ -445,3 +445,45 @@ none with it.
 Rejected: **keeping the descriptor open until every task that read its number is done**, a count on every read and write.
 
 Decided by: AI (delegated, ADR 0076).
+
+## Amendment 2026-12-26: small sends of one worker can go out together (`c.group_writes`)
+
+Decided by: AI (delegated, ADR 0076).
+
+In a proxy with 256 connections a request costs two small sends, and about half of each send is the kernel waking the
+peer's thread: the peer handles the bytes and sleeps again before the worker's next task sends. After
+`c.group_writes(true)`, a write of up to 4 KiB (`PARK_SEND_MAX`) by a task whose worker has other ready tasks parks the
+task first. It goes on, and sends, once those have run, so the worker's sends follow each other closely and one wake
+serves several.
+
+Two server cores, 256 connections, cloud Linux x86-64, medians of five runs in turn (2027-01-01):
+
+| | Off | On |
+|---|---:|---:|
+| Allium's proxy before nginx: requests a second | 52,400 | 68,600 |
+| the same: processor time a request | 38.0 us | 28.6 us |
+| a relay that hashes 16 KB a request: requests a second | 57,900 | 71,900 |
+| the same with 4 KB | 91,400 | 106,000 |
+| the same with no work of its own | 115,000 | 122,000 (within noise) |
+
+The gain is the peer's saved wakes, so there is none when the peer never sleeps: the relay with no work spent up to 8%
+more processor time a request on a faster host.
+
+The write itself is unchanged: it still sends, and reports its error, before it returns. The task gives way before the
+connection's descriptor is read, so a connection closed meanwhile reads as `closed`. A task that has already run 100
+microseconds in its turn sends at once, since the tasks beside it are likely as long. Once the first waiting send has
+waited 500 microseconds, all of them go before the ready tasks, oldest first, and a task that writes in a loop gives way
+to them, however long its turn. The descriptors are looked at again after each round of waiting sends, so tasks that
+write to each other without end hold nobody up.
+
+**Why a connection has to ask for it.** A task that gives way can't know how long the next one will run, and a worker
+can't take its turn back. With 400 tasks that each write once beside one that hashes for 0.4 seconds, a reply waited up
+to 0.5 seconds for that task, where it had left within 3 milliseconds before. If the next task blocks its thread until
+the held reply is answered, neither goes on. A server whose handlers all run for microseconds has neither case, and only
+its author knows that. With the option off, which is the default, a write does what it did before.
+
+Rejected: **doing it for every small write**, for the reason above (the first form of this change); **letting another
+thread send what has waited too long**, which would bound the wait, but needs a thread that wakes every 500 microseconds
+while a server is busy, and a close on another task would have to take the send back from it first; **keeping the bytes
+and sending them later**, about 5% faster still, but a write would report success before it was sent, and every close,
+shutdown, file send and read would have to flush first.
