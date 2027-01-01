@@ -2,7 +2,7 @@
 ## under the Runtime Exception (see LICENSE).
 ##
 ## `AIL_GC_LOG=1` (mem.tune.1, ADR 1872): after each stop of the collector one
-## line on standard error, with the time each phase of the stop took. A line is
+## line on standard error, with the time each phase of the stop took and the thread it waited for. A line is
 ## made once the threads run again, so the stop it describes is not longer
 ## for it, and with threads an idle worker writes it (`glog_flush`): the thread that
 ## stopped the others still holds the allocation lock, and a write that waits for the
@@ -37,6 +37,33 @@ GL_SINCE := 21
 GL_TEXT := 256
 GL_RING := 4096
 GL_ROOM := 262144
+## The thread the stop waited for last, plus 1; how it stopped (`GW_*`); how many rows of the call table say where, at
+## most `GL_ROWS`, and those rows. A name in the line has fewer than `GL_NAME` bytes.
+GL_LATE := 22
+GL_HOW := 23
+GL_GOT := 24
+GL_ROW := 25
+GL_ROWS := 3
+GL_NAME := 400
+## The late thread's time on a core in the last `GL_SPAN` nanoseconds of the wait (`glog_watch`), and the thread watched
+## plus 1. Both times are absolute while the stop waits.
+GL_CORE := 28
+GL_SPAN := 29
+GL_WHO := 30
+## Windows: cycles in a millisecond, as `QueryThreadCycleTime` counts them.
+GL_RATE := 31
+## Four words a thread, from byte `GL_SLOTS`: the address it goes back to when it stopped at a loop's turn, 1 when it
+## marked or swept for the collector, else 0; a frame of its stack; and its id and handle for the system.
+GL_SLOTS := 266240
+GL_SIZE := 270336
+
+## Where a late thread was: nowhere the call table knows, at a turn of a loop of the function called at the first row, at
+## a turn of a loop near that row, in or after the call there, or in a step of marking or sweeping.
+GW_NONE := 0
+GW_LOOP := 1
+GW_CALL := 2
+GW_NEAR := 3
+GW_GC := 4
 
 ## The phases, in the order of a line.
 GP_WAIT := 0
@@ -58,27 +85,212 @@ GK_WHOLE := 4
 
 ## `AIL_GC_LOG` is set: map the block (`limits_init`).
 fn glog_init()
-    b := sys_mmap(GL_RING + GL_ROOM)
+    b := sys_mmap(GL_SIZE)
     if b > 0
         hset(H_GLOG, b)
+        glog_rate(b)
 
-## A stop begins at `t0`, before the wait for the other threads.
-fn glog_open(t0 int)
+## The clock of the log: the one `time.mono_ns()` reads, so a line can be matched with the program's own times.
+## `hg_now` is that clock on Linux and Windows; on macOS it is the wall clock.
+fn glog_clock() int
+    if target() == 2 then time_mono_ns() else hg_now()
+
+## A stop begins, before the wait for the other threads.
+fn glog_open()
     b := hs(H_GLOG)
     if b == 0
         return
+    t0 := glog_clock()
     for k in 0..GP_RESUME + 1
         store64(b + 8 * (GL_PH + k), 0)
     store64(b + 8 * GL_T0, t0)
     store64(b + 8 * GL_LAST, t0)
     store64(b + 8 * GL_HARD, 0)
+    store64(b + 8 * GL_LATE, 0)
+    store64(b + 8 * GL_WHO, 0)
+
+## A thread is about to stop for the collector, or to sleep (`blocked_enter`, whose caller's frame it notes: that one
+## stays until the thread runs again).
+fn glog_here()
+    b := hs(H_GLOG)
+    if b != 0
+        mut p := load64(frame_ptr())
+        if p != 0
+            p = load64(p)
+        s := b + GL_SLOTS + 32 * thread_slot()
+        store64(s + 8, p)
+        if load64(s + 16) == 0
+            store64(s + 16, glog_tid())
+
+## A thread is about to stop at a loop's turn (`gc_poll`): `back` is the address in the loop, 0 once it goes on.
+fn glog_turn(back int)
+    b := hs(H_GLOG)
+    if b != 0
+        store64(b + GL_SLOTS + 32 * thread_slot(), back)
+
+## Every thread has stopped, thread `t` as the last one this stop had to wait for: find where it was, now that its
+## stack holds still. It is the first place after the wait where the thread could stop, with the calls that led there.
+fn glog_late(t int)
+    b := hs(H_GLOG)
+    if b == 0
+        return
+    tab := code_tab()
+    n := load64(tab)
+    base := tab - load64(tab + 8)
+    s := b + GL_SLOTS + 32 * t
+    mut got := 0
+    store64(b + 8 * GL_LATE, t + 1)
+    store64(b + 8 * GL_HOW, GW_NONE)
+    if load64(b + 8 * GL_WHO) == t + 1
+        store64(b + 8 * GL_CORE, glog_core(b, t) - load64(b + 8 * GL_CORE))
+        store64(b + 8 * GL_SPAN, glog_clock() - load64(b + 8 * GL_SPAN))
+    back := load64(s)
+    if back == 1
+        store64(b + 8 * GL_HOW, GW_GC)
+        store64(b + 8 * GL_GOT, 0)
+        return
+    mut p := load64(s + 8)
+    while p != 0 and got < GL_ROWS
+        k := trace_find(tab + 24, n, load64(p + 8) - base)
+        if k >= 0
+            store64(b + 8 * (GL_ROW + got), trace_run_start(tab + 24, k))
+            got += 1
+        p = trace_next(p)
+    if got > 0
+        store64(b + 8 * GL_HOW, if back != 0 then GW_LOOP else GW_CALL)
+    elif back != 0
+        # The loop's function has no caller with a row (a task's own function): a neighbour in the code has to do.
+        k := glog_near(tab + 24, n, back - base)
+        if k >= 0
+            store64(b + 8 * GL_HOW, GW_NEAR)
+            store64(b + 8 * GL_ROW, k)
+            got = 1
+    store64(b + 8 * GL_GOT, got)
+
+## The stop waits for thread `t` (`gc_stop_world`, each look): after half a millisecond, note how long that thread
+## has been on a core, so the line tells one that computed or waited from one the system did not run.
+fn glog_watch(t int)
+    b := hs(H_GLOG)
+    # A thread that never stopped before has not told its id.
+    if b == 0 or load64(b + 8 * GL_WHO) == t + 1 or load64(b + GL_SLOTS + 32 * t + 16) == 0
+        return
+    now := glog_clock()
+    if now - load64(b + 8 * GL_LAST) < 500000
+        return
+    store64(b + 8 * GL_WHO, t + 1)
+    store64(b + 8 * GL_CORE, glog_core(b, t))
+    store64(b + 8 * GL_SPAN, now)
+
+## This thread's id for the system, 0 where the log does not use it.
+fn glog_tid() int
+    if target() == 3
+        return import_call("GetCurrentThreadId", 0, 0, 0, 0)
+    if target() == 2 then 0 else syscall(if target() == 0 then 186 else 178, 0, 0, 0, 0, 0, 0)
+
+## Nanoseconds thread `t` has been on a core so far; 0 when the system does not say (macOS).
+fn glog_core(b int, t int) int
+    s := b + GL_SLOTS + 32 * t
+    id := load64(s + 16)
+    c := b + GL_SIZE - 32
+    if target() == 2
+        return 0
+    store64(c, 0)
+    store64(c + 8, 0)
+    if target() == 3
+        if load64(s + 24) == 0
+            # THREAD_QUERY_LIMITED_INFORMATION.
+            store64(s + 24, import_call("OpenThread", 2048, 0, id, 0))
+        import_call("QueryThreadCycleTime", load64(s + 24), c, 0, 0)
+        return load64(c) * 1000 / load64(b + 8 * GL_RATE) * 1000
+    # The clock id of another thread's time on a core: its id inverted, three bits for the kind (6).
+    syscall(if target() == 0 then 228 else 113, (-1 - id) * 8 + 6, c, 0, 0, 0, 0)
+    load64(c) * 1000000000 + load64(c + 8)
+
+## Windows: how many cycles `QueryThreadCycleTime` counts in a millisecond, the most of five tries, since a try may lose its core.
+fn glog_rate(b int)
+    store64(b + 8 * GL_RATE, 1)
+    if target() != 3
+        return
+    c := b + GL_SIZE - 32
+    mut most := 1
+    for _ in 0..5
+        import_call("QueryThreadCycleTime", -2, c, 0, 0)
+        c0 := load64(c)
+        t0 := hg_now()
+        mut t1 := t0
+        while t1 - t0 < 1000000
+            t1 = hg_now()
+        import_call("QueryThreadCycleTime", -2, c, 0, 0)
+        most = most.max((load64(c) - c0) * 1000000 / (t1 - t0))
+    store64(b + 8 * GL_RATE, most)
+
+## The row of the call closest before offset `off` in the code, or the first one after it. A loop has no row of its
+## own, so this names its function when that calls anything, else a function beside it: the line says "near".
+fn glog_near(ents int, n int, off int) int
+    mut lo := 0
+    mut hi := n
+    while lo < hi
+        mid := (lo + hi) / 2
+        if load64(ents + 16 * mid).bit_and(4294967295) <= off
+            lo = mid + 1
+        else
+            hi = mid
+    if lo > 0 then lo - 1 elif n > 0 then 0 else -1
+
+## `; last to stop: thread 2, a loop near a.ail:12:5 in draw(..)`, when the stop waited a tenth of a millisecond.
+fn glog_who(b int)
+    t := load64(b + 8 * GL_LATE) - 1
+    if t < 0 or load64(b + 8 * (GL_PH + GP_WAIT)) < 100000
+        return
+    glog_str(b, "; last to stop: ")
+    if t == 0
+        glog_str(b, "the main thread")
+    else
+        glog_str(b, "thread ")
+        glog_int(b, t)
+    if load64(b + 8 * GL_HOW) == GW_GC
+        glog_str(b, ", marking or sweeping beside the program")
+    for k in 0..load64(b + 8 * GL_GOT)
+        if k > 0
+            glog_str(b, ", called at ")
+        elif load64(b + 8 * GL_HOW) == GW_LOOP
+            glog_str(b, ", a loop of the function called at ")
+        elif load64(b + 8 * GL_HOW) == GW_NEAR
+            glog_str(b, ", a loop near ")
+        else
+            glog_str(b, ", in or after the call at ")
+        glog_row(b, load64(b + 8 * (GL_ROW + k)))
+    if load64(b + 8 * GL_WHO) == t + 1 and target() != 2
+        glog_str(b, "; on a core ")
+        glog_ms(b, load64(b + 8 * GL_CORE))
+        glog_str(b, " of the last ")
+        glog_ms(b, load64(b + 8 * GL_SPAN))
+
+## `a.ail:12:5 in draw(..)` for row `r` of the call table.
+fn glog_row(b int, r int)
+    tab := code_tab()
+    ents := tab + 24
+    w0 := load64(ents + 16 * r)
+    w1 := load64(ents + 16 * r + 8)
+    at := ents + 16 * load64(tab) + 16 * w1.shr(32)
+    file := load64(at + 8)
+    name := load64(at)
+    # A name too long for the line is left out.
+    if file != 0 and load64(tab + file) < GL_NAME
+        glog_str(b, str_at(tab + file))
+    glog_int(b, w0.shr(32))
+    glog_str(b, ":")
+    glog_int(b, w1.bit_and(4294967295))
+    if load64(tab + name) < GL_NAME
+        glog_str(b, " in ")
+        glog_str(b, str_at(tab + name))
 
 ## Phase `k` ends now: what passed since the last call is its.
 fn glog_phase(k int)
     b := hs(H_GLOG)
     if b == 0
         return
-    now := hg_now()
+    now := glog_clock()
     w := b + 8 * (GL_PH + k)
     store64(w, load64(w) + (now - load64(b + 8 * GL_LAST)).max(0))
     store64(b + 8 * GL_LAST, now)
@@ -93,14 +305,14 @@ fn glog_ends(bytes int, hard bool)
 
 ## The clock when the log is on, else 0: the start of work `glog_paid` counts.
 fn glog_now() int
-    if hs(H_GLOG) == 0 then 0 else hg_now()
+    if hs(H_GLOG) == 0 then 0 else glog_clock()
 
 ## A thread that allocates marked (`GL_PAID`) or swept (`GL_SWEPT`) since `t0`. Two threads may
 ## read the clock's words at once, so a time that cannot be right is left out.
 fn glog_paid(word int, t0 int)
     if t0 == 0
         return
-    took := hg_now() - t0
+    took := glog_clock() - t0
     if took > 0 and took < 500000000
         _ := atomic_add(hs(H_GLOG) + 8 * word, took)
 
@@ -183,6 +395,7 @@ fn glog_close(kind int)
     if kind == GK_END or kind == GK_WHOLE
         glog_str(b, "; live MB ")
         glog_int(b, hs(H_LIVE) / 1048576)
+    glog_who(b)
     glog_str(b, "\n")
     if load64(global(MULTI)) == 0
         sys_write(2, b + GL_TEXT, load64(b + 8 * GL_LEN))
