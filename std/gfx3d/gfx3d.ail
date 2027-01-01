@@ -3144,28 +3144,33 @@ pub ITEMS_EDGE := 128
 ## `lit_extras`, so an effect no item uses costs no pass of its own.
 pub fn Scene.item_uses(self) int
     mut out := 0
-    for i in 0..self.items.len()
-        item := self.items[i]
-        if item.cutoff > 0.0 or item.fade != 0.0
-            out = out | ITEMS_CUT | ITEMS_LIT
-            if item.edge_on > 0.0 and item.edge_step() > 0
-                out = out | ITEMS_EDGE
-        if item.patches > 0.0 and (out & ITEMS_PATCHED) == 0 and item.patched() > 0.0
-            out = out | ITEMS_PATCHED | ITEMS_LIT
-        if (out & ITEMS_MATERIAL) == 0 and item.material()
-            out = out | ITEMS_MATERIAL | ITEMS_LIT
-        if (out & ITEMS_FINISH) == 0 and self.finished(item)
-            # Only the lamps' shaders read a finish.
-            out = out | ITEMS_FINISH | ITEMS_LIT
-        if (out & ITEMS_LIT) == 0
-            and (item.shine > 0.0 or item.normals != none or item.roughness != none or item.emissive != none or item.dye_row != none or item.layers != none or item.shader != none or item.through > 0.0 or item.backdrop or item.veil != none)
-            out = out | ITEMS_LIT
-        if item.relief > 0.0 and item.sunk()
-            out = out | ITEMS_RELIEF
-        if (out & ITEMS_FINE) == 0 and item.fine != none and self.fined(item)
-            out = out | ITEMS_FINE
+    for item in self.items
+        out = self.uses_with(item, out)
         if out == 255
             break
+    out
+
+## `found` with what `item` asks as well.
+fn Scene.uses_with(self, item Instance, found int) int
+    mut out := found
+    if item.cutoff > 0.0 or item.fade != 0.0
+        out = out | ITEMS_CUT | ITEMS_LIT
+        if item.edge_on > 0.0 and item.edge_step() > 0
+            out = out | ITEMS_EDGE
+    if item.patches > 0.0 and (out & ITEMS_PATCHED) == 0 and item.patched() > 0.0
+        out = out | ITEMS_PATCHED | ITEMS_LIT
+    if (out & ITEMS_MATERIAL) == 0 and item.material()
+        out = out | ITEMS_MATERIAL | ITEMS_LIT
+    if (out & ITEMS_FINISH) == 0 and self.finished(item)
+        # Only the lamps' shaders read a finish.
+        out = out | ITEMS_FINISH | ITEMS_LIT
+    if (out & ITEMS_LIT) == 0
+        and (item.shine > 0.0 or item.normals != none or item.roughness != none or item.emissive != none or item.dye_row != none or item.layers != none or item.shader != none or item.through > 0.0 or item.backdrop or item.veil != none)
+        out = out | ITEMS_LIT
+    if item.relief > 0.0 and item.sunk()
+        out = out | ITEMS_RELIEF
+    if (out & ITEMS_FINE) == 0 and item.fine != none and self.fined(item)
+        out = out | ITEMS_FINE
     out
 
 ## Which of those `self` uses, added up. `uses` is `item_uses()`, when the
@@ -6044,6 +6049,24 @@ pub fn Scene.batches(
     map bool = false,
     apart List[int] = [],
 ) List[Batch]
+    mut looks := List[u8]()
+    mut look_at := List[int]()
+    self.batches_with(order, joints, map, apart, mut looks, mut look_at, false)
+
+## `batches`, which with `keep` also writes what `put_look` writes of each item
+## to `looks`, in the order of `order`, and where that starts to `look_at`, by
+## the item's number. An item is some 400 bytes of a large list: reading it once
+## for both is much of what a frame of many items costs.
+fn Scene.batches_with(
+    self,
+    order List[int],
+    joints List[int],
+    map bool,
+    apart List[int],
+    mut looks List[u8],
+    mut look_at List[int],
+    keep bool,
+) List[Batch]
     mut out := List[Batch]()
     # The opaque batches' keys, and the see-through batches after them.
     mut keys := List[int]()
@@ -6052,6 +6075,8 @@ pub fn Scene.batches(
     # Most items have no emissive map, layers or shader: one number tells
     # those apart, and finds their batch faster than five do.
     mut plain := Map[int, int]()
+    mut same_key := -1
+    mut same_at := 0
     mut last := (-1, -1, -1, -1, -1, -1)
     mut last_alpha := 0.0
     mut last_veil := none
@@ -6064,7 +6089,11 @@ pub fn Scene.batches(
         # one that casts by another mesh casts solid (std.gfx3d.103).
         stand := map and item.shadow_mesh != none
         on := if stand then (item.shadow_mesh else item.mesh) else item.mesh
-        bends := item.is_posed() and on >= 0 and on < joints.len() and joints[on] > 0
+        # The pose is asked for last: it lies in lists of its own.
+        bends := on >= 0 and on < joints.len() and joints[on] > 0 and item.is_posed()
+        if keep and not bends
+            look_at[n] = looks.len()
+            self.put_look(n, mut looks, 0)
         # Handles are small: twelve bits each tell them apart.
         key := (on + 1) * 0x10000000000
             + ((item.texture else -1) + 1) * 0x10000000
@@ -6089,10 +6118,17 @@ pub fn Scene.batches(
             and item.weights == none
             and item.shader == none
             and item.fine == none
+            # Many stand next to one of their own batch in the list.
+            if key == same_key
+                out[same_at].items.push(n)
+                continue
+            same_key = key
             if at := plain.get(key)
+                same_at = at
                 out[at].items.push(n)
             else
-                plain[key] = out.len()
+                same_at = out.len()
+                plain[key] = same_at
                 out.push(Batch(item: n, items: [n], bends: bends))
                 keys.push(key)
             continue
@@ -6263,18 +6299,20 @@ fn Scene.put_look(self, n int, mut out List[u8], bones int)
     # From 16 up, `through` in 255ths (std.gfx3d.55); from 4096 up, `patches`
     # in 255ths (std.gfx3d.66); from 1,048,576 up, the veil's slot.
     slot := if item.veil == none then 0 else self.veil_slot(n)
-    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none and item.dye_row == none then 4.0 else 0.0) + (if item.layers != none and slot == 0 then 8.0 else 0.0) + 16.0 * item.let_through() * 255.0 + 4096.0 * (if item.patches > 0.0 then item.patched() else 0.0) * 255.0 + 1048576.0 * slot.to_float())
+    out.push_f32_le((if item.normals != none then 1.0 else 0.0) + (if item.roughness != none then 2.0 else 0.0) + (if item.emissive != none and item.dye_row == none then 4.0 else 0.0) + (if item.layers != none and slot == 0 then 8.0 else 0.0) + (if item.through > 0.0 then 16.0 * item.let_through() * 255.0 else 0.0) + (if item.patches > 0.0 then 4096.0 * item.patched() * 255.0 else 0.0) + 1048576.0 * slot.to_float())
     # Under 0 for the sky (std.gfx3d.56). A veil's own `alpha` (std.gfx3d.68).
     # From -8 down, a relief (std.gfx3d.125).
-    out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile elif item.sunk() then item.relief_code() else item.cutoff.max(0.0).min(FADE_STEP - 0.0625) + FADE_STEP * item.fade_code().to_float() + EDGE_STEP * item.edge_step().to_float())
+    out.push_f32_le(if slot > 0 then item.alpha.max(0.0).min(1.0) elif item.backdrop then (if item.tile < 0.0 then -2.0 else -1.0) elif item.layers != none then item.tile elif item.sunk() then item.relief_code() elif item.cutoff <= 0.0 and item.fade == 0.0 then 0.0 else item.cutoff.max(0.0).min(FADE_STEP - 0.0625) + FADE_STEP * item.fade_code().to_float() + EDGE_STEP * item.edge_step().to_float())
     # Where the item's joint matrices start, for a mesh that bends; the colors
     # of the two lights, 24 bits each, which a float holds exactly; and the glow,
     # which neither color tints.
     sun := (self.light.sun_color & 0xffffff).to_float()
     sky := (self.light.ambient_color & 0xffffff).to_float()
     # The joints' start, with `rain_code` as its fraction where that is exact.
-    taken := if bones
-        + item.pose.len().max(item.bones.len() / 64) < RAIN_TAKE_JOINTS then item.rain_code() else 0.0
+    # Asked of the pose last, which lies in lists of its own.
+    mut taken := item.rain_code()
+    if taken != 0.0 and bones + item.pose.len().max(item.bones.len() / 64) >= RAIN_TAKE_JOINTS
+        taken = 0.0
     out.push_f32_le(bones.to_float() + taken)
     out.push_f32_le(sun)
     out.push_f32_le(sky)
@@ -6328,6 +6366,11 @@ pub struct Plan
     ## What is drawn between the see-through runs, and after them
     ## (std.gfx3d.152): `Scene.cuts`, with the records of the soft edges.
     pub cuts List[Cut] = []
+    ## For `Scene.plan_kept_into`, which keeps them from frame to frame: the
+    ## last part of the record of each item it listed, as it listed them, and
+    ## where an item's starts.
+    pub looks List[u8] = []
+    pub look_at List[int] = []
 
 ## The stretches of `run`, whose records are those of `items`, that lie in the
 ## rain's square seen by `matrix`. What casts for the sun lies mostly beside it.
@@ -6534,6 +6577,9 @@ pub fn Scene.plan_kept_into(
             if held.known[n] == 2
                 held.known[n] = 1
     plan.records.clear()
+    plan.looks.clear()
+    if plan.look_at.len() != count
+        plan.look_at = [0 for _ in 0..count]
     plan.joints.clear()
     plan.map.clear()
     plan.main.clear()
@@ -6546,7 +6592,15 @@ pub fn Scene.plan_kept_into(
         # Which cells of items lie beside each nearer square (std.gfx3d.96).
         beside := if rects.len() > 0 then self.cells_outside(held, rects) else List[bool]()
         # By number, so that no batch's list of items is copied.
-        mut drawn := self.batches(casters, joints: joints, map: true)
+        mut drawn := self.batches_with(
+            casters,
+            joints,
+            true,
+            [],
+            mut plan.looks,
+            mut plan.look_at,
+            true,
+        )
         for at in 0..drawn.len()
             mut near0 := -1
             mut near1 := -1
@@ -6569,6 +6623,8 @@ pub fn Scene.plan_kept_into(
                 mut plan.joints,
                 mut starts,
                 mut held,
+                plan.looks,
+                plan.look_at,
             )
             run.near0 = near0
             run.near1 = near1
@@ -6576,7 +6632,6 @@ pub fn Scene.plan_kept_into(
             plan.map.push(run)
             if q := under
                 plan.rain_from(run, drawn[at].items, held, q.matrix)
-        # Each lamp that casts shadows draws what is within its reach
         # (std.gfx3d.58), as `plan` does; `ordered` is `lamps_in_order`. Of a
         # lamp in `lamps_held` the renderer still has the squares, from a
         # frame in which the same things stood around it: it gets no draws.
@@ -6596,7 +6651,15 @@ pub fn Scene.plan_kept_into(
                     continue
                 near := nears[slot]
                 mut runs := List[Run]()
-                for batch in self.batches(near, joints: joints, map: true)
+                for batch in self.batches_with(
+                    near,
+                    joints,
+                    true,
+                    [],
+                    mut plan.looks,
+                    mut plan.look_at,
+                    true,
+                )
                     # What each side draws of it, or all of it goes to `all`.
                     mut all := 63
                     mut parts := List[(Batch, int)]()
@@ -6610,6 +6673,8 @@ pub fn Scene.plan_kept_into(
                             mut plan.joints,
                             mut starts,
                             mut held,
+                            plan.looks,
+                            plan.look_at,
                         )
                         run.faces = all
                         runs.push(run)
@@ -6621,6 +6686,8 @@ pub fn Scene.plan_kept_into(
                             mut plan.joints,
                             mut starts,
                             mut held,
+                            plan.looks,
+                            plan.look_at,
                         )
                         run.faces = parts[k].1
                         runs.push(run)
@@ -6631,11 +6698,25 @@ pub fn Scene.plan_kept_into(
     # Where the record of an item with a soft edge is, and whether it bends.
     mut edges := Map[int, (int, bool)]()
     softens := cuts.any(|cut| cut.parts.any(|part| part.item >= 0))
-    for batch in self.batches(seen, joints: joints, apart: [
-        cut.before
-        for cut in cuts if cut.before >= 0
-    ])
-        run := self.run_kept(batch, joints, mut plan.records, mut plan.joints, mut starts, mut held)
+    for batch in self.batches_with(
+        seen,
+        joints,
+        false,
+        [cut.before for cut in cuts if cut.before >= 0],
+        mut plan.looks,
+        mut plan.look_at,
+        true,
+    )
+        run := self.run_kept(
+            batch,
+            joints,
+            mut plan.records,
+            mut plan.joints,
+            mut starts,
+            mut held,
+            plan.looks,
+            plan.look_at,
+        )
         plan.main.push(run)
         if softens and self.fringe_of(batch.item) > 0.0
             for k in 0..batch.items.len()
@@ -6812,6 +6893,8 @@ fn Scene.run_kept(
     mut bones List[u8],
     mut starts Map[int, int],
     mut held Places,
+    looks List[u8],
+    look_at List[int],
 ) Run
     if batch.bends
         return self.run_of(batch, joints, mut records, mut bones, mut starts, none)
@@ -6825,7 +6908,8 @@ fn Scene.run_kept(
             # In one copy (the slice is read in place): fourteen pushes
             # took three times as long.
             records.push_i64s_le(held.turned[from..from + TURNED_BYTES / 8])
-            self.put_look(n, mut records, 0)
+            from_look := look_at[n]
+            records.extend(looks[from_look..from_look + INSTANCE_BYTES - TURNED_BYTES])
             continue
         at := records.len()
         k := n * PLACE_FLOATS
@@ -7654,6 +7738,12 @@ pub struct Places
     ## `Scene.reach`; a program does not set them.
     pub casting List[bool] = []
     pub hollow int = -1
+    ## What a frame asks of every item it draws, one number each, as
+    ## `Instance.mark` has it: `Scene.place` reads every item anyway, and each
+    ## further walk over a large list of items costs as much again.
+    pub marks List[int] = []
+    ## `Scene.item_uses` of that scene, found on the same walk.
+    pub uses int = 0
     ## For `Scene.plan_kept`: the `TURNED_BYTES` of each item's record, eight to
     ## a number (a list of bytes in this struct makes every call that changes
     ## it slow); what is
@@ -7728,6 +7818,16 @@ fn Places.forget_changed(mut self, boxes int)
             self.from[n * PLACE_KEYS] = -1.0e30
     self.renewed.clear()
     self.meshes = boxes
+
+## `Scene.eyed_into` by the `marks` of the last `Scene.place`.
+pub fn Places.eyed_into(self, mut seen List[int])
+    mut kept := 0
+    for q in 0..seen.len()
+        if (self.marks[seen[q]] & MARK_EYED) != 0
+            seen[kept] = seen[q]
+            kept += 1
+    while seen.len() > kept
+        _ := seen.pop()
 
 ## How many items it places.
 pub fn Places.len(self) int
@@ -8205,9 +8305,14 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
             out.casting.push(false)
         for n in 0..count
             out.stale[n] = true
+    if out.marks.len() != count
+        out.marks = [0 for _ in 0..count]
+    mut uses := 0
     mut next := 0
     for item in self.items
         k := next * PLACE_FLOATS
+        out.marks[next] = item.mark()
+        uses = self.uses_with(item, uses)
         f := next * PLACE_KEYS
         next += 1
         sc := item.size()
@@ -8304,6 +8409,7 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         out.at[k + 18] = z.x * wz
         out.at[k + 19] = z.y * wz
         out.at[k + 20] = z.z * wz
+    out.uses = uses
     out.cells_follow()
 
 ## Fills `out.reach` for the light as it is now, after `Scene.place` into the
@@ -9932,17 +10038,30 @@ pub fn LampKeep.settled(self, lamps List[PointLight], casting int) List[PointLig
         out.push(lamps[i])
     out
 
-## What of item `n` decides the shadow it casts, besides where it stands: -1
+## What of an item decides the shadow it casts, besides where it stands: -1
 ## for one that casts none, else its holes (std.gfx3d.25) and their texture.
-fn Scene.lamp_flag(self, n int) int
-    if not self.items[n].shadowed() or self.items[n].alpha < 1.0
+fn Instance.lamp_flag(self) int
+    if not self.shadowed() or self.alpha < 1.0
         return -1
-    if m := self.items[n].shadow_mesh
+    if m := self.shadow_mesh
         return (m + 1) * 0x10000000000
-    if self.items[n].cutoff <= 0.0
+    if self.cutoff <= 0.0
         return 0
-    1 + ((self.items[n].texture else -1) + 1) * 4096 + (self.items[n].cutoff * 4095.0)
-        .to_int()
+    1 + ((self.texture else -1) + 1) * 4096 + (self.cutoff * 4095.0).to_int()
+
+## The bits of `Instance.mark`: the item is `eyed`, it is `clear`, and nothing
+## of it is drawn at all.
+pub MARK_EYED := 1
+pub MARK_CLEAR := 2
+pub MARK_GONE := 4
+
+## What a frame asks of every item, as one number: the `MARK_` bits, and above
+## them 1 more than `lamp_flag`.
+pub fn Instance.mark(self) int
+    (self.lamp_flag() + 1) * 8
+        + (if self.eyed() then MARK_EYED else 0)
+        + (if self.clear() then MARK_CLEAR else 0)
+        + (if self.alpha <= 0.0 then MARK_GONE else 0)
         .min(4095)
         .max(0)
 
@@ -10001,8 +10120,12 @@ pub fn Scene.held_lamps(
     else
         for n in 0..count
             keep.spare[n] = -1
-    for n in drawable
-        keep.spare[n] = self.lamp_flag(n)
+    if placed.marks.len() == count
+        for n in drawable
+            keep.spare[n] = (placed.marks[n] >> 3) - 1
+    else
+        for n in drawable
+            keep.spare[n] = self.items[n].lamp_flag()
     # What changed, as balls; the kind is 1 for an item that moved and 0 for
     # one that casts otherwise.
     mut balls := List[float]()
