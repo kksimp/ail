@@ -5157,7 +5157,9 @@ wood. Lengths are in metres, colors `0xRRGGBB`, and each has a default.
   its blue, one picture's size in metres, `wide` and `tall`, and `look`, a
   `material.Material` with the numbers that go with them: its `relief` is the
   height between the lowest and the highest place, its `cells` are the pattern's
-  own pieces, and the rest suits the kind and may be changed.
+  own pieces, and the rest suits the kind and may be changed. Soaked, a brick
+  wall keeps about 0.63 of its light, asphalt 0.54, a concrete floor 0.40 and a
+  painted wall 0.82, tuned by eye and not measured.
 - `made.add(mut r)` adds the three textures and the material to a renderer and
   returns the material. `made.laid(mesh)` is the mesh with uvs that lay the
   pictures at their true size by the way each vertex faces, `scale` the item's

@@ -23,6 +23,9 @@ color, heights, normals, roughness and metal from one function of the place.
 - **The pieces are the material's.** The picture uses the `Cells` it hands to the material (std.gfx3d.164), so brick by
   brick variation meets the painted joints.
 - **The file on disk is named by the description** and a form number, so nothing has to say when it is out of date.
+- **How dark rain makes each is tuned by eye**, not measured on samples. The numbers of a game that matched photographs of
+  its own streets gave brick 0.63 of its dry light, asphalt 0.53, a concrete slab 0.40 and painted walls 0.82. Brick and
+  asphalt were there already; concrete and paint were set by them (`Ground.darkens`).
 - **Four kinds, not a language.** They cover what was asked for. A game with its own pictures gives them to a `Material`.
 
 ## Alternatives
