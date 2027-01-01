@@ -51,6 +51,19 @@ enum Shape
     Circle(r int)
     Square(s int)
 
+enum Level
+    Low
+    Mid
+    High
+
+impl Ord for Level
+
+enum Step
+    Stay
+    Move(n int)
+
+impl Ord for Step
+
 type Uid = int
 
 fn oi(n int) int?
@@ -73,6 +86,8 @@ TYPES = {
     "struct": ("P", 'P(name: "a", n: 1)', 'P(name: "b", n: 2)', 'P(name: "c", n: 3)', "x.n", "h"),
     "ordstruct": ("Q", 'Q(n: 1, name: "a")', 'Q(n: 2, name: "b")', 'Q(n: 3, name: "c")', "x.n", "oh"),
     "enum": ("Color", "Color.Red", "Color.Green", "Color.Blue", "1", "h"),
+    "ordenum": ("Level", "Level.Low", "Level.Mid", "Level.High", "1", "oh"),
+    "ordpayenum": ("Step", "Step.Stay", "Step.Move(n: 1)", "Step.Move(n: 2)", "1", "oh"),
     "payenum": ("Shape", "Shape.Circle(r: 1)", "Shape.Square(s: 2)", "Shape.Circle(r: 3)", "1", "h"),
     "opt": ("int?", "oi(1)", "oi(2)", "oi(-1)", "(x else 0)", "h"),
     "list": ("List[int]", "[1]", "[1, 2]", "[2]", "x.len()", "oh"),
@@ -280,6 +295,9 @@ SEQ = {
 VALUE = {  # the element type on its own
     "eq": "print(@A == @A)\nprint(@A != @B)",
     "lt": "print(@A < @B)\nprint(@B >= @A)",
+    "min_max": "x := @A\ny := @B\nprint(x.max(y))\nprint(x.min(y))\nprint(@C.max(@A))",
+    "cmp": "x := @A\nprint(x.cmp(@B))",
+    "generic_max": "print(larger(@A, @B))",
     "print": "print(@A)",
     "interp": "x := @A\nprint(\"<{x}>\")",
     "to_str_len": "x := @A\nprint(\"{x}\".len() > 0)",
@@ -324,6 +342,9 @@ fn biggest[T Ord](xs List[T]) T?
 
 fn ident[T](x T) T
     x
+
+fn larger[T Ord](a T, b T) T
+    a.max(b)
 
 struct GBox[T]
     v T
