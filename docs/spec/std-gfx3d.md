@@ -1404,6 +1404,12 @@ white by default, are split toning: after `split`, each channel is multiplied
 by `low + (high - low) * grey`, `low` and `high` that channel of the two tints
 from 0 to 1. *(ADR 1751)*
 
+`Look.keep_hue`, false by default, keeps the three colors in proportion under
+`contrast`: in place of `(c - 0.5) * contrast + 0.5` each is multiplied by
+`max((grey - 0.5) * contrast + 0.5, 0) / max(grey, 0.0001)`, `grey` as above.
+Pushed each for itself, the colors of what lies in shade shift in hue, skin,
+wood and brick towards orange. *(ADR 1928)*
+
 **std.gfx3d.77** — `Grade.adapt`, `none` by default, lets the exposure follow
 how bright the frames come out. `Adapt` has `aim` (0.2), `least` (0.25),
 `most` (4), `speed` (0.05) and `cut` (false). A renderer keeps an eye, 1 at

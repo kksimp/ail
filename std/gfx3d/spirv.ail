@@ -12346,6 +12346,7 @@ pub fn look_fragment_words() List[int]
     wr := crease_float(mut m, c, float_bits32(0.2126))
     wg := crease_float(mut m, c, float_bits32(0.7152))
     wb := crease_float(mut m, c, float_bits32(0.0722))
+    least := crease_float(mut m, c, float_bits32(0.0001))
     m.op(54, [c.void_t, entry, 0, c.fn_t])
     m.op(248, [m.id()])
     first := crease_row(mut m, c, [c.c0, c.c1], 0)
@@ -12423,6 +12424,17 @@ pub fn look_fragment_words() List[int]
         emit(mut m, 133, c.float_t, [vignette, round]),
         half,
     ])])
+    # With `keep_hue` the three colors are multiplied by one number, which takes
+    # the pixel's brightness where the contrast takes it. FMax is 40.
+    keeps := emit(mut m, 186, c.bool_t, [emit(mut m, 81, c.float_t, [third, 2]), half])
+    aim := emit(mut m, 129, c.float_t, [
+        emit(mut m, 133, c.float_t, [emit(mut m, 131, c.float_t, [grey, half]), contrast]),
+        half,
+    ])
+    push := emit(mut m, 136, c.float_t, [
+        emit(mut m, 12, c.float_t, [c.glsl, 40, aim, c.zero]),
+        emit(mut m, 12, c.float_t, [c.glsl, 40, grey, least]),
+    ])
     mut parts := List[int]()
     for k in 0..3
         plain := emit(mut m, 129, c.float_t, [grey, emit(mut m, 133, c.float_t, [
@@ -12437,9 +12449,14 @@ pub fn look_fragment_words() List[int]
             emit(mut m, 133, c.float_t, [plain, ways[k]]),
             toned,
         ])
-        pushed := emit(mut m, 129, c.float_t, [
+        each := emit(mut m, 129, c.float_t, [
             emit(mut m, 133, c.float_t, [emit(mut m, 131, c.float_t, [colored, half]), contrast]),
             half,
+        ])
+        pushed := emit(mut m, 169, c.float_t, [
+            keeps,
+            emit(mut m, 133, c.float_t, [colored, push]),
+            each,
         ])
         # GLSL.std.450 FClamp is 43.
         parts.push(emit(mut m, 12, c.float_t, [

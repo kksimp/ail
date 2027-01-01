@@ -3306,7 +3306,8 @@ SHADERS := """
     // Colour grading (std.gfx3d.76), as gfx3d.looked has it: l is
     // gfx3d.Scene.look_block, the tint and the saturation, then the
     // contrast, the vignette and the frame's width and height, then the split
-    // and how far blue is drawn aside at a corner; more.x is 1
+    // and how far blue is drawn aside at a corner; lens.z is 1 when the
+    // contrast keeps the hue; more.x is 1
     // when the frame holds blue first, as one read back does.
     struct Look \{ float4 tint; float4 how; float4 lens; float4 shade; float4 light; float4 more; };
     // `now` is the pixel itself; what stands beside it, for the lens's edge, is
@@ -3330,7 +3331,9 @@ SHADERS := """
         float part = l.lens.x * (2.0 * grey - 1.0);
         float3 colored = (float3(grey) + (tinted - float3(grey)) * l.tint.w) * float3(1.0 + part, 1.0, 1.0 - part)
                          * mix(l.shade.xyz, l.light.xyz, grey);
-        float3 pushed = (colored - float3(0.5)) * l.how.x + float3(0.5);
+        float3 pushed = l.lens.z > 0.5
+            ? colored * (max((grey - 0.5) * l.how.x + 0.5, 0.0) / max(grey, 0.0001))
+            : (colored - float3(0.5)) * l.how.x + float3(0.5);
         float3 done = clamp(pushed * dim, float3(0.0), float3(1.0));
         return float4(swap ? done.zyx : done, now.w);
     }
