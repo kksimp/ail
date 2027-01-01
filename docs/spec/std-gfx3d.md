@@ -1395,7 +1395,10 @@ changed, to the bit. Any other becomes the weighted mean of itself, counted
 1, and of the 16 pixels at `occlusion_ring()` times `share * R` pixels from
 its middle, each counted by its own share, where `R` is `blur` times the
 frame's height and at most `FOCUS_MOST`, 24; places past the frame's edge
-are the edge's. So what is sharp gives nothing to the blur beside it. Alpha
+are the edge's. A pixel whose `share * R` is `FOCUS_FILL`, 4, or more then
+becomes the mean of itself and its 8 neighbours as those means left them, each
+counted by its share, which closes the gaps between the 16 places: without it
+they show as a woven pattern. So what is sharp gives nothing to the blur beside it. Alpha
 is not changed. The blur comes after bloom (std.gfx3d.46) and before
 smoothing (std.gfx3d.70), eye adapting and the look. With `blur` or `range`
 at 0 or less, or a camera with no perspective, there is no blur
