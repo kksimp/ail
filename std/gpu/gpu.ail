@@ -498,10 +498,11 @@ struct Made
     text str
     why str
 
-fn make_kernel(source str, entry str, mma int, cuda bool, cc int) Made
+fn make_kernel(source str, entry str, mma int, cuda bool, cc int, split bool) Made
     lib := msl.compile(source) else e
         return Made(source: source, entry: entry, kernels: [], text: "", why: e.why)
-    k := lib.with_mma(mma).kernel(entry) else e
+    sized := if split then lib.with_split() else lib
+    k := sized.with_mma(mma).kernel(entry) else e
         return Made(source: source, entry: entry, kernels: [], text: "", why: e.why)
     text := if cuda
         cu_text(k.words, cc, false) else e
@@ -529,7 +530,9 @@ pub fn Device.translate(self, kernels List[(str, str)])
     mma := self.msl_mma()
     cuda := self.cu != 0
     cc := self.cc
-    for m in [make_kernel(k.0, k.1, mma, cuda, cc) par for k in fresh]
+    # As `library` does, or a kernel made ahead adds up 8 of its 32 lanes on lavapipe (std.gpu.61).
+    split := self.vk != 0 and self.vk_split()
+    for m in [make_kernel(k.0, k.1, mma, cuda, cc, split) par for k in fresh]
         if m.why == ""
             self.libs.made.push(m)
 
