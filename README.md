@@ -171,7 +171,7 @@ In a checkout, `./ail` then rebuilds the compiler with itself, so `ail build` an
 
 `ail run` keeps built programs in a cache (`AIL_CACHE_DIR`, else
 `$XDG_CACHE_HOME/ail/build`, `~/.cache/ail/build`, or
-`%LOCALAPPDATA%\ail\build` on Windows); delete it at any time. Nothing else
+`%LOCALAPPDATA%\ail\build` on Windows), up to 1 GiB; delete it at any time. Nothing else
 outside the repository is written. Needs: `bash`, `curl`, `git`, and
 `shasum` or `sha256sum` (macOS and Linux have them); no C compiler, no
 Python, no package manager. To remove AIL, delete the clone and the cache.

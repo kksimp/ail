@@ -665,12 +665,14 @@ where their sum does not. *(ADR 1692)*
 **std.gfx3d.35** — `view.resize(w, h)` makes the view `w` by `h` points from the
 next `show`. That `show` first lets go of everything made for the old size (the
 shared surfaces or mapping, on a Mac its IOSurfaces, the swapchain and overlay),
-tells the host to drop its side (`{"v":1,"t":"viewoff","id":I}`), and then draws
-at the new size. A resized view does not change the window's size or move the
+tells the host so (`{"v":1,"t":"viewoff","id":I,"keep":true}`), and then draws
+at the new size. With `keep` the host leaves the old picture on screen until the
+first of the new size takes its place; without it, as `close` sends the line, the
+picture goes at once. A resized view does not change the window's size or move the
 keyboard. While the host has not answered the last frame, `show` waits for its
 answer. The file of copied frames (std.gfx.8) is removed when the host answers
 buffer 1, not at the first `vsync`: a late redraw of the surface before can
-report buffer 0 as well. *(ADR 1692, ADR 1895)*
+report buffer 0 as well. *(ADR 1692, ADR 1895, ADR 1902)*
 
 **std.gfx3d.36** — `view.set_scale(s)`, above 0 and at most 8, draws `s` pixels
 for each point: `view.pixel_size()` is the size of the frames, and `w` and `h`

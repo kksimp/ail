@@ -2348,7 +2348,8 @@ carry, `std.net.6`), `Tls` (the TLS handshake or connection failed,
 cancelled, `std.net.9`), `Bind` (the address is in use or not permitted,
 `std.net.9`), `Protocol` (a malformed response, a response line over 64 KiB, or
 too many redirects) or
-`Other`. *(ADR 0283, ADR 0369, ADR 0418, ADR 0419, ADR 1068)*
+`Other`. When the system refused and none of these fits, the message ends with its own number for the error,
+`(system error N)`, on Windows the Winsock code. *(ADR 0283, ADR 0369, ADR 0418, ADR 0419, ADR 1068)*
 
 **std.net.5** — An `https` URL (default port 443) is fetched over TLS 1.3.
 The server's certificate chain **MUST** lead to a trusted root, be within

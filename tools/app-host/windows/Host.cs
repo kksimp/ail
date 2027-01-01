@@ -1633,9 +1633,12 @@ class GpuWindow : Control
         }
         if (view == IntPtr.Zero) { Reply(id, 0, "nowindow"); return; }
         double sc = Json.Num(Json.Get(obj, "scale"));
-        var g = new GpuWindow { pixels = (IntPtr)(view.ToInt64() + offset), view_ = view, scale = sc > 0 ? sc : 1, w = w, h = h, stride = stride };
-        v.Gpu = g;
-        v.Controls.Add(g);
+        // A view that comes back at another size keeps its window, and with it the picture (ADR 1902).
+        GpuWindow g = v.Gpu ?? new GpuWindow();
+        if (g.view_ != IntPtr.Zero) UnmapViewOfFile(g.view_);
+        g.pixels = (IntPtr)(view.ToInt64() + offset); g.view_ = view; g.scale = sc > 0 ? sc : 1;
+        g.w = w; g.h = h; g.stride = stride; g.buf = 0; g.gen = 0; g.Want = -1;
+        if (v.Gpu == null) { v.Gpu = g; v.Controls.Add(g); }
         IntPtr hwnd = g.Handle; // makes the window
         g.Overlay(v);
         Reply(id, 0, "win32 " + hwnd.ToInt64().ToString(CultureInfo.InvariantCulture) + " " + g.buf + " -");
@@ -1730,7 +1733,7 @@ static class Surfaces
     [DllImport("dwmapi.dll")] static extern int DwmFlush();
 
     public static bool Has(string id) { lock (maps) return maps.ContainsKey(id); }
-    static Mapped Get(string id) { lock (maps) { Mapped m; return maps.TryGetValue(id, out m) ? m : null; } }
+    internal static Mapped Get(string id) { lock (maps) { Mapped m; return maps.TryGetValue(id, out m) ? m : null; } }
 
     /// `{"t":"surface","id":I,"w":W,"h":H,"stride":S,"offset":O,"count":N,"name":NAME}`: map it.
     /// False when it cannot be mapped; the program then sees no `vsync` and fails with `no_host`.
@@ -1751,16 +1754,13 @@ static class Surfaces
         return true;
     }
 
-    /// Drops the mapping of canvas `id`. Runs on the form's thread, so no draw is reading it.
-    public static void Remove(string id)
+    /// Drops the mapping `old` of canvas `id`, which a newer one may have replaced by now. Runs on the form's thread, so no draw is reading it.
+    public static void Remove(string id, Mapped old)
     {
-        lock (maps)
-        {
-            Mapped m;
-            if (!maps.TryGetValue(id, out m)) return;
-            maps.Remove(id);
-            UnmapViewOfFile(m.View);
-        }
+        if (old == null) return;
+        lock (maps) { Mapped m; if (maps.TryGetValue(id, out m) && m == old) maps.Remove(id); }
+        if (old.View != IntPtr.Zero) UnmapViewOfFile(old.View);
+        old.View = IntPtr.Zero;
     }
 
     [DllImport("kernel32.dll")] static extern bool UnmapViewOfFile(IntPtr view);
@@ -3319,7 +3319,8 @@ static class Program
                     string sid = Json.Text(Json.Get(obj, "id"));
                     int sw = (int)Json.Num(Json.Get(obj, "w")), sh = (int)Json.Num(Json.Get(obj, "h"));
                     bool sfit = !false.Equals(Json.Get(obj, "fit")), sfocus = !false.Equals(Json.Get(obj, "focus"));
-                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { Views.Now(form); form.DropGpu(sid); form.FitSurface(sid, sw, sh, sfit, sfocus); });
+                    Mapped was = Surfaces.Get(sid); // unmapped on the form's thread, where it may be being drawn
+                    if (Surfaces.Attach(obj)) form.BeginInvoke((Action)delegate { Views.Now(form); Surfaces.Remove(sid, was); form.DropGpu(sid); form.FitSurface(sid, sw, sh, sfit, sfocus); });
                     else Console.Error.WriteLine("AIL App Host: cannot map the surface");
                     continue;
                 }
@@ -3329,19 +3330,23 @@ static class Program
                     string gid = Json.Text(Json.Get(obj, "id"));
                     int gw = (int)Json.Num(Json.Get(obj, "w")), gh = (int)Json.Num(Json.Get(obj, "h"));
                     bool gfit = !false.Equals(Json.Get(obj, "fit")), gfocus = !false.Equals(Json.Get(obj, "focus"));
-                    form.BeginInvoke((Action)delegate { Views.Now(form); form.FitSurface(gid, gw, gh, gfit, gfocus); form.DropGpu(gid); GpuWindow.Attach(form.CanvasFor(gid), win); });
+                    form.BeginInvoke((Action)delegate { Views.Now(form); form.FitSurface(gid, gw, gh, gfit, gfocus); GpuWindow.Attach(form.CanvasFor(gid), win); });
                     continue;
                 }
                 if (kind == "viewoff")
                 {
                     // std.gfx3d.35, std.gfx3d.37: take away what lies under the canvas's ops, on the form's thread, where it is drawn.
+                    // With "keep" the view comes back at another size: its picture stays until the lines that follow
+                    // replace it (ADR 1902).
+                    if (Json.Flag(Json.Get(obj, "keep"))) continue;
                     string oid = Json.Text(Json.Get(obj, "id"));
+                    Mapped old = Surfaces.Get(oid); // a `surface` line read before the form gets here has made a new one
                     form.BeginInvoke((Action)delegate
                     {
                         Views.Now(form);
                         CanvasView c = form.CanvasFor(oid);
                         form.DropGpu(oid);
-                        Surfaces.Remove(oid);
+                        Surfaces.Remove(oid, old);
                         if (c != null) c.Invalidate();
                     });
                     continue;
@@ -3446,7 +3451,9 @@ static class Program
             form.BeginInvoke((Action)delegate { Application.Exit(); });
         });
         reader.IsBackground = true;
-        reader.Start();
+        // A program sends its first view at once, and a line is handed to the window's thread, so there must be a window by then.
+        bool reading = false; // the window can be made again
+        form.HandleCreated += delegate { if (!reading) { reading = true; reader.Start(); } };
         Application.Run(form);
     }
 }

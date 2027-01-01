@@ -2416,6 +2416,7 @@ fn Gate.build_cache(mut self, tmp str)
     self.gc_pick(d, bin)
     self.big_tree(d, bin)
     self.clock_back(d, bin)
+    self.cache_size(d, bin)
     sh_run("rm -rf {d} {own}")
 
 ## native.build.5 (#3197): in a full cache whose entries are all dated later than now, as after the clock stepped back, a
@@ -2430,6 +2431,37 @@ fn Gate.clock_back(mut self, d str, bin str)
         self.red("build cache", "a full cache dated ahead of the clock lost the new entry: {b.err}")
     if sh_run("ls {cache} | grep -vc ^00000000").out.trim() != "1"
         self.red("build cache", "the entry just stored was trimmed")
+
+## native.build.5 (ADR 1901): storing an entry drops the least recently used ones past 1 GiB, never one used in the last
+## hour, and removes the temporary files a killed build left a day ago. The big files are sparse.
+fn Gate.cache_size(mut self, d str, bin str)
+    c := "{d}/size"
+    cache := "{c}/cache"
+    sh_run("mkdir -p {cache}")
+    # Entries 1 to 6 of 400 MB: 1 and 2 were used just now, 3 to 6 in 2020 to 2023; 7 is small and the oldest.
+    sh_run("cd {cache} && for i in 1 2 3 4 5 6; do dd if=/dev/null of=$(printf %064d $i) bs=1048576 seek=400 2>/dev/null; done; echo x > $(printf %064d 7)")
+    sh_run("cd {cache} && for i in 3 4 5 6; do touch -t 202$((i - 3))01010000 $(printf %064d $i); done; touch -t 201901010000 $(printf %064d 7)")
+    sh_run("cd {cache} && echo x > $(printf %064d 8).1-a.tmp; echo x > $(printf %064d 9).1-b.tmp; touch -t 202001010000 $(printf %064d 8).1-a.tmp; echo x > note.tmp; touch -t 202001010000 note.tmp")
+    must_write("{c}/main.ail", "fn main()\n    print(\"size\")\n") else return
+    b := build_with(bin, cache, "{c}/main.ail", "{c}/out", "")
+    if b.status != 0 or sh_run("{c}/out").out.trim() != "size"
+        self.red("build cache size", "a build with a cache over its size: {b.err}")
+    # The new entry, 1 and 2 are 800 MB and a little, so 3 to 6 are over; 7 still fits.
+    left := sh_run("cd {cache} && ls | grep ^00000000 | sed 's/^0*//' | tr '\\n' ' '").out.trim()
+    if left != "1 2 7 9.1-b.tmp" or cache_entries(cache) != 4
+        self.red("build cache size", "entries left past 1 GiB: {left}")
+    if sh_run("ls {cache}/note.tmp").status != 0
+        self.red("build cache size", "a file that isn't the cache's was removed")
+    # Entries used in the last hour stay, whatever their size.
+    sh_run("cd {cache} && for i in 3 4; do dd if=/dev/null of=$(printf %064d $i) bs=1048576 seek=400 2>/dev/null; done")
+    must_write("{c}/main.ail", "fn main()\n    print(\"again\")\n") else return
+    build_with(bin, cache, "{c}/main.ail", "{c}/out", "")
+    fresh := sh_run("cd {cache} && ls | grep ^00000000 | grep -v tmp | sed 's/^0*//' | tr '\\n' ' '").out.trim()
+    if fresh != "1 2 3 4"
+        self.red(
+            "build cache size",
+            "an entry used in the last hour was dropped for its size: {fresh}",
+        )
 
 ## native.build.5 (#2502): a program beside large trees builds without hashing them. A directory no module can be
 ## in (`.git`, `not-a-module`) is not part of the key; a tree over 4,000 files builds and is not cached.

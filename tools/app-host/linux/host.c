@@ -2171,7 +2171,7 @@ static gboolean gpu_open(gpointer data) {
     char *id = data;
     Gpu *g = gpu_of(id);
     GtkWidget *cv = g ? g_hash_table_lookup(by_id, id) : NULL;
-    if (g && g->child) { g_free(id); return G_SOURCE_REMOVE; }
+    if (g && g->told) { g_free(id); return G_SOURCE_REMOVE; }
     gboolean ready = cv && gtk_widget_get_mapped(cv) && gtk_widget_get_allocated_width(cv) > 1;
     if (g && !ready && g->asked++ < 200) return G_SOURCE_CONTINUE;
     if (!g || !ready) {
@@ -2185,16 +2185,19 @@ static gboolean gpu_open(gpointer data) {
     at.wclass = GDK_INPUT_OUTPUT;
     at.width = g->w;
     at.height = g->h;
-    g->child = gdk_window_new(parent, &at, 0);
-    if (!g->child || !gdk_window_ensure_native(g->child)) {
-        gpu_reply(id, 0, "nowindow");
-        g_free(id);
-        return G_SOURCE_REMOVE;
-    }
-    cairo_region_t *nothing = cairo_region_create();
-    gdk_window_input_shape_combine_region(g->child, nothing, 0, 0);
-    cairo_region_destroy(nothing);
-    if (back >= 0) back_window(g->child);
+    g->told = TRUE;
+    if (!g->child) {
+        g->child = gdk_window_new(parent, &at, 0);
+        if (!g->child || !gdk_window_ensure_native(g->child)) {
+            gpu_reply(id, 0, "nowindow");
+            g_free(id);
+            return G_SOURCE_REMOVE;
+        }
+        cairo_region_t *nothing = cairo_region_create();
+        gdk_window_input_shape_combine_region(g->child, nothing, 0, 0);
+        cairo_region_destroy(nothing);
+        if (back >= 0) back_window(g->child);
+    } else if (gdk_window_get_parent(g->child) != parent) gdk_window_reparent(g->child, parent, 0, 0); /* it was set aside */
     gpu_place(g, cv);
     gdk_window_show(g->child);
     gdk_display_sync(gdk_display_get_default());
@@ -2276,6 +2279,12 @@ static void gpu_attach(const JVal *obj) {
     g->w = w; g->h = h; g->stride = stride;
     g->scale = jnum(obj, "scale") > 0 ? jnum(obj, "scale") : 1;
     g->want = -1;
+    /* A view that comes back at another size keeps its window, and with it the picture (ADR 1902). */
+    Gpu *old = gpu_of(id);
+    if (old) {
+        g->child = old->child;
+        old->child = NULL;
+    }
     if (!gpus) gpus = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, (GDestroyNotify)gpu_free);
     g_hash_table_replace(gpus, g->id, g);
     GtkWidget *cv = g_hash_table_lookup(by_id, id);
@@ -2386,9 +2395,12 @@ static void gpu_asked(const JVal *obj) {
     gpu_due(g->id);
 }
 
-/* `{"t":"viewoff","id":I}` (std.gfx3d.35, std.gfx3d.37): takes away what lies under the canvas's ops. */
+/* `{"t":"viewoff","id":I}` (std.gfx3d.35, std.gfx3d.37): takes away what lies under the canvas's ops. With
+ * `"keep":true` the view comes back at another size: its picture stays until the lines that follow
+ * replace it (ADR 1902). */
 static void view_off(const JVal *obj) {
     const char *id = jstr(obj, "id");
+    if (jflag(obj, "keep")) return;
     if (gpus) g_hash_table_remove(gpus, id);
     Surf *m = g_hash_table_lookup(surfs, id);
     if (m) {
