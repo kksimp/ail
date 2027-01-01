@@ -3,6 +3,8 @@
 names or types fails the gate on a machine with no Metal compiler. A stand-in for
 <metal_stdlib> declares just what the shaders use; the Mac's compiler has the last word."""
 
+import contextlib
+import io
 import pathlib
 import re
 import shutil
@@ -100,8 +102,8 @@ def prepared(body, line, path):
     body = re.sub(r"\b(float[234]|uint2)\(", r"make_\1(", body)
     # The attribute, which has the name of the address space.
     body = re.sub(r"\s*\[\[threadgroup\(\d+\)\]\]", "", body)
-    # A function constant has its value from the pipeline: any value will do here.
-    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= int(4294443007u);", body)
+    # A function constant has its value from the pipeline: any value will do here, as only the types are checked.
+    body = re.sub(r"\[\[function_constant\(\d+\)\]\];", "= -1;", body)
     return f'#line {line} "{path}"\n{body}\n'
 
 
@@ -198,7 +200,67 @@ def kept(text):
     return wrong
 
 
+def effects(gfx3d, render, metal, spirv):
+    """Whether the lists of the mesh shader's effects agree: a bit each, all in `EXTRA_ALL`, a name each, and each asked
+    for by both renderers' shaders, on Metal in the word that holds its bit (ADR 1896)."""
+    wrong = 0
+
+    def told(ok, what):
+        nonlocal wrong
+        if not ok:
+            print(f"std/gfx3d: {what}")
+            wrong = 1
+
+    bits = {name: int(value) for name, value in re.findall(r"^pub (EXTRA_\w+) := (\d+)$", gfx3d, re.M)}
+    told(len(bits) > 0, "no effects found")
+    for name, value in bits.items():
+        told(value.bit_count() == 1 and value.bit_length() <= 63, f"`{name}` is not one bit from 0 to 62")
+    told(len(set(bits.values())) == len(bits), "two effects have one bit")
+    summed = re.search(r"^pub EXTRA_ALL := (\w+(?:\n    \+ \w+)*)$", gfx3d, re.M)
+    told(summed and sorted(re.findall(r"\w+", summed[1])) == sorted(bits), "`EXTRA_ALL` is not each effect once")
+    names = re.search(r"^LATE_NAMES := \[\n(.*?)^\]", render, re.M | re.S)
+    told(
+        names and names[1].count("\n") == max(value.bit_length() for value in bits.values()),
+        "`LATE_NAMES` has not a name for each bit",
+    )
+    asked = 1 << 31 if "fx_set < 0" in metal else 0
+    for word, literal in re.findall(r"\((fx_set|fx_more) & (\d+)\)", metal):
+        asked |= int(literal) << (32 if word == "fx_more" else 0)
+    told(asked & ~sum(bits.values()) == 0, f"Metal's shaders ask for bits that are no effect: {asked & ~sum(bits.values())}")
+    for name, value in bits.items():
+        # A solid item with no cut-off has its own pipeline on Metal; only Metal has a shader without the walls.
+        told(asked & value or name == "EXTRA_CUTOUTS", f"Metal's shaders do not ask for `{name}`")
+        told(f"gfx3d.{name}" in spirv or name == "EXTRA_WALLS", f"Vulkan's shaders do not ask for `{name}`")
+    return wrong
+
+
+def effects_told():
+    """`effects` on the sources, and on copies with a mistake each, which it has to find."""
+    files = [(ROOT / f"std/gfx3d/{name}.ail").read_text() for name in ("gfx3d", "render", "metal", "spirv")]
+    if effects(*files):
+        return 1
+    # An effect in the upper word is found there, and not in the lower.
+    up = [text.replace("EXTRA_SNOW := 1073741824", f"EXTRA_SNOW := {1 << 62}") for text in files]
+    up[1] = up[1].replace('    "snow",\n', '    "none",\n').replace(
+        '    "cards seen edge-on",\n', '    "cards seen edge-on",\n' + '    "none",\n' * 30 + '    "snow",\n'
+    )
+    right = up[2].replace("fx_set & 1073741824", "fx_more & 1073741824")
+    with contextlib.redirect_stdout(io.StringIO()):
+        found = [
+            effects(up[0], up[1], right, up[3]) == 0,
+            effects(*up) == 1,
+            effects(files[0].replace("    + EXTRA_FOG\n", ""), *files[1:]) == 1,
+            effects(files[0], files[1].replace('    "fog",\n', ""), *files[2:]) == 1,
+        ]
+    if not all(found):
+        print(f"check-msl: the check of the effects finds {found}, not all true")
+        return 1
+    return 0
+
+
 def main():
+    if effects_told():
+        return 1
     clang = shutil.which("clang++")
     if clang is None:
         print("check-msl: clang++ not found; skipping")

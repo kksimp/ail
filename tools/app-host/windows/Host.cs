@@ -1001,6 +1001,12 @@ class CanvasView : Control
         All.Add(this);
     }
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Backdrop.Add(Handle);
+    }
+
     protected override void Dispose(bool disposing)
     {
         All.Remove(this);
@@ -1591,8 +1597,19 @@ class GpuWindow : Control
         Dock = DockStyle.Fill;
     }
 
-    // The swapchain owns these pixels.
-    protected override void OnPaint(PaintEventArgs e) { }
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Backdrop.Add(Handle);
+    }
+
+    // The swapchain owns these pixels. Only room it has not reached yet is asked for here: the whole window
+    // when it opens, and the strip it gained when it grew (std.app.57).
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (!Backdrop.Chosen.HasValue) return;
+        using (var b = new SolidBrush(Backdrop.Chosen.Value)) e.Graphics.FillRectangle(b, e.ClipRectangle);
+    }
     protected override void OnPaintBackground(PaintEventArgs e) { }
 
     static void Reply(string id, double dt, string text) { Outbox.Send("vsync", "id", id, "dx", dt, "text", text); }
@@ -1994,8 +2011,47 @@ static class Pads
 
 // ---- Look ----------------------------------------------------------------
 
-/// The window's colors, taken from the app's own first canvas fill (its bar or page
-/// background) so native controls and the title bar match what the app draws.
+/// The background the app chose for its window (std.app.57), or none.
+///
+/// Room a window has just gained is on screen before the program that owns it has drawn there, and Windows
+/// fills it with the brush of the window's class: white, in every class Windows Forms makes. So the brush
+/// is the chosen color too.
+static class Backdrop
+{
+    public static Color? Chosen;
+    static IntPtr brush = IntPtr.Zero;
+    static readonly List<IntPtr> windows = new List<IntPtr>();
+
+    const int GCLP_HBRBACKGROUND = -10;
+    const int COLOR_WINDOW = 5;
+    [DllImport("user32.dll", EntryPoint = "SetClassLongPtrW")] static extern IntPtr SetClassLongPtr(IntPtr hwnd, int index, IntPtr value);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateSolidBrush(int bgr);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr thing);
+
+    /// A window that shows room it has not drawn: the form, a canvas, a GPU's child window.
+    public static void Add(IntPtr hwnd)
+    {
+        windows.RemoveAll(delegate (IntPtr w) { return !IsWindow(w); });
+        windows.Add(hwnd);
+        if (Chosen.HasValue) SetClassLongPtr(hwnd, GCLP_HBRBACKGROUND, brush);
+    }
+
+    public static void Set(Color? c)
+    {
+        if (c == Chosen) return;
+        Chosen = c;
+        IntPtr old = brush;
+        brush = c.HasValue ? CreateSolidBrush(c.Value.R | (c.Value.G << 8) | (c.Value.B << 16)) : IntPtr.Zero;
+        // Windows Forms' own classes have the window color's brush, which is given as its number plus one.
+        foreach (IntPtr w in windows)
+            if (IsWindow(w)) SetClassLongPtr(w, GCLP_HBRBACKGROUND, c.HasValue ? brush : (IntPtr)(COLOR_WINDOW + 1));
+        if (old != IntPtr.Zero) DeleteObject(old);
+    }
+}
+
+/// The window's colors, taken from the background the app chose (std.app.57), else from its own first
+/// canvas fill (its bar or page background), so native controls and the title bar match what the app draws.
 class Look
 {
     public Color Bg, Fg, FieldBg, FieldHot, Accent;
@@ -2003,7 +2059,7 @@ class Look
 
     public static Look From(Node tree)
     {
-        Color? bg = FirstFill(tree);
+        Color? bg = Backdrop.Chosen ?? FirstFill(tree);
         return Over(bg.HasValue ? bg.Value : Color.FromArgb(0xf3, 0xf3, 0xf3));
     }
 
@@ -2216,6 +2272,7 @@ static class Views
         public List<object> Menus; // a `menus` line from before the first view
         public int W, H, LeastW, LeastH;
         public bool Full;
+        public Color? Back;
         public Node Tree;
         public long Seq;
     }
@@ -2301,6 +2358,7 @@ static class Views
         lock (gate) { job = waiting; waiting = null; }
         if (job == null) return;
         if (job.Menus != null) form.ShowMenus(job.Menus);
+        Backdrop.Set(job.Back);
         form.ApplySize(job.W, job.H);
         form.ShowView(job.Title.Length > 0 ? job.Title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", job.Focus, job.Tree, job.Hover, job.Edge, job.Drops);
         form.SetLeast(job.LeastW, job.LeastH); form.SetFullScreen(job.Full);
@@ -3380,6 +3438,8 @@ static class Program
                 job.Title = title; job.Focus = focus; job.Hover = hover; job.Edge = edge; job.Drops = drops;
                 job.Menus = early; job.W = zw; job.H = zh; job.Tree = tree; job.Seq = viewSeq;
                 job.LeastW = lw; job.LeastH = lh; job.Full = full;
+                object back = Json.Get(obj, "background");
+                if (back is double) job.Back = CanvasView.Rgb((int)(double)back);
                 // Only the newest waiting view is drawn (std.app.40).
                 Views.Offer(form, job);
             }

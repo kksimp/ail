@@ -1730,7 +1730,7 @@ fn main()
 ([ADR 0966](../decisions/0966-ail-lsp-language-server.md)). It runs the matching
 `ail` commands and reshapes their JSON; it has no analysis of its own.
 
-**lsp.proto.1** — The server speaks LSP 3.17 over standard input and output with `Content-Length` framing. It answers `initialize` with the capabilities `textDocumentSync` (open, close, full-text change, save), `hoverProvider`, `definitionProvider`, `referencesProvider`, `documentSymbolProvider`, `completionProvider` (trigger `.`), `renameProvider` (with prepare) and `codeActionProvider` (`quickfix`, `source.fixAll.ail`).
+**lsp.proto.1** — The server speaks LSP 3.17 over standard input and output with `Content-Length` framing, and handles each message as soon as its body has arrived, without waiting for the next one. It answers `initialize` with the capabilities `textDocumentSync` (open, close, full-text change, save), `hoverProvider`, `definitionProvider`, `referencesProvider`, `documentSymbolProvider`, `completionProvider` (trigger `.`), `renameProvider` (with prepare) and `codeActionProvider` (`quickfix`, `source.fixAll.ail`).
 
 **lsp.proto.2** — A request is answered; a notification is not. An unknown request is error -32601, text that isn't JSON is error -32700, an unknown notification is ignored. `shutdown` then `exit` ends the process with status 0, `exit` alone with status 1.
 
@@ -1844,11 +1844,12 @@ fn main()
 ## New projects
 
 **tool.new.1** — `ail new NAME` creates the directory `NAME` holding `ail.pkg`
-(`ail 0.2` and `package NAME` with the `caps` of `tool.new.6`, [mod.pkg.1, mod.pkg.10](12-modules.md)) and `main.ail`: a `greet`
+(`ail 0.3` and `package NAME` with the `caps` of `tool.new.6`, [mod.pkg.1, mod.pkg.10](12-modules.md)) and `main.ail`: a `greet`
 function, a `main` that prints its result and a `@test` that checks it, so
 `ail run NAME` and `ail test NAME/main.ail` work at once, and prints the two
 commands. `NAME` starts with a lowercase letter and holds lowercase letters,
-digits, `_` and `-`; any other name, and any `NAME` that already exists as a
+digits, `_` and `-`; a `-` is written `_` in the `package` line, since a package
+name holds none (`mod.pkg.2`, ADR 1900); any other name, and any `NAME` that already exists as a
 file or directory, is refused with exit status 2, and nothing is created or
 changed. *(ADR 0903)*
 
@@ -1903,6 +1904,21 @@ the entry to add. It is not a sandbox (`eff.allow.9`). A project with no `caps` 
 ```ail tool=new,demo expect=caps rules=tool.new.6
 fn main()
     print("ail new demo")
+```
+
+**tool.new.7** — *(ADR 1900)* `ail new` takes at most one of `--tool`, `--web`
+and `--app`, before or after `NAME`, and then writes that starter's `main.ail`
+and a `README.md` saying how to run it: `--tool` a command-line tool that reads
+its arguments and a file, `--web` an HTTP service with routes on `127.0.0.1`,
+`--app` a to-do list in a `std.app` window. Each passes `ail check`,
+`ail fmt --check` and its `@test`. `--web` adds `net.serve` to the `caps` of
+`tool.new.6`. `--app` adds `app,proc` (the window host is a program that
+`std.app` starts) and an `app` line (`mod.pkg.14`), so `ail package` works. Two
+kinds, an unknown option and a kind with `.` are usage errors (exit status 2).
+
+```ail tool=new,--web,demo expect=README.md rules=tool.new.7
+fn main()
+    print("ail new --web demo")
 ```
 
 ## Help and the toolchain check
@@ -2001,7 +2017,8 @@ With `--json` it is one array of objects with `name`, `status`, `detail`, `fix` 
 **tool.doctor.2** — `ail doctor --path` prints one line to add to the shell profile that puts the
 toolchain's directory on PATH (`export PATH="DIR:$PATH"`, or `$env:PATH = "DIR;" + $env:PATH` on
 Windows) and changes nothing. `ail new` prints a hint on standard error when `ail` is not on PATH.
-*(ADR 1058)*
+*(ADR 1058)* In a release that `install.sh` or `install.ps1` installed, the directory is the installer's
+`bin`, which an upgrade keeps ([ADR 1898](../decisions/1898-ready-built-toolchain-and-installers.md)).
 
 ```ail tool=doctor expect=toolchain rules=tool.doctor.1
 fn main()

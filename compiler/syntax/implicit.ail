@@ -50,6 +50,13 @@ struct SelfCx
     sites List[ast.Pos]
     ## Write `self.x` as `x` instead (`bare_fields`).
     back bool = false
+    ## The struct whose fields are written so.
+    root str = "self"
+    ## Write `root.x` as one name with a dot, which no local can hide (`dotted_fields`).
+    dotted bool = false
+    ## Track every local, and note in `free_names` each name none of them hides.
+    all bool = false
+    free_names Set[str] = Set[str]()
 
 ## `body` with each `self.x` written as the bare `x`, for `x` in `fields` where no local of that name hides
 ## it: the same program, in the form whose fields a chunk of a parallel loop captures (conc.par.8). A
@@ -67,12 +74,49 @@ pub fn bare_fields(body List[ast.Stmt], fields Set[str]) List[ast.Stmt]
     )
     cx.block(body)
 
-## The field `x` where `e` is `self.x`.
-fn self_field(e ast.Expr) str?
+## `body` with each `root.x`, for `x` in `fields`, written as the one name `root.x`, where no local hides `root`:
+## the same program once those names are declared, in the form whose fields a function literal captures one by one.
+pub fn dotted_fields(body List[ast.Stmt], root str, fields Set[str]) List[ast.Stmt]
+    mut cx := SelfCx(
+        owner: "",
+        fields: fields,
+        methods: Set[str](),
+        free: Set[str](),
+        scope: [],
+        diags: [],
+        sites: [],
+        back: true,
+        root: root,
+        dotted: true,
+    )
+    cx.block(body)
+
+## The names `body`, of a function with these parameters, takes from outside: those no local of its own hides. In
+## `body` each bare `x` for `x` in `fields` is `self.x`, but for one alone as an argument of a constructor (type.struct.7).
+pub struct FreeBody
+    pub body List[ast.Stmt]
+    pub names Set[str]
+
+pub fn free_names(body List[ast.Stmt], params List[str], fields Set[str]) FreeBody
+    mut cx := SelfCx(
+        owner: "",
+        fields: fields,
+        methods: Set[str](),
+        free: Set[str](),
+        scope: [Named(name: p, holds: Holds.NotSaid) for p in params],
+        diags: [],
+        sites: [],
+        all: true,
+    )
+    out := cx.block(body)
+    FreeBody(body: out, names: cx.free_names)
+
+## The field `x` where `e` is `root.x`.
+fn root_field(e ast.Expr, root str) str?
     match e
         Member(recv, n, _) =>
             match recv
-                Name(s, _) => if s == "self" then n else none
+                Name(s, _) => if s == root then n else none
                 _ => none
         _ => none
 
@@ -223,7 +267,7 @@ fn SelfCx.owner_module(self) str
 ## block ends, the bare name means the local and `self.x` the member (ADR 1121).
 ## One that holds no function hides no method: a method is only reached by a call.
 fn SelfCx.declare(mut self, name str, holds Holds)
-    if self.fields.contains(name) or self.methods.contains(name)
+    if self.fields.contains(name) or self.methods.contains(name) or name == self.root or self.all
         self.scope.push(Named(name: name, holds: holds))
 
 ## The innermost local of this name.
@@ -390,14 +434,26 @@ fn callee_name(callee ast.Expr) str
         TypeArgs(n, _, _) => n.split(".").last() else ""
         _ => ""
 
+@allow("expr.match.3") fn bare_name(e ast.Expr) str?
+    match e
+        Name(n, _) => n
+        _ => none
+
 ## The arguments of a call; `callee` is its name in `bare_fields`, else "".
 fn SelfCx.args(mut self, callee str, args List[ast.Arg]) List[ast.Arg]
-    ctor := callee != "" and callee.slice(0, 1) >= "A" and callee.slice(0, 1) <= "Z"
+    puns := callee != "" and callee.slice(0, 1) >= "A" and callee.slice(0, 1) <= "Z"
+    ctor := puns and not self.dotted
     mut out := List[ast.Arg]()
     for a in args
-        if ctor and a.label == none and self_field(a.value) != none
+        if ctor and a.label == none and root_field(a.value, self.root) != none
             out.push(a)
             continue
+        if self.all and puns and a.label == none
+            if n := bare_name(a.value)
+                if self.local(n) == none
+                    self.free_names.add(n)
+                out.push(a)
+                continue
         mut na := a
         na.value = self.expr(a.value)
         out.push(na)
@@ -413,12 +469,17 @@ fn SelfCx.args(mut self, callee str, args List[ast.Arg]) List[ast.Arg]
         Name(n, pos) =>
             if not self.back and self.fields.contains(n) and self.local(n) == none
                 self.sites.push(pos)
+                self.free_names.add("self")
                 return ast.Expr.Member(ast.Expr.Name("self", pos), n, pos)
+            if self.all and self.local(n) == none
+                self.free_names.add(n)
             e
         Call(callee, args, pos) =>
-            new_args := self.args(if self.back then callee_name(callee) else "", args)
+            new_args := self.args(if self.back or self.all then callee_name(callee) else "", args)
             match callee
                 Name(n, npos) =>
+                    if self.all and self.local(n) == none
+                        self.free_names.add(n)
                     if not self.methods.contains(n)
                         return ast.Expr.Call(callee, new_args, pos)
                     holds := self.local(n)?.holds else Holds.Other
@@ -478,12 +539,18 @@ fn SelfCx.args(mut self, callee str, args List[ast.Arg]) List[ast.Arg]
         Method(recv, name, npos, args) =>
             r := self.expr(recv)
             # expr.key.2: a key function's parameter is a new local (the literal declares it).
-            ast.Expr.Method(r, name, npos, self.args(if self.back then name else "", args))
+            ast.Expr.Method(r, name, npos, self.args(
+                if self.back or self.all then name else "",
+                args,
+            ))
         Member(recv, name, npos) =>
             if self.back
-                if n := self_field(e)
-                    if self.fields.contains(n) and self.local(n) == none
-                        return ast.Expr.Name(n, npos)
+                if n := root_field(e, self.root)
+                    if self.fields.contains(n)
+                        if self.dotted and self.local(self.root) == none
+                            return ast.Expr.Name("{self.root}.{n}", npos)
+                        if not self.dotted and self.local(n) == none
+                            return ast.Expr.Name(n, npos)
             ast.Expr.Member(self.expr(recv), name, npos)
         Index(recv, index, pos) =>
             r := self.expr(recv)

@@ -1,0 +1,198 @@
+## type.fn.5: a literal holds only the fields it reads, and reads them in place while it only gets called. What a
+## program sees is a copy made with the literal, whatever changes later.
+struct Pos
+    x float
+    y float
+    trail List[int]
+
+struct Walk
+    pts List[int]
+    marks Map[str, int]
+    at Pos
+    name str
+    hour float
+    on bool
+    more List[int]?
+    n int
+
+struct Cell
+    walk Walk
+    log List[str]
+
+fn walk(n int) Walk
+    Walk(
+        pts: [i * 10 for i in 0..5],
+        marks: {"a": 1, "b": 2},
+        at: Pos(x: 1.5, y: 2.5, trail: [7, 8]),
+        name: "w{n}",
+        hour: 6.0,
+        on: true,
+        more: [4, 5],
+        n: n,
+    )
+
+# A parameter with a field's name is no use of `self`.
+fn Walk.day_line(self, k float) float
+    a := self.hour + k
+    b := self.at.y
+    line := |hour float| a + (b - a) * hour / 24.0
+    line(6.0) + line(k)
+
+fn Walk.fields(self, k int) str
+    f := |i int| "{self.pts[i]} {self.marks.get("b") else 0} {self.at.x} {self.at.trail[0]} {self.name} {self.on} {self.more?.len() else 0}"
+    "{f(k)} {f(k + 1)}"
+
+fn Walk.whole(self, k int) float
+    f := |i int| self.day_line(i.to_float()) + self.pts[i].to_float()
+    f(k)
+
+fn Walk.ctor(self) Pos
+    f := |i int| Pos(x: self.hour, y: self.at.y, trail: self.at.trail)
+    mut p := f(1)
+    p.trail.push(1)
+    q := f(2)
+    assert_eq(q.trail, [7, 8])
+    p
+
+fn Walk.kept(self) fn(int) int
+    |i int| self.pts[i] + self.at.trail[0]
+
+# `mut self`: the literal has the fields as they were.
+fn Walk.grow(mut self) int
+    f := |i int| self.pts[i] + self.at.trail[0] + self.n
+    self.pts[1] = 1000
+    self.at.trail[0] = 1000
+    self.n = 1000
+    f(1)
+
+fn Walk.local_fn(self, k int) int
+    fn down(i int) int
+        if i == 0
+            return self.at.trail[1]
+        self.pts[i] + down(i - 1)
+    down(k)
+
+# `self` lies in a cell that the calls change while the literal lives.
+fn Walk.in_cell(self, c ref Cell) str
+    f := |i int| self.pts[i]
+    g := |i int| self.at.trail[i]
+    before := f(1) + g(0)
+    c.walk.pts[1] = 500
+    c.walk.at.trail = [900]
+    "{before} {f(1) + g(0)}"
+
+fn poke(c ref Cell) int
+    c.walk.pts[2] += 1
+    c.walk.pts[2]
+
+fn Walk.in_call(self, c ref Cell) str
+    f := |i int| self.pts[i] + poke(c) * 0 + self.pts[i]
+    "{f(2)} {f(2)}"
+
+fn Walk.by_call(self, c ref Cell) str
+    f := |i int| self.pts[i]
+    fn g(i int) int
+        self.pts[i]
+    _ := poke(c)
+    "{f(2)} {g(2)}"
+
+fn by_param(w Walk, c ref Cell) str
+    f := |i int| w.pts[i] + w.at.trail[0]
+    _ := poke(c)
+    "{f(2)}"
+
+fn eat(move w Walk) int
+    mut own := w
+    own.pts[0] = 77
+    own.pts[0]
+
+fn locals() str
+    w := walk(3)
+    f := |i int| w.pts[i] + w.at.trail[0]
+    mut other := w
+    other.pts[0] = 5000
+    a := f(0)
+    v := walk(4)
+    g := |i int| v.pts[i]
+    e := eat(move v)
+    xs := [1, 2, 3]
+    h := |i int| xs[i]
+    mut ys := xs
+    ys[0] = 100
+    mut zs := [4, 5]
+    k := |i int| zs[i]
+    zs[0] = 400
+    "{a} {g(0)} {e} {h(0)} {ys[0]} {k(0)} {other.pts[0]}"
+
+# A local of the same name inside the literal is another value.
+fn hidden(w Walk) int
+    f := |k int| [w.pts[0] for w in [walk(k), w]].sum() + w.n
+    g := |w Walk| w.n
+    f(1) + g(w)
+
+fn stored(w Walk) List[fn(int) int]
+    f := |i int| w.pts[i]
+    [f, |i| w.pts[i] + 1]
+
+fn cond(w Walk, k int) int
+    mut t := 0
+    for i in 0..k
+        f := |j int| w.pts[j] + i
+        if i % 2 == 0
+            t += f(i)
+        else
+            t -= [f(j) for j in 0..2].sum()
+    t
+
+struct Pair[T]
+    a T
+    b List[T]
+
+fn Pair[T].pick(self, i int) T
+    f := |k int| if k < 0 then self.a else self.b[k]
+    f(i)
+
+struct Hold
+    day Pos
+    n int
+    f fn(int) int
+
+fn through(g fn(int) int, k int) int
+    g(k)
+
+fn Hold.scale(self, k int) int
+    k * n
+
+# Locals of the literal with a field's name are its own; a bare member is `self`'s, in a call and a constructor too.
+fn Hold.names(self) str
+    a := |k int| [n for n in 0..k].sum() + n
+    b := |n int| if day := [1, 2].get(n) then day else 9
+    c := |k int| scale(k) + through(f, k)
+    d := |k int| Pos(x: day.x, y: 0.0, trail: [k, n])
+    fn e(day int) int
+        mut n := day
+        n += 1
+        n + self.n
+    "{a(3)} {b(1)} {b(5)} {c(2)} {d(4).trail} {e(1)}"
+
+fn main()
+    w := walk(1)
+    print("{w.day_line(2.0)} {w.whole(2)}")
+    print(w.fields(1))
+    print(w.ctor().trail)
+    f := w.kept()
+    print("{f(1)} {f(2)}")
+    mut m := walk(2)
+    print("{m.grow()} {m.pts[1]}")
+    print(w.local_fn(3))
+    c := ref Cell(walk: walk(5), log: [])
+    print(c.walk.in_cell(c))
+    d := ref Cell(walk: walk(6), log: [])
+    print(d.walk.in_call(d))
+    print(d.walk.by_call(d))
+    print(by_param(d.walk, d))
+    print(locals())
+    print("{hidden(w)} {[g(1) for g in stored(w)]} {cond(w, 4)}")
+    print("{Pair(a: "x", b: ["y", "z"]).pick(1)} {Pair(a: 1, b: [2, 3]).pick(-1)}")
+    print("{w.pts} {w.at.trail}")
+    print(Hold(day: w.at, n: 5, f: |i| i * 100).names())

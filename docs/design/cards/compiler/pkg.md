@@ -13,8 +13,8 @@ pub struct pkg.Entry  ## One `ail.lock` line: `dep NAME git URL rev|tag PIN comm
 pub struct pkg.Lock  ## The lock as read, and the entries this load used.
 pub fn pkg.read_lock(str) pkg.Lock [fs io]  ## Read `ail.lock` in `root`.
 pub pkg.LANG_MAJOR := 0  ## The language version this compiler implements: `ail MAJOR.MINOR` in a manifest names one (mod.pkg.10).
-pub pkg.LANG_MINOR := 2
-pub fn pkg.lang_version() str  ## `0.2`, the version text of this compiler's language.
+pub pkg.LANG_MINOR := 3
+pub fn pkg.lang_version() str  ## `0.3`, the version text of this compiler's language.
 pub pkg.CAPABILITIES := ...  ## The capabilities `caps` can grant (eff.cap.1).
 pub struct pkg.Source  ## A `git` dependency's source: `git URL` and its `rev` or `tag` pin (mod.pkg.6).
 pub struct pkg.Dep
