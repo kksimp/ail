@@ -2560,7 +2560,20 @@ fn mesh_fragment(
     mut patches := b.zero
     # 1 for the item that draws the sky (std.gfx3d.56): mat.w under 0.
     mut backdrop := b.zero
+    # What the sky's pictures are multiplied by: `LIVE_SCALE` where its record
+    # says they hold `LIVE_RANGE`, a `mat.w` of -2 (std.gfx3d.136).
+    mut sky_gain := b.one
     if lit
+        sky_gain = emit(mut m, 169, b.float_t, [
+            emit(mut m, 184, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), emit(
+                mut m,
+                127,
+                b.float_t,
+                [emit(mut m, 129, b.float_t, [b.one, lamps.half])],
+            )]),
+            lamps.live_more,
+            b.one,
+        ])
         backdrop = emit(mut m, 169, b.float_t, [
             emit(mut m, 184, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero]),
             b.one,
@@ -3006,6 +3019,7 @@ fn mesh_fragment(
             facing,
             through,
             backdrop,
+            sky_gain,
             extras,
         )
     if lamps.lawn
@@ -8456,6 +8470,7 @@ fn lamp_light(
     sun_facing int,
     through int,
     backdrop int,
+    sky_gain int,
     extras int,
 ) int
     world := emit(mut m, 61, b.v3, [l.in_world])
@@ -8907,7 +8922,8 @@ fn lamp_light(
             2,
             b.zero,
         ])
-        shown = emit(mut m, 12, b.v4, [glsl, 46, mirror_shown, sky_shown, emit(mut m, 80, b.v4, [
+        lifted := emit(mut m, 142, b.v4, [sky_shown, sky_gain])
+        shown = emit(mut m, 12, b.v4, [glsl, 46, mirror_shown, lifted, emit(mut m, 80, b.v4, [
             backdrop,
             backdrop,
             backdrop,

@@ -6529,6 +6529,44 @@ fn flat_mirrored(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
                     changed += 1
         say("flat mirror (grade {graded}): {off} of 64000 pixels differ {off < 900}, {changed} changed {changed > 3000}")
 
+## Far land kept as a picture (std.gfx3d.161): the card and the CPU show the same.
+fn far_kept(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    block := gpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    _ := cpu.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    land := gpu.add_live_environment(size: 256)
+    _ := cpu.add_live_environment(size: 256)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.0, 0.0), gfx3d.v3(0.3, 1.1, -1.0), 70.0, 1.6)
+    hill := gfx3d.Instance(
+        mesh: block,
+        at: gfx3d.v3(20.0, 0.0, -300.0),
+        color: 0xd0c0b0,
+        turn: 0.5,
+        scale: gfx3d.v3(150.0, 90.0, 60.0),
+    )
+    mut far := gfx3d.scene(cam, [hill], 0x304060)
+    far.light.dir = gfx3d.v3(0.3, 0.8, 0.6)
+    mut front := gfx3d.scene(cam, [], 0x000000)
+    front.environment = land
+    front.sky = true
+    for graded in [false, true]
+        grade := if graded then gfx3d.Grade(tone: gfx3d.Tone.Filmic) else none
+        far.grade = grade
+        front.grade = grade
+        gpu.prepare(front, 320, 200)?
+        _ := gpu.refresh_backdrop(land, far, gfx3d.v3(0.0, 1.0, 0.0), cut: true)?
+        _ := cpu.refresh_backdrop(land, far, gfx3d.v3(0.0, 1.0, 0.0), cut: true)?
+        a := gpu.render(front, 320, 200)?
+        b := cpu.render(front, 320, 200)?
+        mut off := 0
+        mut hill_seen := 0
+        for y in 0..200
+            for x in 0..320
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+                if not near(b.pixel(x, y), b.pixel(0, 0))
+                    hill_seen += 1
+        say("far land (grade {graded}): {off} of 64000 pixels differ {off < 900}, {hill_seen} of hill {hill_seen > 3000}")
+
 fn main() ! render.RenderError
     mut gpu := render.open_gpu()?
     say(gpu.backend())
@@ -6612,6 +6650,7 @@ fn main() ! render.RenderError
     sparked(mut gpu, mut cpu)?
     behind_glass(mut gpu, mut cpu)?
     flat_mirrored(mut gpu, mut cpu)?
+    far_kept(mut gpu, mut cpu)?
     painted(mut gpu, mut cpu)?
     probed(mut gpu, mut cpu)?
     windy(mut gpu, mut cpu)?

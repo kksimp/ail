@@ -1686,7 +1686,7 @@ fn dimmed(color int) int
     out
 
 ## How far a side of a live environment sees at least.
-LIVE_FAR := 20000.0
+pub LIVE_FAR := 20000.0
 
 ## The camera of side `side` of a live environment seen from `at` (std.gfx3d.136).
 pub fn live_camera(at Vec3, side int, near float, reach float) Camera
@@ -3883,21 +3883,29 @@ pub fn Scene.mirrored(self) int?
 ## The item a renderer adds behind everything, on the mesh `square` (a handle
 ## of `sky_square`): the sky of a scene with `sky` and surroundings
 ## (std.gfx3d.56). `none` when the scene draws no sky.
-pub fn Scene.sky_item(self, square int) Instance?
+pub fn Scene.sky_item(self, square int, bright bool = false) Instance?
     if not self.sky or self.environment == none
         return none
     middle, side, rise := self.camera.sky_place() else return none
     if side.length() <= 0.0 or rise.length() <= 0.0
         return none
-    Instance(mesh: square, at: middle, color: 0xffffff, casts: false, backdrop: true)
+    # A negative `tile` says that the pictures hold `LIVE_RANGE` (std.gfx3d.136).
+    Instance(
+        mesh: square,
+        at: middle,
+        color: 0xffffff,
+        casts: false,
+        backdrop: true,
+        tile: (if bright then -1.0 else 0.0),
+    )
 
 ## Adds the sky to `plan` as a draw of its own, for a renderer that does not
 ## put `sky_item` among the scene's items (a changed copy of a large scene costs
 ## milliseconds a frame): its record at the end of the records, and a run with
 ## `item` -1 after the solid runs and before the see-through ones. Gives the
 ## item the run draws, `none` when the scene draws no sky.
-pub fn Scene.sky_run(self, square int, mut plan Plan) Instance?
-    item := self.sky_item(square) else return none
+pub fn Scene.sky_run(self, square int, mut plan Plan, bright bool = false) Instance?
+    item := self.sky_item(square, bright: bright) else return none
     alone := Scene(
         camera: self.camera,
         items: [item],

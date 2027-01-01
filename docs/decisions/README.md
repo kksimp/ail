@@ -1655,3 +1655,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1930](1930-gfx3d-short-indices.md) | A mesh of at most 65,535 vertices has 16-bit indices (std.gfx3d.157) *(delegated)* | Accepted | 2027-01-01 |
 | [1932](1932-gfx3d-far-and-soft-shadows.md) | Far shadows are one more square of the map; soft edges grow with the caster's distance (std.gfx3d.158, .159) *(delegated)* | Accepted | 2027-01-01 |
 | [1934](1934-gfx3d-flat-mirror.md) | Shop windows and wall mirrors show the scene as it is now: one picture from behind the glass (std.gfx3d.160) *(delegated)* | Accepted | 2027-01-01 |
+| [1935](1935-gfx3d-far-backdrop.md) | Far hills and woods can be kept as a picture behind the frame, redrawn a side at a time when the game says (std.gfx3d.161) *(delegated)* | Accepted | 2027-01-01 |

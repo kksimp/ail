@@ -3231,8 +3231,8 @@ After the first call nothing is drawn, and what is shown stays, when the scene's
 than `reach` from `at`, or no item in the camera's view takes surroundings: a
 material, a custom shader, or an item with `shine` or a `roughness` map
 under a `Light.mirror`, and any item under a `Light.bounce`. Live
-surroundings are for mirroring: a `Scene.sky` that shows them shows them dark
-under a grade. A handle that is not from `add_live_environment`, or was
+surroundings are for mirroring and, under a `Scene.sky`, for a backdrop
+(std.gfx3d.161). A handle that is not from `add_live_environment`, or was
 removed, is refused, and so is a live one by `update_environment`. On a GPU the pictures are drawn and mixed where they stay,
 and until the GPU has them (std.gfx3d.74) a call draws nothing.
 What a call costs: when it draws, one frame of `size` by `size` pixels of the
@@ -4987,3 +4987,21 @@ fn main()
         print("{u} {v}")  # 0.25 0.5
     print(shop.camera(gfx3d.v3(0.0, 1.5, -2.0)) == none)  # true
 ```
+
+**std.gfx3d.161** — Far land kept as a picture.
+`renderer.refresh_backdrop(handle, scene, at, near: 1.0, leave_out: [], cut:
+false)` draws one side of a live environment (std.gfx3d.136) from `scene` as
+seen from `at` and shows it at once, the other five as they are: sides 0 to 5
+in turn, one a call, and all six at the first call, with `cut`, and when
+`scene` has a grade where the pictures had none or the other way round. A side
+holds all of `scene`'s items from `near` to `LIVE_FAR` (20000) but those
+numbered in `leave_out` and those under a pixel of the side wide, with what a
+side of a live environment has, and `scene`'s own sky. The game draws with the
+handle as `Scene.environment` and `Scene.sky` (std.gfx3d.56), with the far
+things left out of its own items: the picture is behind everything, infinitely
+far, and shiny things without `reflections` mirror it. `Scene.sky` shows
+pictures that hold `LIVE_RANGE` at their full light. The call says whether it
+drew, and refuses a handle that is not from `add_live_environment` or was
+removed. It draws whenever called: the game calls it when the eye, the sun or
+the weather has changed enough. *(ADR 1935)*
+
