@@ -23,6 +23,8 @@ machine code `ptxas` makes for a compute capability 8.6 card:
 - `std.gpu.ptx` makes a division or remainder by a constant power of two from shifts, rounding to zero as before.
 - `std.gpu.ptx` makes `+`, `-`, `*` and `fma` of half vectors `f16x2` instructions. Both forms round once an element and
   keep subnormal numbers, so the results are the same.
+- A signed remainder `a % b` is translated as `a - a / b * b`, in `std.gpu.msl` and in the kernels of `--accel`. Vulkan leaves
+  `OpSRem` of a negative number undefined, and NVIDIA's driver makes a bit mask of it for a power of two (-1 % 8 gave 7).
 
 Machine instructions of three kernels of a language model runner (`ptxas -O3`, compute capability 8.6), before and after
 the shifts: a prompt's product 2,760 and 1,672, a prompt's attention 1,584 and 1,000, a one-token product 1,384 and 1,088.

@@ -1435,5 +1435,6 @@ accumulator with `coop_add(d, h)` (`d += float(h)`).
 
 On CUDA, sums, differences, products and `fma` of half vectors are `f16x2` instructions, two elements each with the same
 results, and an integer division or remainder by a constant power of two is made of shifts, rounding to zero.
+On every device the remainder of a negative number has the sign of the number: `-1 % 8` is `-1`.
 tests/cases/std_gpu_gemmc.ail checks the half sums, tests/cases/std_gpu_divshift.ail the shifts.
 *(ADR 1916)*

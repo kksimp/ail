@@ -58,7 +58,7 @@ fn coop_source() str
         "    threadgroup half a[16 * 24];",
         "    threadgroup half b[16 * 24];",
         "    threadgroup float c[16 * 16];",
-        "    for (int i = int(tid); i < 96; i += 32) \{",
+        "    for (int i = int(tid); i < 96; i += 64) \{",
         "        half4 v = half4(*(device const float4 *)(x + 4 * i));",
         "        half4 u = fma(v, half4(3.0h, 3.0h, 3.0h, 3.0h), v) * 0.5h - v + half4(0.0h);",
         "        u = u + v;",
@@ -75,7 +75,7 @@ fn coop_source() str
         "    coop_add(acc, h);",
         "    coop_store(acc, c, 16, 0);",
         "    threadgroup_barrier(mem_flags::mem_threadgroup);",
-        "    for (int e = int(tid); e < 256; e += 32) out[e] = c[e];",
+        "    for (int e = int(tid); e < 256; e += 64) out[e] = c[e];",
         "}",
         "kernel void bad(device half *x [[buffer(0)]]) \{",
         "    coop_half16x16_a ma;",
@@ -135,7 +135,7 @@ fn half_sums(dev gpu.Device) ! gpu.GpuError
     x.write_f32(xs)
     out := dev.buffer(4 * 256)?
     p := dev.pipeline(coop_source(), "hs")?
-    dev.run(p, [x, out], [], 32)?
+    dev.run(p, [x, out], [], 64)?
     got := out.read_f32(256)
     for i in 0..256
         mut want := 0.5
