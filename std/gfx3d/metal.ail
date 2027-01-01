@@ -3472,15 +3472,34 @@ SHADERS := """
             for (int i = 0; i < 8; i++) \{
                 uint2 at = uint2(clamp(left + i, 0, last_x), clamp(top + j, 0, last_y));
                 float4 p = frame.read(at);
-                // weights[3].y is 1 for a frame whose light is kept.
-                bool kept = g.weights[3].y > 0.5;
-                if (kept) p.xyz = kept_light(p.xyz);
                 float most = max(max(p.x, p.y), p.z);
-                float keep = max(most - g.how.x, 0.0) / (kept ? 1.0 : 1.0 - g.how.x) / max(most, 0.0001);
+                float keep = max(most - g.how.x, 0.0) / (1.0 - g.how.x) / max(most, 0.0001);
                 sum += p.xyz * keep;
             }
         }
         return float4(sum / 64.0, 1.0);
+    }
+    // For a frame whose light is kept (std.gfx3d.162) each of the 4 samples is
+    // turned into light: a pixel half on a small lamp is half as bright as it,
+    // where the resolved pixel would stand for a small part of that.
+    fragment float4 glow_bright_kept_f(float4 pos [[position]], constant Glow& g [[buffer(0)]],
+                                       texture2d_ms<float> frame [[texture(0)]]) \{
+        int last_x = int(g.how.z) - 1;
+        int last_y = int(g.how.w) - 1;
+        int left = int(pos.x) * 8;
+        int top = int(pos.y) * 8;
+        float3 sum = float3(0.0);
+        for (int j = 0; j < 8; j++) \{
+            for (int i = 0; i < 8; i++) \{
+                uint2 at = uint2(clamp(left + i, 0, last_x), clamp(top + j, 0, last_y));
+                for (int s = 0; s < 4; s++) \{
+                    float3 p = kept_light(frame.read(at, s).xyz);
+                    float most = max(max(p.x, p.y), p.z);
+                    sum += p * (max(most - g.how.x, 0.0) / max(most, 0.0001));
+                }
+            }
+        }
+        return float4(sum / 256.0, 1.0);
     }
     fragment float4 glow_blur_f(float4 pos [[position]], constant Glow& g [[buffer(0)]],
                                 texture2d<float> from [[texture(0)]]) \{
@@ -4782,6 +4801,8 @@ pub struct Metal
     glow_psos List[int] = []
     ## With the light kept, the pipelines that add the glow and copy it back.
     glow_kept_psos List[int] = []
+    ## Whether the frame being drawn stores its 4 samples for bloom to read.
+    glow_samples bool = false
     glows List[int] = []
     ## The white surroundings (std.gfx3d.50).
     sky_blank int = 0
@@ -9087,7 +9108,7 @@ fn Metal.resume_main(
     apart := solid != 0
         and (creases.len() > 0 or shafts.len() > 0 or halos.len() > 0 or self.heaped(scene))
     msg1(first, "setResolveTexture:", if apart then solid else resolve)
-    msg1(first, "setStoreAction:", if apart then 3 else 2)
+    msg1(first, "setStoreAction:", if apart or self.glow_samples then 3 else 2)
     msg1(zs, "setStoreAction:", if apart then 1 else 0)
     mut enc := staged_encoder(self.stages, command, pass_desc, 3)
     # The frame times the shares, then the light of the air and the lamps'
@@ -9254,7 +9275,7 @@ fn Metal.air_over(
         msg0(enc, "endEncoding")
         first := msg1(msg0(pass_desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
         msg1(first, "setResolveTexture:", resolve)
-        msg1(first, "setStoreAction:", 2)
+        msg1(first, "setStoreAction:", if self.glow_samples then 3 else 2)
         msg1(msg0(pass_desc, "depthAttachment"), "setStoreAction:", 0)
         next = staged_encoder(self.stages, command, pass_desc, 3)
     self.start_main(next, scene)
@@ -9271,6 +9292,7 @@ fn Metal.hold_glow(mut self, kept bool) ! MetalError
             self.glow_kept_psos = [
                 flat_pipeline(self.device, self.passes, "glow_add_kept_f", PIXEL_FORMAT, 1, 0)?,
                 flat_pipeline(self.device, self.passes, "glow_copy_f", PIXEL_FORMAT, 1, 0)?,
+                flat_pipeline(self.device, self.passes, "glow_bright_kept_f", 115, 1, 0)?,
             ]
     if self.glow_psos.len() == 0
         # MTLPixelFormatRGBA16Float is 115: a faint glow keeps its steps.
@@ -9293,14 +9315,16 @@ fn Metal.hold_glow(mut self, kept bool) ! MetalError
 ## along x into the second and along y back into the first, then added to the
 ## frame. It reads and adds to `resolve`, the frame at one sample a pixel, so
 ## that a frame with bloom keeps none of its 4 samples in memory: the glow is a
-## mean over 8 by 8 pixels and wants no more than each pixel's own mean.
-fn Metal.encode_glow(self, command int, block List[float], resolve int)
+## mean over 8 by 8 pixels and wants no more than each pixel's own mean. With
+## the light kept (std.gfx3d.162) what is bright is taken from `samples`, the
+## frame at 4 samples a pixel.
+fn Metal.encode_glow(self, command int, block List[float], resolve int, samples int)
     # Float 21 is 1 for a frame whose light is kept (std.gfx3d.162).
     kept := block[21] > 0.5
     unsafe
         held := pool_take(self.spare, block.len() * 4)
         for i, pso, target, from in [
-            (0, self.glow_psos[0], self.glows[0], resolve),
+            (0, (if kept then self.glow_kept_psos[2] else self.glow_psos[0]), self.glows[0], (if kept then samples else resolve)),
             (1, self.glow_psos[1], self.glows[1], self.glows[0]),
             (2, self.glow_psos[1], self.glows[0], self.glows[1]),
             (3, self.glow_psos[2], resolve, self.glows[0]),
@@ -9595,7 +9619,9 @@ fn Metal.run(
     looks := scene.looked_through()
     # Bloom (std.gfx3d.46) works on the resolved frame.
     glow := scene.bloom_block(w, h)
-    frame_color, frame_depth := self.frame_pair(owed, owed or depths_after)?
+    # With the light kept, bloom reads the 4 samples (std.gfx3d.162).
+    self.glow_samples = glow != none and scene.keeps_light()
+    frame_color, frame_depth := self.frame_pair(owed or self.glow_samples, owed or depths_after)?
     msg1(first, "setTexture:", frame_color)
     msg1(zs, "setTexture:", frame_depth)
     if glow != none
@@ -9629,8 +9655,9 @@ fn Metal.run(
                 msg1(first, "setStoreAction:", 3)
     else
         msg1(first, "setResolveTexture:", resolve)
-        # MTLStoreActionMultisampleResolve is 2; the background triangle covers every sample.
-        msg1(first, "setStoreAction:", 2)
+        # MTLStoreActionMultisampleResolve is 2, to store the samples as well
+        # 3; the background triangle covers every sample.
+        msg1(first, "setStoreAction:", if self.glow_samples then 3 else 2)
         if depths_after
             self.hold_creases(half: scene.occlusion_half())?
             msg1(zs, "setStoreAction:", 1)
@@ -10175,7 +10202,7 @@ fn Metal.run(
     if depths_after
         self.encode_creases(command, [])
     if block := glow
-        self.encode_glow(command, block, resolve)
+        self.encode_glow(command, block, resolve, frame_color)
     if mirroring or walking
         # This frame for the next to mirror (std.gfx3d.84) or to walk
         # through (std.gfx3d.90): its colors, for a mirror only, and the
