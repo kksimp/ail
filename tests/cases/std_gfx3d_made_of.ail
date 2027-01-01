@@ -1,0 +1,137 @@
+# std.gfx3d.163, std.gfx3d.164: a material worn by items, drawn by the software renderer.
+use std.gfx3d
+use std.gfx3d.material
+use std.gfx3d.render
+use std.image
+
+fn red(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 24) & 255
+
+fn green(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 16) & 255
+
+fn off(a image.Image, b image.Image) int
+    mut count := 0
+    for y in 0..a.height
+        for x in 0..a.width
+            if a.pixel(x, y) != b.pixel(x, y)
+                count += 1
+    count
+
+## A plain normal whose height, the alpha, is `high` on the left half and `low`
+## on the right.
+fn heights(high int, low int) image.Image
+    mut px := List[u8]()
+    for _ in 0..16
+        for x in 0..16
+            px.extend([128, 128, 255, (if x < 8 then high else low).to_u8()])
+    image.Image(width: 16, height: 16, pixels: bytes.from_list(px))
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    mesh := r.add_mesh(gfx3d.box(2.0, 2.0, 0.2))
+    camera := gfx3d.camera(gfx3d.v3(0.0, 0.0, 3.0), gfx3d.v3(0.0, 0.0, 0.0), 40.0, 1.0)
+    here := gfx3d.v3(0.0, 0.0, 0.0)
+    mut scene := gfx3d.scene(camera, [], 0x000000)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, 0.0, -1.0), ambient: 0.4, diffuse: 0.6)
+    # A material of numbers alone is an item with those numbers.
+    plain := r.add_material(material.Material(rough: 0.8, metal: 0.1))?
+    dressed := plain.item(mesh, here, color: 0x8080a0, seed: 9, age: 1.0)
+    print("number {plain.number}, varies {plain.varies()}, settled {dressed.settled()}")
+    scene.items = [dressed]
+    bare := r.render(scene, 96, 96)?
+    scene.items = [gfx3d.Instance(mesh: mesh, at: here, color: 0x8080a0, rough: 0.8, metal: 0.1)]
+    print("the same as its numbers: {off(bare, r.render(scene, 96, 96)?) == 0}")
+    # By brick: four by eight of them, every other row moved by half.
+    bricks := r.add_material(material.Material(
+        rough: 0.8,
+        cells: material.Cells(
+            across: 4.0,
+            down: 8.0,
+            slide: 0.5,
+            joint_across: 0.08,
+            joint_down: 0.16,
+            size: 0.25,
+        ),
+        light: 0.4,
+    ))?
+    scene.items = [bricks.item(mesh, here, color: 0x8080a0, seed: 1)]
+    first := r.render(scene, 96, 96)?
+    print("within a brick alike {(red(first, 30, 46) - red(first, 34, 46)).abs() <= 1}, others differ {(red(first, 30, 46) - red(first, 54, 46)).abs() > 4 or (red(first, 30, 46) - red(first, 42, 46)).abs() > 4}")
+    scene.items = [bricks.item(mesh, here, color: 0x8080a0, seed: 2)]
+    other := r.render(scene, 96, 96)?
+    print("another seed differs {off(first, other) > 1000}")
+    # Where a brick covers a pixel or less they all look alike.
+    mut far := scene
+    far.camera = gfx3d.camera(gfx3d.v3(0.0, 0.0, 60.0), here, 40.0, 1.0)
+    tiny := r.render(far, 96, 96)?
+    far.items = [bricks.item(mesh, here, color: 0x8080a0, seed: 1)]
+    print("far off not {off(tiny, r.render(far, 96, 96)?) == 0}")
+    # Wear takes off what stands out, and grime lies in what does not.
+    hills := r.add_texture(heights(255, 0))
+    old := r.add_material(material.Material(
+        normals: hills,
+        rough: 0.9,
+        grime: 1.0,
+        grime_color: 0x000000,
+        wear: 1.0,
+        bare_color: 0x00ff00,
+        patch_size: 0.2,
+    ))?
+    scene.items = [old.item(mesh, here, color: 0x808080, seed: 5)]
+    new := r.render(scene, 96, 96)?
+    print("new it is clean {red(new, 30, 48) == red(new, 66, 48) and red(new, 30, 48) == green(new, 30, 48)}")
+    scene.items = [old.item(mesh, here, color: 0x808080, seed: 5, age: 1.0)]
+    aged := r.render(scene, 96, 96)?
+    mut worn := 0
+    mut dirty := 0
+    for y in 16..80
+        for x in 16..44
+            if green(aged, x, y) > red(aged, x, y) + 20
+                worn += 1
+        for x in 52..80
+            if red(aged, x, y) < red(new, x, y) - 40
+                dirty += 1
+    print("old it is worn {worn > 200} and dirty {dirty > 1200}")
+    # Moss at the foot, by the item's own height.
+    moss := r.add_material(material.Material(
+        rough: 0.9,
+        foot: 1.0,
+        foot_color: 0x00ff00,
+        foot_tall: 0.5,
+    ))?
+    mut low := moss.item(mesh, gfx3d.v3(0.0, -1.0, 0.0), color: 0x808080, age: 1.0)
+    scene.items = [low]
+    at_foot := r.render(scene, 96, 96)?
+    print("moss below {green(at_foot, 48, 90) > red(at_foot, 48, 90) + 20}, none above {(green(at_foot, 48, 55) - red(at_foot, 48, 55)).abs() <= 2}")
+    # Other numbers for every item in it.
+    mut dry := moss
+    dry.foot = 0.0
+    r.set_material(dry)?
+    later := r.render(scene, 96, 96)?
+    print("set anew {green(later, 48, 90) == red(later, 48, 90)}")
+    # What no renderer gave, and what can't wear one.
+    dry.number = 50
+    r.set_material(dry) else err
+        print(err.why)
+    low.made_of = 50
+    scene.items = [low]
+    print("drawn without {off(r.render(scene, 96, 96)?, later) == 0}")
+    low.layers = 0
+    print("not with layers {low.settled()}")
+    # What the record holds.
+    low.layers = none
+    low.made_of = 1023
+    low.seed = 1023
+    low.age = 1.0
+    print("kept {gfx3d.made_of(low.made_code())}, 24 bits {low.made_code() >= -16777216.0}, base {low.base_step().to_float() / 32.0 - 1024.0}")
+    # Put on an item that is there already: its color, seed and age stay.
+    mut placed := gfx3d.Instance(
+        mesh: mesh,
+        at: gfx3d.v3(0.0, 0.0, 0.0),
+        color: 0x123456,
+        rough: 0.1,
+        seed: 9,
+    )
+    moss.dress(mut placed)
+    print("dressed {placed.made_of == moss.number} {placed.rough} {placed.color == 0x123456} {placed.seed}")

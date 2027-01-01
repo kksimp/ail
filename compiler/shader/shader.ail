@@ -718,6 +718,117 @@ fn Sh.body(mut self, key str, f ast.FnDecl, env Map[str, V], home int, pos ast.P
     self.file = file
     out
 
+## The value of type `ty`, a struct of the module `home` whose fields are `float`s or such structs, made of the
+## inputs from number `next` on, in the order of its fields; and the number after its last. None for another type.
+fn Sh.taken(mut self, home str, ty str, next int)(V, int)?
+    fields := self.world.structs.get("{home}{ty}") else return none
+    mut out := Map[str, V]()
+    mut at := next
+    for name in fields.keys()
+        kind := fields[name]
+        if kind == "float"
+            out[name] = self.input(at)
+            at += 1
+            continue
+        held, after := self.taken(home, last_part(kind), at)?
+        out[name] = held
+        at = after
+    (V.Rec("{home}{ty}", out), at)
+
+## Adds the numbers of the operations that give `v`, each `float` of it in the order of the fields.
+fn Sh.given(mut self, home str, ty str, v V, mut ids List[int]) bool
+    fields := self.world.structs.get("{home}{ty}") else return false
+    match v
+        Rec(_, held) =>
+            for name in fields.keys()
+                part := held.get(name) else return false
+                if fields[name] == "float"
+                    ids.push(self.num(part, self.at))
+                elif not self.given(home, last_part(fields[name]), part, mut ids)
+                    return false
+            true
+        _ => false
+
+fn started(world World, f ast.FnDecl, file int) Sh
+    Sh(
+        world: world,
+        ops: [],
+        env: Map[str, V](),
+        fresh: Set[str](),
+        file: file,
+        stack: Set[str](),
+        at: f.pos,
+        why: none,
+    )
+
+## The code of the function `key` of `world` for `gfx3d.gpu_code` (std.gfx3d.163), or why it has none: it takes one
+## struct of `float`s and gives another, both of its own module. Input `n` is the `n`th `float` of the first and the
+## operations at the end give those of the second, in the order of the fields.
+pub fn translate_rule(key str, world World)(List[int], Why?)
+    start := ast.Pos(line: 0, col: 0)
+    f := world.fns.get(key) else return (List[int](), Why(pos: start, text: "it is not a function of the program"))
+    file := world.fn_file.get(key) else 0
+    home := world.prefixes[file]
+    mut sh := started(world, f, file)
+    shape := "take one struct of `float`s and give another, both of its own module"
+    no := Why(pos: f.pos, text: "it must {shape}")
+    if f.params.len() != 1 or f.receiver != none
+        return (List[int](), no)
+    gives := f.ret else return (List[int](), no)
+    given, _ := sh.taken(home, msl.type_name(f.params[0].ty), 0) else return (List[int](), no)
+    out := sh.body(key, f, {f.params[0].name: given}, file, f.pos)
+    if w := sh.why
+        return (List[int](), w)
+    mut ids := List[int]()
+    if not sh.given(home, msl.type_name(gives), out, mut ids)
+        return (List[int](), no)
+    if w := sh.why
+        return (List[int](), w)
+    (slimmed(sh.ops, ids), none)
+
+## The number of operations that `gives` needs of `ops`, each once, those and then their places among them.
+fn slimmed(ops List[int], gives List[int]) List[int]
+    count := ops.len() / 4
+    mut needed := [false for _ in 0..count]
+    for n in gives
+        needed[n] = true
+    for back in 1..count + 1
+        n := count - back
+        if needed[n]
+            for k in 1..operands(ops[n * 4]) + 1
+                needed[ops[n * 4 + k]] = true
+    mut seen := Map[(int, int, int, int), int]()
+    mut place := [0 for _ in 0..count]
+    mut kept := List[int]()
+    for n in 0..count
+        if not needed[n]
+            continue
+        mut args := [ops[n * 4 + 1], ops[n * 4 + 2], ops[n * 4 + 3]]
+        for k in 0..operands(ops[n * 4])
+            args[k] = place[args[k]]
+        key := (ops[n * 4], args[0], args[1], args[2])
+        if at := seen.get(key)
+            place[n] = at
+            continue
+        place[n] = kept.len() / 4
+        seen[key] = place[n]
+        kept.push(ops[n * 4])
+        kept.extend(args)
+    mut code := [kept.len() / 4]
+    code.extend(kept)
+    code.extend([place[n] for n in gives])
+    code
+
+## How many of an operation's numbers are places of other operations.
+fn operands(op int) int
+    if op == OP_CONST or op == OP_INPUT or op == OP_BOOL
+        return 0
+    if op == OP_SELECT or op == OP_PICK
+        return 3
+    if op == OP_NOT or UNARY.values().contains(op)
+        return 1
+    2
+
 ## The code of the shader `key` of `world`, or why it has none. `home` is the module prefix of `Surface`.
 pub fn translate(key str, world World, home str)(List[int], Why?)
     start := ast.Pos(line: 0, col: 0)

@@ -1,0 +1,170 @@
+# std.gfx3d.163: the code the GPUs run for `material.settle` gives what the CPU's call gives.
+use std.gfx3d
+use std.gfx3d.material
+
+fn run(code List[int], inputs List[float], narrow bool) List[float]
+    count := code[0]
+    mut v := List[float]()
+    for i in 0..count
+        op := code[1 + 4 * i]
+        a := code[2 + 4 * i]
+        b := code[3 + 4 * i]
+        c := code[4 + 4 * i]
+        v.push(step(op, a, b, c, v, inputs, narrow))
+    mut out := List[float]()
+    for i in 1 + 4 * count..code.len()
+        out.push(v[code[i]])
+    out
+
+fn step(op int, a int, b int, c int, v List[float], inputs List[float], narrow bool) float
+    if op == 0
+        mut held := List[u8]()
+        held.push_u32_le(a)
+        return bytes.from_list(held).f32_le(0)
+
+    out := match op
+        1 => inputs[a]
+        2 => v[a] + v[b]
+        3 => v[a] - v[b]
+        4 => v[a] * v[b]
+        5 => v[a] / v[b]
+        6 => -v[a]
+        7 => v[a].min(v[b])
+        8 => v[a].max(v[b])
+        12 => v[a].abs()
+        13 => v[a].floor()
+        21 => yes(v[a] < v[b])
+        22 => yes(v[a] <= v[b])
+        23 => yes(v[a] == v[b])
+        24 => yes(v[a] != v[b])
+        25 => yes(v[a] + v[b] == 2.0)
+        26 => yes(v[a] + v[b] > 0.0)
+        27 => 1.0 - v[a]
+        28 | 31 => if v[a] > 0.0 then v[b] else v[c]
+        30 => a.to_float()
+        _ => unreachable("operation {op}")
+    if narrow then out.to_f32().to_float() else out
+
+fn place(n int, row material.Row) material.Place
+    k := n.to_float()
+    material.Place(
+        u: k * 0.137 - 3.0,
+        v: k * 0.071 - 1.0,
+        x: k * 0.317 - 20.0,
+        y: k * 0.013,
+        z: 5.0 - k * 0.21,
+        nx: 0.6,
+        ny: if n % 3 == 0 then 1.0 else 0.0,
+        nz: 0.8,
+        high: (n % 11).to_float() / 10.0,
+        rough: 0.7,
+        metal: 0.2,
+        wet: (n % 5).to_float() / 4.0,
+        pixels: 20.0 + k * 2.0,
+        seed: (n * 37 % 1024).to_float(),
+        age: (n % 7).to_float() / 6.0,
+        base: 0.1,
+        row: row,
+    )
+
+fn floats(p material.Place) List[float]
+    mut out := [
+        p.u,
+        p.v,
+        p.x,
+        p.y,
+        p.z,
+        p.nx,
+        p.ny,
+        p.nz,
+        p.high,
+        p.rough,
+        p.metal,
+        p.wet,
+        p.pixels,
+        p.seed,
+        p.age,
+        p.base,
+    ]
+    assert(out.len() == material.PLACE_FLOATS)
+    out.extend(p.row.floats())
+    out
+
+fn given(s material.Settled) List[float]
+    [s.mul_r, s.mul_g, s.mul_b, s.add_r, s.add_g, s.add_b, s.rough, s.metal, s.soak, s.stays]
+
+fn worst(a List[float], b List[float]) float
+    mut most := 0.0
+    for i in 0..a.len()
+        most = most.max((a[i] - b[i]).abs())
+    most
+
+struct Lot
+    first float
+    rest Two
+
+struct Two
+    b float
+    c float
+
+struct Sum
+    all Two
+    less float
+
+## Fields in another order than they are read.
+fn summed(n Lot) Sum
+    Sum(less: n.first - n.rest.c, all: Two(c: n.rest.b * 2.0, b: n.first + n.rest.b))
+
+fn main()
+    print("nested: {run(gfx3d.gpu_code(summed), [5.0, 3.0, 1.0], false)}")
+    everything := material.Material(
+        number: 0,
+        metal: 0.3,
+        rough: 0.8,
+        cells: material.Cells(
+            across: 4.0,
+            down: 6.0,
+            slide: 1.0 / 3.0,
+            cut: 0.66,
+            joint_across: 0.05,
+            joint_down: 0.12,
+            around: 3.0,
+            size: 0.065,
+        ),
+        light: 0.3,
+        uneven: 0.2,
+        odd: 0.2,
+        odd_color: 0x804020,
+        drift: 0.1,
+        patch: 0.2,
+        grime: 0.9,
+        foot: 0.8,
+        wear: 0.9,
+        bare_metal: 1.0,
+        bare_rough: 0.3,
+        soak: 0.5,
+        darkens: 0.3,
+        drains: 0.6,
+    )
+    code := material.settle_code()
+    print("gives: {code.len() - 1 - 4 * code[0] == material.SETTLED_FLOATS}")
+    print("row: {everything.row().floats().len() == material.ROW_FLOATS}")
+    mut wide := 0.0
+    mut narrow := 0.0
+    mut moved := 0
+    for n in 0..600
+        p := place(n, everything.row())
+        want := given(material.settle(p))
+        wide = wide.max(worst(want, run(code, floats(p), false)))
+        narrow = narrow.max(worst(want, run(code, floats(p), true)))
+        if want[0] < 0.95 and want[3] > 0.01
+            moved += 1
+    print("the same as the function: {wide < 1.0e-6}")
+    print("the same in 32 bits: {narrow < 2.0e-3}")
+    print("it does something: {moved > 100}")
+    # A material of no more than numbers changes nothing.
+    plain := given(material.settle(place(5, material.Material().row())))
+    print("plain: {plain}")
+
+fn yes(x bool) float
+    if x then 1.0 else 0.0

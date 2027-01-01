@@ -7,6 +7,7 @@
 use std.env
 use std.gc
 use std.gfx3d
+use std.gfx3d.material
 use std.gfx3d.spirv
 use std.image
 use std.io
@@ -1072,6 +1073,10 @@ pub struct Vulkan
     ## (std.gfx3d.115): the buffers, 0 for the zeros.
     lawn_read int = 0
     lawn_land int = 0
+    ## The materials' table (std.gfx3d.163), made with the first of them, and
+    ## the sets that read it.
+    made_rows Block? = none
+    made_sets List[int] = []
     lawn_tiles List[gfx3d.GrassTile] = []
     ## The live environments' pictures by handle (std.gfx3d.136), the pass and
     ## pipeline that fade them, and what drawing a side keeps apart from the
@@ -1760,7 +1765,8 @@ fn make_pipeline(
     if lit
         vs_words = spirv.lit_vertex_words(
             bends: bends,
-            drinks: (extras & gfx3d.EXTRA_WET) != 0 and (extras & gfx3d.EXTRA_FINISH) != 0,
+            drinks: ((extras & gfx3d.EXTRA_WET) != 0 and (extras & gfx3d.EXTRA_FINISH) != 0)
+                or (extras & gfx3d.EXTRA_MADE) != 0,
         )
         fs_words = spirv.lit_fragment_words(
             glows: glows,
@@ -2682,6 +2688,29 @@ fn Vulkan.hold_grass(
 fn Vulkan.lawn_moved(mut self)
     self.lawn_read = -1
     self.lawn_land = -1
+
+## Writes the numbers of material `n` to the GPU's table (std.gfx3d.163). With
+## `anew` a frame under way may read it, and is waited for.
+pub fn Vulkan.set_material(mut self, n int, row List[float], anew bool = false) ! VulkanError
+    if self.made_rows == none
+        # STORAGE_BUFFER is 0x20.
+        self.made_rows = block(self.device, self.physical, ROWS_BYTES, 0x20, near: true)?
+    held := self.made_rows else return
+    if anew
+        self.idle()?
+    mut packed := List[u8]()
+    packed.push_f32s_le([v.to_f32() for v in row])
+    copy_bytes(held.map + n * packed.len(), packed)
+
+## Has the set the frame is drawn with read the materials' table.
+fn Vulkan.read_materials(mut self, set int) ! VulkanError
+    held := self.made_rows else return
+    if self.made_sets.contains(set)
+        return
+    # The frame under way may still read the zeros (std.gfx3d.64).
+    self.idle()?
+    self.bind_storage(set, 16, held.buffer, ROWS_BYTES)
+    self.made_sets.push(set)
 
 ## Has the lit shaders read `frame` and `land` as the grass's floats and the
 ## grounds' words (std.gfx3d.115), or the zeros when `frame` is 0.
@@ -5227,7 +5256,7 @@ fn Vulkan.frame_set(self, set_layout int, texels int, blank Block)(int, Block) !
     # As many as the layout has: storage buffers (7), then pictures (1).
     pool_size := rec(16)
     u32_at(pool_size, 0, 7)
-    u32_at(pool_size, 4, 6)
+    u32_at(pool_size, 4, 7)
     u32_at(pool_size, 8, 1)
     u32_at(pool_size, 12, 8)
     pool_info := info(33, 40)
@@ -5255,6 +5284,7 @@ fn Vulkan.frame_set(self, set_layout int, texels int, blank Block)(int, Block) !
     self.bind_storage(set, 3, lamps.buffer, LAMP_BYTES + MANY_BYTES)
     self.bind_storage(set, 12, blank.buffer, LAWN_BLANK)
     self.bind_storage(set, 13, blank.buffer, LAWN_BLANK)
+    self.bind_storage(set, 16, blank.buffer, LAWN_BLANK)
     (set, lamps)
 
 ## A shadow map for `pass`: its image and framebuffer, and the buffer that the
@@ -5335,7 +5365,12 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     # ground under grass (std.gfx3d.115).
     # Binding 14 is what lies under water (std.gfx3d.137).
     # Binding 15 is a flat mirror's picture (std.gfx3d.160).
-    bindings := rec(14 * 24)
+    # Binding 16 is the materials' table (std.gfx3d.163).
+    bindings := rec(15 * 24)
+    u32_at(bindings, 336, 16)
+    u32_at(bindings, 340, 7)
+    u32_at(bindings, 344, 1)
+    u32_at(bindings, 348, 0x10)
     u32_at(bindings, 312, 15)
     u32_at(bindings, 316, 1)
     u32_at(bindings, 320, 1)
@@ -5393,7 +5428,7 @@ fn Vulkan.make_shade(mut self) Shade ! VulkanError
     u32_at(bindings, 56, 1)
     u32_at(bindings, 60, 1)
     set_info := info(32, 32)
-    u32_at(set_info, 20, 14)
+    u32_at(set_info, 20, 15)
     i64_at(set_info, 24, bindings)
     layout_cell := rec(8)
     unsafe
@@ -5757,13 +5792,20 @@ fn paint_kind(mut kinds List[(int, int)], item gfx3d.Instance, bends bool, shade
 ## words: as many floats as `Scene.grass_block` is long at most.
 LAWN_BLANK := (gfx3d.GRASS_FRAME_FLOATS + gfx3d.GRASS_FIELDS * gfx3d.GRASS_FIELD_FLOATS) * 4
 
+## The bytes of the materials' table (std.gfx3d.163).
+ROWS_BYTES := gfx3d.MADE_MOST * material.ROW_FLOATS * 4
+
 ## The mask of the set with every effect: all but water, which only the veils'
 ## shaders have, and what only Metal has a shader without.
 LIT_FULL := gfx3d.EXTRA_ALL - gfx3d.EXTRA_WATER - gfx3d.EXTRA_WALLS - gfx3d.EXTRA_PANE
 
-## The effects only an item with a finish of its own shows (std.gfx3d.117,
-## `gfx3d.Scene.finished`): what wears none draws by sets without them.
-LIT_WORN := gfx3d.EXTRA_FINISH + gfx3d.EXTRA_STRAND + gfx3d.EXTRA_FINE + gfx3d.EXTRA_BEADS
+## The effects only an item with a finish or a material shows (std.gfx3d.117,
+## `gfx3d.Scene.worn`): what wears none draws by sets without them.
+LIT_WORN := gfx3d.EXTRA_FINISH
+    + gfx3d.EXTRA_STRAND
+    + gfx3d.EXTRA_FINE
+    + gfx3d.EXTRA_BEADS
+    + gfx3d.EXTRA_MADE
 
 ## `mask` for the items that wear no finish: the same when nothing is left.
 fn unworn(mask int) int
@@ -5908,7 +5950,7 @@ fn Vulkan.lend(mut self, scene gfx3d.Scene, at int, bare int, worn int) bool ! V
                 continue
             holes := scene.items[k].cutoff > 0.0 or scene.items[k].fade != 0.0
             mut set := if holes then at else bare
-            if worn != at and scene.finished(scene.items[k])
+            if worn != at and scene.worn(scene.items[k])
                 set = worn
             need = (set, self.item_slot(scene, k, self.planned[0].main[q].bends))
         if need.0 >= 0 and not needs.contains(need)
@@ -5977,7 +6019,7 @@ fn Vulkan.cut_ahead(self, scene gfx3d.Scene, lamps bool) bool
 
 ## Whether item `n` draws by the set for what wears a finish.
 fn Vulkan.wears(self, scene gfx3d.Scene, n int) bool
-    self.lit_worn != self.lit_now and scene.finished(scene.items[n])
+    self.lit_worn != self.lit_now and scene.worn(scene.items[n])
 
 ## The kinds of such cut-outs when the frame has enough of them, 0 when not:
 ## 1 for some without a finish, 2 for some with one, 3 for both.
@@ -6280,14 +6322,14 @@ fn Vulkan.set_wanted(mut self, mut lacks Lacks, scene gfx3d.Scene, worn_mask int
         self.lit_wanted(mut lacks.sets, bare, 0)
     for k in 0..scene.items.len()
         holes := scene.items[k].cutoff > 0.0 or scene.items[k].fade != 0.0
-        if worn >= 0 and scene.items[k].veil == none and scene.finished(scene.items[k])
+        if worn >= 0 and scene.items[k].veil == none and scene.worn(scene.items[k])
             # Its other items may wear none, now or in a later frame.
             self.lit_wanted(
                 mut lacks.sets,
                 worn,
                 self.item_slot(scene, k, scene.items[k].is_posed()),
             )
-        dressed := worn >= 0 and scene.finished(scene.items[k])
+        dressed := worn >= 0 and scene.worn(scene.items[k])
         if holes and not (if dressed then plain_worn else plain)
             alone := gfx3d.Run(item: k, first: 0, count: 1, bends: scene.items[k].is_posed())
             if cut_plain(scene.items[k], alone)
@@ -6330,9 +6372,7 @@ fn Vulkan.tell(mut self, scene gfx3d.Scene, used int)
                 self.told.veils.push(kind)
             continue
         slot := self.item_slot(scene, k, bends)
-        if scene.items[k].cutoff > 0.0
-            or scene.items[k].fade != 0.0
-            or scene.finished(scene.items[k])
+        if scene.items[k].cutoff > 0.0 or scene.items[k].fade != 0.0 or scene.worn(scene.items[k])
             if not self.told.holed.contains(slot)
                 self.told.holed.push(slot)
         elif not self.told.whole.contains(slot)
@@ -6586,6 +6626,7 @@ fn Vulkan.set_lamps(
 ) ! VulkanError
     made := self.shading()?
     self.bind_probes(scene, made.set)?
+    self.read_materials(made.set)?
     at := made.lamps.map
     eye := scene.camera.eye()
     seen := eye else scene.camera.towards(gfx3d.v3(0.0, 0.0, 0.0))

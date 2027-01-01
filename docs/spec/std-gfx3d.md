@@ -4015,7 +4015,8 @@ fn main()
 
 **std.gfx3d.117** — What wears no finish does without the finishes' code.
 `Scene.batches` never puts an item that has a finish the scene holds
-(`Scene.finished`) into one batch with an item that has none, though they have
+(`Scene.finished`) or a material that varies (`Scene.worn`, std.gfx3d.163)
+into one batch with an item that has neither, though they have
 the same mesh and pictures, nor one with a soft edge (std.gfx3d.113) with one
 that has none; the batches of the shadow map stay whole. On a GPU a draw of
 items without a finish takes the frame's shaders without the code of
@@ -5043,4 +5044,98 @@ fn main()
     print(scene.keeps_light())                                        # true
     print(scene.bloom_block(640, 360) != none)                        # true
     print((gfx3d.kept_light(gfx3d.kept_value(8.0)) - 8.0).abs() < 0.001)  # true
+```
+
+**std.gfx3d.163** — `use std.gfx3d.material`: a `Material` is what a surface is
+made of, as one value: the handles `texture`, `normals`, `roughness`,
+`emissive` and `fine`, the finishes `finish` and `finish_over`, `metal` (0),
+`rough` (0.5), `relief`, `relief_shade` and `relief_far`, each as the field of
+`Instance` with its name, and how it varies (std.gfx3d.164).
+
+- `renderer.add_material(m)` keeps its numbers and returns it with its
+  `number`, from 0. A renderer holds `material.MOST` (1,024); one more is a
+  `RenderError`. `renderer.set_material(m)` puts other numbers in the place of
+  those of the material with `m.number`, for every item in it from the next
+  frame on (the fields that `dress` writes change when an item is dressed
+  again), and is a `RenderError` for a number that was not given.
+- `m.dress(mut item)` writes all of those fields of the item, and `made_of`:
+  `m.number` when `m.varies()`, else `none`. `m.item(mesh, at, color: 0xffffff,
+  seed: 0, age: 0.0, turn: 0.0)` is a new item so dressed. An item's `color`,
+  `seed` (0 to 1,023) and `age` (0 new to 1, in 15 steps) are its own.
+- An item with `made_of` is drawn by its material unless it has `layers`, a
+  `dye_row` or a `veil` (`item.settled()`). One whose number the renderer does
+  not hold is drawn as if `made_of` were `none`.
+- The material decides each pixel's color, roughness, metal, how much of the
+  rain the surface drinks and how much of it stays there, by one function,
+  `material.settle`, before lying snow, puddles, drops and a game's own shader
+  (std.gfx3d.41), which gets the settled color. What the item's finishes drink
+  (`Finish.soak`) does not count; `Material.soak` does.
+- `gfx3d.gpu_code(f)`, with `f` the name of a function that takes one struct of
+  `float`s, or of such structs, and gives another, both of its own module, is
+  the list of operations a GPU runs for it; what such a function may do is what
+  a shader may (std.gfx3d.41), and anything else is an error at its place.
+
+A scene in which no item has `made_of` is drawn by the shaders, with the
+records and at the cost it had before. The renderers agree closely but not to
+the bit. *(ADR 1939)*
+
+```ail rules=std.gfx3d.163
+use std.gfx3d
+use std.gfx3d.material
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    wall := r.add_mesh(gfx3d.box(4.0, 3.0, 0.2))
+    brick := r.add_material(material.Material(rough: 0.9, drift: 0.1))?
+    a := brick.item(wall, gfx3d.v3(0.0, 0.0, 0.0), seed: 1)
+    b := brick.item(wall, gfx3d.v3(4.0, 0.0, 0.0), seed: 2, age: 0.8)
+    print("{brick.number} {a.rough == b.rough} {a.settled()}")   # 0 true true
+```
+
+**std.gfx3d.164** — How a `Material` varies. Each of these is 0, no change, by
+default and 1 at most.
+
+- **Pieces.** `cells`, a `Cells`, says how the picture is laid: `across` by
+  `down` whole pieces, row `n` from the top moved by the part after the point of
+  `n * slide` pieces, and with `cut` under 1 each piece parted in two, of `cut`
+  and `1 - cut` of its width. Joints are `joint_across` and `joint_down` of a
+  piece's width and height wide. Each piece is up to `light` of itself lighter
+  or darker and up to `uneven` rougher or smoother, and the share `odd` of them
+  is tinted `odd_color`; the joints are not. What a piece gets follows from its
+  row and column, counted on beyond the picture, and the item's `seed`. With
+  `around`, for what closes on itself, the columns begin again after so many
+  pictures. Where `size` metres, a piece's shorter side, cover 6 pixels or more
+  the pieces differ in full, under 2 not at all, and smoothly between.
+- **The item.** It is up to `drift` lighter or darker, by its `seed`.
+- **Patches** about `patch_size` metres wide are up to `patch` lighter or
+  darker. They lie in the world, so they go on from one item to the next with
+  the same seed; with `moves` they lie on the pictures and `patch_size` is in
+  pictures.
+- **Age.** Times the item's `age`: `grime` lays `grime_color` where the heights,
+  the alpha of `normals`, are low, and in patches; `foot` lays `foot_color` from
+  the item's `at` up to about `foot_tall` metres; both are rough and no metal.
+  `wear` takes the surface off where the heights are high, or anywhere in
+  patches without heights, and shows `bare_color`, `bare_metal` and
+  `bare_rough`.
+- **Rain.** `soak` is what the surface drinks of it, as `Finish.soak`
+  (std.gfx3d.126), `darkens` how much darker it is beyond that when wet, and
+  `drains` how much less water stays, and stands in puddles, where the heights
+  are high.
+
+*(ADR 1940)*
+
+```ail rules=std.gfx3d.164
+use std.gfx3d.material
+
+fn main()
+    brick := material.Material(
+        rough: 0.9,
+        cells: material.Cells(across: 8.0, down: 16.0, slide: 0.5, joint_across: 0.04, joint_down: 0.13, size: 0.065),
+        light: 0.2,
+        odd: 0.1,
+        odd_color: 0x705058,
+        grime: 0.5,
+    )
+    print("{brick.varies()} {material.Material(rough: 0.4).varies()}")   # true false
 ```
