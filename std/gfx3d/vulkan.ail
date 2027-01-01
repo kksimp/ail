@@ -635,6 +635,9 @@ struct Glow
     frames List[int]
     pool int
     sets List[int]
+    ## Whether the first and last pipelines are those of a frame whose light
+    ## is kept (std.gfx3d.162).
+    kept bool = false
 
 ## What shafts of light need (std.gfx3d.62), made for the first frame that
 ## asks for them. After ambient occlusion's picture of depths they take two
@@ -720,8 +723,11 @@ struct Looking
     over_pass int
     over_frame int
     ## Of depth of field, the pipeline of the pass after it that closes the
-    ## gaps between its places; else 0.
+    ## gaps between its places; else 0. Of colour grading, the pipeline of the
+    ## tone a frame whose light is kept ends with (std.gfx3d.162).
     fill int = 0
+    ## Whether the blur's pipelines are those of a frame whose light is kept.
+    kept bool = false
 
 ## What smoothing over frames keeps (std.gfx3d.70): the pass and pipeline
 ## that mix a frame with the one before, two pictures that take turns holding
@@ -4923,7 +4929,12 @@ fn Vulkan.plan(
     if self.sky_mesh >= 0
         and self.sky_mesh < self.loaded.len()
         and self.loaded[self.sky_mesh].count > 0
-        self.sky = scene.sky_run(self.sky_mesh, mut self.planned[0])
+        # Whether its pictures hold `LIVE_RANGE` (`Texture.last_copy`).
+        mut bright := false
+        if t := scene.environment
+            if t >= 0 and t + 1 < self.held.len()
+                bright = (self.held[t + 1][10] & 2) != 0
+        self.sky = scene.sky_run(self.sky_mesh, mut self.planned[0], bright: bright)
     if self.planned[0].joints.len() > 0
         made := self.shading()?
         if self.planned[0].joints.len() > self.bone_bytes
@@ -7061,7 +7072,7 @@ fn Vulkan.record(
     h := target.h
     # Clear values: the color, then (for the resolve image, unused) nothing, then depth 1.
     clears := rec(3 * 16)
-    back := scene.background
+    back := scene.backdrop()
     f32_at(clears, 0, (back / 65536 % 256).to_float() / 255.0)
     f32_at(clears, 4, (back / 256 % 256).to_float() / 255.0)
     f32_at(clears, 8, (back % 256).to_float() / 255.0)
@@ -7967,6 +7978,7 @@ pub fn Vulkan.draw(
     self.hold_rain(scene, target.w, target.h)?
     self.record(scene, lm, target, false, post: post)
     self.mark()
+    self.add_kept_glow(scene, target)?
     self.glass_frame(scene, target)?
     self.focus_frame(scene, target, post, false)?
     self.settle_frame(scene, target, post, false)?
@@ -9346,7 +9358,7 @@ fn Vulkan.reading_sets(self, views List[int])(int, List[int]) ! VulkanError
     (pool, out)
 
 ## What bloom needs for `target`, made anew when its size changes.
-fn Vulkan.glowing(mut self, target Target) Glow ! VulkanError
+fn Vulkan.glowing(mut self, target Target, kept bool) Glow ! VulkanError
     mut made := Glow(
         small: 0,
         add: 0,
@@ -9361,10 +9373,34 @@ fn Vulkan.glowing(mut self, target Target) Glow ! VulkanError
         sets: [],
     )
     if held := self.glow
-        if held.w == target.w and held.h == target.h
+        if held.w == target.w and held.h == target.h and held.kept == kept
             return held
         made = held
+        if made.kept != kept
+            made.kept = kept
+            unsafe
+                vkDestroyPipeline(self.device, made.bright_pipeline, 0)
+                vkDestroyPipeline(self.device, made.add_pipeline, 0)
+            made.bright_pipeline = make_flat_pipeline(
+                self.device,
+                self.layout,
+                made.small,
+                spirv.bloom_bright_fragment_words(kept: kept),
+                1,
+                0,
+            )?
+            made.add_pipeline = 0
+            if not kept
+                made.add_pipeline = make_flat_pipeline(
+                    self.device,
+                    self.layout,
+                    made.add,
+                    spirv.bloom_add_fragment_words(),
+                    4,
+                    2,
+                )?
     else
+        made.kept = kept
         # RGBA16 float is 97: a faint glow keeps its steps. The frame's color
         # is read by the first pass (layout 5) and drawn on by the last.
         made.small = make_flat_pass(self.device, 97, 1, -1, 5)?
@@ -9373,7 +9409,7 @@ fn Vulkan.glowing(mut self, target Target) Glow ! VulkanError
             self.device,
             self.layout,
             made.small,
-            spirv.bloom_bright_fragment_words(),
+            spirv.bloom_bright_fragment_words(kept: kept),
             1,
             0,
         )?
@@ -9385,14 +9421,15 @@ fn Vulkan.glowing(mut self, target Target) Glow ! VulkanError
             1,
             0,
         )?
-        made.add_pipeline = make_flat_pipeline(
-            self.device,
-            self.layout,
-            made.add,
-            spirv.bloom_add_fragment_words(),
-            4,
-            2,
-        )?
+        if not kept
+            made.add_pipeline = make_flat_pipeline(
+                self.device,
+                self.layout,
+                made.add,
+                spirv.bloom_add_fragment_words(),
+                4,
+                2,
+            )?
     self.glow = made
     self.drop_glow()
     w := target.w
@@ -9466,11 +9503,18 @@ fn Vulkan.record_glow(
             u32_at(flat, 44, if i == 3 then made.h else qh)
             i64_at(sets, 0, made.sets[set])
             vkCmdBeginRenderPass(cb, flat, 0)
-            vkCmdBindPipeline(cb, 0, pipeline)
-            vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, sets, 0, 0)
-            vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
-            vkCmdDraw(cb, 3, 1, 0, 0)
+            # With the light kept nothing is drawn by the last pass, which
+            # only takes the picture of four samples back to being drawn on:
+            # `add_kept_glow` adds the glow once its samples are one.
+            if i != 3 or not made.kept
+                vkCmdBindPipeline(cb, 0, pipeline)
+                vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, sets, 0, 0)
+                vkCmdPushConstants(cb, self.layout, 0x11, 0, 128, push)
+                vkCmdDraw(cb, 3, 1, 0, 0)
             vkCmdEndRenderPass(cb)
+        if made.kept
+            vkCmdSetViewport(cb, 0, 1, viewport)
+            vkCmdSetScissor(cb, 0, 1, scissor)
         i64_at(pass_info, 16, next)
         vkCmdBeginRenderPass(cb, pass_info, 0)
     for r in [push, flat, small_view, small_cut, sets]
@@ -10191,11 +10235,12 @@ fn Vulkan.eye_step(mut self, scene gfx3d.Scene)
                     ((texel >> 16) & 255).to_u8(),
                     255.to_u8(),
                 ])
-            self.eye = gfx3d.eye_next(
-                how,
-                self.meter_eye,
-                gfx3d.metered(px, gfx3d.METER, gfx3d.METER),
-            )
+            self.eye = gfx3d.eye_next(how, self.meter_eye, gfx3d.metered(
+                px,
+                gfx3d.METER,
+                gfx3d.METER,
+                tone: scene.final_tone(),
+            ))
         self.meter_how = none
     self.eye_used = 1.0
     if how := scene.adapting()
@@ -10344,7 +10389,24 @@ fn Vulkan.looked(mut self, target Target) Looking ! VulkanError
 ## is left to be copied from (layout 6).
 fn Vulkan.look_frame(mut self, scene gfx3d.Scene, target Target, over bool) ! VulkanError
     values := scene.look_block(target.w, target.h) else return
-    made := self.looked(target)?
+    mut made := self.looked(target)?
+    # A frame whose light is kept gets its tone first (std.gfx3d.162), then
+    # the look if it changes anything.
+    mut passes := List[int]()
+    if values[11] > 0.0
+        if made.fill == 0
+            made.fill = make_flat_pipeline(
+                self.device,
+                made.layout,
+                made.pass,
+                spirv.kept_fragment_words(),
+                1,
+                0,
+            )?
+            self.looking = made
+        passes.push(made.fill)
+    if values[11] == 0.0 or gfx3d.look_changes(values)
+        passes.push(made.pipeline)
     cb := self.command
     frame := target.images[1]
     w := target.w
@@ -10378,23 +10440,24 @@ fn Vulkan.look_frame(mut self, scene gfx3d.Scene, target Target, over bool) ! Vu
     # Layouts: shader read 5, transfer source 6 and destination 7. Access:
     # shader read 0x20, transfer read 0x800 and write 0x1000. Stages:
     # fragment shader 0x80, transfer 0x1000.
-    self.transition(frame, 6, 5, 0x800, 0x20, 0x1000, 0x80)
-    unsafe
-        vkCmdSetViewport(cb, 0, 1, viewport)
-        vkCmdSetScissor(cb, 0, 1, scissor)
-        i64_at(flat, 16, made.pass)
-        i64_at(flat, 24, made.frame)
-        vkCmdBeginRenderPass(cb, flat, 0)
-        vkCmdBindPipeline(cb, 0, made.pipeline)
-        vkCmdBindDescriptorSets(cb, 0, made.layout, 0, 1, sets, 0, 0)
-        vkCmdPushConstants(cb, made.layout, 0x11, 0, 128, push)
-        vkCmdDraw(cb, 3, 1, 0, 0)
-        vkCmdEndRenderPass(cb)
-    self.transition(frame, 5, 7, 0x20, 0x1000, 0x80, 0x1000)
-    unsafe
-        # Nearest 0: the two are the same size.
-        vkCmdBlitImage(cb, made.picture[0], 6, frame, 7, 1, blit, 0)
-    self.transition(frame, 7, 6, 0x1000, 0x800, 0x1000, 0x1000)
+    for pipeline in passes
+        self.transition(frame, 6, 5, 0x800, 0x20, 0x1000, 0x80)
+        unsafe
+            vkCmdSetViewport(cb, 0, 1, viewport)
+            vkCmdSetScissor(cb, 0, 1, scissor)
+            i64_at(flat, 16, made.pass)
+            i64_at(flat, 24, made.frame)
+            vkCmdBeginRenderPass(cb, flat, 0)
+            vkCmdBindPipeline(cb, 0, pipeline)
+            vkCmdBindDescriptorSets(cb, 0, made.layout, 0, 1, sets, 0, 0)
+            vkCmdPushConstants(cb, made.layout, 0x11, 0, 128, push)
+            vkCmdDraw(cb, 3, 1, 0, 0)
+            vkCmdEndRenderPass(cb)
+        self.transition(frame, 5, 7, 0x20, 0x1000, 0x80, 0x1000)
+        unsafe
+            # Nearest 0: the two are the same size.
+            vkCmdBlitImage(cb, made.picture[0], 6, frame, 7, 1, blit, 0)
+        self.transition(frame, 7, 6, 0x1000, 0x800, 0x1000, 0x1000)
     if over
         self.overlay_ready(made.over_pass)?
         if self.window != none
@@ -10650,7 +10713,12 @@ fn Vulkan.drop_focusing(mut self, moving bool = false)
 ## What depth of field needs for `target`, made anew when its size changes;
 ## with `moving` what motion blur needs (std.gfx3d.80), which is the same but
 ## for the shader.
-fn Vulkan.focused(mut self, target Target, moving bool = false) Looking ! VulkanError
+fn Vulkan.focused(
+    mut self,
+    target Target,
+    moving bool = false,
+    kept bool = false,
+) Looking ! VulkanError
     mut made := Looking(
         pass: 0,
         layout: 0,
@@ -10666,10 +10734,38 @@ fn Vulkan.focused(mut self, target Target, moving bool = false) Looking ! Vulkan
         over_frame: 0,
     )
     if held := (if moving then self.moving else self.focusing)
-        if held.w == target.w and held.h == target.h and held.seen == target.views[1]
+        if held.w == target.w
+            and held.h == target.h
+            and held.seen == target.views[1]
+            and held.kept == kept
             return held
         made = held
+        if made.kept != kept
+            # The other shaders (std.gfx3d.162); nothing is being drawn.
+            made.kept = kept
+            unsafe
+                vkDestroyPipeline(self.device, made.pipeline, 0)
+                if made.fill != 0
+                    vkDestroyPipeline(self.device, made.fill, 0)
+            made.pipeline = make_flat_pipeline(
+                self.device,
+                made.layout,
+                made.pass,
+                if moving then spirv.motion_fragment_words(kept: kept) else spirv.focus_fragment_words(kept: kept),
+                1,
+                0,
+            )?
+            if not moving
+                made.fill = make_flat_pipeline(
+                    self.device,
+                    made.layout,
+                    made.pass,
+                    spirv.focus_fill_fragment_words(kept: kept),
+                    1,
+                    0,
+                )?
     else
+        made.kept = kept
         # The picture written is left to be copied from (layout 6); the
         # overlay's pass takes the frame up as the copy left it.
         made.pass = make_flat_pass(self.device, 37, 1, -1, 6)?
@@ -10697,7 +10793,7 @@ fn Vulkan.focused(mut self, target Target, moving bool = false) Looking ! Vulkan
             self.device,
             made.layout,
             made.pass,
-            if moving then spirv.motion_fragment_words() else spirv.focus_fragment_words(),
+            if moving then spirv.motion_fragment_words(kept: kept) else spirv.focus_fragment_words(kept: kept),
             1,
             0,
         )?
@@ -10706,7 +10802,7 @@ fn Vulkan.focused(mut self, target Target, moving bool = false) Looking ! Vulkan
                 self.device,
                 made.layout,
                 made.pass,
-                spirv.focus_fill_fragment_words(),
+                spirv.focus_fill_fragment_words(kept: kept),
                 1,
                 0,
             )?
@@ -10781,7 +10877,63 @@ fn Vulkan.lens_frame(
     values := block else return
     parts := post else return
     creases := parts.creases else return
-    made := self.focused(target, moving: moving)?
+    # With the frame's light kept the blur is of light (std.gfx3d.162).
+    kept := values[(if moving then 20 else 7)] > 0.5
+    made := self.focused(target, moving: moving, kept: kept)?
+    self.over_frame(
+        made,
+        (if moving then [made.pipeline] else [made.pipeline, made.fill]),
+        [made.sets[0], creases.sets[1]],
+        values,
+        (if moving then 0 else 64),
+        target,
+        over,
+    )?
+
+## After `record` and before `glass_frame`: adds the glow of a frame whose
+## light is kept (std.gfx3d.162) to the frame of one sample a pixel.
+fn Vulkan.add_kept_glow(mut self, scene gfx3d.Scene, target Target) ! VulkanError
+    if not scene.keeps_light()
+        return
+    values := scene.bloom_block(target.w, target.h) else return
+    held := self.glow else return
+    # The pass, its picture and its layout of two sets are depth of field's.
+    made := self.focused(target, kept: true)?
+    mut glow := held
+    if glow.add_pipeline == 0
+        glow.add_pipeline = make_flat_pipeline(
+            self.device,
+            made.layout,
+            made.pass,
+            spirv.bloom_add_fragment_words(kept: true),
+            1,
+            0,
+        )?
+        self.glow = glow
+    self.over_frame(
+        made,
+        [glow.add_pipeline],
+        [glow.sets[1], made.sets[0]],
+        values,
+        0,
+        target,
+        false,
+    )?
+
+## Each of `pipelines` in turn over the frame: drawn into `made`'s picture with
+## the pictures of `reads` and `values` from byte `first` of the push
+## constants, then copied back. With `over` the window's overlay follows. The
+## frame comes and is left ready to be copied from (layout 6).
+fn Vulkan.over_frame(
+    mut self,
+    made Looking,
+    pipelines List[int],
+    reads List[int],
+    values List[float],
+    first int,
+    target Target,
+    over bool,
+) ! VulkanError
     cb := self.command
     frame := target.images[1]
     w := target.w
@@ -10809,12 +10961,12 @@ fn Vulkan.lens_frame(
     u32_at(scissor, 12, h)
     push := rec(128)
     for i, v in values.enumerate()
-        f32_at(push, (if moving then 0 else 64) + i * 4, v)
+        f32_at(push, first + i * 4, v)
     sets := rec(8)
     # Layouts: shader read 5, transfer source 6 and destination 7. Access:
     # shader read 0x20, transfer read 0x800 and write 0x1000. Stages:
     # fragment shader 0x80, transfer 0x1000.
-    for pipeline in (if moving then [made.pipeline] else [made.pipeline, made.fill])
+    for pipeline in pipelines
         self.transition(frame, 6, 5, 0x800, 0x20, 0x1000, 0x80)
         unsafe
             vkCmdSetViewport(cb, 0, 1, viewport)
@@ -10823,7 +10975,7 @@ fn Vulkan.lens_frame(
             i64_at(flat, 24, made.frame)
             vkCmdBeginRenderPass(cb, flat, 0)
             vkCmdBindPipeline(cb, 0, pipeline)
-            for at, set in [(0, made.sets[0]), (1, creases.sets[1])]
+            for at, set in reads.enumerate()
                 i64_at(sets, 0, set)
                 vkCmdBindDescriptorSets(cb, 0, made.layout, at, 1, sets, 0, 0)
             vkCmdPushConstants(cb, made.layout, 0x11, 0, 128, push)
@@ -10913,7 +11065,7 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
         false,
     )? else 0
     creases := if shaded then self.creased(target, scene.occlusion_half(), near: bounced)? else none
-    glow := if lit then self.glowing(target)? else none
+    glow := if lit then self.glowing(target, scene.keeps_light())? else none
     beams := if aired then self.beaming(target, false)? else none
     mut hazes := if hazy then self.beaming(target, true)? else none
     if hazy and scene.halo_marches()
@@ -11619,6 +11771,7 @@ pub fn Vulkan.present(
     over_now := early and scene.smoothing == none and not graded and not lensed and not streaked
     self.record(scene, lm, target, over_now and not glassy, post: post)
     self.mark()
+    self.add_kept_glow(scene, target)?
     self.glass_frame(scene, target)?
     if glassy and over_now
         self.overlay_last(target)?

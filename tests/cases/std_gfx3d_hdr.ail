@@ -1,0 +1,88 @@
+## Light kept to the end of the frame (std.gfx3d.162): the picture is near the
+## one without, the background stays as given, bloom tells a lamp from a white
+## wall, and a blurred or metered lamp counts with its light.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.soft
+use std.gfx3d.spirv
+use std.image
+
+## The red of the pixel `x`, `y`.
+fn red(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 24) & 255
+
+## The most any channel of any pixel differs.
+fn apart(a image.Image, b image.Image) int
+    mut most := 0
+    for at in 0..a.pixels.len()
+        most = most.max((a.pixels[at].to_int() - b.pixels[at].to_int()).abs())
+    most
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    block := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    item := gfx3d.Instance(mesh: block, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 6.0), item.at, 40.0, 1.0)
+    mut scene := gfx3d.scene(cam, [item], 0x305080)
+    # No sun: the box is its own color all over.
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 1.0, diffuse: 0.0)
+    for tone in [
+        gfx3d.Tone.Clamp,
+        gfx3d.Tone.Reinhard,
+        gfx3d.Tone.Filmic,
+        gfx3d.Tone.AgX,
+        gfx3d.Tone.Neutral,
+    ]
+        scene.grade = gfx3d.Grade(tone: tone)
+        before := r.render(scene, 64, 64)?
+        scene.grade = gfx3d.Grade(tone: tone, hdr: true)
+        after := r.render(scene, 64, 64)?
+        print("{scene.final_tone()}: near the frame without {apart(before, after) <= 3}")
+    # A wall lit at white and a lamp eight times as bright: without the light
+    # kept both are near white and a glow takes them alike.
+    mut marks := List[int]()
+    for kept in [false, true]
+        for strong in [1.0, 8.0]
+            scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: strong, diffuse: 0.0)
+            scene.grade = gfx3d.Grade(hdr: kept)
+            scene.bloom = gfx3d.Bloom(threshold: (if kept then 1.5 else 0.8), strength: 0.5)
+            scene.background = 0x101010
+            lit := r.render(scene, 128, 128)?
+            marks.push(red(lit, 83, 64))
+    print("without: wall {marks[0]} lamp {marks[1]}; kept: wall {marks[2]} lamp {marks[3]}")
+    print("kept, only the lamp glows {marks[3] > marks[2] + 20}")
+    print("a threshold over 1 is taken {scene.bloom_block(128, 128) != none}")
+    # Half a lamp and half black, averaged: kept as light it stays bright.
+    mut px := List[u8]()
+    for x in 0..64
+        bright := if x >= 32 then (gfx3d.kept_value(12.0) * 255.0 + 0.5).to_int() else 0
+        for _ in 0..3
+            px.push(bright.to_u8())
+        px.push(255.to_u8())
+    mut frame := List[u8]()
+    for _ in 0..64
+        frame.extend(px)
+    depth := [1.0 for _ in 0..64 * 64]
+    plain := soft.focused(frame, depth, [1.0, 0.0, 0.0, 1.0, 12.0, 64.0, 64.0, 0.0], 64, 64)
+    kept := soft.focused(frame, depth, [1.0, 0.0, 0.0, 1.0, 12.0, 64.0, 64.0, 1.0], 64, 64)
+    at := (32 * 64 + 28) * 4
+    print("blurred beside a lamp, kept is brighter {kept[at].to_int() > plain[at].to_int() + 30}")
+    shown := gfx3d.metered(frame, 64, 64, tone: 3.0)
+    stored := gfx3d.metered(frame, 64, 64)
+    print("the eye meters what is shown {shown:.2}, not what is kept {stored:.2}")
+    print("light there and back {(gfx3d.kept_light(gfx3d.kept_value(5.0)) - 5.0).abs() < 0.000001}")
+    # The background is stored as what the tone shows as the color given.
+    scene.grade = gfx3d.Grade(tone: gfx3d.Tone.Filmic, hdr: true)
+    fill := scene.backdrop()
+    seen, _, _ := gfx3d.kept_seen(
+        ((fill >> 16) & 255).to_float() / 255.0,
+        0.0,
+        0.0,
+        scene.final_tone(),
+    )
+    shows := (seen * 255.0 - ((scene.background >> 16) & 255).to_float()).abs() < 2.0
+    print("kept {scene.keeps_light()}, the background shows as given {shows}")
+    looks := scene.look_block(64, 64) else return
+    print("the tone alone changes no color of its own {not gfx3d.look_changes(looks)}")
+    print("the Vulkan tone pass is built {spirv.kept_fragment_words().len() > 0}")
