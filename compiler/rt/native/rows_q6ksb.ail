@@ -120,14 +120,16 @@ fn rows_q6sb_lanes(ys List[float], wp int, xt str, sx int, nb int, k int, tw int
     direct := k == tw
     zmm := tw == 16 and r1 - r0 >= 8 and zmm_on()
     need := 128 + 8 * tw * nb + 8 * tw * RQ6S_ROWS + (if zmm then kz_scr(RQ6KZ_SCR) else 0)
-    mut base := rows_scratch(need)
+    xa := str_addr(xt) + 16
+    room := if zmm then 0 else xline_room(xa, 256 * tw * nb, r1 - r0)
+    mut base := rows_scratch(need + room)
     if base == 0
-        base = alloc_raw(need, KIND_ATOMIC)
+        base = alloc_raw(need + room, KIND_ATOMIC)
     blk := base
     pp := base + 128
     sc := pp + 8 * tw * nb
     store64(blk + 8, nb)
-    store64(blk + 24, str_addr(xt) + 16)
+    store64(blk + 24, xline(xa, 256 * tw * nb, base + need, room))
     store64(blk + 32, sx)
     store64(blk + 56, tw)
     # The 512-bit kernel's words: one run, its sums' stride, its scratch.

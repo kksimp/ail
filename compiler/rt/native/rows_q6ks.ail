@@ -163,9 +163,11 @@ fn vec_rq6ks_a2(blk int)
 fn rows_q6kfs(ys List[float], wa int, xt str, sd int, cd int, nb int, k int, tw int, rows int)
     groups := 16 * nb
     need := 64 + 8 * tw * groups + 4 * tw * RQ6KS_ROWS
-    mut base := rows_scratch(need)
+    xa := str_addr(xt) + 16
+    room := xline_room(xa, 256 * tw * nb, rows)
+    mut base := rows_scratch(need + room)
     if base == 0
-        base = alloc_raw(need, KIND_ATOMIC)
+        base = alloc_raw(need + room, KIND_ATOMIC)
     blk := base
     ps := base + 64
     pc := ps + 4 * tw * groups
@@ -179,7 +181,7 @@ fn rows_q6kfs(ys List[float], wa int, xt str, sd int, cd int, nb int, k int, tw 
                 storef32(ps + 4 * (g * tw + j), if j < k then loadf(sd + 8 * (g * k + j)) else 0.0)
                 storef32(pc + 4 * (g * tw + j), if j < k then loadf(cd + 8 * (g * k + j)) else 0.0)
     store64(blk + 8, nb)
-    store64(blk + 24, str_addr(xt) + 16)
+    store64(blk + 24, xline(xa, 256 * tw * nb, base + need, room))
     store64(blk + 32, ps)
     store64(blk + 40, pc)
     store64(blk + 48, sc)

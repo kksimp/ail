@@ -1,0 +1,20 @@
+## `rt.vec_xline` on x86-64 (compiler/rt/native/rows_xline.ail).
+fn is_xline_kernel(name str) bool
+    name == "rt.vec_xline"
+
+## `rt.vec_xline(dst, src, n)`: `n` bytes, a multiple of 64 above 0, in rounds of two loads and two stores; the ranges do
+## not overlap. rdi = dst, rsi = src, rdx = n.
+fn gen_xline_kernel(mut a Asm)
+    top := a.label()
+    a.alu_rr("add", RDX, RDI)
+    a.bind(top)
+    a.vmovdqu_rm(1, 0, at(RSI, 0))
+    a.vmovdqu_rm(1, 1, at(RSI, 32))
+    a.vmovdqu_mr(1, at(RDI, 0), 0)
+    a.vmovdqu_mr(1, at(RDI, 32), 1)
+    a.alu_ri("add", RSI, 64)
+    a.alu_ri("add", RDI, 64)
+    a.alu_rr("cmp", RDI, RDX)
+    a.jcc(CC_B, top)
+    a.vzeroupper()
+    a.ret()

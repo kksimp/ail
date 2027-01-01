@@ -28,7 +28,8 @@ after the call, and the callee reads them above its frame record (ADR 0533).
 Integer and float arguments past their registers share that area in argument
 order (#3013); C calls still take at most eight floats. Callee-saved registers are
 the platform's, plus **xmm8–xmm13 on x86-64** between AIL functions (ADR 0385;
-an `extern` call treats them as clobbered). Variadic C calls follow ADR 1031.
+an `extern` call treats them as clobbered; a row kernel that uses them saves them in an
+entry that also starts its frame on a cache line, ADR 1542). Variadic C calls follow ADR 1031.
 AIL structs are passed between AIL functions by pointer; to C they pass by
 value in C's layout through the call frame of §9 (ADR 1074).
 

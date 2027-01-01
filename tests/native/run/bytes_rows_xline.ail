@@ -1,0 +1,101 @@
+## type.bytes.33 and the K-quant rules like it: a call of 64 rows or more reads its activations from a copy that starts a
+## cache line (rt/native/rows_xline.ail, x86-64). Each method gives the same floats for 70 rows in one call as for the same
+## rows nine at a time, which read the activations in place, at 2 to 16 tokens and one to five super-blocks a row; and with
+## super-blocks enough that the activations pass the copy's limit.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+NAMES := [
+    "q2_k",
+    "q3_k",
+    "q3_k_sb",
+    "q4_k",
+    "q4_k_s",
+    "q4_k_odd",
+    "q5_k",
+    "q5_k_s",
+    "q6_k",
+    "q6_k_s",
+    "q6_k_sb",
+]
+
+## The bytes of a super-block, where its half-precision scales start, and whether `sx` and `cx` hold 16 groups of it.
+STRIDE := [84, 110, 110, 144, 144, 144, 176, 176, 210, 210, 210]
+SCALES := [80, 108, 108, 0, 0, 0, 0, 0, 208, 208, 208]
+GROUPS := [1, 16, 1, 1, 1, 1, 1, 1, 16, 16, 1]
+
+## `n` super-blocks of method `m`: noise, with finite scales.
+fn blocks(m int, n int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 600.0, 1.5, -0.0009765625, 0.3333, 0.01]
+    unit := STRIDE[m]
+    at := SCALES[m]
+    two := at == 0 or at == 80
+    body := noise(n * unit, seed)
+    mut out := List[u8]()
+    for u in 0..n
+        for i in 0..at
+            out.push_u8(body.u8(u * unit + i))
+        out.push_f16_le(pool[(u * 5 + seed) % pool.len()])
+        if two
+            out.push_f16_le(pool[(u * 7 + seed + 3) % pool.len()])
+        for i in at + (if two then 4 else 2)..unit
+            out.push_u8(body.u8(u * unit + i))
+    bytes.from_list(out)
+
+fn call(
+    m int,
+    mut ys List[float],
+    w bytes,
+    xt bytes,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
+    match m
+        0 => ys.rows_q2_k(w, xt, sx, [], nb, r0, r1)
+        1 => ys.rows_q3_k(w, xt, sx, cx, nb, r0, r1)
+        2 => ys.rows_q3_k_sb(w, xt, sx, nb, r0, r1)
+        3 => ys.rows_q4_k(w, xt, sx, [], nb, r0, r1)
+        4 => ys.rows_q4_k_s(w, xt, sx, [], nb, r0, r1)
+        5 => ys.rows_q4_k_odd(w, xt, sx, nb, r0, r1)
+        6 => ys.rows_q5_k(w, xt, sx, [], nb, r0, r1)
+        7 => ys.rows_q5_k_s(w, xt, sx, [], nb, r0, r1)
+        8 => ys.rows_q6_k(w, xt, sx, cx, nb, r0, r1)
+        9 => ys.rows_q6_k_s(w, xt, sx, cx, nb, r0, r1)
+        _ => ys.rows_q6_k_sb(w, xt, sx, nb, r0, r1)
+
+## Whether 70 rows in one call are the floats of the same rows nine at a time.
+fn same(m int, nb int, k int) bool
+    rows := 70
+    w := blocks(m, nb * rows, 7 * m + k)
+    xt := noise(256 * nb * k, 31 * k + nb).block_i8(256 * nb)
+    sx := fl(GROUPS[m] * nb * k, k)
+    cx := fl(GROUPS[m] * nb * k, k + 5)
+    mut one := List[float]()
+    call(m, mut one, w, xt, sx, cx, nb, 0, rows)
+    mut few := List[float]()
+    for c in 0..(rows + 8) / 9
+        r := 9 * c
+        call(m, mut few, w, xt, sx, cx, nb, r, rows.min(r + 9))
+    one == few and one.len() == rows * k and one.any(|x| x != 0.0)
+
+fn main()
+    for m in 0..NAMES.len()
+        mut bad := List[str]()
+        for k in [2, 4, 7, 8, 13, 16]
+            for nb in [1, 2, 5]
+                if not same(m, nb, k)
+                    bad.push("{k} tokens, {nb} super-blocks")
+        print("{NAMES[m]}: {if bad.len() == 0 then "same floats" else bad.join("; ")}")
+    print("past the limit: {same(4, 65, 16)} {same(10, 65, 16)}")
