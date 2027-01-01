@@ -1423,6 +1423,10 @@ struct Lw
     bcol List[str] = []
     ## SIMD groups split over narrower subgroups (`Library.with_split`): their operations go through threadgroup arrays.
     split bool = false
+    ## The values that are a float narrowed to `half`, and the local variables holding one: widened again, they are
+    ## rounded in f32 (`round_to_half`).
+    halved Map[int, bool] = Map[int, bool]()
+    halved_vars Map[int, bool] = Map[int, bool]()
 
 fn Lw.fail(mut self, why str) Val
     if self.why.is_empty()
@@ -1789,7 +1793,10 @@ fn Lw.lv(mut self, l Lv) int
 fn Lw.load(mut self, li int) Val
     l := self.lvs[li]
     if l.k == LV_PTR
-        return Val(id: self.r(61, l.ty, [l.id]), ty: l.ty)
+        got := self.r(61, l.ty, [l.id])
+        if self.halved_vars.contains(l.id)
+            self.halved[got] = true
+        return Val(id: got, ty: l.ty)
     if l.k == LV_PHYS
         p := self.rs(120, self.pty(SC_PHYS, l.ty), [l.id])
         return Val(id: self.r(61, l.ty, [p, 2, self.align_of(l.ty)]), ty: l.ty)
@@ -1870,6 +1877,8 @@ fn Lw.store(mut self, li int, v0 Val)
     l := self.lvs[li]
     v := self.convert(v0, l.ty)
     if l.k == LV_PTR
+        if self.halved.contains(v.id)
+            self.halved_vars[l.id] = true
         self.emit(62, [l.id, v.id])
     elif l.k == LV_PHYS
         p := self.rs(120, self.pty(SC_PHYS, l.ty), [l.id])
@@ -3502,10 +3511,36 @@ fn Lw.exact_lanes(mut self, t int, a int, b int, div bool) int
         )
     self.r(80, t, parts)
 
-## A float converted to another width. Marked exact, so that `float(half(x))` rounds to half as on Metal: a driver may
-## otherwise take the pair for `x` and drop the rounding (lavapipe does, std.gpu.61).
+## A float converted to another width. A narrowing is remembered, and an f32 made from such a `half` is rounded to half
+## precision in f32 as well: NVIDIA's Vulkan driver (and lavapipe, without `NoContraction`) takes `float(half(x))` for
+## `x`, where Metal rounds (std.gpu.61). Kernels with no such round trip are as before.
 fn Lw.fconvert(mut self, t int, v int) int
-    self.nc(115, t, [v])
+    r := self.nc(115, t, [v])
+    bits := self.tys[self.scalar_of(t)].bits
+    if bits == 16
+        self.halved[r] = true
+    elif bits == 32 and self.halved.contains(v)
+        return self.round_to_half(t, r)
+    r
+
+## The f32 (or f32 vector) `x` rounded to half precision, in f32. `OpQuantizeToF16` makes every result that is subnormal
+## as a half zero, which Metal and CUDA do not, so below 2^-14 the magnitude is rounded to a multiple of 2^-24 by adding
+## and taking away 0.5 (whose neighbours are 2^-24 apart) and given `x`'s sign.
+fn Lw.round_to_half(mut self, t int, x int) int
+    n := self.lanes(t)
+    u := self.t_vec(self.u32(), n)
+    mut sign := self.u32c(2147483648)
+    mut half := self.cfloat_bits(self.f32(), 1056964608)
+    mut least := self.cfloat_bits(self.f32(), 947912704)
+    if n > 1
+        sign = self.r(80, u, [sign for _i in 0..n])
+        half = self.r(80, t, [half for _i in 0..n])
+        least = self.r(80, t, [least for _i in 0..n])
+    a := self.ext(t, 4, [x])
+    low := self.nc(131, t, [self.nc(129, t, [a, half]), half])
+    signed := self.r(197, u, [self.r(124, u, [low]), self.r(199, u, [self.r(124, u, [x]), sign])])
+    small := self.r(184, self.t_vec(self.t_bool(), n), [a, least])
+    self.r(169, t, [small, self.r(124, t, [signed]), self.r(116, t, [x])])
 
 ## A float operation that the driver must not fuse with another (`NoContraction`).
 fn Lw.nc(mut self, op int, t int, args List[int]) int

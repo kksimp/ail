@@ -398,7 +398,8 @@ the camera, in its `color` and `alpha` times its group's `texture` (color and
 alpha), unlit, hidden by nearer surfaces and hiding none. A group's particles
 are drawn farthest first, laid over what is behind by their alpha, or with `add`
 added to it times their alpha. Fog applies by the particle's center (an adding
-particle fades with it); a `grade` and shadows do not. A particle without size
+particle fades with it); a `grade` and shadows do not. A group's `soft` fades its
+particles where they meet a surface (std.gfx3d.156). A particle without size
 or alpha, or one whose center is outside the camera's near and far, is not
 drawn. *(ADR 1692)*
 
@@ -1237,10 +1238,21 @@ nine pixels about it showed in the frame before the same surface
 (`smooth_same`): none when `qz` is 1, otherwise one whose distance from that
 camera differs from the expected one, of `qz`, by no more than a twentieth of
 it and 0.02. Then each of red, green and blue becomes `now + (held - now) *
-keep` (`smooth_mix`), where `held` is the frame before read between the four
-pixels around the place, kept between the least and the most of the nine
-pixels around the pixel in this frame, and `keep` is `Smoothing.keep`, at
-most 0.98. Every other pixel, the first frame, a frame of another size and a
+keep` (`smooth_mix`), where `held` is the frame before read at the place,
+kept between the least and the most of the nine pixels around the pixel in
+this frame. It is read by Catmull and Rom's curve, so that what is sharp stays
+so: of the sixteen pixels around the place, two to each side, the twelve that
+are no corner count, each by its column's share times its row's
+(`smooth_shares`, of how far the place lies from the second's middle to the
+third's), over what the twelve weigh (`smooth_whole`). `keep` is
+`Smoothing.keep`, at most 0.98. `Smoothing.still_within`, 0 by default, when
+above 0 takes it times `1 - moved / (still_within * h)`, at least 0, where
+`moved` is how many pixels the place lies from the pixel's middle and `h` the
+frame's height (`smooth_keep`). `Smoothing.beyond`, 0 by default, when above 0
+takes it times `d / beyond - 1`, held between 0 and 1, where `d` is the
+distance of `qz` from the camera before, and times 1 for the sky
+(`smooth_far`). So what sweeps past, and what is near, is left as drawn, while
+what is far or still is calmed. Every other pixel, the first frame, a frame of another size and a
 frame with `cut` set are left as drawn. So a view that stands still comes,
 with the shake, to what many samples a pixel would show, an edge or a line
 thinner than a pixel included, and without it is not changed. Nothing follows
@@ -1249,7 +1261,7 @@ frame's, so a moving item leaves no trail, and a surface that moves within
 itself (a patterned item sliding along its own plane) loses contrast at its
 edges of color while it moves, the more the larger `keep`. Alpha is not
 changed. A renderer drawing without smoothing leaves what it kept, and the
-count of frames, alone. *(ADR 1745)*
+count of frames, alone. *(ADRs 1745, 1919)*
 
 **std.gfx3d.71** — With `Occlusion.half` the shade of std.gfx3d.45 and .61 is
 worked out for every second pixel each way and spread over the others. For a
@@ -1395,6 +1407,15 @@ as far (`look_place`). `Look.shadows_tint` and `Look.highlights_tint`, both
 white by default, are split toning: after `split`, each channel is multiplied
 by `low + (high - low) * grey`, `low` and `high` that channel of the two tints
 from 0 to 1. *(ADR 1751)*
+
+`Look.keep_hue`, false by default, keeps the three colors in proportion under
+`contrast`: in place of `(c - 0.5) * contrast + 0.5` each is multiplied by
+`(line + sqrt(line * line + soft)) / 2 / max(grey, 0.0001)`, where `line` is
+`(grey - 0.5) * contrast + 0.5`, `soft` is `0.3 * max(contrast - 1, 0) * grey *
+max(1 - grey, 0)` and `grey` is as above. So what is dark nears black without
+being cut off there.
+Pushed each for itself, the colors of what lies in shade shift in hue, skin,
+wood and brick towards orange. *(ADR 1928)*
 
 **std.gfx3d.77** — `Grade.adapt`, `none` by default, lets the exposure follow
 how bright the frames come out. `Adapt` has `aim` (0.2), `least` (0.25),
@@ -3275,10 +3296,78 @@ prepared mesh whose lists changed length afterwards is written again by the
 renderer; one changed without that is drawn as it was when prepared, so
 `prepared` is called last. The renderer drops the bytes once the GPU has them,
 and the CPU's renderer at once. `gfx3d.prepared(mesh, reversed: true)` also
-writes the triangles last to first behind the indices, 4 bytes an index more:
+writes the triangles last to first behind the indices, as many bytes again
+(std.gfx3d.157):
 a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
+
+**std.gfx3d.157** — A mesh of at most 65,535 vertices has 16-bit indices in
+its GPU buffer, and a larger one 32-bit ones: also the triangles that
+`prepared` writes last to first (std.gfx3d.75) and those a renderer makes. A
+mesh that `update_mesh` takes past that size, or back under it, changes with
+it. `mesh_shape(mesh).short` says which. The picture is the same either way.
+*(ADR 1930)*
+
+```ail rules=std.gfx3d.157
+use std.gfx3d
+
+fn main()
+    print(gfx3d.mesh_shape(gfx3d.box(1.0, 1.0, 1.0)).short)
+```
+
+**std.gfx3d.158** — `Light.far_shadows`, 0 by default, above `shadow_reach`
+(itself above 0) gives the shadow map one square more, the last, that reaches
+that far each way from the eye, so that what lies beyond `shadow_reach` has its
+shadow too. It needs a camera with an eye. The square is a quarter of the map,
+like the others: `shadow_steps` is then at most 3, and 2 with lamps' shadows or
+rain. Its texels are `2 * far_shadows / 1024` wide, so a shadow far off is
+coarse. A GPU renderer draws it every 32nd frame (`gfx3d.FAR_TURNS`), and
+sooner when the sun's held direction (std.gfx3d.104) changes, the camera has
+gone an eighth of `far_shadows` from its middle, or the map is laid out anew; a
+thing that moves or is added far off has its shadow that much late. The CPU's
+renderer draws it every frame. `scene.far_cast()` says whether there is one,
+`scene.map_reach()` how far the map goes, and `scene.shadow_steps()` counts it.
+*(ADR 1932)*
+
+```ail rules=std.gfx3d.158
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_reach = 30.0
+    light.far_shadows = 500.0
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0)
+    scene.light = light
+    print("{scene.far_cast()} {scene.shadow_steps()} {scene.map_reach()}")
+```
+
+**std.gfx3d.159** — `Light.shadow_soft`, 0 by default, above 0 makes the edge
+of the sun's shadow wider the farther what casts it is from the surface: about
+`shadow_soft` for each unit between them, so the foot of a pole is sharp and
+its end soft. The sun itself is 0.009; 0.02 shows it better. The map is read at
+5 by 5 places 8 texels apart for what casts; where nothing casts far enough
+off, and where everything looked at casts, the edge is as without it. Else the
+edge is the share of 5 by 5 places over its width, moved from pixel to pixel in
+a 4 by 4 pattern (`gfx3d.shaft_start`), which `Scene.smoothing` evens out. It
+reaches 16 texels (`gfx3d.SOFT_MOST`) each way at most, so near the eye, where
+texels are small, the widest edge is a few hundredths of a unit; a thing much
+thinner than 8 texels may keep a hard end. It is the sun's alone, on surfaces:
+lamps, the air's shafts (std.gfx3d.62) and grass are as before, and see-through
+veils keep the hard edge. `light.softened()` says whether it is on, and a frame
+without it runs none of its code. *(ADR 1932)*
+
+```ail rules=std.gfx3d.159
+use std.gfx3d
+
+fn main()
+    mut light := gfx3d.default_light()
+    light.shadows = true
+    light.shadow_soft = 0.02
+    print(light.softened())
+```
 
 **std.gfx3d.94** — `std.gfx3d.probes` holds light that has bounced. `grid(origin,
 spacing, nx, ny, nz)` is a box of evenly spaced probes and `probes(grids)` the
@@ -4570,7 +4659,9 @@ that `name`, or `none`. It is a plain value; any field may be changed.
   `prepare_shrinks` (std.gfx3d.133).
 - Of the light, `shadows` stays on only where both have it, `shadow_reach` is
   multiplied, `shadow_turns` is at least the level's and `lamp_shadows` at most
-  the level's. `contact` false makes `Light.contact` 0.
+  the level's. `far_shadows` is multiplied, 0 taking the far square away
+  (std.gfx3d.158), `soft_shadows` false makes `Light.shadow_soft` 0, and
+  `contact` false makes `Light.contact` 0.
 - `occlusion`, `bloom`, `smoothing`, `probes` and `mirror` false make the
   scene's field `none`. `occlusion_half` sets `Occlusion.half`, and
   `mirror_solids` false clears `MirrorFrame.solids`.
@@ -4794,6 +4885,29 @@ fn main()
         carried = carried.plus(wind.times(0.1))
         scene.blown = carried
     print(scene.blown != none)  # true
+```
+
+**std.gfx3d.156** — `Particles.soft`, 0 as at first, is a length in the world's
+units. With more than 0, at each pixel a particle of the group shows, of its
+alpha, the share that its distance to the solid surface behind is of `soft`: none
+where it meets the surface, all of it from `soft` before it, so a sheet of smoke,
+dust or mist leaves no straight edge where it enters a floor or a wall. Distances
+are along the camera's view. Where no solid surface is behind, the far plane
+counts as one. Surfaces that are see-through do not fade a particle. A negative
+`soft` counts as 0, and with a camera that has no `depth_curve` the particles stay
+hard. `Scene.soft_particles()` says whether a scene draws any; a GPU then keeps
+the frame's depths to read them, which a scene without does not pay for.
+*(ADR 1926)*
+
+```ail rules=std.gfx3d.156
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x101820)
+    dust := gfx3d.Particle(at: gfx3d.v3(0.0, 0.1, 0.0), size: 0.8, color: 0xb0a080, alpha: 0.5)
+    scene.particles = [gfx3d.Particles(points: [dust], soft: 0.3)]
+    print(scene.soft_particles())  # true
 ```
 
 **std.gfx3d.144** — A `render.Renderer` is a handle to one state: a copy of it, held in another variable, a struct or a

@@ -1,0 +1,70 @@
+## Contrast that keeps the hue (std.gfx3d.76, ADR 1928): the three colors stay in
+## proportion, what is dark is not cut off to black, and the GPU
+## grades as the processor does.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.soft
+
+fn grey(r float, g float, b float) float
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+
+fn main() ! render.RenderError
+    mut scene := gfx3d.scene(
+        gfx3d.orbit(gfx3d.v3(0.0, 0.5, 0.0), 5.0, 0.5, 0.45, 50.0, 1.0),
+        [],
+        0x302018,
+    )
+    print("a scene without a look: {scene.look_block(64, 64) == none}")
+    scene.look = gfx3d.Look(keep_hue: true)
+    print("without contrast there is nothing to do: {scene.look_block(64, 64) == none}")
+    # Skin in shade: red over green is 1.5.
+    scene.look = gfx3d.Look(contrast: 1.2)
+    each := scene.look_block(64, 64) else return render.RenderError(why: "no block")
+    scene.look = gfx3d.Look(contrast: 1.2, keep_hue: true)
+    kept := scene.look_block(64, 64) else return render.RenderError(why: "no block")
+    r0, g0, b0 := gfx3d.looked(each, 0.3, 0.2, 0.16, 32, 32)
+    r1, g1, b1 := gfx3d.looked(kept, 0.3, 0.2, 0.16, 32, 32)
+    print("red over green, 1.50 before: each for itself {r0 / g0:.2}, kept {r1 / g1:.2}")
+    print("about as bright either way: {(grey(r0, g0, b0) - grey(r1, g1, b1)).abs() < 0.03}")
+    # What is dark nears black without being cut off there, for any contrast.
+    for contrast in [1.0, 1.2, 1.6, 3.0]
+        scene.look = gfx3d.Look(contrast: contrast, keep_hue: true, vignette: 0.001)
+        bent := scene.look_block(64, 64) else return render.RenderError(why: "no block")
+        mut last := 0.0
+        mut rises := true
+        for k in 1..101
+            r, _, _ := gfx3d.looked(
+                bent,
+                k.to_float() / 100.0,
+                k.to_float() / 100.0,
+                k.to_float() / 100.0,
+                32,
+                32,
+            )
+            if r < last or r <= 0.0
+                rises = false
+            last = r
+        dr, dg, _ := gfx3d.looked(bent, 0.09, 0.06, 0.03, 32, 32)
+        print("contrast {contrast}: every grey over 0 shows and none is darker than the one before {rises}, a dark door {dr:.3} {dg:.3}, its hue kept {(dr / dg - 1.5).abs() < 0.01}")
+    r2, g2, b2 := gfx3d.looked(kept, 0.0, 0.0, 0.0, 32, 32)
+    r3, g3, b3 := gfx3d.looked(kept, 1.0, 1.0, 1.0, 32, 32)
+    print("black stays {r2 + g2 + b2 == 0.0}, white stays {r3 + g3 + b3 > 2.99}")
+    mut gpu := render.open()
+    there := gpu.add_mesh(gfx3d.box(1.5, 1.5, 1.5))
+    scene.items = [
+        gfx3d.Instance(mesh: there, at: gfx3d.v3(0.0, 0.75, 0.0), color: 0xc08060),
+        gfx3d.Instance(mesh: there, at: gfx3d.v3(1.6, 0.75, 0.0), color: 0x180c08),
+    ]
+    scene.look = gfx3d.Look()
+    bare := gpu.render(scene, 64, 64)?
+    for contrast in [0.6, 1.4, 2.5]
+        scene.look = gfx3d.Look(contrast: contrast, keep_hue: true, split: 0.1, saturation: 1.2)
+        theirs := gpu.render(scene, 64, 64)?
+        parts := scene.look_block(64, 64) else return render.RenderError(why: "no block")
+        wanted := soft.graded(bare.pixels.to_list(), parts, 64, 64)
+        mut off := 0
+        for i in 0..theirs.pixels.len()
+            if (theirs.pixels[i].to_int() - wanted[i].to_int()).abs() > 1
+                off += 1
+        print("contrast {contrast}: the GPU as the processor {off == 0}, and the picture changes {theirs.pixels != bare.pixels}")

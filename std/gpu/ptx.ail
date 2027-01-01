@@ -48,6 +48,7 @@ OP_STORE := 62
 OP_ACCESS_CHAIN := 65
 OP_DECORATE := 71
 OP_MEMBER_DECORATE := 72
+OP_VECTOR_SHUFFLE := 79
 OP_COMPOSITE_CONSTRUCT := 80
 OP_COMPOSITE_EXTRACT := 81
 OP_PHI := 245
@@ -738,6 +739,18 @@ fn Tx.inst(mut self, at int, op int, n int)
         for k in 0..d.len()
             self.emit("mov.{btype_of(d[k])} {d[k]}, {src[k]};")
         return
+    if op == OP_VECTOR_SHUFFLE
+        # A swizzle: components of the two vectors, counted through both (the largest number for one left undefined).
+        d := self.def(id, ty)
+        a := self.arg(at, 2)
+        b := self.arg(at, 3)
+        na := self.comps(self.type_of(a)).len()
+        for k in 0..d.len()
+            c := self.arg(at, 4 + k)
+            if c < 4294967295
+                x := if c < na then self.comp(a, c) else self.comp(b, c - na)
+                self.emit("mov.{btype_of(d[k])} {d[k]}, {x};")
+        return
     if op == OP_COMPOSITE_EXTRACT
         src := self.val(self.arg(at, 2))
         mut cty := self.type_of(self.arg(at, 2))
@@ -1163,17 +1176,73 @@ fn Tx.arith(mut self, at int, op int, n int, ty int, id int)
     divides := op == 134 or op == 135 or op == 137 or op == 138
     for k in 0..d.len()
         ak := a[k.min(a.len() - 1)]
-        bk := b[k.min(b.len() - 1)]
+        mut bk := b[k.min(b.len() - 1)]
         self.dw = self.width(dcs[k])
         self.aw = self.width(acs[k.min(acs.len() - 1)])
-        if (self.dw == 8 or self.aw == 8) and (op < 109 or op > 115) and op != 124
-            self.fail("8-bit arithmetic (opcode {op}); only conversions of 8-bit values are translated")
-            return
+        if (self.dw == 8 or self.aw == 8) and (op < 109 or op > 115) and op != 124 and op != 169
+            self.bytes(at, op, k, d[k], ak, bk)
+            continue
+        if (op == 194 or op == 195 or op == 196) and self.is_byte(self.arg(at, 3))
+            bk = self.wide(bk, false)
         if divides and b.len() == 1
             if v := self.konst(self.arg(at, 3))
                 if self.shifted(op, d[k], ak, v)
                     continue
         self.scalar(at, op, k, d[k], ak, bk)
+
+## `r`, a register or constant whose low 8 bits are an 8-bit number (the bits above them are anything), as a 32-bit
+## register with its sign or with zeros.
+fn Tx.wide(mut self, r str, signed bool) str
+    t := self.tmp("r")
+    sg := if signed then "s" else "u"
+    self.emit("cvt.{sg}32.{sg}8 {t}, {self.half_reg(r)};")
+    t
+
+## Component `k` of the arithmetic, bit operation or comparison `op` of 8-bit numbers. PTX computes in no fewer than 16
+## bits: the operands are widened as `op` reads them, it runs in 32 bits, and the low 8 bits of its result are the result.
+fn Tx.bytes(mut self, at int, op int, k int, d str, a str, b str)
+    compares := op >= 170 and op <= 179
+    bits := op == 126
+        or op == 128
+        or op == 130
+        or op == 132
+        or (op >= 134 and op <= 138 and op != 136)
+        or (op >= 194 and op <= 200)
+    if not compares and not bits
+        self.fail("8-bit arithmetic (opcode {op})")
+        return
+    signed := op == 126
+        or op == 135
+        or op == 138
+        or op == 195
+        or (op >= 172 and compares and (op - 172) % 2 == 1)
+    shifts := op >= 194 and op <= 196
+    x := self.wide(a, signed)
+    y := if op == 126
+        or op == 200
+        or (shifts and not self.is_byte(self.arg(at, 3))) then b else self.wide(
+            b,
+            signed and not shifts,
+        )
+    self.dw = 32
+    self.aw = 32
+    if compares
+        self.scalar(at, op, k, d, x, y)
+        return
+    t := self.tmp("r")
+    if op == 134 or op == 135 or op == 137
+        if v := self.konst(self.arg(at, 3))
+            low := v.bit_and(255)
+            if (not signed or low < 128) and self.shifted(op, t, x, low)
+                self.emit("cvt.u16.u32 {d}, {t};")
+                return
+    self.scalar(at, op, k, t, x, y)
+    self.emit("cvt.u16.u32 {d}, {t};")
+
+## Whether value `id` is an 8-bit number or a vector of them.
+fn Tx.is_byte(self, id int) bool
+    ty := self.vty.get(id) else return false
+    self.width(self.comps(ty)[0]) == 8
 
 ## The integer division or remainder `op` of `a` by the constant `v`, a power of two, as shifts: false (and nothing emitted)
 ## for any other divisor. `ptxas` leaves this to the compiler in front of it: it divides by reciprocal, some twenty
@@ -1291,6 +1360,11 @@ fn Tx.scalar(mut self, at int, op int, k int, d str, a str, b str)
             self.emit("cvt.{fty}.{afty} {d}, {a};")
         else
             self.emit("cvt.rn.{fty}.{afty} {d}, {a};")
+    elif op == 116
+        # QuantizeToF16 of an f32: to half and back.
+        h := self.tmp("rs")
+        self.emit("cvt.rn.f16.f32 {h}, {a};")
+        self.emit("cvt.f32.f16 {d}, {h};")
     elif op == 124
         self.bitcast(at, k, d)
     elif op == 156
@@ -1302,7 +1376,8 @@ fn Tx.scalar(mut self, at int, op int, k int, d str, a str, b str)
     elif op == 168
         self.emit("not.pred {d}, {a};")
     elif op == 169
-        c := self.one(self.arg(at, 2))
+        # A vector of conditions picks component by component; one condition picks for them all.
+        c := self.comp(self.arg(at, 2), k)
         x := self.val(self.arg(at, 3))
         y := self.val(self.arg(at, 4))
         if d.starts_with("%p")
@@ -1437,6 +1512,10 @@ fn Tx.ext(mut self, at int, k int, d str)
     inst := self.arg(at, 3)
     x := self.ext_arg(at, 0, k)
     w := rw(d)
+    if (inst == 5 or inst == 38 or inst == 39 or inst == 41 or inst == 42 or inst == 44 or inst == 45)
+        and self.is_byte(self.arg(at, 4))
+        self.ext_bytes(at, k, d)
+        return
     fty := fname(w)
     if inst == 1 or inst == 2 or inst == 3 or inst == 8 or inst == 9
         # Round (half away from zero is approximated by half to even), RoundEven, Trunc, Floor, Ceil.
@@ -1536,6 +1615,22 @@ fn Tx.ext(mut self, at int, k int, d str)
         self.emit("min.{sg}{w} {d}, {d}, {hi};")
     else
         self.fail("GLSL.std.450 instruction {inst}")
+
+## Absolute value, minimum, maximum and clamp of 8-bit numbers, in 32 bits as in `bytes`.
+fn Tx.ext_bytes(mut self, at int, k int, d str)
+    inst := self.arg(at, 3)
+    signed := inst == 5 or inst == 39 or inst == 42 or inst == 45
+    sg := if signed then "s" else "u"
+    t := self.wide(self.ext_arg(at, 0, k), signed)
+    if inst == 5
+        self.emit("abs.s32 {t}, {t};")
+    elif inst == 44 or inst == 45
+        self.emit("max.{sg}32 {t}, {t}, {self.wide(self.ext_arg(at, 1, k), signed)};")
+        self.emit("min.{sg}32 {t}, {t}, {self.wide(self.ext_arg(at, 2, k), signed)};")
+    else
+        mm := if inst == 38 or inst == 39 then "min" else "max"
+        self.emit("{mm}.{sg}32 {t}, {t}, {self.wide(self.ext_arg(at, 1, k), signed)};")
+    self.emit("cvt.u16.u32 {d}, {t};")
 
 ## Sinh, Cosh, Tanh, Asinh, Acosh and Atanh (GLSL.std.450 19 to 24, #2481) in `f32`, from `ex2.approx`, `lg2.approx`
 ## and `sqrt` (sm_50 has no `tanh.approx`). Near zero, where `1 - e` or a logarithm near 1 would cancel, the odd
