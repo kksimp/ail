@@ -5366,6 +5366,23 @@ fn Gate.agent_tools(mut self, tmp str)
     # tool.help.1: a bare `check`, `run`, `test` or `build` is the package of the current directory.
     self.tool("bare check", "{base}/new/kit", ["check"], 0, ["ok ."])
     self.tool("bare run", "{base}/new/kit", ["run"], 0, ["Hello, world!"])
+    # mod.unit.1: a hidden file, such as another run's copy of `main.ail`, is no part of the module.
+    must_write(
+        "{base}/new/kit/.ail-test-main-other.ail",
+        slurp("{base}/new/kit/main.ail"),
+    ) else return
+    must_write("{base}/new/kit/.#main.ail", "not AIL") else return
+    must_write("{base}/new/kit/more.ail", "@test fn more()\n    assert_eq(1 + 1, 2)\n") else return
+    self.tool("check beside hidden files", "{base}/new/kit", ["check", "."], 0, ["ok ."])
+    self.tool(
+        "test beside hidden files",
+        "{base}/new/kit",
+        ["test", "."],
+        0,
+        ["passed", "0 failed"],
+    )
+    for left in [".ail-test-main-other.ail", ".#main.ail", "more.ail"]
+        fs.remove("{base}/new/kit/{left}") else return
     self.tool("bare test", "{base}/new/kit", ["test"], 0, ["passed"])
     self.tool("bare build", "{base}/new/kit", ["build"], 0, [])
     kit_exe := if (env.get("OS") else "") == "Windows_NT" then "kit.exe" else "kit"

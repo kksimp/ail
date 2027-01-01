@@ -4075,9 +4075,10 @@ hi`. `float() float` returns a uniformly distributed float with `0 <= x <
 **std.random.3** — The functions draw from one generator. `seed(s int)`, or
 `ail run --seed S`, sets its state from `s`: the draws that follow are then a
 function of `s` and of the calls made, so a run repeats. Without a seed the
-generator starts from the clock. Tasks share the generator: no two draws use the same state of it. The sequence for a given seed is not
+generator starts from the system's random source, so programs started at the
+same moment draw different numbers. Tasks share the generator: no two draws use the same state of it. The sequence for a given seed is not
 specified across releases. `--seed` needs an integer (exit status 2
-otherwise). *(ADR 0206, ADR 0207)*
+otherwise). *(ADR 0206, ADR 0207, ADR 1906)*
 
 **std.random.4** — `shuffle(mut xs)` reorders any `List[T]` in place so that
 every order is equally likely (Fisher-Yates). The argument is marked `mut`
