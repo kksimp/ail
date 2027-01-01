@@ -69,6 +69,9 @@ using namespace metal;
 #ifndef MX_SGL
 #define MX_SGL 0
 #endif
+#ifndef MX_CB
+#define MX_CB 0
+#endif
 #ifndef MX_DB
 #define MX_DB 0
 #endif
@@ -169,6 +172,9 @@ using namespace metal;
 #if MX_HMMA && MX_XF
 #error "MX_XF needs float fragments"
 #endif
+#if MX_CB && !MX_SGL
+#error "MX_CB needs MX_SGL"
+#endif
 #if MX_SGL && (!MX_HMMA || MX_XF)
 #error "MX_SGL needs half fragments and a half activations' tile"
 #endif
@@ -178,7 +184,28 @@ using namespace metal;
 #define MX_TN (MX_BN / (8 * MX_WN))
 // rows of the output a tile (half the tile's rows with MX_GLU)
 #define MX_OR (MX_GLU ? MX_BN / 2 : MX_BN)
+#if MX_CB
+#define MX_LD MX_BK
+// the number of row `r`, column `c` in a tile of whole 8 x 8 blocks, each lying together (row by row), a row of blocks at a time
+#define MX_AT(r, c) ((((r) / 8) * (MX_BK / 8) + (c) / 8) * 64 + (r) % 8 * 8 + (c) % 8)
+#else
 #define MX_LD (MX_BK + 8)
+#define MX_AT(r, c) ((r) * MX_LD + (c))
+#endif
+// the weights' four numbers of row `r` from column `c`; with MX_CB 2 each block lies column by column, so its load needs no transpose
+#if MX_CB == 2
+#define MX_PUTW(r, c, v)                                                                                                       \
+    do {                                                                                                                       \
+        half4 pv = (v);                                                                                                        \
+        threadgroup half *pp = wb + (((r) / 8) * (MX_BK / 8) + (c) / 8) * 64 + (c) % 8 * 8 + (r) % 8;                          \
+        pp[0] = pv.x;                                                                                                          \
+        pp[8] = pv.y;                                                                                                          \
+        pp[16] = pv.z;                                                                                                         \
+        pp[24] = pv.w;                                                                                                         \
+    } while (0)
+#else
+#define MX_PUTW(r, c, v) *(threadgroup half4 *)(wb + MX_AT(r, c)) = (v)
+#endif
 // bytes of weights a thread dequantises a step (4, 8 or 16) and threads a row of the tile
 #define MX_WB (MX_BN * MX_BK / 2 / 128)
 #define MX_TPR (MX_BK / 2 / MX_WB)
@@ -583,29 +610,29 @@ kernel void gemm_mx(
         MX_UNROLL
         for (int q = 0; q < MX_NX; q++) {
             int e = int(tid) + 128 * q;
-            *(threadgroup MX_XT4 *)(xb + e / (MX_BK / 4) * MX_LD + e % (MX_BK / 4) * 4) = MX_XT4(u[q]);
+            *(threadgroup MX_XT4 *)(xb + MX_AT(e / (MX_BK / 4), e % (MX_BK / 4) * 4)) = MX_XT4(u[q]);
         }
-        threadgroup half *wr = wb + lr * MX_LD + 2 * lb;
+        int lc = 2 * lb;
 #if MX_FMT == 16 || MX_FMT == 17
-        *(threadgroup half4 *)wr = row_in ? mx_half(wv[0], wv[1]) : half4(half(0.0f));
-        *(threadgroup half4 *)(wr + 4) = row_in ? mx_half(wv[2], wv[3]) : half4(half(0.0f));
-        *(threadgroup half4 *)(wr + 8) = row_in ? mx_half(wh[0], wh[1]) : half4(half(0.0f));
-        *(threadgroup half4 *)(wr + 12) = row_in ? mx_half(wh[2], wh[3]) : half4(half(0.0f));
+        MX_PUTW(lr, lc, row_in ? mx_half(wv[0], wv[1]) : half4(half(0.0f)));
+        MX_PUTW(lr, lc + 4, row_in ? mx_half(wv[2], wv[3]) : half4(half(0.0f)));
+        MX_PUTW(lr, lc + 8, row_in ? mx_half(wh[0], wh[1]) : half4(half(0.0f)));
+        MX_PUTW(lr, lc + 12, row_in ? mx_half(wh[2], wh[3]) : half4(half(0.0f)));
 #elif MX_G
         MX_UNROLL
         for (int k = 0; k < 4; k++)
-            *(threadgroup half4 *)(wr + 4 * k) = row_in ? half4(fma(float4(s), mx_val(wv[k], wh[k], sh, hs, k), float4(b))) : half4(half(0.0f));
+            MX_PUTW(lr, lc + 4 * k, row_in ? half4(fma(float4(s), mx_val(wv[k], wh[k], sh, hs, k), float4(b))) : half4(half(0.0f)));
 #elif MX_FMT == 8
         MX_UNROLL
-        for (int k = 0; k < MX_WV; k++) *(threadgroup half4 *)(wr + 4 * k) = half4(float4(wv[k]) * s);
+        for (int k = 0; k < MX_WV; k++) MX_PUTW(lr, lc + 4 * k, half4(float4(wv[k]) * s));
 #else
         // byte j holds column 2j in its low nibble and 2j + 1 in its high one: four bytes are eight columns in order
         for (int k = 0; k < MX_WV; k++) {
             uchar4 by = as_type<uchar4>(wv[k]);
             float4 lo = float4(by & uchar4(15));
             float4 hi = float4(by >> uchar4(4));
-            *(threadgroup half4 *)(wr + 8 * k) = half4(fma(float4(s), float4(lo.x, hi.x, lo.y, hi.y), float4(b)));
-            *(threadgroup half4 *)(wr + 8 * k + 4) = half4(fma(float4(s), float4(lo.z, hi.z, lo.w, hi.w), float4(b)));
+            MX_PUTW(lr, lc + 8 * k, half4(fma(float4(s), float4(lo.x, hi.x, lo.y, hi.y), float4(b))));
+            MX_PUTW(lr, lc + 8 * k + 4, half4(fma(float4(s), float4(lo.z, hi.z, lo.w, hi.w), float4(b))));
         }
 #endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -619,7 +646,9 @@ kernel void gemm_mx(
             simdgroup_barrier(mem_flags::mem_none);
             MX_UNROLL
             for (int i = 0; i < MX_TM; i++) {
-#if MX_SGL
+#if MX_CB
+                simdgroup_load(a[i], xb + MX_AT(tm + 8 * MX_WM * i, kk), 8);
+#elif MX_SGL
                 simdgroup_load(a[i], xb + (tm + 8 * MX_WM * i) * MX_LD + kk, MX_LD);
 #else
                 threadgroup const MX_XT *ap = xb + (tm + 8 * MX_WM * i + fm) * MX_LD + kk + fn;
@@ -629,7 +658,11 @@ kernel void gemm_mx(
             simdgroup_barrier(mem_flags::mem_none);
             MX_UNROLL
             for (int j = 0; j < MX_TN; j++) {
-#if MX_SGL
+#if MX_CB == 2
+                simdgroup_load(bm[j], wb + MX_AT(tn + 8 * MX_WN * j, kk), 8);
+#elif MX_CB
+                simdgroup_load(bm[j], wb + MX_AT(tn + 8 * MX_WN * j, kk), 8, ulong2(0, 0), true);
+#elif MX_SGL
                 simdgroup_load(bm[j], wb + (tn + 8 * MX_WN * j) * MX_LD + kk, MX_LD, ulong2(0, 0), true);
 #else
                 // B's element (k fm, n fn + e) is the weight of the tile's row tn + 8 MX_WN j + fn + e at column kk + fm
