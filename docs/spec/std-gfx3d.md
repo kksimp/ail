@@ -2963,8 +2963,12 @@ from the surface's own color, which keeps `1 - s * sheen_loss(nap, nv)` of
 the sun's and the lamps' light, `s` the largest channel of the sheen there and `sheen_loss`
 the share `sheen_light` comes to over every direction of light:
 `(0.187 + 0.235 * q) * (1 - nv) ^ (1.052 * q - 0.092) + 0.106 / max(nap, 1)`
-with `q` the square root of `nap`, at most 1. The sky and the surroundings
-add no sheen. The three renderers draw the same picture. *(ADR 1813)*
+with `q` the square root of `nap`, at most 1. Of the light around the place
+(the two-color sky's or the probes', std.gfx3d.44 and std.gfx3d.94) the
+surface gains that light times the sheen times `sheen_loss(nap, nv)`: all
+that the fibres send to the eye of a light from every side. A mirrored
+environment adds no sheen of its own. The three renderers draw the same
+picture. *(ADR 1813)*
 
 ```ail rules=std.gfx3d.102
 use std.gfx3d

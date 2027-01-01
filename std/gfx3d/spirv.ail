@@ -2683,7 +2683,9 @@ fn mesh_fragment(
         # Cloth (std.gfx3d.102): what its fibres send to the eye of the
         # sun's and the lamps' light is taken from what the surface's own
         # color gets.
-        lamps.kept = sheen_keep(mut m, b, lamps, glsl, unit)
+        kept, lost := sheen_keep(mut m, b, lamps, glsl, unit)
+        lamps.kept = kept
+        lamps.lost = lost
         added = emit(mut m, 133, b.float_t, [added, lamps.kept])
         if lamps.strands
             strand_way(
@@ -2719,6 +2721,15 @@ fn mesh_fragment(
         ambient = emit(mut m, 57, b.v3, [probed.light, world_at, unit, ambient])
     # What a mirrored sky is made of: the light of the sky alone.
     mut plain_sky := emit(mut m, 61, b.v3, [in_ambient])
+    if lit and lamps.finishes
+        # Cloth takes the light around the place (std.gfx3d.102). OpFMul 133,
+        # OpVectorTimesScalar 142.
+        lamps.around_shine = emit(mut m, 133, b.v3, [ambient, emit(
+            mut m,
+            142,
+            b.v3,
+            [lamps.sheen, lamps.lost],
+        )])
     if lit
         plain_sky = emit(mut m, 131, b.v3, [plain_sky, own_glow])
         ambient = emit(mut m, 129, b.v3, [ambient, own_glow])
@@ -4410,6 +4421,10 @@ struct Lamps
     ## What the surface's own color keeps of the sun's and the lamps' light
     ## under that shine (`sheen_keep`).
     kept int = 0
+    ## The share of all light that the fibres send to the eye
+    ## (gfx3d.sheen_loss), and what that gives of the light around the place.
+    lost int = 0
+    around_shine int = 0
     ## How much of the soft edge of a cut-out is drawn at the fragment
     ## (std.gfx3d.113), before the picture's alpha counts.
     fringe int = 0
@@ -6761,8 +6776,8 @@ fn strand_shares(mut m Module, b Base, l Lamps, glsl int, unit int, toward int, 
 
 ## What the surface's own color keeps of its light under cloth's shine
 ## (std.gfx3d.102): 1 less the largest channel of the sheen times
-## gfx3d.sheen_loss. GLSL.std.450 Sqrt 31, Pow 26, FAbs 4, FMin 37, FMax 40.
-fn sheen_keep(mut m Module, b Base, l Lamps, glsl int, unit int) int
+## gfx3d.sheen_loss; and that loss itself. GLSL.std.450 Sqrt 31, Pow 26, FAbs 4, FMin 37, FMax 40.
+fn sheen_keep(mut m Module, b Base, l Lamps, glsl int, unit int)(int, int)
     world := emit(mut m, 61, b.v3, [l.in_world])
     eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
     from := emit(mut m, 142, b.v3, [world, emit(mut m, 81, b.float_t, [eye, 3])])
@@ -6816,7 +6831,7 @@ fn sheen_keep(mut m Module, b Base, l Lamps, glsl int, unit int) int
             emit(mut m, 81, b.float_t, [l.sheen, 2]),
         ],
     )])
-    emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [most, loss])])
+    (emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [most, loss])]), loss)
 
 ## gfx3d.sheen_light for the fragment's nap: the share of a light from
 ## `toward` that cloth's fibres add (std.gfx3d.102). GLSL.std.450 Pow is 26,
@@ -8627,7 +8642,14 @@ fn lamp_light(
     m.op(248, [done])
     # The sun's highlight: shine times its strength, shadowed, where it shines.
     strength := emit(mut m, 12, b.float_t, [glsl, 66, dir])
-    sun := emit(mut m, 12, b.v3, [glsl, 69, dir])
+    # Not normalize: with `Light.diffuse` 0 there is no direction, and a NaN
+    # would blacken the pixel. FMax is 40, OpFDiv 136.
+    sun := emit(mut m, 142, b.v3, [dir, emit(mut m, 136, b.float_t, [b.one, emit(
+        mut m,
+        12,
+        b.float_t,
+        [glsl, 40, strength, l.tiny],
+    )])])
     back := emit(mut m, 131, b.v3, [sight, sun])
     high_sun := highlight(mut m, b, d, l, glsl, unit, back, gloss)
     product := emit(mut m, 133, b.float_t, [
@@ -8652,6 +8674,8 @@ fn lamp_light(
     if l.strands
         mirror = emit(mut m, 129, b.v3, [mirror, white_sun])
     if l.finishes
+        # Cloth's shine of the light around the place (std.gfx3d.102).
+        mirror = emit(mut m, 129, b.v3, [mirror, l.around_shine])
         # Cloth's shine in the sun (std.gfx3d.102), as shadowed as its light.
         shine_k := sheen_share(mut m, b, l, glsl, unit, emit(mut m, 127, b.v3, [sun]), sight)
         mirror = emit(mut m, 129, b.v3, [mirror, emit(mut m, 133, b.v3, [sun_color, emit(

@@ -118,3 +118,17 @@ fn main() ! render.RenderError
     scene.items = [bare]
     lamp_plain := r.render(scene, 96, 96)?
     print("lamp: the rim shines {gain(lamp_worn, lamp_plain) > 20}")
+    # The light around the place shines on it without sun or lamp, and a
+    # scene with no sun is not black on a GPU.
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.6, diffuse: 0.0)
+    shaded_plain := r.render(scene, 96, 96)?
+    scene.items = [one]
+    shaded_worn := r.render(scene, 96, 96)?
+    print("shade: the rim shines {gain(shaded_worn, shaded_plain) > 20}, and keeps the surface's own light {gain(shaded_plain, shaded_worn) == 0}")
+    mut gpu := render.open()
+    there := gpu.add_mesh(ball(24, 48))
+    mut both := one
+    both.mesh = there
+    scene.items = [both]
+    drawn := gpu.render(scene, 96, 96)?
+    print("the GPU draws it as the processor does {differing(drawn, shaded_worn) < 200}")
