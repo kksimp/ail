@@ -26,6 +26,7 @@ while IFS= read -r f; do
     tools/gate/counts.ail | tests/counts/*) add 'counts' ;;
     tools/gate/asm.ail) add 'asm' ;;
     tools/gate/pe.ail) add 'pe' ;;
+    tools/gate/test-stale-cli.sh) ;; # the docs suite alone runs it, and docs always runs
     tools/gate/net_server.py | tools/gate/attach_server.py) add 'net|agent_tools' ;;
     # Merging, cards, the fan-out and the Windows gate: no suite of this gate reads them. gate-width.sh sets how many run at once.
     tools/gate/batch.sh | tools/gate/batch-checks.sh | tools/gate/merge-prs.sh | tools/gate/union-docs.py | tools/gate/regen-cards.sh | \
