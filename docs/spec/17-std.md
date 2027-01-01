@@ -1592,7 +1592,8 @@ fn main()
 
 **std.io.3** — `eprint(value)` writes the value's text form and a newline to
 standard error, as `print` does to standard output (`mod.main.3`). Output
-already printed reaches standard output first. *(ADR 0157)*
+already printed reaches standard output first. A collection does not wait for a thread while the system
+takes its line (`mem.gc.2`). *(ADR 0157, ADR 1953)*
 
 ```ail rules=std.io.3
 use std.io
@@ -1695,7 +1696,8 @@ fn main() ! fs.IoError
 
 **std.io.10** — `flush()` writes out what `print` and `write_bytes` have written so far. Standard output that is a
 terminal is written line by line; a pipe or a file is buffered, so a program that reports progress to the program
-reading its pipe calls `io.flush()` after a line that must arrive before a long computation. *(ADR 1698)*
+reading its pipe calls `io.flush()` after a line that must arrive before a long computation. A collection does not wait
+for this write either. *(ADR 1698, ADR 1953)*
 
 ```ail rules=std.io.10
 use std.io
