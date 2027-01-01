@@ -28,14 +28,37 @@ fn rows_qs(
     k int,
     tw int,
 )
-    rows := r1 - r0
     rb := bq_stride(kind) * nb
+    rows_qs_at(
+        kind,
+        ys,
+        str_addr(w) + 16 + wo + r0 * rb,
+        rb,
+        str_addr(xt) + 16,
+        load64(list_addr(sx) + 16),
+        load64(list_addr(cx) + 16),
+        nb,
+        k,
+        tw,
+        r1 - r0,
+    )
+
+## `rows_qs` of the `rows` rows at `wa` (`rb` bytes a row), the activations at `x`, `sx` and `cx` doubles at `sd` and `cd`.
+fn rows_qs_at(
+    kind int,
+    ys List[float],
+    wa int,
+    rb int,
+    x int,
+    sd int,
+    cd int,
+    nb int,
+    k int,
+    tw int,
+    rows int,
+)
     yq := list_addr(ys)
     y := load64(yq + 16) + 8 * load64(yq)
-    wa := str_addr(w) + 16 + wo + r0 * rb
-    x := str_addr(xt) + 16
-    sd := load64(list_addr(sx) + 16)
-    cd := load64(list_addr(cx) + 16)
     if k == 1 and tw == 1 and rows >= 4 and rows4q8_ok()
         # Q4_0 and Q5_0 on AVX2 (`_q4sa`, `_q5sa`, the unsigned form): each block's `K * sum(x)` in a table the kernel
         # makes at `blk[80]` (`q41_xsums`), 16 bytes a block, as `rows_qx_one` gives it.
