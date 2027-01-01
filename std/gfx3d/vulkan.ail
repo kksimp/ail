@@ -937,8 +937,13 @@ pub struct Vulkan
     ## what is slow on a machine: set by `AIL_3D_CLOCKS=1`.
     clocks bool
     ## Whether each square of the shadow map draws only what lies over it
-    ## (std.gfx3d.96); `AIL_3D_SQUARE_CULL=0` draws every caster into each.
+    ## (std.gfx3d.96, .58); `AIL_3D_SQUARE_CULL=0` draws every caster into each.
     culls_squares bool = true
+    ## Which lamps' squares of the shadow map hold from the frame before
+    ## (std.gfx3d.58), for the game's frames and for the sides, and whether any
+    ## may: `AIL_3D_LAMP_KEEP=0` draws every lamp's squares every frame.
+    lamp_keep List[gfx3d.LampKeep]
+    keeps_lamps bool = true
     ## What draws the farther squares of the shadow map in turns
     ## (std.gfx3d.104), and the casters of the frame for it.
     square_keep gfx3d.SquareKeep
@@ -3122,6 +3127,8 @@ pub fn open() Vulkan ! VulkanError
         clocks: (env.get("AIL_3D_CLOCKS") else "") == "1",
         culls_squares: (env.get("AIL_3D_SQUARE_CULL") else "") != "0",
         square_keep: gfx3d.SquareKeep(),
+        lamp_keep: [gfx3d.LampKeep(), gfx3d.LampKeep()],
+        keeps_lamps: (env.get("AIL_3D_LAMP_KEEP") else "") != "0",
         cover_keep: gfx3d.CoverKeep(),
         slow_ms: (env.get("AIL_3D_SLOW_MS") else "").to_int() else 0,
         cut_first: (env.get("AIL_3D_CUT_DEPTH") else "").to_int() else -1,
@@ -3958,7 +3965,7 @@ pub fn Vulkan.set_sky(mut self, mesh int)
 pub fn Vulkan.replace_texture(mut self, handle int, tex gfx3d.Texture) ! VulkanError
     at := handle + 1
     if at <= 0 or at >= self.textures.len()
-        self.square_keep.forget()
+        self.forget_map()
         return
     self.redye(at, tex)?
     self.unseen(self.held[at])
@@ -4003,10 +4010,16 @@ fn Vulkan.leave_picture(mut self, old List[int])
         return
     self.leave(Leaving(home: home_of(old), image: old[0], view: old[2], pool: old[3]))
 
+## After this every square of the shadow map is drawn anew.
+fn Vulkan.forget_map(mut self)
+    self.square_keep.forget()
+    self.lamp_keep[0].forget()
+    self.lamp_keep[1].forget()
+
 ## Before the picture `old` changes: the frame's set, and that of the sides,
 ## bind anew what they read of it.
 fn Vulkan.unseen(mut self, old List[int])
-    self.square_keep.forget()
+    self.forget_map()
     if old[2] == self.sky_view
         self.sky_view = 0
     if old[2] == self.back_view
@@ -4645,7 +4658,7 @@ pub fn Vulkan.replace(mut self, handle int, mesh gfx3d.Mesh) ! VulkanError
         k := self.stage_for(form.bytes)?
         made.push(write_mesh(mesh, form, self.stages[k].from.map + self.stages[k].used))
         self.own(mut made, k)?
-    self.square_keep.forget()
+    self.forget_map()
     old := self.loaded[handle]
     if old.positions != 0
         # One buffer holds every stream.
@@ -4789,6 +4802,24 @@ fn Vulkan.plan(
     ) else scene.casters(self.order, self.boxes, self.bent, placed: self.places[0])
     if scene.shadow_turns() > 1
         self.cast_now = casters
+    # A lamp's squares of the shadow map are kept while nothing changes within
+    # its reach (std.gfx3d.58), and a lamp that still casts keeps its own.
+    self.lamps_now = scene.lamps_in_order()
+    mut lamps_held := List[bool]()
+    if scene.light.shadows and self.keeps_lamps
+        self.lamps_now = self.lamp_keep[0].settled(self.lamps_now, scene.lamp_shadows())
+        lamps_held = scene.held_lamps(
+            mut self.lamp_keep[0],
+            self.places[0],
+            self.order,
+            self.lamps_now,
+            self.loaded.len() * 65536 + self.textures.len(),
+            drew: self.shade != none,
+        )
+    else
+        # What moves now is not followed.
+        self.lamp_keep[0].forget()
+        self.lamp_keep[0].faces = [63 for _ in 0..scene.lamp_shadows()]
     # The particles, and where they and the soft edges go among the
     # see-through items (std.gfx3d.152).
     self.hold_sparks(scene)?
@@ -4800,6 +4831,8 @@ fn Vulkan.plan(
         self.jointed,
         casters,
         ordered: self.lamps_now,
+        lamps_held: lamps_held,
+        faces: if self.culls_squares then self.lamp_keep[0].faces else none,
         rects: if self.culls_squares then scene.square_rects(lm, squares) else List[float](),
         cuts: scene.cuts(self.seen, self.swarm, tall),
     )
@@ -6718,9 +6751,10 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
     size := gfx3d.SHADOW_SIZE
     clears := rec(16)
     f32_at(clears, 0, 1.0)
-    # With squares held (std.gfx3d.104) the map is kept, and each square that
-    # is drawn is emptied first: aspect depth (2), the depth 1, one layer.
+    # With squares held (std.gfx3d.104, .58) the map is kept, and each square
+    # that is drawn is emptied first: aspect depth (2), the depth 1, one layer.
     kept := self.square_keep.draw.any(|drawn| not drawn)
+        or self.lamp_keep[0].faces.any(|sides| sides != 63)
     wipe := rec(24)
     u32_at(wipe, 0, 2)
     f32_at(wipe, 8, 1.0)
@@ -6773,6 +6807,10 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
                     and part.step < self.square_keep.draw.len()
                     and not self.square_keep.draw[part.step]
                     continue
+                if part.lamp >= 0
+                    and part.lamp < self.lamp_keep[0].faces.len()
+                    and ((self.lamp_keep[0].faces[part.lamp] >> part.face) & 1) == 0
+                    continue
                 u32_at(wiped, 0, part.x)
                 u32_at(wiped, 4, part.y)
                 u32_at(wiped, 8, part.side)
@@ -6813,7 +6851,7 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
                 # Asked before anything is bound: what a square draws nothing
                 # of binds nothing.
                 many := run.in_square(part.step)
-                if many == 0
+                if many == 0 or run.beside(part)
                     continue
                 wanted_streams := if run.bends then 6 else 5
                 if item_mesh != on_mesh or wanted_streams != streams
@@ -7769,7 +7807,6 @@ pub fn Vulkan.draw(
     self.slow_cast = scene.lamp_shadows()
     c2 := time.mono_ns()
     self.mark()
-    self.lamps_now = scene.lamps_in_order()
     self.walls_now = scene.walls_in(textures)
     self.uses_now = scene.item_uses()
     self.mark()
@@ -7851,6 +7888,7 @@ pub fn Vulkan.draw(
         if scene.light.shadows
             drawn := [mesh.count for mesh in self.loaded]
             io.eprint("std.gfx3d {scene.square_tally(self.planned[0], squares.len(), drawn)}, drawn this frame {self.square_keep.draw}")
+            io.eprint("std.gfx3d {scene.lamp_tally(self.planned[0], self.lamp_keep[0].faces, drawn)} {self.lamp_keep[0].why}")
         io.eprint("std.gfx3d clocks, ms: sizing and loading {ms(start, c0)}, passes {ms(c0, c1)}, places and light {ms(c1, c2)}, plan {ms(c2, c3)}, lamps and shadow map {ms(c3, c4)}, recording {ms(c4, prepared)}, handed over until done {ms(prepared, c5)}, reading the clocks {ms(c5, copying)}, gpu {times.gpu_ms else 0.0:.2} of it the shadow map {times.shadows_ms else 0.0:.2}")
     unsafe
         # In one call: a loop of pointer writes took 16 ms for 1280 by 800.
@@ -9319,6 +9357,7 @@ fn Vulkan.step_aside(mut self)
     self.on_side = not self.on_side
     self.places.swap(0, 1)
     self.planned.swap(0, 1)
+    self.lamp_keep.swap(0, 1)
     self.hider.swap(0, 1)
 
 ## Draws `scene`, a side of a live environment `size` pixels wide, into the
@@ -11222,7 +11261,6 @@ pub fn Vulkan.present(
     self.slow_squares = squares.len()
     self.slow_cast = scene.lamp_shadows()
     self.mark()
-    self.lamps_now = scene.lamps_in_order()
     self.walls_now = scene.walls_in(textures)
     self.uses_now = scene.item_uses()
     self.mark()

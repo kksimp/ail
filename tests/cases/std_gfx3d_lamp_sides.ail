@@ -1,0 +1,139 @@
+## The sides of a lamp's six squares of the shadow map that draw an item
+## (std.gfx3d.58): `Places.lamp_faces` never leaves out a side that a place of
+## the item's box lies in, and the draws of `Scene.plan_kept` with `faces` give
+## each side the items that reach into it and no others.
+use std.gfx3d
+
+## Numbers from 0 to 1, the same in every run.
+struct Dice
+    seed int
+
+fn Dice.roll(mut self) float
+    self.seed = (self.seed * 1103515245 + 12345) % 2147483648
+    (self.seed / 256 % 100000).to_float() / 100000.0
+
+fn Dice.between(mut self, a float, b float) float
+    a + (b - a) * self.roll()
+
+fn main()
+    mut dice := Dice(seed: 11)
+    low, high := gfx3d.box(1.0, 1.0, 1.0).bounds()
+    at := gfx3d.v3(3.0, 2.0, -1.0)
+    mut items := List[gfx3d.Instance]()
+    for n in 0..2000
+        mut item := gfx3d.Instance(
+            # 1 is a second mesh of the same size.
+            mesh: n % 2,
+            at: gfx3d.v3(
+                dice.between(-6.0, 12.0),
+                dice.between(-7.0, 11.0),
+                dice.between(-10.0, 8.0),
+            ),
+            color: 0x808080,
+            turn: dice.between(0.0, 6.28),
+            pitch: dice.between(-1.5, 1.5),
+            roll: dice.between(-1.5, 1.5),
+        )
+        # Long, flat and small ones.
+        size := dice.between(0.05, 1.5)
+        item.scale = gfx3d.v3(dice.between(0.1, 4.0) * size, dice.between(0.1, 1.0) * size, size)
+        items.push(item)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 3.0, 9.0), at, 60.0, 1.5)
+    mut scene := gfx3d.scene(cam, items, 0)
+    mut placed := gfx3d.Places()
+    scene.place(mut placed, [(low, high), (low, high)], [false, false])
+
+    # Places all over each box, its corners too: each lies on one side.
+    mut missed := 0
+    mut named := 0
+    mut touched := 0
+    mut ball := 0
+    for n in 0..items.len()
+        faces := placed.lamp_faces(n, at)
+        box := placed.box(n)
+        mut found := 0
+        for k in 0..200
+            mut a := (k % 3 - 1).to_float()
+            mut b := (k / 3 % 3 - 1).to_float()
+            mut c := (k / 9 - 1).to_float()
+            if k >= 27
+                a = dice.between(-1.0, 1.0)
+                b = dice.between(-1.0, 1.0)
+                c = dice.between(-1.0, 1.0)
+            p := box.mid.plus(box.hx.times(a)).plus(box.hy.times(b)).plus(box.hz.times(c))
+            side, _, _ := gfx3d.cube_side(p.minus(at))
+            found = found | (1 << side)
+        if (found & faces) != found
+            missed += 1
+        around := box.hx.length() + box.hy.length() + box.hz.length()
+        d := box.mid.minus(at)
+        for side in 0..6
+            named += (faces >> side) & 1
+            touched += (found >> side) & 1
+            ball += (gfx3d.lamp_sides(d.x, d.y, d.z, around) >> side) & 1
+    print("boxes with a side left out: {missed} of {items.len()}")
+    print("sides named are few more than touched: {named >= touched and named * 100 < touched * 103}, by the ball {ball > named * 5 / 4}")
+    # A box along +x reaches into that side alone, one around the lamp into all.
+    mut two := [
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(8.0, 2.0, -1.0), color: 0),
+        gfx3d.Instance(mesh: 0, at: at, color: 0),
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(3.0, -4.0, 4.9), color: 0),
+    ]
+    mut few := gfx3d.Places()
+    gfx3d.scene(cam, two, 0).place(mut few, [(low, high)], [false])
+    print("faces: {[few.lamp_faces(n, at) for n in 0..3]}")
+
+    # The draws: two lamps, the second of which needs only sides 0 and 3.
+    scene.light.shadows = true
+    scene.light.points = [
+        gfx3d.PointLight(at: at, color: 0xffffff, reach: 6.0),
+        gfx3d.PointLight(at: gfx3d.v3(-3.0, 1.0, 4.0), color: 0xffffff, reach: 5.0),
+    ]
+    scene.light.lamp_shadows = 2
+    lamps := scene.light.points
+    order := [n for n in 0..items.len()]
+    for faces in [[63, 63], [63, 9], [0, 32]]
+        plan := scene.plan_kept(
+            mut placed,
+            order,
+            order,
+            [0, 0],
+            order,
+            ordered: lamps,
+            lamps_held: [sides == 0 for sides in faces],
+            faces: faces,
+        )
+        whole := scene.plan_kept(mut placed, order, order, [0, 0], order, ordered: lamps)
+        mut right := true
+        mut drawn := 0
+        mut before := 0
+        squares := [gfx3d.ShadowStep(matrix: gfx3d.identity(), x: 0, y: 0, side: 1024)]
+        for part in gfx3d.map_parts(scene, squares, plan, lamps: lamps)
+            if part.lamp < 0 or ((faces[part.lamp] >> part.face) & 1) == 0
+                continue
+            # The draws' items by their records: one record a pair of an item
+            # and the sides that draw it.
+            mut count := 0
+            for run in plan.lamps[part.lamp]
+                if not run.beside(part)
+                    count += run.count
+            mut want := 0
+            for run in whole.lamps[part.lamp]
+                before += run.count
+            for n in order
+                lamp := lamps[part.lamp]
+                box := placed.box(n)
+                if box.mid.minus(lamp.at).length()
+                    <= lamp.reach + box.hx.length() + box.hy.length() + box.hz.length()
+                    and ((placed.lamp_faces(n, lamp.at) >> part.face) & 1) == 1
+                    want += 1
+            drawn += count
+            if count != want
+                right = false
+        print("sides {faces}: every side draws what reaches into it {right}, under half of before {drawn * 2 < before}")
+        if faces[1] == 9
+            # The line AIL_3D_CLOCKS prints of the lamps.
+            tally := scene.lamp_tally(plan, faces, [12, 12])
+            print("tally: {tally.starts_with("lamp squares, 0: 6 sides 12 draws ")} {tally.contains(", 1: 2 sides 4 draws ")}")
+    # Without `faces` every side draws every draw, as before.
+    print("without: {scene.plan_kept(mut placed, order, order, [0, 0], order, ordered: lamps).lamps.all(|runs| runs.all(|run| run.faces == 63))}")

@@ -762,8 +762,15 @@ other squares are kept.
 Where the camera is and what it sees play no part: `keep.settled(lamps,
 casting)` puts each lamp that still casts where it was among the casting ones,
 whichever is nearest now. `Scene.plan_kept` with `lamps_held` gives a held
-lamp no draws. Metal does this; `AIL_3D_LAMP_KEEP=0` draws every lamp's
-squares every frame. *(ADR 1725)*
+lamp no draws. Metal and Vulkan do this; `AIL_3D_LAMP_KEEP=0` draws every
+lamp's squares every frame.
+A side of a lamp draws only the items whose box may reach into it:
+`placed.lamp_faces(n, at)` gives those sides of a lamp at `at` for item `n` as
+bits, never fewer than the box touches. With `faces`, the sides to draw of
+each lamp, `Scene.plan_kept` makes the draws so: `Run.faces` holds the sides
+that draw a run, and alike items that reach into different sides are a run for
+each side. `AIL_3D_SQUARE_CULL=0` (std.gfx3d.96) draws every one of a lamp's
+items into all six. Neither changes a pixel. *(ADR 1725, ADR 1914)*
 
 **std.gfx3d.59** — `PointLight.halo`, 0 by default, makes the air around a lamp
 glow, for each of the first `MAX_POINT_LIGHTS` lamps and a camera with an eye.
