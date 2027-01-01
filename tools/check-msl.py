@@ -17,6 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 STUB = r"""
 #pragma clang diagnostic ignored "-Wunknown-attributes"
 typedef unsigned int uint;
+typedef unsigned short ushort;
 #define VECTOR(T, N) typedef T T##N __attribute__((ext_vector_type(N)))
 VECTOR(float, 2); VECTOR(float, 3); VECTOR(float, 4);
 VECTOR(uint, 2); VECTOR(uint, 4); VECTOR(int, 2); VECTOR(int, 3); VECTOR(int, 4);
@@ -242,7 +243,7 @@ def effects_told():
     # An effect in the upper word is found there, and not in the lower.
     up = [text.replace("EXTRA_SNOW := 1073741824", f"EXTRA_SNOW := {1 << 62}") for text in files]
     up[1] = up[1].replace('    "snow",\n', '    "none",\n').replace(
-        '    "cards seen edge-on",\n', '    "cards seen edge-on",\n' + '    "none",\n' * 30 + '    "snow",\n'
+        '    "soft shadows",\n', '    "soft shadows",\n' + '    "none",\n' * 29 + '    "snow",\n'
     )
     right = up[2].replace("fx_set & 1073741824", "fx_more & 1073741824")
     with contextlib.redirect_stdout(io.StringIO()):

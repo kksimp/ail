@@ -1,0 +1,78 @@
+## A mesh of at most 65,535 vertices has 16-bit indices and a larger one 32-bit ones (std.gfx3d.157). The picture is
+## the same on both sides of the line: with triangles at the first and the last vertex, after a mesh grows past it and
+## shrinks again, prepared or not, and among cut-outs whose depth goes first, whose triangles are kept a second time.
+use std.env
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## A mesh of `n` vertices: a triangle left of the middle on the first three, one right of it on the last three, and
+## nothing between.
+fn pair(n int) gfx3d.Mesh
+    mut at := [0.0 for _ in 0..n * 3]
+    mut up := [0.0 for _ in 0..n * 3]
+    for v in 0..n
+        up[v * 3 + 2] = 1.0
+    for side, first in [(-1.0, 0), (1.0, n - 3)]
+        for k, corner in [(side - 0.5, -0.5), (side + 0.5, -0.5), (side, 0.5)].enumerate()
+            at[(first + k) * 3] = corner.0
+            at[(first + k) * 3 + 1] = corner.1
+    gfx3d.Mesh(positions: at, normals: up, indices: [0, 1, 2, n - 3, n - 2, n - 1])
+
+fn scene_of(mesh int, many bool, picture int) gfx3d.Scene
+    mut items := [gfx3d.Instance(mesh: mesh, at: gfx3d.v3(0.0, 0.0, 0.0), color: 0xffffff)]
+    if many
+        # Twenty cut-outs behind one another: the nearest is the first, white.
+        items.clear()
+        for k in 0..20
+            items.push(gfx3d.Instance(
+                    mesh: mesh,
+                    at: gfx3d.v3(0.0, 0.0, 0.0 - k.to_float() * 0.01),
+                    color: if k == 0 then 0xffffff else 0x404040,
+                    texture: picture,
+                    cutoff: 0.5,
+                    # A material, so that the lamps' shaders draw.
+                    rough: 0.9,
+                ))
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0),
+        items,
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 1.0, diffuse: 0.0)
+    scene
+
+## Whether the left and the right triangle are in the picture, and nothing between them.
+fn both(shot image.Image) bool
+    lit := |x int| (shot.pixel(x, 34) >> 24) & 255
+    lit(21) > 40 and lit(42) > 40 and lit(32) == 0
+
+fn run(mut r render.Renderer, many bool) List[bool] ! render.RenderError
+    white := image.image(1, 1, bytes.from_list([255.to_u8() for _ in 0..4])) else err
+        return render.RenderError(why: err.why)
+    picture := r.add_texture(white)
+    mut seen := List[bool]()
+    # Below the line, on it, past it, and below it again, in one place.
+    held := r.add_mesh(pair(65535))
+    for n in [65535, 65536, 70000, 6, 65535]
+        r.update_mesh(held, pair(n))?
+        seen.push(both(r.render(scene_of(held, many, picture), 64, 64)?))
+    for n in [65535, 65536]
+        made := r.add_mesh(gfx3d.prepared(pair(n), reversed: true))
+        seen.push(both(r.render(scene_of(made, many, picture), 64, 64)?))
+    seen
+
+fn main() ! render.RenderError
+    for n in [65535, 65536]
+        form := gfx3d.mesh_shape(pair(n))
+        print("{n} vertices: short {form.short}, index bytes {form.bytes - form.starts[4]}")
+    mut soft := render.software()
+    print("software: {run(mut soft, false)?.all(|ok| ok)}")
+    for first in ["0", "1"]
+        env.set("AIL_3D_CUT_DEPTH", first)
+        mut gpu := render.open_gpu() else
+            print("gpu: true")
+            print("cut-outs: true")
+            continue
+        print("gpu: {run(mut gpu, false)?}")
+        print("cut-outs: {run(mut gpu, true)?}")

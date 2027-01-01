@@ -1,0 +1,76 @@
+## `Light.shadow_soft` widens the edge of a shadow with the distance from what casts it (std.gfx3d.159): a thin
+## roof high over the ground has a soft edge under it, and the foot of a block standing on the ground a sharp one.
+## The CPU's renderer and a GPU's agree.
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+## The edge of a shadow `high` above the ground, seen from straight above: the sun falls straight down, so the
+## edge lies under the caster's, at x = 0.
+fn scene_of(soft float, high float) gfx3d.Scene
+    items := [
+        gfx3d.Instance(mesh: 0, at: gfx3d.v3(0.0, -0.5, 0.0), color: 0xffffff),
+        # Seen by the sun and not by the camera, which looks from beside it.
+        gfx3d.Instance(mesh: 1, at: gfx3d.v3(-2.0, high, 0.0), color: 0xffffff),
+    ]
+    mut scene := gfx3d.scene(
+        gfx3d.camera(gfx3d.v3(8.0, 20.0, 0.0), gfx3d.v3(0.0, 0.0, 0.0), 3.0, 1.0),
+        items,
+        0x000000,
+    )
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.2, diffuse: 0.8)
+    scene.light.shadows = true
+    scene.light.shadow_reach = 10.0
+    scene.light.shadow_soft = soft
+    scene
+
+## How many pixels of the middle column are neither lit nor shaded.
+fn between(shot image.Image) int
+    mut n := 0
+    for y in 0..shot.height
+        v := (shot.pixel(shot.width / 2, y) >> 24) & 255
+        if v > 60 and v < 245
+            n += 1
+    n
+
+fn main() ! render.RenderError
+    meshes := [gfx3d.box(40.0, 1.0, 40.0), gfx3d.box(4.0, 0.2, 4.0)]
+    mut soft := render.software()
+    for mesh in meshes
+        _ := soft.add_mesh(mesh)
+    mut carded := true
+    mut gpu := render.open_gpu() else
+        carded = false
+        render.software()
+    for mesh in meshes
+        _ := gpu.add_mesh(mesh)
+    print("softened: {scene_of(0.04, 6.0).light.softened()}, {scene_of(0.0, 6.0).light.softened()}")
+    mut widths := List[int]()
+    mut same := true
+    for width, high in [(0.0, 6.0), (0.04, 6.0), (0.04, 0.2)]
+        shot := soft.render(scene_of(width, high), 128, 128)?
+        widths.push(between(shot))
+        if carded
+            # Twice: a set of pipelines still being made is stood in for.
+            _ := gpu.render(scene_of(width, high), 128, 128)?
+            theirs := gpu.render(scene_of(width, high), 128, 128)?
+            mut far := 0
+            mut most := 0
+            mut top := 128
+            mut bottom := -1
+            for y in 0..128
+                for x in 0..128
+                    a := (shot.pixel(x, y) >> 24) & 255
+                    b := (theirs.pixel(x, y) >> 24) & 255
+                    if (a - b).abs() > 3
+                        far += 1
+                        most = most.max((a - b).abs())
+                        top = top.min(y)
+                        bottom = bottom.max(y)
+            # A hard edge may fall a row apart.
+            if far > 150
+                print("  {far} pixels differ for {width} at {high}")
+                print("  in rows {top} to {bottom}, by at most {most} of 255")
+                same = false
+    print("hard {widths[0] < 4}, soft under a high roof {widths[1] > widths[0] + 8}, sharp at the foot {widths[2] < 6}")
+    print("gpu as the software: {same}")

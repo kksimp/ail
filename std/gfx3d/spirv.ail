@@ -887,6 +887,10 @@ fn mesh_fragment(
             lamps.grainc = [m.id() for _ in 0..GRAIN_BITS.len()]
         lamps.foggy = (extras & gfx3d.EXTRA_FOG) != 0
         lamps.steps = (extras & gfx3d.EXTRA_STEPS) != 0
+        # Soft edges (std.gfx3d.159) need the pixel's place.
+        if shadows and not veiled and (extras & gfx3d.EXTRA_SOFT) != 0
+            lamps.softf = [m.id() for _ in 0..SOFT_BITS.len()]
+            lamps.softi = [m.id() for _ in 0..SOFT_INTS.len()]
         lamps.material = (extras & gfx3d.EXTRA_MATERIAL) != 0
         # A veil is water already.
         lamps.puddles = (extras & gfx3d.EXTRA_PUDDLES) != 0
@@ -1012,8 +1016,10 @@ fn mesh_fragment(
         least: m.id(),
     )
     # Where nothing else declares the pixel's place, dithering does.
-    grained := lamps.grainc.len() > 0 and not lamps.framed and not cutting
-    if veiled or lamps.framed or cutting or grained
+    softened := lamps.softf.len() > 0
+    lamps.pixel = coord
+    grained := lamps.grainc.len() > 0 and not lamps.framed and not cutting and not softened
+    if veiled or lamps.framed or cutting or grained or softened
         entry_args.push(coord)
     m.op(15, entry_args)
     # OpExecutionMode OriginUpperLeft.
@@ -1059,7 +1065,7 @@ fn mesh_fragment(
         m.op(72, [lamps.frame_t, 9, 35, 1408])
     if lamps.puddles
         m.op(72, [lamps.frame_t, 9, 35, 1664])
-    if cutting and not lamps.framed
+    if (cutting or softened) and not lamps.framed
         m.op(71, [coord, 11, 15])
     if lamps.framed
         # The frame before at set 1, binding 8, its depths at binding 7,
@@ -1230,7 +1236,7 @@ fn mesh_fragment(
         declare_fades(mut m, b, fades)
         if not lamps.framed
             m.op(59, [flat_v4, coord, 1])
-    if grained
+    if (grained or softened) and not lamps.framed and not cutting
         m.op(59, [flat_v4, coord, 1])
     if lamps.glassy
         m.op(59, [sampled_ptr, glass, 0])
@@ -4490,6 +4496,11 @@ struct Lamps
     curvec List[int]
     ## The numbers of `GRAIN_BITS`, in a shader that dithers (std.gfx3d.101).
     grainc List[int]
+    ## With soft edges (std.gfx3d.159): the numbers of `SOFT_BITS` and
+    ## `SOFT_INTS`, and the variable of the pixel's place.
+    softf List[int] = []
+    softi List[int] = []
+    pixel int = 0
     ## The squares of the shadow map (std.gfx3d.43): their type, its length,
     ## the block's member, the whole numbers 0 to 11, and 8.0 and 7.0.
     slots_t int
@@ -5449,6 +5460,10 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         m.op(43, [b.float_t, l.curvec[k], CURVE_BITS[k]])
     for k in 0..l.grainc.len()
         m.op(43, [b.float_t, l.grainc[k], GRAIN_BITS[k]])
+    for k in 0..l.softf.len()
+        m.op(43, [b.float_t, l.softf[k], SOFT_BITS[k]])
+    for k in 0..l.softi.len()
+        m.op(43, [b.int_t, l.softi[k], SOFT_INTS[k]])
 
 ## Stores in `l.cast` the share of each of the first four lamps' light that
 ## reaches the fragment (std.gfx3d.58), 1 for a lamp that casts no shadow: as
@@ -9163,6 +9178,7 @@ fn stepped_at(mut m Module, b Base, d Depth, l Lamps, glsl int, s int, lambert i
         here.push(emit(mut m, 81, b.float_t, [depth, 0]))
         here.push(emit(mut m, 81, b.float_t, [depth, 1]))
         here.push(emit(mut m, 81, b.float_t, [depth, 2]))
+        here.push(emit(mut m, 81, b.float_t, [depth, 3]))
         if back == 0
             chosen = here
             continue
@@ -9175,7 +9191,7 @@ fn stepped_at(mut m Module, b Base, d Depth, l Lamps, glsl int, s int, lambert i
             emit(mut m, 167, d.bool_t, [right, left]),
             emit(mut m, 167, d.bool_t, [below, above]),
         ])
-        chosen = [emit(mut m, 169, b.float_t, [inside, here[k], chosen[k]]) for k in 0..9]
+        chosen = [emit(mut m, 169, b.float_t, [inside, here[k], chosen[k]]) for k in 0..10]
     # OpConvertFToS 110.
     at := [emit(mut m, 110, b.int_t, [chosen[k]]) for k in 0..6]
     deep := emit(mut m, 129, b.float_t, [emit(mut m, 133, b.float_t, [sz, chosen[6]]), chosen[7]])
@@ -9194,7 +9210,233 @@ fn stepped_at(mut m Module, b Base, d Depth, l Lamps, glsl int, s int, lambert i
             b.one,
             b.zero,
         ])
-    shadow_taps(mut m, b, d, glsl, chosen[0], chosen[1], at, [at[2], at[3], at[4], at[5]], edge)
+    hard := shadow_taps(
+        mut m,
+        b,
+        d,
+        glsl,
+        chosen[0],
+        chosen[1],
+        at,
+        [at[2], at[3], at[4], at[5]],
+        edge,
+    )
+    if l.softf.len() == 0
+        return hard
+    off := emit(mut m, 133, b.float_t, [less, chosen[8]])
+    softened(mut m, b, d, l, glsl, chosen[0], chosen[1], at, z, off, chosen[9], hard)
+
+## The constants of `softened`: as floats 1.0 (the count's unit), 1.5, 16.0,
+## 4.0, 24.5, 0.5, 5.0, 0.4 and 25.0, then the five offsets of a row of
+## samples, -2.0 to 2.0, and 1 / 16 for the turn's share.
+SOFT_BITS := [
+    0x3F800000, 0x3FC00000, 0x41800000, 0x40800000, 0x41C40000, 0x3F000000, 0x40A00000, 0x3ECCCCCD,
+    0x41C80000, 0xC0000000, 0xBF800000, 0x00000000, 0x3F800000, 0x40000000, 0x3D800000,
+]
+
+## And as integers: -16, -8, 0, 8, 16, then 1, 2 and 3.
+SOFT_INTS := [0xFFFFFFF0, 0xFFFFFFF8, 0, 8, 16, 1, 2, 3]
+
+## `soft.ail`'s `softened` (std.gfx3d.159): `tx`, `ty` are the place in texels
+## of the map, `at` as for `visible`, `z` the place's depth and `off` how far
+## behind it the hard lookup takes a caster to be; `spread` is the slot's
+## fourth number and `hard` what the hard lookup found.
+fn softened(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    tx int,
+    ty int,
+    at List[int],
+    z int,
+    off int,
+    spread int,
+    hard int,
+) int
+    f := l.softf
+    n := l.softi
+    float_t := b.float_t
+    # OpFMul 133, OpFSub 131, OpFAdd 129, OpFDiv 136.
+    behind := emit(mut m, 131, float_t, [z, emit(mut m, 133, float_t, [off, f[3]])])
+    # OpFOrdGreaterThan 186: does this slot soften at all?
+    asked := emit(mut m, 186, d.bool_t, [spread, b.zero])
+    before, _, done := begin_if(mut m, asked)
+    mut count := b.zero
+    mut sum := b.zero
+    for j in 0..gfx3d.SOFT_SIDE
+        row := emit(mut m, 132, b.int_t, [
+            emit(mut m, 12, b.int_t, [
+                glsl,
+                45,
+                emit(mut m, 128, b.int_t, [at[1], n[j]]),
+                at[3],
+                at[5],
+            ]),
+            d.side,
+        ])
+        for i in 0..gfx3d.SOFT_SIDE
+            col := emit(mut m, 12, b.int_t, [
+                glsl,
+                45,
+                emit(mut m, 128, b.int_t, [at[0], n[i]]),
+                at[2],
+                at[4],
+            ])
+            held := map_texel(mut m, b, d, emit(mut m, 128, b.int_t, [row, col]))
+            # OpFOrdLessThan 184, OpSelect 169.
+            casts := emit(mut m, 184, d.bool_t, [held, behind])
+            count = emit(mut m, 129, float_t, [count, emit(
+                mut m,
+                169,
+                float_t,
+                [casts, f[0], b.zero],
+            )])
+            sum = emit(mut m, 129, float_t, [sum, emit(mut m, 169, float_t, [casts, held, b.zero])])
+    # FMax is 40, FMin 37. Nothing found: a width of nothing.
+    mean := emit(mut m, 136, float_t, [sum, emit(mut m, 12, float_t, [glsl, 40, count, f[0]])])
+    gap := emit(mut m, 133, float_t, [emit(mut m, 131, float_t, [z, mean]), spread])
+    found := emit(mut m, 186, d.bool_t, [count, f[5]])
+    wide := emit(mut m, 169, float_t, [
+        found,
+        emit(mut m, 12, float_t, [glsl, 37, gap, f[2]]),
+        b.zero,
+    ])
+    widens := emit(mut m, 186, d.bool_t, [wide, f[1]])
+    every := emit(mut m, 186, d.bool_t, [count, f[4]])
+    # OpLogicalAnd 167, OpLogicalNot 168.
+    part := emit(mut m, 167, d.bool_t, [widens, emit(mut m, 168, d.bool_t, [every])])
+    ahead, spread_out, met := begin_if(mut m, part)
+    seen := soft_places(mut m, b, d, l, glsl, tx, ty, at, z, off, wide)
+    mut share := end_if(mut m, float_t, ahead, spread_out, met, seen, hard)
+    # All of what was looked at casts, and the edge is wide: no light.
+    share = emit(mut m, 169, float_t, [emit(mut m, 167, d.bool_t, [widens, every]), b.zero, share])
+    # The work ended in the block the inner `if` met in.
+    end_if(mut m, float_t, before, met, done, share, hard)
+
+## Texel `n` of the map.
+fn map_texel(mut m Module, b Base, d Depth, n int) int
+    emit(mut m, 61, b.float_t, [emit(mut m, 65, d.float_ptr, [d.buffer, b.c0, n])])
+
+## The share of the 5 by 5 places over an edge `wide` texels each way that see
+## the sun, each place of the 2 by 2 texels around it.
+fn soft_places(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    tx int,
+    ty int,
+    at List[int],
+    z int,
+    off int,
+    wide int,
+) int
+    f := l.softf
+    n := l.softi
+    float_t := b.float_t
+    less := emit(mut m, 133, float_t, [off, emit(mut m, 12, float_t, [
+        glsl,
+        40,
+        emit(mut m, 133, float_t, [wide, f[5]]),
+        f[0],
+    ])])
+    near := emit(mut m, 131, float_t, [z, less])
+    # The pixel's turn among 16, as `gfx3d.shaft_start`. OpConvertFToS 110,
+    # OpBitwiseXor 198, OpBitwiseAnd 199, OpBitwiseOr 197,
+    # OpShiftLeftLogical 196, OpShiftRightArithmetic 195.
+    spot := emit(mut m, 61, b.v4, [l.pixel])
+    cx := emit(mut m, 110, b.int_t, [emit(mut m, 81, float_t, [spot, 0])])
+    cy := emit(mut m, 110, b.int_t, [emit(mut m, 81, float_t, [spot, 1])])
+    mix := emit(mut m, 198, b.int_t, [cx, cy])
+    low := emit(mut m, 196, b.int_t, [emit(mut m, 199, b.int_t, [mix, n[5]]), n[7]])
+    next := emit(mut m, 196, b.int_t, [emit(mut m, 199, b.int_t, [cy, n[5]]), n[6]])
+    third := emit(mut m, 199, b.int_t, [mix, n[6]])
+    last := emit(mut m, 195, b.int_t, [emit(mut m, 199, b.int_t, [cy, n[6]]), n[5]])
+    turn := emit(mut m, 197, b.int_t, [
+        emit(mut m, 197, b.int_t, [low, next]),
+        emit(mut m, 197, b.int_t, [third, last]),
+    ])
+    # OpConvertSToF 111.
+    start := emit(mut m, 133, float_t, [
+        emit(mut m, 129, float_t, [emit(mut m, 111, float_t, [turn]), f[5]]),
+        f[14],
+    ])
+    # Fract is 10.
+    jx := emit(mut m, 131, float_t, [start, f[5]])
+    jy := emit(mut m, 131, float_t, [
+        emit(mut m, 12, float_t, [glsl, 10, emit(mut m, 133, float_t, [start, f[6]])]),
+        f[5],
+    ])
+    apart := emit(mut m, 133, float_t, [wide, f[7]])
+    mut seen := b.zero
+    for j in 0..gfx3d.SOFT_SIDE
+        row_at := emit(mut m, 129, float_t, [ty, emit(mut m, 133, float_t, [
+            emit(mut m, 129, float_t, [f[9 + j], jy]),
+            apart,
+        ])])
+        py := emit(mut m, 12, float_t, [
+            glsl,
+            40,
+            emit(mut m, 131, float_t, [row_at, f[5]]),
+            b.zero,
+        ])
+        v := emit(mut m, 110, b.int_t, [py])
+        fy := emit(mut m, 131, float_t, [py, emit(mut m, 111, float_t, [v])])
+        upper := emit(mut m, 132, b.int_t, [
+            emit(mut m, 12, b.int_t, [glsl, 45, v, at[3], at[5]]),
+            d.side,
+        ])
+        lower := emit(mut m, 132, b.int_t, [
+            emit(mut m, 12, b.int_t, [glsl, 45, emit(mut m, 128, b.int_t, [v, n[5]]), at[3], at[5]]),
+            d.side,
+        ])
+        for i in 0..gfx3d.SOFT_SIDE
+            col_at := emit(mut m, 129, float_t, [tx, emit(mut m, 133, float_t, [
+                emit(mut m, 129, float_t, [f[9 + i], jx]),
+                apart,
+            ])])
+            px := emit(mut m, 12, float_t, [
+                glsl,
+                40,
+                emit(mut m, 131, float_t, [col_at, f[5]]),
+                b.zero,
+            ])
+            u := emit(mut m, 110, b.int_t, [px])
+            fx := emit(mut m, 131, float_t, [px, emit(mut m, 111, float_t, [u])])
+            a := emit(mut m, 12, b.int_t, [glsl, 45, u, at[2], at[4]])
+            c := emit(mut m, 12, b.int_t, [
+                glsl,
+                45,
+                emit(mut m, 128, b.int_t, [u, n[5]]),
+                at[2],
+                at[4],
+            ])
+            # Of the texels of a row, `1 - fx` of the first and `fx` of the next.
+            left := emit(mut m, 131, float_t, [f[0], fx])
+            mut rows := List[int]()
+            for row in [upper, lower]
+                one := map_texel(mut m, b, d, emit(mut m, 128, b.int_t, [row, a]))
+                two := map_texel(mut m, b, d, emit(mut m, 128, b.int_t, [row, c]))
+                # OpFOrdLessThanEqual 188.
+                first := emit(mut m, 169, float_t, [
+                    emit(mut m, 188, d.bool_t, [near, one]),
+                    left,
+                    b.zero,
+                ])
+                second := emit(mut m, 169, float_t, [
+                    emit(mut m, 188, d.bool_t, [near, two]),
+                    fx,
+                    b.zero,
+                ])
+                rows.push(emit(mut m, 129, float_t, [first, second]))
+            seen = emit(mut m, 129, float_t, [seen, emit(mut m, 129, float_t, [
+                emit(mut m, 133, float_t, [rows[0], emit(mut m, 131, float_t, [f[0], fy])]),
+                emit(mut m, 133, float_t, [rows[1], fy]),
+            ])])
+    emit(mut m, 136, float_t, [seen, f[8]])
 
 ## The overlay's vertex shader: one triangle that covers the whole picture.
 pub fn overlay_vertex_words() List[int]
@@ -9546,6 +9788,138 @@ pub fn particle_fragment_words() List[int]
     g := emit(mut m, 81, float_t, [seen, 1])
     b := emit(mut m, 81, float_t, [seen, 2])
     m.op(62, [out_c, emit(mut m, 80, v4, [r, g, b, emit(mut m, 81, float_t, [c, 3])])])
+    m.op(253, [])
+    m.op(56, [])
+    finish(m)
+
+## The soft particles' fragment shader (std.gfx3d.156): that of the particles,
+## its alpha times `gfx3d.soft_share` of the solid items' depth at the pixel
+## (set 1); the 4 floats of push constants from 96 are the softness, the depth
+## curve's two numbers and 0.
+pub fn particle_soft_fragment_words() List[int]
+    mut m := Module(words: [], next: 1)
+    entry := m.id()
+    in_uv := m.id()
+    in_color := m.id()
+    in_fog := m.id()
+    out_c := m.id()
+    void_t := m.id()
+    fn_t := m.id()
+    float_t := m.id()
+    v2 := m.id()
+    v3 := m.id()
+    v4 := m.id()
+    image_t := m.id()
+    sampled_t := m.id()
+    sampled_ptr := m.id()
+    picture := m.id()
+    in_v2 := m.id()
+    in_v4 := m.id()
+    out_v4 := m.id()
+    int_t := m.id()
+    iv2 := m.id()
+    bool_t := m.id()
+    deep := m.id()
+    spot := m.id()
+    block := m.id()
+    push_ptr := m.id()
+    push := m.id()
+    vec_ptr := m.id()
+    c0 := m.id()
+    zero := m.id()
+    one := m.id()
+    m.op(17, [1])
+    m.op(14, [0, 1])
+    m.op(15, [4, entry, MAIN_A, 0, in_uv, in_color, in_fog, out_c, spot])
+    m.op(16, [entry, 7])
+    m.op(71, [in_uv, 30, 0])
+    m.op(71, [in_color, 30, 1])
+    m.op(71, [in_fog, 30, 2])
+    m.op(71, [in_color, 14])
+    m.op(71, [in_fog, 14])
+    m.op(71, [out_c, 30, 0])
+    m.op(71, [picture, 34, 0])
+    m.op(71, [picture, 33, 0])
+    m.op(71, [deep, 34, 1])
+    m.op(71, [deep, 33, 0])
+    # BuiltIn FragCoord is 15; Block 2, Offset 35.
+    m.op(71, [spot, 11, 15])
+    m.op(71, [block, 2])
+    m.op(72, [block, 0, 35, 96])
+    m.op(19, [void_t])
+    m.op(33, [fn_t, void_t])
+    m.op(22, [float_t, 32])
+    m.op(23, [v2, float_t, 2])
+    m.op(23, [v3, float_t, 3])
+    m.op(23, [v4, float_t, 4])
+    m.op(25, [image_t, float_t, 1, 0, 0, 0, 1, 0])
+    m.op(27, [sampled_t, image_t])
+    m.op(32, [sampled_ptr, 0, sampled_t])
+    m.op(59, [sampled_ptr, picture, 0])
+    m.op(59, [sampled_ptr, deep, 0])
+    m.op(21, [int_t, 32, 1])
+    m.op(23, [iv2, int_t, 2])
+    m.op(20, [bool_t])
+    m.op(30, [block, v4])
+    m.op(32, [push_ptr, 9, block])
+    m.op(59, [push_ptr, push, 9])
+    m.op(32, [vec_ptr, 9, v4])
+    m.op(43, [int_t, c0, 0])
+    m.op(43, [float_t, zero, 0])
+    m.op(43, [float_t, one, 0x3F800000])
+    m.op(32, [in_v2, 1, v2])
+    m.op(32, [in_v4, 1, v4])
+    m.op(32, [out_v4, 3, v4])
+    m.op(59, [in_v2, in_uv, 1])
+    m.op(59, [in_v4, in_color, 1])
+    m.op(59, [in_v4, in_fog, 1])
+    m.op(59, [out_v4, out_c, 3])
+    m.op(59, [in_v4, spot, 1])
+    m.op(54, [void_t, entry, 0, fn_t])
+    m.op(248, [m.id()])
+    uv := emit(mut m, 61, v2, [in_uv])
+    texel := emit(mut m, 87, v4, [emit(mut m, 61, sampled_t, [picture]), uv])
+    color := emit(mut m, 61, v4, [in_color])
+    fog := emit(mut m, 61, v4, [in_fog])
+    # OpFMul 133 of vectors, OpVectorShuffle 79.
+    c := emit(mut m, 133, v4, [texel, color])
+    rgb := emit(mut m, 79, v3, [c, c, 0, 1, 2])
+    kept := emit(mut m, 142, v3, [rgb, emit(mut m, 81, float_t, [fog, 3])])
+    seen := emit(mut m, 129, v3, [kept, emit(mut m, 79, v3, [fog, fog, 0, 1, 2])])
+    r := emit(mut m, 81, float_t, [seen, 0])
+    g := emit(mut m, 81, float_t, [seen, 1])
+    b := emit(mut m, 81, float_t, [seen, 2])
+    # OpConvertFToS 110, OpImage 100, OpImageFetch 95.
+    at := emit(mut m, 61, v4, [spot])
+    x := emit(mut m, 110, int_t, [emit(mut m, 81, float_t, [at, 0])])
+    y := emit(mut m, 110, int_t, [emit(mut m, 81, float_t, [at, 1])])
+    z := emit(mut m, 81, float_t, [at, 2])
+    image := emit(mut m, 100, image_t, [emit(mut m, 61, sampled_t, [deep])])
+    held := emit(mut m, 95, v4, [image, emit(mut m, 80, iv2, [x, y])])
+    back := emit(mut m, 81, float_t, [held, 0])
+    fade := emit(mut m, 61, v4, [emit(mut m, 65, vec_ptr, [push, c0])])
+    soft := emit(mut m, 81, float_t, [fade, 0])
+    near := emit(mut m, 81, float_t, [fade, 1])
+    bend := emit(mut m, 81, float_t, [fade, 2])
+    # a * d / (1 + b * d) of both: OpFMul 133, OpFAdd 129, OpFDiv 136, OpFSub 131.
+    behind := emit(mut m, 136, float_t, [emit(mut m, 133, float_t, [near, back]), emit(
+        mut m,
+        129,
+        float_t,
+        [one, emit(mut m, 133, float_t, [bend, back])],
+    )])
+    own := emit(mut m, 136, float_t, [emit(mut m, 133, float_t, [near, z]), emit(
+        mut m,
+        129,
+        float_t,
+        [one, emit(mut m, 133, float_t, [bend, z])],
+    )])
+    part := emit(mut m, 136, float_t, [emit(mut m, 131, float_t, [behind, own]), soft])
+    # Held to 0 to 1: OpFOrdGreaterThan 186, OpFOrdLessThan 184, OpSelect 169.
+    over := emit(mut m, 169, float_t, [emit(mut m, 186, bool_t, [part, zero]), part, zero])
+    share := emit(mut m, 169, float_t, [emit(mut m, 184, bool_t, [over, one]), over, one])
+    alpha := emit(mut m, 133, float_t, [emit(mut m, 81, float_t, [c, 3]), share])
+    m.op(62, [out_c, emit(mut m, 80, v4, [r, g, b, alpha])])
     m.op(253, [])
     m.op(56, [])
     finish(m)
@@ -12346,6 +12720,8 @@ pub fn look_fragment_words() List[int]
     wr := crease_float(mut m, c, float_bits32(0.2126))
     wg := crease_float(mut m, c, float_bits32(0.7152))
     wb := crease_float(mut m, c, float_bits32(0.0722))
+    least := crease_float(mut m, c, float_bits32(0.0001))
+    toe := crease_float(mut m, c, float_bits32(gfx3d.LOOK_TOE))
     m.op(54, [c.void_t, entry, 0, c.fn_t])
     m.op(248, [m.id()])
     first := crease_row(mut m, c, [c.c0, c.c1], 0)
@@ -12423,6 +12799,42 @@ pub fn look_fragment_words() List[int]
         emit(mut m, 133, c.float_t, [vignette, round]),
         half,
     ])])
+    # With `keep_hue` the three colors are multiplied by one number, which takes
+    # the pixel's brightness along the contrast's line, bent above black
+    # (`gfx3d.look_push`). FMax is 40, Sqrt 31.
+    keeps := emit(mut m, 186, c.bool_t, [emit(mut m, 81, c.float_t, [third, 2]), half])
+    line := emit(mut m, 129, c.float_t, [
+        emit(mut m, 133, c.float_t, [emit(mut m, 131, c.float_t, [grey, half]), contrast]),
+        half,
+    ])
+    over := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        40,
+        emit(mut m, 131, c.float_t, [contrast, c.one]),
+        c.zero,
+    ])
+    under := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        40,
+        emit(mut m, 131, c.float_t, [c.one, grey]),
+        c.zero,
+    ])
+    soft := emit(mut m, 133, c.float_t, [
+        emit(mut m, 133, c.float_t, [emit(mut m, 133, c.float_t, [toe, over]), grey]),
+        under,
+    ])
+    push := emit(mut m, 136, c.float_t, [
+        emit(mut m, 133, c.float_t, [half, emit(mut m, 129, c.float_t, [line, emit(
+            mut m,
+            12,
+            c.float_t,
+            [c.glsl, 31, emit(mut m, 129, c.float_t, [
+                emit(mut m, 133, c.float_t, [line, line]),
+                soft,
+            ])],
+        )])]),
+        emit(mut m, 12, c.float_t, [c.glsl, 40, grey, least]),
+    ])
     mut parts := List[int]()
     for k in 0..3
         plain := emit(mut m, 129, c.float_t, [grey, emit(mut m, 133, c.float_t, [
@@ -12437,9 +12849,14 @@ pub fn look_fragment_words() List[int]
             emit(mut m, 133, c.float_t, [plain, ways[k]]),
             toned,
         ])
-        pushed := emit(mut m, 129, c.float_t, [
+        each := emit(mut m, 129, c.float_t, [
             emit(mut m, 133, c.float_t, [emit(mut m, 131, c.float_t, [colored, half]), contrast]),
             half,
+        ])
+        pushed := emit(mut m, 169, c.float_t, [
+            keeps,
+            emit(mut m, 133, c.float_t, [colored, push]),
+            each,
         ])
         # GLSL.std.450 FClamp is 43.
         parts.push(emit(mut m, 12, c.float_t, [
@@ -12838,11 +13255,16 @@ pub fn smooth_fragment_words() List[int]
     minus := crease_int(mut m, c, 0xFFFFFFFF)
     half := crease_float(mut m, c, 0x3F000000)
     tiny := crease_float(mut m, c, float_bits32(1.0e-6))
+    curves := [[crease_float(mut m, c, float_bits32(k)) for k in row] for row in [
+        [0.0, -0.5, 1.0, -0.5],
+        [1.0, 0.0, -2.5, 1.5],
+        [0.0, 0.5, 2.0, -1.5],
+        [0.0, 0.0, -0.5, 0.5],
+    ]]
     m.op(54, [c.void_t, entry, 0, c.fn_t])
     m.op(248, [m.id()])
     to_before := emit(mut m, 61, c.mat4, [emit(mut m, 65, c.push_mat4, [c.push, c.c0])])
     how := crease_row(mut m, c, [c.c0, c.c1], 4)
-    keep := emit(mut m, 81, c.float_t, [how, 0])
     at := emit(mut m, 61, c.v4, [c.coord])
     cx := emit(mut m, 81, c.float_t, [at, 0])
     cy := emit(mut m, 81, c.float_t, [at, 1])
@@ -12866,6 +13288,7 @@ pub fn smooth_fragment_words() List[int]
     mut fits := emit(mut m, 186, c.bool_t, [qw, tiny])
     # For x and for y: the two texels of the frame before around the place,
     # and how far along; and the texels beside the pixel in this frame.
+    mut places := List[int]()
     mut low := List[int]()
     mut high := List[int]()
     mut along := List[int]()
@@ -12875,6 +13298,7 @@ pub fn smooth_fragment_words() List[int]
         size := emit(mut m, 81, c.float_t, [how, axis + 1])
         last := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [size]), c.c1])
         q := emit(mut m, 136, c.float_t, [emit(mut m, 81, c.float_t, [there, axis]), qw])
+        places.push(q)
         fits = emit(mut m, 167, c.bool_t, [fits, emit(mut m, 190, c.bool_t, [q, c.zero])])
         fits = emit(mut m, 167, c.bool_t, [fits, emit(mut m, 188, c.bool_t, [q, size])])
         # GLSL.std.450 FClamp 43, SClamp 45, Floor 8.
@@ -12931,8 +13355,26 @@ pub fn smooth_fragment_words() List[int]
                 last,
             ]),
         ])
-    rest_x := emit(mut m, 131, c.float_t, [c.one, along[0]])
-    rest_y := emit(mut m, 131, c.float_t, [c.one, along[1]])
+    # Less is kept the further the place moved (gfx3d.smooth_keep). GLSL.std.450
+    # Sqrt 31, FMax 40.
+    dx := emit(mut m, 131, c.float_t, [places[0], cx])
+    dy := emit(mut m, 131, c.float_t, [places[1], cy])
+    moved := emit(mut m, 12, c.float_t, [c.glsl, 31, emit(mut m, 129, c.float_t, [
+        emit(mut m, 133, c.float_t, [dx, dx]),
+        emit(mut m, 133, c.float_t, [dy, dy]),
+    ])])
+    left := emit(mut m, 131, c.float_t, [c.one, emit(mut m, 133, c.float_t, [moved, emit(
+        mut m,
+        81,
+        c.float_t,
+        [how, 3],
+    )])])
+    still := emit(mut m, 133, c.float_t, [emit(mut m, 81, c.float_t, [how, 0]), emit(
+        mut m,
+        12,
+        c.float_t,
+        [c.glsl, 40, left, c.zero],
+    )])
     # Only where the frame before showed this surface there
     # (gfx3d.smooth_same): the distances by that frame's curve, `more`.
     more := crease_row(mut m, c, [c.c0, c.c1], 5)
@@ -12953,6 +13395,22 @@ pub fn smooth_fragment_words() List[int]
     # One of the nine texels about the place: `about` for x and for y. A
     # depth of 1 is no surface, the same only as another such.
     gone := emit(mut m, 190, c.bool_t, [deep, c.one])
+    # None of it close by (gfx3d.smooth_far).
+    beyond := emit(mut m, 81, c.float_t, [more, 2])
+    ramp := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        43,
+        emit(mut m, 131, c.float_t, [emit(mut m, 133, c.float_t, [expected, beyond]), c.one]),
+        c.zero,
+        c.one,
+    ])
+    anywhere := emit(mut m, 166, c.bool_t, [gone, emit(mut m, 188, c.bool_t, [beyond, c.zero])])
+    keep := emit(mut m, 133, c.float_t, [still, emit(
+        mut m,
+        169,
+        c.float_t,
+        [anywhere, c.one, ramp],
+    )])
     mut same := 0
     for row in about[1]
         for column in about[0]
@@ -12988,23 +13446,67 @@ pub fn smooth_fragment_words() List[int]
                 near_enough,
             ])
             same = if same == 0 then alike else emit(mut m, 166, c.bool_t, [same, alike])
-    mut lines := List[int]()
-    for row in [low[1], high[1]]
-        mut pair := List[int]()
-        for column in [low[0], high[0]]
-            pair.push(emit(mut m, 95, c.v4, [
-                emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [before])]),
-                emit(mut m, 80, c.iv2, [column, row]),
-                0x2,
+    # The texels about the place by Catmull and Rom's curve without the four
+    # corners (gfx3d.smooth_whole), which keeps what is sharp: the plain mean of four blurs a little more in every frame
+    # that the view moves.
+    mut spots := List[List[int]]()
+    mut shares := List[List[int]]()
+    for axis in 0..2
+        size := emit(mut m, 81, c.float_t, [how, axis + 1])
+        last := emit(mut m, 130, c.int_t, [emit(mut m, 110, c.int_t, [size]), c.c1])
+        spots.push([
+            emit(mut m, 12, c.int_t, [
+                c.glsl,
+                45,
+                emit(mut m, 128, c.int_t, [low[axis], minus]),
                 c.c0,
-            ]))
-        lines.push(emit(mut m, 129, c.v4, [
-            emit(mut m, 142, c.v4, [pair[0], rest_x]),
-            emit(mut m, 142, c.v4, [pair[1], along[0]]),
-        ]))
-    was := emit(mut m, 129, c.v4, [
-        emit(mut m, 142, c.v4, [lines[0], rest_y]),
-        emit(mut m, 142, c.v4, [lines[1], along[1]]),
+                last,
+            ]),
+            low[axis],
+            high[axis],
+            emit(mut m, 12, c.int_t, [
+                c.glsl,
+                45,
+                emit(mut m, 128, c.int_t, [high[axis], c.c1]),
+                c.c0,
+                last,
+            ]),
+        ])
+        t := along[axis]
+        # Shares by powers of `t`: a + t (b + t (c + t d)).
+        mut own := List[int]()
+        for k in curves
+            inner := emit(mut m, 129, c.float_t, [k[2], emit(mut m, 133, c.float_t, [t, k[3]])])
+            outer := emit(mut m, 129, c.float_t, [k[1], emit(mut m, 133, c.float_t, [t, inner])])
+            own.push(emit(mut m, 129, c.float_t, [k[0], emit(mut m, 133, c.float_t, [t, outer])]))
+        shares.push(own)
+    mut lines := List[int]()
+    for row in 0..4
+        mut sum := 0
+        edge := row == 0 or row == 3
+        for column in 0..4
+            if edge and (column == 0 or column == 3)
+                continue
+            texel := emit(mut m, 142, c.v4, [
+                emit(mut m, 95, c.v4, [
+                    emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [before])]),
+                    emit(mut m, 80, c.iv2, [spots[0][column], spots[1][row]]),
+                    0x2,
+                    c.c0,
+                ]),
+                shares[0][column],
+            ])
+            sum = if sum == 0 then texel else emit(mut m, 129, c.v4, [sum, texel])
+        lines.push(emit(mut m, 142, c.v4, [sum, shares[1][row]]))
+    # What the twelve weigh: 1 less the corners.
+    ends := [emit(mut m, 129, c.float_t, [shares[k][0], shares[k][3]]) for k in 0..2]
+    whole := emit(mut m, 131, c.float_t, [c.one, emit(mut m, 133, c.float_t, ends)])
+    was := emit(mut m, 142, c.v4, [
+        emit(mut m, 129, c.v4, [
+            emit(mut m, 129, c.v4, [lines[0], lines[1]]),
+            emit(mut m, 129, c.v4, [lines[2], lines[3]]),
+        ]),
+        emit(mut m, 136, c.float_t, [c.one, whole]),
     ])
     fits = emit(mut m, 167, c.bool_t, [fits, same])
     # The least and the most of the nine pixels around: FMin 37, FMax 40.
