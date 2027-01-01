@@ -31,7 +31,7 @@ while IFS= read -r f; do
     # Merging, cards, the fan-out and the Windows gate: no suite of this gate reads them. gate-width.sh sets how many run at once.
     tools/gate/batch.sh | tools/gate/batch-checks.sh | tools/gate/merge-prs.sh | tools/gate/union-docs.py | tools/gate/regen-cards.sh | \
       tools/gate/ready-check.sh | tools/gate/test-select.sh | tools/gate/gate-width.sh | tools/gate/weights.txt | tools/gate/fanout.sh | \
-      tools/gate/win-gate.ps1 | tools/gate/win-shipped-tools.ps1 | tools/gate/ps1-args-test.ps1) ;;
+      tools/gate/win-gate.ps1 | tools/gate/win-shipped-tools.ps1 | tools/gate/ps1-args-test.ps1 | tools/gate/test-two-shells.ps1) ;;
     tools/gate/* | SEED_TAG | ail | ail.ps1 | tools/release/* | tools/self-host/* | compiler/main.ail) echo FULL; exit 0 ;;
     docs/spec/*) add 'spec' ;;
     docs/* | *.md | llms*.txt | LICENSE | NOTICE) ;;

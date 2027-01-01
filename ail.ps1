@@ -71,6 +71,15 @@ function Split-Budget($list, [switch]$DropDiff) {
 
 # `ail` and `ail.cmd` send a lone `-` as this word, because `powershell -File` refuses a `-` before the script runs.
 $args = @($args | ForEach-Object { if ("$_" -clike '*--ail-lone-dash*') { "$_".Replace('--ail-lone-dash', '-') } else { $_ } })
+# tool.help.1: `check`, `run`, `test` or `build` alone means the package in this directory (the one with `ail.pkg`), as in ./ail.
+if ($args.Count -eq 1 -and "$($args[0])" -cin 'check', 'run', 'test', 'build') {
+    $word = "$($args[0])"
+    if (Test-Path -LiteralPath 'ail.pkg' -PathType Leaf) { $args = @($word, '.') }
+    else {
+        [Console]::Error.WriteLine("usage: ail $word FILE|DIR   (this directory has no ail.pkg, so name the program; ``ail help $word`` shows the options)")
+        exit 2
+    }
+}
 $cmd = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
 # A path that exists is handed on with forward slashes (see Fwd).
 $rest = @($args | Select-Object -Skip 1 | ForEach-Object { if ("$_" -and (Test-Path -LiteralPath "$_" -ErrorAction SilentlyContinue)) { Fwd "$_" } else { $_ } })
@@ -292,9 +301,12 @@ if ($route) {
     $srcFile = Join-Path $nativeDir 'ail.src'
     $srcNow = ''
     function Src-Stamp {
-        $lines = Get-ChildItem -Recurse -File -Filter *.ail -Path (Join-Path $root 'compiler'), (Join-Path $root 'std') -ErrorAction SilentlyContinue |
+        # Ordinal order: PowerShell 7 and Windows PowerShell 5.1 sort `-`, `_` and case by different rules, and one installation
+        # is started from both (`ail test` in PowerShell 7 starts `ail.cmd`, which is 5.1).
+        [string[]]$lines = @(Get-ChildItem -Recurse -File -Filter *.ail -Path (Join-Path $root 'compiler'), (Join-Path $root 'std') -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -notlike '.*' } |
-            Sort-Object FullName | ForEach-Object { "$($_.FullName.Substring($root.Length))|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }
+            ForEach-Object { "$($_.FullName.Substring($root.Length))|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" })
+        [Array]::Sort($lines, [StringComparer]::Ordinal)
         $sha = [System.Security.Cryptography.SHA256]::Create()
         $bytes = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
         ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join ''

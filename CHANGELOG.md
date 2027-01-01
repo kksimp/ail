@@ -16,6 +16,7 @@ v0.3.1 repairs faults of v0.3.0. No source has to change.
 - A window with a 3-D view that was resized quickly lost its picture: for a moment on macOS and Linux, and on Windows until the program made a new one. The old picture now stays until the next one is there ([ADR 1902](docs/decisions/1902-gfx3d-picture-stays-while-resized.md)).
 - On Windows a windowed app could fail to open when its first picture came before the window existed, seen on a busy machine ([#3698](https://github.com/kksimp/ail/pull/3698)).
 - The build cache (`~/.cache/ail/build`) kept 64 programs whatever their size, 2.6 GB on a machine that builds the compiler often. It now stays at about 1 GiB and clears what killed builds left ([ADR 1901](docs/decisions/1901-build-cache-size-limit.md)).
+- On Windows `ail check`, `ail run`, `ail test` and `ail build` with no argument use the package in the current folder, as on the other systems, and an AIL unpacked by hand no longer tries to build its compiler again when it is started from both PowerShells.
 - On a Mac, `ail check`, `ail test` and `ail api --diff` with `--budget` and no file stopped with "unbound variable" in place of their usage.
 - A network failure of kind `Other` names the system's error number, as in `can't connect to 10.0.0.1:80 (system error 101)`. On Windows two waits could report the wrong error.
 
@@ -173,6 +174,8 @@ v0.3.1 repairs faults of v0.3.0. No source has to change.
 - The 3D, audio, widget and media modules are young. VP9 profiles 1-3 are not included.
 - A window with a 3-D view that is resized quickly can lose its picture: for a moment on macOS and Linux, and on Windows until the program makes a new one. The repair is ready and comes with the next version.
 - On a busy Windows machine a windowed app may not open: its window host can end at the start when the first picture comes too early (3 of 80 starts under Wine, not seen on Windows itself). Start it again; the repair comes with the next version.
+- On Windows `ail check`, `ail run`, `ail test` and `ail build` with no argument print the usage text in place of using the package in the current folder. Write `ail test .`. The repair comes with the next version.
+- On Windows, an AIL unpacked by hand and started from PowerShell 7 can take its ready-built compiler for out of date and try to build it again, seen with `ail test`. Set `$env:AIL_NATIVE_FRESH = '1'` in that window first. The one-line install does not do this. The repair comes with the next version.
 - On Windows a `net.connect` to the same machine failed once, in over 350,000, with kind `Other` and no cause we could find ([#3696](https://github.com/kksimp/ail/issues/3696)).
 - No editor extension is on a marketplace yet.
 - Agent benchmark: no new run was made for 0.3. On unseen tasks agents needed more tries in AIL than in C in both 0.2.0 runs; see [docs/agent-benchmark.md](docs/agent-benchmark.md).
