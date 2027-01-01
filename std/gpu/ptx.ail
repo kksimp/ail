@@ -1697,51 +1697,63 @@ fn Tx.group(mut self, at int, op int, n int, ty int, id int)
     self.sm60 = true
     d := self.def(id, ty)
     cs := self.comps(ty)
+    if op >= 349
+        self.reduce_all(at, op, cs[0], d)
+        return
     for k in 0..d.len()
         self.group1(at, op, cs[k], d[k], k)
+
+## A reduction of every component of `d`, of scalar type `ty`, the components' shuffles of one offset side by side: one
+## component after another waits for each of its five shuffles.
+fn Tx.reduce_all(mut self, at int, op int, ty int, d List[str])
+    w := self.width(ty)
+    if w != 16 and w != 32 and w != 64
+        self.fail("a subgroup operation on a {w}-bit value")
+        return
+    gop := self.arg(at, 3)
+    mut c := 32
+    if gop == 3
+        c = self.consts.get(self.arg(at, 5)) else 0
+    elif gop != 0
+        self.fail("subgroup scan (group operation {gop})")
+        return
+    if c < 1 or c > 32 or c.bit_and(c - 1) != 0
+        self.fail("a clustered reduction of {c} threads")
+        return
+    fl := self.is_float(ty)
+    f := fname(w)
+    ins := [
+        "add.s{w}",
+        "add.rn.{f}",
+        "mul.lo.s{w}",
+        "mul.rn.{f}",
+        "min.s{w}",
+        "min.u{w}",
+        "min.{f}",
+        "max.s{w}",
+        "max.u{w}",
+        "max.{f}",
+    ][op - 349]
+    if (op == 350 or op == 352 or op == 355 or op == 358) != fl
+        self.fail("subgroup opcode {op} on the wrong kind of value")
+        return
+    for k in 0..d.len()
+        x := self.comp(self.arg(at, 4), k)
+        self.emit("mov.b{w} {d[k]}, {x};")
+    mut off := c / 2
+    while off >= 1
+        ts := [self.tmp(self.cls(ty)) for _ in d]
+        for k in 0..d.len()
+            self.shfl("bfly", ts[k], d[k], "{off}", w)
+        for k in 0..d.len()
+            self.emit("{ins} {d[k]}, {d[k]}, {ts[k]};")
+        off /= 2
 
 ## Component `k` of a subgroup operation: `d` of scalar type `ty`.
 fn Tx.group1(mut self, at int, op int, ty int, d str, k int)
     w := self.width(ty)
     if w != 16 and w != 32 and w != 64
         self.fail("a subgroup operation on a {w}-bit value")
-        return
-    if op >= 349
-        gop := self.arg(at, 3)
-        mut c := 32
-        if gop == 3
-            c = self.consts.get(self.arg(at, 5)) else 0
-        elif gop != 0
-            self.fail("subgroup scan (group operation {gop})")
-            return
-        if c < 1 or c > 32 or c.bit_and(c - 1) != 0
-            self.fail("a clustered reduction of {c} threads")
-            return
-        fl := self.is_float(ty)
-        f := fname(w)
-        ins := [
-            "add.s{w}",
-            "add.rn.{f}",
-            "mul.lo.s{w}",
-            "mul.rn.{f}",
-            "min.s{w}",
-            "min.u{w}",
-            "min.{f}",
-            "max.s{w}",
-            "max.u{w}",
-            "max.{f}",
-        ][op - 349]
-        if (op == 350 or op == 352 or op == 355 or op == 358) != fl
-            self.fail("subgroup opcode {op} on the wrong kind of value")
-            return
-        x := self.comp(self.arg(at, 4), k)
-        self.emit("mov.b{w} {d}, {x};")
-        mut off := c / 2
-        while off >= 1
-            t := self.tmp(self.cls(ty))
-            self.shfl("bfly", t, d, "{off}", w)
-            self.emit("{ins} {d}, {d}, {t};")
-            off /= 2
         return
     x := self.comp(self.arg(at, 3), k)
     if op == 338

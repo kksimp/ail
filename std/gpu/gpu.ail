@@ -4633,6 +4633,24 @@ fn Device.vk_msl_pso(self, p Pipeline, width int) int ! GpuError
         for i in 0..n
             if blk.offset(4 + 2 * i).read() == width
                 return blk.offset(5 + 2 * i).read()
+    pso := vk_make_pso(self.dev, self.vk, p.msl, width)?
+    self.vk_keep_pso(p, width, pso)
+    pso
+
+## Keeps `pso` as the pipeline of `p` for threadgroups of `width` threads.
+fn Device.vk_keep_pso(self, p Pipeline, width int, pso int)
+    unsafe
+        blk := vk_words(p.msl)
+        n := blk.offset(3).read()
+        if n < (VK_MSL_WORDS - 4) / 2
+            blk.offset(4 + 2 * n).write(width)
+            blk.offset(5 + 2 * n).write(pso)
+            blk.offset(3).write(n + 1)
+
+## The driver's compilation of `p` for threadgroups of `width` threads.
+fn vk_make_pso(dev int, vk int, msl int, width int) int ! GpuError
+    unsafe
+        blk := vk_words(msl)
         flags := blk.offset(2).read()
         data := vk_rec(1)
         data.write(width)
@@ -4650,9 +4668,9 @@ fn Device.vk_msl_pso(self, p Pipeline, width int) int ! GpuError
         if flags.bit_and(4) != 0 and width % 32 != 0
             return GpuError(why: "std.gpu.61: a threadgroup of {width} threads is not whole SIMD groups")
         if flags.bit_and(2) != 0
-            bits := vk_st(self.vk, VK_ST_MSL)
-            lo := vk_st(self.vk, VK_ST_SUBMIN)
-            hi := vk_st(self.vk, VK_ST_SUBMAX)
+            bits := vk_st(vk, VK_ST_MSL)
+            lo := vk_st(vk, VK_ST_SUBMIN)
+            hi := vk_st(vk, VK_ST_SUBMAX)
             if bits.bit_and(VK_MSL_SIZES) != 0
                 want := if lo <= 32 and hi >= 32 then 32 else 64
                 if width % want != 0
@@ -4669,15 +4687,74 @@ fn Device.vk_msl_pso(self, p Pipeline, width int) int ! GpuError
         cpci.offset(9).write(blk.offset(1).read())
         cell := vk_rec(1)
         vk_check(
-            vkCreateComputePipelines(self.dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
+            vkCreateComputePipelines(dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
             "vkCreateComputePipelines",
         )?
-        pso := cell.read()
-        if n < (VK_MSL_WORDS - 4) / 2
-            blk.offset(4 + 2 * n).write(width)
-            blk.offset(5 + 2 * n).write(pso)
-            blk.offset(3).write(n + 1)
-        pso
+        cell.read()
+
+## A pipeline to make ready and the threadgroup width its jobs will have (`Job.tg`, 0 for the default).
+pub struct Ready
+    pub p Pipeline
+    pub tg int = 0
+
+## The most tasks that ask the driver for pipelines at once.
+PSO_TASKS := 8
+
+struct MadePso
+    at int
+    pso int
+    why str
+
+## Makes those of the kernels `ks` (`Pipeline.msl` and the width) no other task took, `next` the first not taken.
+fn vk_make_some(dev int, vk int, ks List[(int, int)], next Atomic[int]) List[MadePso]
+    mut made := List[MadePso]()
+    while true
+        at := next.add(1)
+        if at >= ks.len()
+            break
+        pso := vk_make_pso(dev, vk, ks[at].0, ks[at].1) else e
+            made.push(MadePso(at: at, pso: 0, why: e.why))
+            continue
+        made.push(MadePso(at: at, pso: pso, why: ""))
+    made
+
+## Compiles the pipelines `rs` now, on several cores (std.gpu.73). Vulkan compiles a translated kernel for each threadgroup
+## width, at its first run, one after the other; a program that runs many kernels calls this after making them. Where a
+## pipeline is ready as soon as it is made (Metal, CUDA) nothing happens.
+pub fn Device.make_ready(self, rs List[Ready]) ! GpuError
+    if self.vk == 0
+        return
+    mut left := List[Ready]()
+    for r in rs
+        width := if r.tg > 0 then r.tg else 64
+        msl := r.p.msl
+        if msl == 0 or self.vk_has_pso(r.p, width) or left.any(|t| t.p.msl == msl and t.tg == width)
+            continue
+        left.push(Ready(p: r.p, tg: width))
+    ks := [(r.p.msl, r.tg) for r in left]
+    next := Atomic(0)
+    group := TaskGroup[List[MadePso]]()
+    for _ in 0..left.len().min(PSO_TASKS)
+        group.add(spawn vk_make_some(self.dev, self.vk, ks, next))
+    done := group.wait_all() else e
+        return GpuError(why: "std.gpu.73: {e.message}")
+    mut why := ""
+    for some in done
+        for m in some
+            if m.why != ""
+                why = m.why
+            else
+                self.vk_keep_pso(left[m.at].p, left[m.at].tg, m.pso)
+    if why != ""
+        return GpuError(why: why)
+
+fn Device.vk_has_pso(self, p Pipeline, width int) bool
+    unsafe
+        blk := vk_words(p.msl)
+        for i in 0..blk.offset(3).read()
+            if blk.offset(4 + 2 * i).read() == width
+                return true
+    false
 
 ## Runs the jobs in one command buffer, with a barrier between dispatches, and waits for the queue.
 fn Device.vk_run(self, jobs List[Job]) ! GpuError

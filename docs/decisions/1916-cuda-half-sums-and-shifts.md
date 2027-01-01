@@ -4,7 +4,7 @@
 - **Date:** 2027-01-01
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** std.gpu
-- **Spec rules:** std.gpu.72, std.gpu.61 ([std-gpu](../spec/std-gpu.md))
+- **Spec rules:** std.gpu.72, std.gpu.73, std.gpu.61 ([std-gpu](../spec/std-gpu.md))
 
 ## Context
 
@@ -25,6 +25,10 @@ machine code `ptxas` makes for a compute capability 8.6 card:
   keep subnormal numbers, so the results are the same.
 - A signed remainder `a % b` is translated as `a - a / b * b`, in `std.gpu.msl` and in the kernels of `--accel`. Vulkan leaves
   `OpSRem` of a negative number undefined, and NVIDIA's driver makes a bit mask of it for a power of two (-1 % 8 gave 7).
+- A SIMD-group reduction of a vector shuffles all components side by side on CUDA, where one component after another waited
+  for each of its five shuffles.
+- `Device.make_ready` (std.gpu.73) has Vulkan's driver compile pipelines ahead and several at once. On an RTX 3070 the first
+  prompt of a language model spent 0.8 s and its first token 0.25 s in compilations made one by one at the first run.
 
 Machine instructions of three kernels of a language model runner (`ptxas -O3`, compute capability 8.6), before and after
 the shifts: a prompt's product 2,760 and 1,672, a prompt's attention 1,584 and 1,000, a one-token product 1,384 and 1,088.

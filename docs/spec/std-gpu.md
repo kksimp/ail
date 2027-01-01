@@ -1438,3 +1438,11 @@ results, and an integer division or remainder by a constant power of two is made
 On every device the remainder of a negative number has the sign of the number: `-1 % 8` is `-1`.
 tests/cases/std_gpu_gemmc.ail checks the half sums, tests/cases/std_gpu_divshift.ail the shifts.
 *(ADR 1916)*
+
+**std.gpu.73** — *(experimental)* Pipelines made ahead. Vulkan's driver compiles a translated kernel for each threadgroup width
+at the first run that has it, one kernel after the other, and a large kernel takes it tens of milliseconds.
+`dev.make_ready([gpu.Ready(p: pipeline, tg: width), ...])` compiles them now, up to 8 at once; `tg` is the `Job.tg` of the jobs
+to come, 0 for the default. One that is there already is not made again. An error is the driver's for one of them, and the
+others are kept. On Metal and CUDA a pipeline is ready as soon as it is made and the call does nothing. Results are the same
+with and without it. tests/cases/std_gpu_vk_replay.ail calls it.
+*(ADR 1916)*
