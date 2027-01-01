@@ -1,0 +1,77 @@
+## An agent tool: an MCP server with one tool, `find_todos`, which lists the
+## TODO and FIXME comments under a directory.
+##   ./ail run examples/todo_mcp          # show a session on the sample files
+##   ./ail run examples/todo_mcp serve    # speak MCP on standard input and output
+
+struct Todo
+    file str
+    line int
+    text str
+
+impl ToJson for Todo
+
+## The TODO and FIXME comments in the files under `dir`, in file and line order.
+fn find_todos(dir str) List[Todo] ! fs.IoError
+    mut out := List[Todo]()
+    # `walk` gives each path with `dir` in front.
+    for full in fs.walk(dir)?.sorted()
+        if fs.metadata(full)?.is_dir
+            continue
+        text := fs.read_text(full) else continue # not text
+        name := full.strip_prefix("{dir}/") else full
+        for i, line in text.lines().enumerate()
+            if line.contains("TODO") or line.contains("FIXME")
+                out.push(Todo(file: name, line: i + 1, text: line.trim()))
+    out
+
+TOOLS := r"""
+    [{"name": "find_todos",
+      "description": "List TODO and FIXME comments under a directory.",
+      "inputSchema": {"type": "object", "properties": {"dir": {"type": "string"}},
+                      "required": ["dir"]}}]
+    """
+
+## The text that answers a `tools/call` for `find_todos`.
+fn call(dir str) str ! fs.IoError
+    found := find_todos(dir)?
+    if found.is_empty()
+        return "no TODO or FIXME comments"
+    ["{t.file}:{t.line}: {t.text}" for t in found].join("\n")
+
+## The reply to one JSON-RPC line, or `none` for a notification.
+fn handle(line str) str? ! JsonError
+    request := parse_json(line)?
+    id := request.get("id") else return none
+    method := request.str("method") else ""
+    result := match method
+        "initialize" => parse_json("\{\"protocolVersion\":\"2025-06-18\",\"capabilities\":\{\"tools\":\{}},\"serverInfo\":\{\"name\":\"todos\",\"version\":\"1.0\"}}")?
+        "tools/list" => parse_json("\{\"tools\":{TOOLS}}")?
+        "tools/call" =>
+            dir := request.get("params")?.get("arguments")?.str("dir") else "."
+            mut failed := false
+            text := call(dir) else err
+                failed = true
+                "cannot read {dir}: {err}"
+            parse_json("\{\"content\":[\{\"type\":\"text\",\"text\":{Json.Str(text).to_text()}}],\"isError\":{failed}}")?
+        _ => parse_json("\{}")?
+    "\{\"jsonrpc\":\"2.0\",\"id\":{id.to_text()},\"result\":{result.to_text()}}"
+
+fn main() !
+    if env.args().contains("serve")
+        while line := io.read_line()
+            if reply := handle(line)?
+                print(reply)
+        return
+    here := if path.ext(env.program()) == "ail" then path.dir(env.program()) else env.program()
+    dir := path.join(here, "sample")
+    for request in [
+        "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}",
+        "\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":\{\"name\":\"find_todos\",\"arguments\":\{\"dir\":{Json.Str(dir).to_text()}}}}",
+    ]
+        print("> {request.replace(dir, "sample")}")
+        print("< {handle(request)? else ""}")
+
+@test fn answers_a_call_and_skips_notifications()
+    assert(handle("\{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")? == none)
+    reply := handle("\{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}")? else ""
+    assert(reply.contains("find_todos"))

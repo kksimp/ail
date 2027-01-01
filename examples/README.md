@@ -1,5 +1,19 @@
 # Examples
 
+## Start here
+
+Five complete programs, each with its own README, tests and output. Run them from the repository root.
+
+| Example | What it is | Run it |
+|---|---|---|
+| [`sales_report/`](sales_report/) | A report from a CSV export: typed rows, totals and bar charts. | `./ail run examples/sales_report` |
+| [`notes_api/`](notes_api/) | A JSON web service with routes and shared state. | `./ail run examples/notes_api` |
+| [`expense_split/`](expense_split/) | A window app that splits a bill. | `tools/app-host/macos/run.sh examples/expense_split/main.ail` (also [Linux and Windows](expense_split/)) |
+| [`mandelbrot/`](mandelbrot/) | A parallel job that renders a picture on every core. | `./ail run examples/mandelbrot` |
+| [`todo_mcp/`](todo_mcp/) | A tool for coding agents: an MCP server that finds TODOs. | `./ail run examples/todo_mcp` |
+
+## All examples
+
 Each example is a program (`NAME.ail`) with its expected output (`NAME.out`), or a directory of modules (`NAME/main.ail`, `NAME/expected.out`); the programs that need a window or a display have a `NAME.rules` file instead or as well.
 Run one with `./ail run examples/NAME.ail`. Every example is kept formatted
 with `./ail fmt`.

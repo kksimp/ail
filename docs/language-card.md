@@ -738,7 +738,7 @@ Wait or `add` each task exactly once, on every path (conc.task.5); a handle can'
 
 ## Packages, effects and the system
 
-`ail.pkg` lists the package and its `dep`s, and may hold one line `ail 0.2` naming the language version (`mod.pkg.10`); each `dep` reaches only its `caps` (spec `mod.pkg.*`). A new project's `package` line has `caps fs=.,fs=@tmp,env,clock,random`: `net`, `proc` or a file outside the project and the temp directories (`fs=@tmp`) is refused until the entry the message names is added there (`tool.new.6`).
+`ail.pkg` lists the package and its `dep`s, and may hold one line `ail 0.3` naming the language version (`mod.pkg.10`); each `dep` reaches only its `caps` (spec `mod.pkg.*`). A new project's `package` line has `caps fs=.,fs=@tmp,env,clock,random`: `net`, `proc` or a file outside the project and the temp directories (`fs=@tmp`) is refused until the entry the message names is added there (`tool.new.6`).
 
 Effects are inferred: `io`, `fail`, `mutates`, `spawn`, and the capabilities `fs`,
 `env`, `proc`, `clock`, `random`, `net`, `net.serve`, `ui`. `@pure fn f()` is an error if it reaches

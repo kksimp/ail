@@ -4,6 +4,7 @@
 ## tell the copy from the local, so the literal's object holds the local itself: a search
 ## that takes `|k| self.items[k].id` costs no copy of `self`. In every other case the copy stays.
 use ast
+use syntax
 
 ## Note, before argument `i` of a call of `decl` is lowered, whether a literal there may read
 ## its captures in place. `lower_closure_lit` takes the note at once, so it reaches no other literal.
@@ -176,3 +177,121 @@ fn Lower.decl_of(self, key str) ast.FnDecl?
         return f
     gf := gen.fns.get(key)?
     gf.decl
+
+# ---- a literal bound to a name, and what of a struct it holds ----
+
+## A body whose reads of a struct's fields are names of their own, and the place each of those names stands for.
+struct CutBody
+    body List[ast.Stmt]
+    ## The names it takes from outside.
+    names Set[str]
+    places Map[str, ast.Expr]
+
+## `body`, of a literal or a local function with these parameters, with each field it reads of an outer struct as a name
+## of its own, `w.x`: it then holds those fields, not the whole struct. A struct it also uses as a whole stays one name,
+## and so does each when `cut` is false.
+fn Lower.cut_captures(self, body List[ast.Stmt], params List[str], pos ast.Pos, cut bool) CutBody
+    mut fields := Set[str]()
+    if lookup("self") != none and self_ty != ""
+        for f in structs.get(self_ty) else []
+            if lookup(f.name) == none and not self.consts.contains("{self.prefix}{f.name}")
+                fields.add(f.name)
+    whole := syntax.free_names(body, params, fields)
+    mut out := CutBody(body: whole.body, names: whole.names, places: {})
+    if is_rt or not cut
+        return out
+    mut pending := [n for n in out.names.sorted() if lookup(n) != none]
+    while n := pending.pop()
+        place := out.places.get(n) else ast.Expr.Name(n, pos)
+        inner := self.cut_fields(place)
+        if inner.is_empty()
+            continue
+        next := syntax.free_names(syntax.dotted_fields(out.body, n, inner), params, Set[str]())
+        if next.names.contains(n)
+            continue
+        out.body = next.body
+        out.names = next.names
+        for f in inner.sorted()
+            if out.names.contains("{n}.{f}")
+                out.places["{n}.{f}"] = ast.Expr.Member(place, f, pos)
+                pending.push("{n}.{f}")
+    out
+
+## The fields of the struct at `place`, none when it is no struct of its own (a `ref` stays one cell, own.ref.1).
+fn Lower.cut_fields(self, place ast.Expr) Set[str]
+    mut out := Set[str]()
+    t := self.path_ty(place) else return out
+    match t
+        Struct(n) =>
+            if is_uniq(t)
+                return out
+            for s in structs.get(n) else []
+                out.add(s.name)
+        _ => return out
+    out
+
+## The value a literal holds of the field `place`.
+fn Lower.capture_place(mut self, place ast.Expr, kept Set[str]) Val?
+    v := self.lower_expr(place, none)?
+    if v.ty.is_unknown()
+        fn_failed = true
+        return none
+    Val(id: self.captured(place, v, kept), ty: v.ty)
+
+## What a literal holds of `e`: `v` itself when its root is in `kept` and nothing outside this function changes it,
+## else a copy.
+fn Lower.captured(mut self, e ast.Expr, v Val, kept Set[str]) int
+    root := path_root(e) else return copy_if_place(e, v)
+    if not kept.contains(root) or is_uniq(v.ty) or self.ref_path(e)
+        return copy_if_place(e, v)
+    if self.held_ty(v.ty)
+        self.lend(e)
+    before := watch.copies.len()
+    at := self.kept_apart(e, v)
+    # The literal hides where the value is read, so any write of such an object asks for the copy.
+    for k in before..watch.copies.len()
+        watch.copies[k].wide = true
+    at.id
+
+## Before statement `at` of `body`: when it binds a literal to a name, or declares a local function, that the rest of
+## the block only calls, note which of the locals it names it may read in place: a parameter without `mut`, and a local
+## without it that holds its own object and that the rest doesn't give away. Neither can change while the name lives.
+fn Lower.note_kept_lit(mut self, body List[ast.Stmt], at int)
+    fl.kept = Set[str]()
+    if is_rt
+        return
+    mut used := Set[str]()
+    mut name := ""
+    match body[at]
+        Let(binder, _, mutable, value, other) =>
+            if mutable or other != none or not is_fn_lit(value)
+                return
+            name = binder
+            ast.expr_names(value, mut used)
+        LocalFn(d) =>
+            name = d.name
+            for s in d.body else []
+                ast.stmt_names(s, mut used)
+            if not only_calls(d, d.name, -1)
+                return
+        _ => return
+    rest := body[at + 1..]
+    if ast.has_yield(rest)
+        return
+    if not LentCall(name: "", p: name, at: -1).block(rest)
+        return
+    for n in used.sorted()
+        key := lookup(n) else continue
+        own := facts.locals.contains("{fname}|{key}") and facts.stable.contains("{fname}|{key}")
+        if n == name or not own and not self.fixed_param(n)
+            continue
+        if not block_mutates(rest, n)
+            fl.kept.add(n)
+
+## Whether `n` is a parameter of this function, or its `self`, that is neither `mut` nor moved in.
+fn Lower.fixed_param(self, n str) bool
+    f := self.decl_here() else return false
+    if n == "self"
+        r := f.receiver else return false
+        return not r.mutable and not r.moved
+    f.params.any(|p| p.name == n and not p.mutable and not p.moved)

@@ -1,0 +1,128 @@
+## A window app: add what each person paid, and see who owes whom.
+## One command builds the window host and opens the app:
+##   macOS    tools/app-host/macos/run.sh examples/expense_split/main.ail
+##   Linux    tools/app-host/linux/run.sh examples/expense_split/main.ail
+##   Windows  tools\app-host\windows\run.ps1 examples\expense_split\main.ail
+## `./ail run examples/expense_split` with no window host prints the screen as text.
+use std.app
+
+struct Expense
+    who str
+    cents int
+
+struct Split
+    expenses List[Expense]
+    who str
+    amount str
+
+## What each person paid, in the order they first appear.
+fn paid(expenses List[Expense]) Map[str, int]
+    mut out := {}
+    for e in expenses
+        out[e.who] += e.cents
+    out
+
+## The payments that leave everyone having paid the same share.
+fn settle(expenses List[Expense]) List[str]
+    sums := paid(expenses)
+    if sums.len() < 2
+        return []
+    total := sums.values().sum()
+    mut owes := List[(str, int)]() # paid less than the share
+    mut owed := List[(str, int)]() # paid more
+    for i, name in sums.keys().enumerate()
+        # The cents left over by the division go to the first people.
+        share := total / sums.len() + (if i < total % sums.len() then 1 else 0)
+        if sums[name] < share
+            owes.push((name, share - sums[name]))
+        elif sums[name] > share
+            owed.push((name, sums[name] - share))
+    mut out := []
+    mut i := 0
+    mut j := 0
+    while i < owes.len() and j < owed.len()
+        debtor, debt := owes[i]
+        creditor, credit := owed[j]
+        pay := debt.min(credit)
+        out.push("{debtor} pays {creditor} {money(pay)}")
+        owes[i] = (debtor, debt - pay)
+        owed[j] = (creditor, credit - pay)
+        if debt == pay
+            i += 1
+        if credit == pay
+            j += 1
+    out
+
+fn money(cents int) str
+    "{cents / 100}.{cents % 100:02}"
+
+## A bar per person, as long as what they paid.
+fn chart(sums Map[str, int]) app.Node
+    top := sums.values().max() else 1
+    # A canvas's first filled rectangle is its background.
+    height := 26.0 * sums.len().to_float() + 4.0
+    mut ops := [app.draw_rect(0.0, 0.0, 380.0, height, 0xFFFFFF)]
+    mut y := 4.0
+    for name, cents in sums
+        width := 220.0 * cents.to_float() / top.to_float()
+        ops.push(app.draw_text(4.0, y + 3.0, name, 0x444444))
+        ops.push(app.draw_rect(80.0, y, width, 18.0, 0x3B82F6))
+        ops.push(app.draw_text(86.0 + width, y + 3.0, money(cents), 0x444444))
+        y += 26.0
+    app.canvas("chart", 380.0, height, ops)
+
+impl app.App for Split
+    fn update(mut self, ev app.Event)
+        if ev.kind == Edit and ev.id == "who"
+            self.who = ev.text
+        elif ev.kind == Edit and ev.id == "amount"
+            self.amount = ev.text
+        elif ev.kind == Submit or (ev.kind == Press and ev.id == "add")
+            amount := self.amount.trim().to_float() else return
+            if self.who.trim() == "" or amount <= 0.0 or amount > 1000000.0
+                return
+            self.expenses.push(Expense(
+                who: self.who.trim(),
+                cents: (amount * 100.0).round().to_int(),
+            ))
+            self.who = ""
+            self.amount = ""
+
+    fn view(self) app.Node
+        mut kids := [app.row([
+            app.field("who", self.who, "Who paid?"),
+            app.field("amount", self.amount, "How much?"),
+            app.button("add", "Add"),
+        ])]
+        kids.push(chart(paid(self.expenses)))
+        for line in settle(self.expenses)
+            kids.push(app.label(line))
+        app.column(kids)
+
+    fn title(self) str
+        "Split the bill"
+
+fn start() Split
+    Split(
+        expenses: [
+            Expense(who: "Ada", cents: 9000),
+            Expense(who: "Grace", cents: 3000),
+            Expense(who: "Linus", cents: 1500),
+        ],
+        who: "",
+        amount: "",
+    )
+
+fn main()
+    mut split := start()
+    app.run(mut split) else err
+        io.eprint("no window: {err.message}")
+        print(app.outline(split.view()))
+
+@test fn everyone_ends_up_equal()
+    assert_eq(settle(start().expenses), ["Grace pays Ada 15.00", "Linus pays Ada 30.00"])
+
+@test fn adding_an_expense_from_the_fields()
+    mut split := start()
+    app.script(mut split, [app.edit("who", "Linus"), app.edit("amount", "45"), app.press("add")])
+    assert_eq(settle(split.expenses), ["Grace pays Ada 30.00"])

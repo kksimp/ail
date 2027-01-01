@@ -26,7 +26,7 @@ tests: 16 (`ail test` lists them)
 
 ## doc (18 items)
 
-## doctor (25 items)
+## doctor (26 items)
 
 ## edit (100 items)
 
@@ -42,7 +42,7 @@ tests: 16 (`ail test` lists them)
 
 ## load (209 items)
 
-## mir (1964 items)
+## mir (1965 items)
 
 ## msl (55 items)
 
@@ -52,7 +52,7 @@ tests: 16 (`ail test` lists them)
 
 ## ptx (81 items)
 
-## scaffold (9 items)
+## scaffold (22 items)
 
 ## shader (25 items)
 
@@ -60,7 +60,7 @@ tests: 16 (`ail test` lists them)
 
 ## std.args (40 items)
 
-## syntax (174 items)
+## syntax (178 items)
 
 ## watch (5 items)
 

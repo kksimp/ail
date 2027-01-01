@@ -1,0 +1,203 @@
+## The starter projects of `ail new --tool`, `--web` and `--app` (tool.new.7, ADR 1900). Each one is a
+## `main.ail` that passes `ail check`, `ail fmt --check` and its own tests, and a `README.md`. `@NAME@` is
+## the project's name.
+
+## Without a kind: a greeting and its test (tool.new.1).
+FIRST_MAIN := r"""
+    ## @NAME@: say what this program does.
+
+    ## The greeting for `who`.
+    fn greet(who str) str
+        "Hello, {who}!"
+
+    fn main()
+        print(greet("world"))
+
+    @test fn greets()
+        assert_eq(greet("ail"), "Hello, ail!")
+
+    """
+
+## `--tool`: a command-line tool that reads arguments and files.
+TOOL_MAIN := r"""
+    ## @NAME@: counts the lines and words of a file.
+
+    use std.args
+    use std.fs
+
+    ## What `count` found in a text.
+    struct Counts
+        lines int
+        words int
+
+    ## The number of lines and words in `text`.
+    fn count(text str) Counts
+        mut words := 0
+        for line in text.lines()
+            words += line.words().len()
+        Counts(lines: text.lines().len(), words: words)
+
+    fn main() !
+        spec := [
+            args.flag("words", "w", "print only the number of words"),
+            args.pos("file", "the file to count"),
+        ]
+        a := args.parse("@NAME@", "count the lines and words of a file", spec, env.args())?
+        c := count(fs.read_text(a.get("file"))?)
+        if a.flag("words")
+            print(c.words)
+        else
+            print("{c.lines} lines, {c.words} words")
+
+    @test fn counts_lines_and_words()
+        c := count("one two\nthree\n")
+        assert_eq(c.lines, 2)
+        assert_eq(c.words, 3)
+
+    """
+
+TOOL_README := r"""
+    # @NAME@
+
+    A command-line tool in AIL. It counts the lines and words of a file.
+
+    ```sh
+    ail run . README.md           # count this file
+    ail run . --words README.md   # only the words
+    ail run . --help              # the arguments
+    ail test main.ail             # the tests
+    ail build .                   # make a program you can copy
+    ```
+
+    Start in `main.ail`: `main` reads the arguments and `count` does the work.
+    `ail run` lets the program read files in this folder; `caps` in `ail.pkg` lists more.
+
+    """
+
+## `--web`: an HTTP service with routes.
+WEB_MAIN := r"""
+    ## @NAME@: a small web service.
+
+    use std.net
+    use std.net.http
+
+    ## The text of the greeting page.
+    fn greeting(name str) str
+        "Hello, {name}!"
+
+    ## `GET /` says what the service offers.
+    fn home(req http.Req) net.Response
+        http.text(200, "Try /hello/you\n")
+
+    ## `GET /hello/:name`.
+    fn hello(req http.Req) net.Response
+        http.text(200, "{greeting(req.param("name") else "there")}\n")
+
+    fn main() !
+        words := env.args()
+        port := if words.len() > 0 then words[0] else "8080"
+        mut r := http.router()
+        r.get("/", home)
+        r.get("/hello/:name", hello)
+        srv := net.serve("127.0.0.1:{port}")?
+        print("serving on http://127.0.0.1:{port} (Ctrl-C stops it)")
+        r.run(srv)?
+
+    @test fn greets_by_name()
+        assert_eq(greeting("ail"), "Hello, ail!")
+
+    """
+
+WEB_README := r"""
+    # @NAME@
+
+    A web service in AIL.
+
+    ```sh
+    ail run .              # serve on http://127.0.0.1:8080
+    ail run . 9000         # or another port
+    ail test main.ail      # the tests
+    ail build .            # make a program you can copy
+    ```
+
+    With it running, open <http://127.0.0.1:8080/hello/you>.
+
+    Add a page by writing a function like `hello` and registering it in `main` with
+    `r.get` or `r.post`. It listens on this computer only; change `127.0.0.1` to
+    `0.0.0.0` to let others reach it.
+
+    """
+
+## `--app`: a window with controls (std.app).
+APP_MAIN := r"""
+    ## @NAME@: a to-do list in a window.
+
+    use std.app
+
+    struct Todo
+        items List[str]
+        done Set[str]
+        draft str
+
+    impl app.App for Todo
+        ## Changes the state for each thing the user does.
+        fn update(mut self, ev app.Event)
+            if ev.kind == Edit
+                self.draft = ev.text
+            elif ev.kind == Submit or (ev.kind == Press and ev.id == "add")
+                if self.draft.trim() != ""
+                    self.items.push(self.draft.trim())
+                self.draft = ""
+            elif ev.kind == Toggle
+                if not self.done.add(ev.id)
+                    self.done.remove(ev.id)
+
+        ## The window's contents for the current state.
+        fn view(self) app.Node
+            mut kids := [app.row([
+                app.field("draft", self.draft, "What needs doing?"),
+                app.button("add", "Add"),
+            ])]
+            for item in self.items
+                kids.push(app.toggle(item, item, self.done.contains(item)))
+            kids.push(app.label("{self.items.len() - self.done.len()} left"))
+            app.column(kids)
+
+        fn title(self) str
+            "@NAME@"
+
+    fn main()
+        mut t := Todo(items: [], done: {}, draft: "")
+        app.run(mut t) else err
+            print("no window: {err.message}")
+
+    @test fn adds_an_item()
+        mut t := Todo(items: [], done: {}, draft: "")
+        app.script(mut t, [app.edit("draft", "milk"), app.press("add")])
+        assert_eq(t.items, ["milk"])
+
+    """
+
+APP_README := r"""
+    # @NAME@
+
+    A windowed app in AIL. It is a to-do list.
+
+    ```sh
+    ail test main.ail      # the tests; they need no window
+    ail run .              # open the window
+    ail package .          # make an app people can install
+    ```
+
+    The window is drawn by a small host program that is built once on your computer.
+    Build it with the script for your system in the AIL folder (`ail doctor` prints
+    where that folder is):
+
+    - macOS: `tools/app-host/macos/run.sh` (needs the Xcode command line tools)
+    - Linux: `tools/app-host/linux/run.sh` (needs the GTK 3 development package)
+    - Windows: `tools\app-host\windows\run.ps1`
+
+    Start in `main.ail`: `view` says what is in the window and `update` reacts to
+    what the user does.
+
+    """
