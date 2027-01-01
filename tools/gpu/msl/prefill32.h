@@ -152,16 +152,19 @@ kernel void fold_tok_f32(
 
 // ---- std.gpu.30: RoPE of the first `heads` heads of each token of a batch (the q and k heads of a stacked product, rows of
 // `stride` numbers), token `t` with the cosines and sines `cs[t * (hd / 2) ..]`: `rope_f32` per token. One thread a
-// (token, head, pair).
+// (token, head, pair). Pair k of a head is its numbers k and k + hd / 2, or with `stride` negated 2 k
+// and 2 k + 1 (std.gpu.46).
 kernel void rope_tok_f32(
     device float *v [[buffer(0)]],
     device const float *cs [[buffer(1)]],
     device const float *sn [[buffer(2)]],
     constant int &hd [[buffer(3)]],
-    constant int &stride [[buffer(4)]],
+    constant int &stride_ [[buffer(4)]],
     constant int &heads [[buffer(5)]],
     OPS_ARGS)
 {
+    bool pairs = stride_ < 0;
+    int stride = pairs ? -stride_ : stride_;
     int half_ = hd / 2;
     int per = heads * half_;
     int t = int(i) / per;
@@ -169,10 +172,12 @@ kernel void rope_tok_f32(
     int h = r / half_;
     int k = r % half_;
     int b = t * stride + h * hd;
-    float a = v[b + k];
-    float c = v[b + k + half_];
-    v[b + k] = a * cs[t * half_ + k] - c * sn[t * half_ + k];
-    v[b + k + half_] = c * cs[t * half_ + k] + a * sn[t * half_ + k];
+    int p0 = pairs ? 2 * k : k;
+    int p1 = pairs ? 2 * k + 1 : k + half_;
+    float a = v[b + p0];
+    float c = v[b + p1];
+    v[b + p0] = a * cs[t * half_ + k] - c * sn[t * half_ + k];
+    v[b + p1] = c * cs[t * half_ + k] + a * sn[t * half_ + k];
 }
 
 // ---- std.gpu.31: the keys and values of a batch into the half-precision caches at positions `pos0 + t`: `kv_append_at_f32`
