@@ -1,0 +1,21 @@
+## std.gpu.57: a comprehension that reads the vector it writes under a second parameter, or through a copy of it, gives
+## what the CPU gives: every element from the numbers before the `put`. The same lines with and without `--accel`.
+use std.gpu
+
+fn start(i int) float
+    (i % 5).to_float()
+
+fn next(x List[float], same List[float], n int, i int) float
+    x[(i + 1) % n] * 2.0 + same[i]
+
+fn main()
+    n := 64
+    mut x := gpu.vec([start(i) par for i in 0..n])
+    x.put(0, [next(x.as_list(), x.as_list(), n, i) par for i in 0..n])
+    print(x.to_list()[..8])
+    print(x.to_list().sum())
+    mut y := gpu.vec([start(i) par for i in 0..n])
+    z := y
+    y.put(0, [next(z.as_list(), y.as_list(), n, i) par for i in 0..n])
+    print(y.to_list()[56..])
+    print(y.to_list().sum())

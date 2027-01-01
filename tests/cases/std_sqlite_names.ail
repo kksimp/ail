@@ -1,0 +1,28 @@
+## std.sqlite.5, std.sqlite.16: SQLite ignores the case of A to Z alone in a name, so `É` and `é`
+## are two tables and `Ä` and `ä` two columns. The file is SQLite's own: tables `É` and `é` with one
+## row each, and `CREATE TABLE Keys("Ä" int, "ä" int, unique("ä"))` with the rows (1, 20), (2, 10).
+use std.compress
+use std.sqlite
+
+FILE := [
+    "H4sIAAAAAAAC/wsO9MksSVVIyy/KTSxRMGZgYmBkZHBQUGBgYGAGYlYGBADxWZD4jAyEATOD3twZvIxrGFgYrRgYbzFuYbRi",
+    "bGYYFsCdmU1cVJSxuCQxKSfVO7WyGIRZnINcHUNcFUIcnXxcFUAiGkqHW5QUMvNKdBSUDi+BskrzMgtLUzVAApqa6ixs4tai",
+    "jAyZeSmpFcWFOcD4iE8sLckH8+NBZsQbgkhQXHCAbFZhYhMXFGQ0Bdt8eOXhlcwotiodXqmkkaipwoisqvNwJxOaqk6QKl5Q",
+    "RDJ+ZwCiUTByADsjk3hpQUFq0Wj8j9j4z8kvh8Q/E+NnBsZfQGIUjATAysTMyMjExcLIzMkowgWO/68MjF8Zf48GzUhJAcAE",
+    "wMXEwszIKQIAKhOv+gAKAAA=",
+]
+
+fn main() !
+    data := compress.gunzip(bytes.from_base64(FILE.join("")) else b"")?
+    db := sqlite.open(data)?
+    for t in ["É", "é", "KEYS"]
+        for r in db.scan(t)?
+            print("{t}: {r.line("|")}")
+    mut w := sqlite.create()
+    w.create_table("CREATE TABLE Keys(\"Ä\" int, \"ä\" int, unique(\"ä\"))")?
+    for row in [[1, 20], [1, 10]]
+        _ := w.insert("keys", [sqlite.SqlValue.Int(v) for v in row])?
+    _ := w.insert("keys", [sqlite.SqlValue.Int(3), sqlite.SqlValue.Int(20)]) else err
+        print(err.kind.name())
+        return
+    print("taken")

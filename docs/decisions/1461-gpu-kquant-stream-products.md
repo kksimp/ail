@@ -1,6 +1,6 @@
 # 1461. The Q4_K and Q6_K GPU products in the stream form (std.gpu.53)
 
-- **Status:** Accepted (experimental in 0.3); amended 2026-12-03
+- **Status:** Accepted (experimental in 0.3); amended 2026-12-03, 2026-12-07 and 2027-01-01
 - **Date:** 2026-12-02
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer set the target of beating llama.cpp's GPU decode at the same quant (13.4 ms a token, Q4_K_M, M2)
 - **Topic:** 13 — GPU
@@ -61,6 +61,30 @@ CUDA only (`Device.spirv()`), and uses them for half activations at those shapes
 2,048, and Q6_K over 2,048 columns or 65,536 rows. Metal and the 7B's 2,304 to 4,096 columns keep the shapes above (not
 measured on the 3070). On the 3070 8-byte parts win, unlike the M2 (see the rejected 8-byte parts below): with 32-wide
 warps and more threads in flight, every lane busy matters more than re-reading the 16-byte header.
+
+## Amendment 2027-01-01 (the other GGUF formats)
+
+Only Q4_K and Q6_K with half activations had the stream form. Every other GGUF format, and those two with f32 activations, gave a
+row to one thread, and a 1.5B Q8_0 model wrote on the M2 at half of llama.cpp's speed. On Metal one vector's product in any integer
+GGUF format now takes SIMD groups (`tools/gpu/msl/gemvb.h`), in shapes timed by `tools/gpu/kbench/blanes.ail` (M2, f32
+activations, GB/s, one thread a row against the pick):
+
+| matrix | one thread | pick | shape |
+|---|---|---|---|
+| Q8_0 1,536 x 1,536 | 25 | 79 | a row over 4 SIMD groups, 4 a threadgroup |
+| Q8_0 1,536 x 8,960 | 24 | 85 | the same |
+| Q8_0 8,192 x 2,048 | 48 | 85 | a row a SIMD group |
+| Q8_0 17,920 x 1,536 | 73 | 86 | the same |
+| Q8_0 151,936 x 1,536 | 76 | 89 | a row over 4 SIMD groups |
+| Q4_0 1,536 x 8,960 | 20 | 78 | 2 rows over 4 SIMD groups |
+| Q4_0 17,920 x 1,536 | 62 | 71 | 4 rows a SIMD group |
+| MXFP4 2,880 x 2,880 | 25 | 58 | 2 rows a SIMD group |
+
+With these kernels, in shapes from before that timing, ail-llm's 1.5B Q8_0 model wrote 54.1 and 51.5 tokens a second after 75 and
+800 tokens, 27.5 and 26.7 before them (llama.cpp 52.1 and 51.4), with the same text. Q4_1, Q5_0, Q5_1, Q2_K, Q3_K and Q5_K take
+Q4_0's shapes and were not timed. Vulkan and
+CUDA are unchanged. The sums keep std.gpu.53's bound, not their bits. `tools/gpu/test_gemvb.sh` runs the lanes of every format as
+C++ against double precision; `tests/cases/std_gpu_blocks.ail` and `std_gpu_kquant.ail` run the kernels.
 
 ## Rejected alternatives
 

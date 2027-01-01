@@ -2,7 +2,7 @@
 
 **AI-First Language**, by Voltare. Pronounced "ale".
 
-AIL is a native, memory-safe systems language for people **and** AI agents. It compiles straight to
+AIL is a native, memory-safe systems language for AI agents **and** people. It compiles straight to
 machine code for Linux, macOS and Windows, with a garbage collector and no lifetimes to annotate.
 
 ```ail
@@ -84,7 +84,7 @@ The first run takes a few minutes: it downloads a small seed compiler, checks it
 
 **Status:** Stage 2, native self-hosting. The Rust bootstrap is deleted
 ([ADR 0904](docs/decisions/0904-rust-bootstrap-deleted.md)); `ail` builds itself.
-See [docs/status.md](docs/status.md). Current release: v0.3.0
+See [docs/status.md](docs/status.md). Current release: v0.3.1
 ([changelog](CHANGELOG.md)).
 
 AIL is pre-1.0: the language and std still change, and spec
@@ -168,14 +168,14 @@ In a checkout, `./ail` then rebuilds the compiler with itself, so `ail build` an
 
 `ail run` keeps built programs in a cache (`AIL_CACHE_DIR`, else
 `$XDG_CACHE_HOME/ail/build`, `~/.cache/ail/build`, or
-`%LOCALAPPDATA%\ail\build` on Windows); delete it at any time. Nothing else
+`%LOCALAPPDATA%\ail\build` on Windows), up to 1 GiB; delete it at any time. Nothing else
 outside the repository is written. Needs: `bash`, `curl`, `git`, and
 `shasum` or `sha256sum` (macOS and Linux have them); no C compiler, no
 Python, no package manager. To remove AIL, delete the clone and the cache.
 
 ## Documentation
 
-Documents are written for people and AI agents, in the usual order:
+Documents are written for AI agents and people, in the usual order:
 
 1. **Getting started:** [Install](#install), [AIL on Windows](docs/windows.md), [tutorial](docs/tutorial.md)
 2. **Tour:** [How-to](docs/how-to.md), [quick reference](docs/quick-reference.md)

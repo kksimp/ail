@@ -677,7 +677,7 @@ program prints or returns.
 | `AIL_THREADS` | Size of the task pool, 1 to 64; anything else is ignored | `native.task.1`, `conc.par.17`, ADR 0599 |
 | `AIL_PARALLEL=0` | Runs `par for` and tensor regions in order | `conc.par.8` |
 | `AIL_GC_STATS` | Before each sweep, live bytes and blocks per object kind on standard error | ADR 0564 |
-| `AIL_GC_LOG=1` | After each stop of the collector, one line on standard error with the time each phase took | ADR 1872 |
+| `AIL_GC_LOG=1` | After each stop of the collector, one line on standard error with the time each phase took, and the thread a long wait was for | ADR 1872 |
 | `AIL_GC_GOAL_MB` | The least megabytes allocated between collections; a positive whole number, else exit 2 | `mem.gc.9`, ADR 1414 |
 | `AIL_GC_GROWTH` | Heap growth in percent of the live bytes; a positive whole number, else exit 2 | `mem.gc.9`, ADR 1414 |
 | `AIL_GC_BOUND` | `1`: with threads the floor less the live bytes, and at least half of it, is the least goal (`mem.gc.5`). Off by default | `mem.gc.5`, ADR 1560 |

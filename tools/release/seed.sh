@@ -44,6 +44,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ -z "$plat" ] || [ -z "$addplat" ] || { echo "seed: --platforms and --add-platforms don't combine" >&2; exit 2; }
+case "$tag$upload" in v*--upload) echo "seed: --upload makes a GitHub release of its own; a release's seed goes up with --voltare, and its files next to the packages (ADR 1904)" >&2; exit 2 ;; esac
 all="aarch64-macos x86_64-linux aarch64-linux x86_64-windows"
 # want LIST: the targets named, in canonical order.
 want() {

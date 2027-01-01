@@ -1,5 +1,5 @@
 ## `--accel`: a parallel comprehension over `int` lists and `bytes` read with `i64_le` returns integers equal to the
-## CPU's, bit for bit, with or without a GPU (std.gpu.6). Prints the same on every host. 6000 rows of cost 49 pass
+## CPU's, bit for bit, with or without a GPU (std.gpu.6), remainders of negative numbers too. Prints the same on every host. 6000 rows of cost 49 pass
 ## the 262144 work threshold (ADR 1493), so `--accel` still dispatches.
 struct Dim
     rows int
@@ -10,6 +10,7 @@ fn row(d bytes, pk List[int], m Dim, r int) int
     for w in 0..m.words
         v := d.i64_le(8 * (r * m.words + w))
         s = s.wrapping_add((v & 64424509455).wrapping_mul(pk[w]))
+        s += (v - 3000000000) % 8 + (v - 3000000000) % 10
     s
 
 fn mv(d bytes, pk List[int], m Dim) List[int]
@@ -33,6 +34,7 @@ fn main()
         mut s := 0
         for w in 0..m.words
             s = s.wrapping_add((raw[r * m.words + w] & 64424509455).wrapping_mul(pk[w]))
+            s += (raw[r * m.words + w] - 3000000000) % 8 + (raw[r * m.words + w] - 3000000000) % 10
         if got[r] != s
             bad += 1
     print(got.len())

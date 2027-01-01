@@ -73,7 +73,8 @@ fn wnet_errno(code int) int
         return -14
     if code == 10024
         return -24
-    -5
+    # No Linux name for it: the code itself, which `net_errno_kind` takes for `other` and the message shows.
+    -code
 
 ## The negative Linux `errno` of the last Winsock error on this thread.
 fn wnet_err() int
@@ -224,10 +225,12 @@ fn wnet_poll(pf int, n int, ms int) int
     r := if ms != 0 and wnet_wants_write(pf, n) then wnet_poll_slices(arr, n, ms) else wnet_i32(
         import_call("WSAPoll", arr, n, ms, 0),
     )
+    # Before `blocked_leave`, whose own calls can change the thread's last error.
+    bad := if r < 0 then wnet_err() else 0
     if park
         blocked_leave(ps)
     if r < 0
-        return wnet_err()
+        return bad
     for i in 0..n
         a := arr + 16 * i
         rev := load8(a + 10) + 256 * load8(a + 11)
@@ -326,12 +329,14 @@ fn wnet_connect_poll(s int, ms int) int
             wait_enter()
         parked = blocked_enter()
     r := wnet_i32(import_call("select", 0, 0, wset, eset, tv))
+    # Before `blocked_leave`, whose own calls can change the thread's last error.
+    bad := if r < 0 then wnet_err() else 0
     if multi
         blocked_leave(parked)
         if k >= 0
             wait_leave()
     if r < 0
-        return wnet_err()
+        return bad
     if r == 0
         return 0
     1

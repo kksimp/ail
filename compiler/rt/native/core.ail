@@ -834,12 +834,55 @@ fn out_nl()
     if line_buffered()
         flush()
 
+## The eight decimal digits of `n`, which is below 100000000, as eight bytes
+## of value 0 to 9, the most significant in the lowest byte. Three steps split
+## the number into halves (two of four digits, four of two, eight of one), each
+## with a multiply and a shift in place of a division.
+fn digits8(n int) int
+    hi := n / 10000
+    mut x := hi.bit_or((n - hi * 10000).shl(32))
+    mut q := (x * 10486).shr(20).bit_and(545460846719)
+    x = q + (x - q * 100).shl(16)
+    q = (x * 103).shr(10).bit_and(4222189076152335)
+    q + (x - q * 10).shl(8)
+
+## Decimal `n`, 0 to 99999999, written at `at` with 8 bytes to use (the bytes
+## after the number are scratch); the count of bytes.
+fn write_small(at int, n int) int
+    if n < 10
+        store8(at, 48 + n)
+        return 1
+    x := digits8(n)
+    # The leading zero digits are the low zero bytes.
+    z := x.trailing_zeros() / 8
+    store64(at, (x + 3472328296227680304).shr(8 * z))
+    8 - z
+
 ## Decimal `n` written at address `at`, which has 48 bytes to use (24 for the
-## window, 24 read past it); the count of bytes. It works on negative remainders so the smallest `int` needs no
-## negation. The digits are produced from the end of that window, one
-## division by 10 each, then moved down to `at` in three 8-byte pieces (the
-## bytes after the number are scratch).
+## window, 24 read past it); the count of bytes. A number of at most 16 digits
+## is written eight digits at a time (`digits8`). A longer one is done on
+## negative remainders, so the smallest `int` needs no negation: its digits are
+## produced from the end of that window, one division by 10 each, then moved
+## down to `at` in three 8-byte pieces (the bytes after the number are scratch).
 fn write_int(at int, n int) int
+    if n >= 0 and n < 100000000
+        return write_small(at, n)
+    if n > -10000000000000000 and n < 10000000000000000
+        mut m := n
+        mut p := at
+        if n < 0
+            m = 0 - n
+            store8(p, 45)
+            p += 1
+        if m < 100000000
+            return p - at + write_small(p, m)
+        hi := m / 100000000
+        k := write_small(p, hi)
+        store64(p + k, digits8(m - hi * 100000000) + 3472328296227680304)
+        return p - at + k + 8
+    write_long(at, n)
+
+fn write_long(at int, n int) int
     mut v := if n < 0 then n else 0 - n
     mut q := at + 23
     store8(q, 48 - v % 10)

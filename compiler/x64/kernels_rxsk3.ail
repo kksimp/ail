@@ -1,0 +1,287 @@
+## `rt.vec_rq8xka`'s run mode (type.bytes.69, `rows_iq4_xs_k` with AVX2; the words of `blk` at `xskr_kernel`,
+## compiler/rt/native/rows_xskr.ail; VNNI's is `rxsk_runs`, compiler/x64/kernels_rxsk.ail): runs of 16 tokens against
+## three rows a pass, then the last two or one. Rows in groups of `RXSK3_GROUP`: every row's super-block is decoded once
+## into the buffer, then each run's 8 KiB of activations and `|x|` meets all of them while it is in L1. Three rows share
+## each load of the activations (two 32-byte loads for three products, 1.5 for one row pair's: the loads bound the
+## two-row loop on the CPUs measured). The products, sums and fold are `rxsk_rows`' for each run's 16 tokens, so the same
+## bits.
+## The buffer (`blk[128]`, r12): `RXSK3_CONST` bytes of constants (the decoding's masks, shifts and table: ymm4, ymm7 and
+## ymm12 of `rq80_consts` saved here; the scales' from `rxsk3_consts`, rows_xskr.ail), then `RXSK3_ROW` bytes a row: 256
+## of weights, 32 of `ls - 32` (each as both words of a doubleword), 32 of `d` as four doubles.
+## Registers in the products: ymm1 and ymm2 the activations and `|x|`, ymm3 to ymm5 the rows' broadcast weights, ymm6 to
+## ymm8 their scales, ymm9 to ymm14 the sums (`9 + 2 r + c`), ymm0 scratch; r10 and rax the first row's weights and scale,
+## rcx its place in the buffer, rsi and r9 the activations, rdx `sx`, r11 the sums out, rdi the group's first row, r8 the
+## rows left, rbx the blocks left.
+use codegen
+
+## The rows decoded together: with a run's activations about 16 KiB.
+RXSK3_GROUP := 24
+
+RXSK3_CONST := 320
+
+RXSK3_ROW := 320
+
+## Words of the frame (below `RXSK_S`): the group's rows, the rows left of a pass, the group's super-block, the run's sums.
+RXSK3_GR := 96
+
+RXSK3_PL := 104
+
+RXSK3_SB := 112
+
+RXSK3_OUT := 120
+
+fn rxsk_runs3(mut a Asm)
+    tw := 16
+    rxsk3_abs(mut a, tw)
+    a.mov_rm(RAX, at(RDI, 64))
+    a.mov_mr(at(RSP, RXSK_RB), RAX)
+    a.mov_mr(at(RSP, 192), RXSK_BUF)
+    a.mov_rm(RXSK_BUF, at(RDI, 128))
+    a.vmovdqu_mr(1, at(RXSK_BUF, 0), 4)
+    a.vmovdqu_mr(1, at(RXSK_BUF, 32), 7)
+    a.vmovdqu_mr(1, at(RXSK_BUF, 64), 12)
+    a.mov_rm(R8, at(RDI, 16))
+    a.mov_rm(R11, at(RDI, 48))
+    a.mov_rm(RDI, at(RDI, 0))
+    rowtop := a.label()
+    a.bind(rowtop)
+    a.mov_rr(RAX, R8)
+    a.mov_ri(RBX, RXSK3_GROUP)
+    a.alu_rr("cmp", RAX, RBX)
+    a.cmov_rr(CC_G, RAX, RBX)
+    a.mov_mr(at(RSP, RXSK3_GR), RAX)
+    a.mov_mr(at(RSP, RXSK3_SB), RDI)
+    a.mov_rm(RAX, at(RSP, 48))
+    a.mov_rm(RSI, at(RAX, 24))
+    a.mov_rm(R9, at(RAX, 88))
+    a.mov_rm(RDX, at(RAX, 32))
+    a.mov_rm(RAX, at(RSP, 32))
+    a.mov_mr(at(RSP, 248), RAX)
+    sbtop := a.label()
+    a.bind(sbtop)
+    # The frame's 256: 1 when the sums start at +0.0 here (`blk[144]`, the call's first super-block).
+    first := a.label()
+    a.mov_rm(RAX, at(RSP, 48))
+    a.mov_rm(RAX, at(RAX, 144))
+    a.mov_rm(RBX, at(RSP, 248))
+    a.alu_rm("cmp", RBX, at(RSP, 32))
+    a.jcc(CC_E, first)
+    a.mov_ri(RAX, 0)
+    a.bind(first)
+    a.mov_mr(at(RSP, 256), RAX)
+    rxsk3_dec(mut a)
+    a.mov_mr(at(RSP, 184), R11)
+    a.mov_mr(at(RSP, 200), RSI)
+    a.mov_mr(at(RSP, 208), R9)
+    a.mov_mr(at(RSP, 216), RDX)
+    a.mov_rm(RAX, at(RSP, 48))
+    a.mov_rm(RAX, at(RAX, 96))
+    a.mov_mr(at(RSP, 240), RAX)
+    runtop := a.label()
+    a.bind(runtop)
+    a.mov_mr(at(RSP, RXSK3_OUT), R11)
+    a.mov_rm(RAX, at(RSP, RXSK3_GR))
+    a.mov_mr(at(RSP, RXSK3_PL), RAX)
+    a.lea(RCX, at(RXSK_BUF, RXSK3_CONST))
+    three := a.label()
+    two := a.label()
+    one := a.label()
+    passed := a.label()
+    a.alu_ri("cmp", RAX, 3)
+    a.jcc(CC_L, two)
+    a.bind(three)
+    rxsk3_rows(mut a, tw, 3)
+    a.mov_rm(RAX, at(RSP, RXSK3_PL))
+    a.alu_ri("sub", RAX, 3)
+    a.mov_mr(at(RSP, RXSK3_PL), RAX)
+    a.alu_ri("cmp", RAX, 3)
+    a.jcc(CC_GE, three)
+    a.bind(two)
+    a.alu_ri("cmp", RAX, 2)
+    a.jcc(CC_L, one)
+    rxsk3_rows(mut a, tw, 2)
+    a.jmp(passed)
+    a.bind(one)
+    a.alu_ri("cmp", RAX, 1)
+    a.jcc(CC_L, passed)
+    rxsk3_rows(mut a, tw, 1)
+    a.bind(passed)
+    # The next run: its activations and scratch, `sx` and sums 16 tokens on.
+    a.mov_rm(RAX, at(RSP, 48))
+    a.mov_rm(R11, at(RSP, RXSK3_OUT))
+    a.alu_rm("add", RSI, at(RAX, 112))
+    a.alu_rm("add", R9, at(RAX, 120))
+    a.alu_ri("add", R11, 8 * tw)
+    a.alu_ri("add", RDX, 8 * tw)
+    a.alu_mi("sub", at(RSP, 240), 1)
+    a.jcc(CC_NE, runtop)
+    # The next super-block of the group.
+    a.mov_rm(R11, at(RSP, 184))
+    a.mov_rm(RSI, at(RSP, 200))
+    a.alu_ri("add", RSI, 256 * tw)
+    a.mov_rm(R9, at(RSP, 208))
+    a.alu_ri("add", R9, 256 * tw)
+    a.mov_rm(RDX, at(RSP, 216))
+    a.mov_rm(RAX, at(RSP, 48))
+    a.alu_rm("add", RDX, at(RAX, 104))
+    a.mov_rm(RAX, at(RSP, RXSK3_SB))
+    a.alu_ri("add", RAX, 136)
+    a.mov_mr(at(RSP, RXSK3_SB), RAX)
+    a.alu_mi("sub", at(RSP, 248), 8)
+    a.jcc(CC_NE, sbtop)
+    # The next group of rows.
+    a.mov_rm(RBX, at(RSP, RXSK3_GR))
+    a.mov_rm(RAX, at(RSP, RXSK_RB))
+    a.imul_rr(RAX, RBX)
+    a.alu_rr("add", RDI, RAX)
+    a.mov_rm(RAX, at(RSP, 48))
+    a.mov_rm(RAX, at(RAX, 104))
+    a.imul_rr(RAX, RBX)
+    a.alu_rr("add", R11, RAX)
+    a.alu_rr("sub", R8, RBX)
+    a.jcc(CC_NE, rowtop)
+    a.mov_rm(RXSK_BUF, at(RSP, 192))
+    a.mov_rm(RBX, at(RSP, 80))
+    a.alu_ri("add", RSP, RQ80_FRAME)
+    a.vzeroupper()
+    a.ret()
+
+## Every run's `|x|` into its scratch, as `rxsk_runs` makes it, unless `blk[136]` says an earlier call did; rdi = blk, kept.
+fn rxsk3_abs(mut a Asm, tw int)
+    made := a.label()
+    a.alu_mi("cmp", at(RDI, 136), 0)
+    a.jcc(CC_NE, made)
+    a.mov_rm(RAX, at(RDI, 96))
+    a.mov_mr(at(RSP, 240), RAX)
+    a.mov_rm(RAX, at(RDI, 24))
+    a.mov_mr(at(RSP, 200), RAX)
+    a.mov_rm(RAX, at(RDI, 88))
+    a.mov_mr(at(RSP, 208), RAX)
+    pre := a.label()
+    a.bind(pre)
+    rxsk_abs(mut a, tw)
+    a.mov_rm(RAX, at(RDI, 24))
+    a.alu_rm("add", RAX, at(RDI, 112))
+    a.mov_mr(at(RDI, 24), RAX)
+    a.mov_rm(RAX, at(RDI, 88))
+    a.alu_rm("add", RAX, at(RDI, 120))
+    a.mov_mr(at(RDI, 88), RAX)
+    a.alu_mi("sub", at(RSP, 240), 1)
+    a.jcc(CC_NE, pre)
+    a.mov_rm(RAX, at(RSP, 200))
+    a.mov_mr(at(RDI, 24), RAX)
+    a.mov_rm(RAX, at(RSP, 208))
+    a.mov_mr(at(RDI, 88), RAX)
+    a.bind(made)
+
+## The group's rows' super-blocks at the frame's `RXSK3_SB` into the buffer: the weights (`kvalues_iq4nl` by `vpshufb`),
+## the eight scales at once (the low 4 bits of byte `4 + k / 2`, the high 2 of byte `2 + k / 4`, less 32) and `d`.
+## Uses ymm2 to ymm14, r10, rcx, rax.
+fn rxsk3_dec(mut a Asm)
+    a.vmovdqu_rm(1, 4, at(RXSK_BUF, 0))
+    a.vmovdqu_rm(1, 7, at(RXSK_BUF, 32))
+    a.vmovdqu_rm(1, 12, at(RXSK_BUF, 64))
+    a.vmovdqu_rm(1, 8, at(RXSK_BUF, 96))
+    a.vmovdqu_rm(1, 9, at(RXSK_BUF, 128))
+    a.vmovdqu_rm(1, 10, at(RXSK_BUF, 160))
+    a.vmovdqu_rm(1, 11, at(RXSK_BUF, 192))
+    a.vmovdqu_rm(1, 13, at(RXSK_BUF, 224))
+    a.vmovdqu_rm(1, 14, at(RXSK_BUF, 256))
+    a.mov_rm(RAX, at(RSP, RXSK3_GR))
+    a.mov_mr(at(RSP, RXSK3_PL), RAX)
+    a.mov_rm(R10, at(RSP, RXSK3_SB))
+    a.lea(RCX, at(RXSK_BUF, RXSK3_CONST))
+    row := a.label()
+    a.bind(row)
+    # The row's next super-block (and the one after) for the group's next pass.
+    a.prefetch(at(R10, 192), 1)
+    a.prefetch(at(R10, 256), 1)
+    a.prefetch(at(R10, 320), 1)
+    for k in 0..8
+        a.vbroadcasti128_rm(2, at(R10, 8 + 16 * k))
+        a.vpsrlvd256(2, 2, 7)
+        a.vint_rr(1, 1, 219, 2, 2, 4)
+        a.vint_rr(1, 2, 0, 2, 12, 2)
+        a.vmovdqu_mr(1, at(RCX, 32 * k), 2)
+    a.vpbroadcastd_m(1, 2, at(R10, 4))
+    a.vpsrlvd256(2, 2, 8)
+    a.vint_rr(1, 1, 219, 2, 2, 9)
+    a.vpbroadcastd_m(1, 3, at(R10, 2))
+    a.vpsrlvd256(3, 3, 10)
+    a.vint_rr(1, 1, 219, 3, 3, 11)
+    a.vpslld_i(1, 3, 3, 4)
+    a.vint_rr(1, 1, 235, 2, 2, 3)
+    a.vint_rr(1, 1, 250, 2, 2, 13)
+    a.vint_rr(1, 2, 0, 2, 2, 14)
+    a.vmovdqu_mr(1, at(RCX, 256), 2)
+    rq4k_half(mut a, 5, at(R10, 0))
+    a.vmovupd_mr(at(RCX, 288), 5)
+    a.alu_rm("add", R10, at(RSP, RXSK_RB))
+    a.alu_ri("add", RCX, RXSK3_ROW)
+    a.alu_mi("sub", at(RSP, RXSK3_PL), 1)
+    a.jcc(CC_NE, row)
+
+## `nr` decoded rows (1 to 3) at rcx against the run's super-block at rsi and r9 (kept), folded into their doubles at r11;
+## rcx and r11 move past them.
+fn rxsk3_rows(mut a Asm, tw int, nr int)
+    for i in 0..2 * nr
+        a.vpxor(1, 9 + i, 9 + i, 9 + i)
+    a.mov_rr(R10, RCX)
+    a.lea(RAX, at(RCX, 256))
+    a.mov_ri(RBX, 8)
+    blk := a.label()
+    a.bind(blk)
+    for r in 0..nr
+        a.vpbroadcastd_m(1, 6 + r, at(RAX, RXSK3_ROW * r))
+    for m in 0..8
+        for r in 0..nr
+            a.vpbroadcastd_m(1, 3 + r, at(R10, RXSK3_ROW * r + 4 * m))
+        for c in 0..2
+            a.vmovdqu_rm(1, 1, rq80_x(RSI, m, tw, c))
+            a.vmovdqu_rm(1, 2, rq80_x(R9, m, tw, c))
+            for r in 0..nr
+                a.vint_rr(1, 2, 8, 0, 3 + r, 1)
+                a.vpmaddubsw(1, 0, 2, 0)
+                a.vpmaddwd(1, 0, 0, 6 + r)
+                a.vpaddd(1, 9 + 2 * r + c, 9 + 2 * r + c, 0)
+    a.alu_ri("add", RSI, 32 * tw)
+    a.alu_ri("add", R9, 32 * tw)
+    a.alu_ri("add", R10, 32)
+    a.alu_ri("add", RAX, 4)
+    a.alu_ri("sub", RBX, 1)
+    a.jcc(CC_NE, blk)
+    a.alu_ri("sub", RSI, 256 * tw)
+    a.alu_ri("sub", R9, 256 * tw)
+    a.mov_rm(RAX, at(RSP, 48))
+    # `acc + sx * (d * sumi)`, from +0.0 where the sums start (the sums are not read there).
+    fresh := a.label()
+    folded := a.label()
+    a.alu_mi("cmp", at(RSP, 256), 0)
+    a.jcc(CC_NE, fresh)
+    for r in 0..nr
+        rxsk3_fold(mut a, tw, r, false)
+    a.jmp(folded)
+    a.bind(fresh)
+    a.vpxor(1, 1, 1, 1)
+    for r in 0..nr
+        rxsk3_fold(mut a, tw, r, true)
+    a.bind(folded)
+    a.alu_ri("add", RCX, nr * RXSK3_ROW)
+
+## Row `r`'s fold, `d` at rcx + `RXSK3_ROW * r + 288`; r11 moves to the next row's sums. rax = blk; ymm1 is 0.0 for `z`.
+fn rxsk3_fold(mut a Asm, tw int, r int, z bool)
+    for q in 0..tw / 4
+        s := 9 + 2 * r + q / 2
+        if q % 2 == 0
+            a.vcvtdq2pd_y(0, s)
+        else
+            a.vextracti128_i(0, s, 1)
+            a.vcvtdq2pd_y(0, 0)
+        a.vpd256_rrm("fmul", 0, 0, at(RCX, RXSK3_ROW * r + 288))
+        a.vpd256_rrm("fmul", 0, 0, at(RDX, 32 * q))
+        if z
+            a.vpd256_rrr("fadd", 0, 1, 0)
+        else
+            a.vpd256_rrm("fadd", 0, 0, at(R11, 32 * q))
+        a.vmovupd_mr(at(R11, 32 * q), 0)
+    a.alu_rm("add", R11, at(RAX, 104))

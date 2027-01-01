@@ -1,0 +1,153 @@
+## std.gpu.46, std.gpu.51: a decoder whose q and k rows are in the order of a GGUF file (`TokenCfg.pairs`) gives the logits of
+## one with the rows put in halves, and caches made longer under way (`Prefiller.grow`) those of caches that long from the
+## start, `Prefiller.widen` gives a wide prefiller's numbers and `Decoder.only` runs the layers it is given. Prints `gpu token grow ok` on every host: where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it
+## stops there.
+use std.gpu
+use std.gpu.token
+
+## The number `i` of a made-up weight string, `seed` another string.
+fn weight(i int, seed int) u8
+    ((i * i * 31 + i * 7 + seed * 53) % 251).to_u8()
+
+## `rows` rows of `cols` columns in groups of 64, row `r` being row `order[r]` of the matrix `seed` makes.
+fn part(order List[int], cols int, seed int, bias bool) token.QPart
+    token.QPart(
+        rows: order.len(),
+        w: bytes.from_list([weight(r * cols / 2 + k, seed) for r in order for k in 0..cols / 2]),
+        sc: bytes.from_list([
+            if k % 2 == 1 then (0x2C + (r + k) % 4).to_u8() else (r * 5 % 256).to_u8()
+            for r in order
+            for k in 0..cols / 32
+        ]),
+        bi: bytes.from_list([
+            if k % 2 == 1 then 0xB7.to_u8() else 0x80.to_u8()
+            for _r in order
+            for k in 0..cols / 32
+        ]),
+        bias: if bias then [(r % 7).to_float() / 16.0 for r in order] else [],
+    )
+
+## The rows of `heads` heads of 32 whose numbers turn in pairs, put in halves, then `rest` rows as they are.
+fn halves(heads int, rest int) List[int]
+    mut out := [
+        h * 32 + (if j < 16 then 2 * j else 2 * (j - 16) + 1)
+        for h in 0..heads
+        for j in 0..32
+    ]
+    out.extend([heads * 32 + i for i in 0..rest])
+    out
+
+## The model with its q and k rows in the file's order (`file`) or put in halves, told `pairs`.
+fn model(dev gpu.Device, planes int, maxn int, file bool, pairs bool) token.Decoder ! gpu.GpuError
+    cfg := token.TokenCfg(
+        dim: 64,
+        nh: 2,
+        nkv: 1,
+        hd: 32,
+        ffn: 128,
+        layers: 2,
+        vocab: 100,
+        group: 64,
+        maxn: maxn,
+        planes: planes,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+        pairs: pairs,
+    )
+    all := |n int| [i for i in 0..n]
+    ones := [1.0 for _i in 0..64]
+    mut ls := List[token.TokenLayer]()
+    for li in 0..2
+        # q of two heads, k of one, v
+        qkv := if file then all(128) else halves(3, 32)
+        ls.push(token.TokenLayer(
+            qkv: token.upload_qmat(dev, 64, [part(qkv, 64, li, true)])?,
+            o: token.upload_qmat(dev, 64, [part(all(64), 64, 10 + li, false)])?,
+            gu: token.upload_qmat(dev, 64, [part(all(256), 64, 20 + li, false)])?,
+            down: token.upload_qmat(dev, 128, [part(all(64), 128, 30 + li, false)])?,
+            ln1: token.upload_f32(dev, ones)?,
+            ln2: token.upload_f32(dev, ones)?,
+        ))
+    head := token.upload_qmat(dev, 64, [part(all(100), 64, 40, false)])?
+    token.open_decoder(dev, cfg, ls, token.upload_f32(dev, ones)?, head)
+
+fn input(k int) List[float]
+    [((k * 11 + i * 5) % 13).to_float() / 6.0 - 1.0 for i in 0..64]
+
+## The largest difference of `a` and `b` as a share of the largest of `a`.
+fn apart(a List[float], b List[float]) float
+    mut big := 0.0
+    mut worst := 0.0
+    for i in 0..a.len()
+        big = big.max(a[i].abs())
+        worst = worst.max((a[i] - b[i]).abs())
+    worst / big
+
+## The logits after a batch of 20 tokens, 30 steps, a batch of 9 and a step; the caches of `d` made to hold `grown` positions
+## between them where that is not 0.
+fn run(d token.Decoder, grown int) List[List[float]] ! gpu.GpuError
+    mut pf := token.open_prefiller(d, 32)?
+    mut out := List[List[float]]()
+    pf.submit([input(k) for k in 0..20], 0)?
+    if grown > 0
+        pf.grow(grown, 20)?
+    for p in 20..50
+        pf.dec.step(input(p), p)?
+        out.push(pf.dec.read_logits()?)
+    if grown > 0
+        pf.grow(2 * grown, 50)?
+    pf.run([input(k) for k in 50..59], 50, false)?
+    pf.dec.step(input(59), 59)?
+    out.push(pf.dec.read_logits()?)
+    out
+
+## The logits after six steps.
+fn steps(d token.Decoder) List[float] ! gpu.GpuError
+    for p in 0..6
+        d.step(input(p), p)?
+    d.read_logits()
+
+## The logits after a batch of 100 tokens and a step, by a prefiller opened for `first` tokens and widened to 128.
+fn wide(d token.Decoder, first int) List[float] ! gpu.GpuError
+    mut pf := token.open_prefiller(d, first)?
+    if first > 64
+        pf.submit([input(k) for k in 0..100], 0)?
+    else
+        pf.submit([input(k) for k in 0..50], 0)?
+        pf.widen(128)?
+        pf.submit([input(k) for k in 0..100], 0)?
+    pf.finish()?
+    pf.dec.step(input(100), 100)?
+    pf.dec.read_logits()
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu token grow ok")
+        return
+    if not dev.msl_simd()
+        print("gpu token grow ok")
+        return
+    for planes in [-1, 0]
+        want := run(model(dev, planes, 256, false, false)?, 0)?
+        mixed := run(model(dev, planes, 256, true, false)?, 0)?
+        assert(apart(want[30], mixed[30]) > 0.01, "the order of the rows makes no difference")
+        rows := run(model(dev, planes, 256, true, true)?, 0)?
+        long := run(model(dev, planes, 64, true, true)?, 128)?
+        # `Decoder.only`: both layers are the model, one is not
+        d := model(dev, planes, 128, true, true)?
+        whole := steps(d)?
+        assert(apart(whole, steps(d.only([0, 1]))?) == 0.0, "both layers, planes {planes}")
+        assert(apart(whole, steps(d.only([1]))?) > 0.01, "one layer, planes {planes}")
+        assert(apart(wide(d, 128)?, wide(d, 64)?) == 0.0, "widened, planes {planes}")
+        for i in 0..want.len()
+            assert(
+                apart(want[i], rows[i]) < 0.001,
+                "pairs, planes {planes}: {apart(want[i], rows[i])} at {i}",
+            )
+            assert(
+                apart(rows[i], long[i]) < 0.001,
+                "grown, planes {planes}: {apart(rows[i], long[i])} at {i}",
+            )
+    print("gpu token grow ok")

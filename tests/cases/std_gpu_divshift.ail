@@ -1,0 +1,125 @@
+## std.gpu.72: integer division and remainder by a constant power of two in a translated kernel. `std.gpu.ptx` makes them
+## shifts (`ptxas` would divide by reciprocal), rounding to zero for negative numbers; another divisor stays a division.
+## Checks the PTX text with no device, and the values where a translated device (CUDA or Vulkan) or Metal is there. Prints `gpu divshift ok`.
+
+use std.gpu
+use std.gpu.msl
+use std.gpu.ptx
+
+fn source() str
+    [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "kernel void ds(device const int *x [[buffer(0)]], device int *out [[buffer(1)]], uint i [[thread_position_in_grid]]) \{",
+        "    int v = x[i];",
+        "    uint u = uint(v);",
+        "    out[10 * i + 0] = v / 8;",
+        "    out[10 * i + 1] = v % 8;",
+        "    out[10 * i + 2] = v / 1;",
+        "    out[10 * i + 3] = v % 1;",
+        "    out[10 * i + 4] = int(u / 64u);",
+        "    out[10 * i + 5] = int(u % 64u);",
+        "    out[10 * i + 6] = v / 1073741824;",
+        "    out[10 * i + 7] = v % 1073741824;",
+        "    out[10 * i + 8] = int(long(v) / 4L);",
+        "    out[10 * i + 9] = int(long(v) % 4L);",
+        "}",
+        # reductions of vectors: on CUDA the shuffles of all components go side by side
+        "kernel void vs(device const int *x [[buffer(0)]], device int *out [[buffer(1)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{",
+        "    int v = int(i) * 7 % 31 - 9;",
+        "    int4 a = simd_sum(int4(v, v * 2, 5 - v, int(lane)));",
+        "    float3 b = simd_max(float3(float(v), float(-v), float(x[0] + int(lane))));",
+        "    out[i] = a.x + 100 * a.y + 10000 * a.z + a.w + int(b.x) * 3 + int(b.y) * 5 + int(b.z) * 7;",
+        "}",
+        "kernel void other(device const int *x [[buffer(0)]], device int *out [[buffer(1)]], uint i [[thread_position_in_grid]]) \{",
+        "    out[i] = x[i] / 10 + x[i] % 10;",
+        "}",
+    ].join("\n")
+
+XS := [
+    0, 1, 7, 8, 9, 63, 64, 1000, 2147483647, -1, -7, -8, -9, -64, -1000, -2147483647, -2147483648,
+]
+
+## `a` divided by `b`, rounded to zero.
+fn quot(a int, b int) int
+    if a < 0 then -(-a / b) else a / b
+
+fn wrap(v int) int
+    u := v.bit_and(4294967295)
+    if u >= 2147483648 then u - 4294967296 else u
+
+fn text_of(name str) str ! msl.MslError
+    k := msl.compile(source())?.kernel(name)?
+    ptx.from_spirv_for(k.words, 86) else e
+        assert(false, "std.gpu.72: {name}: {e}")
+        ""
+
+fn main() ! gpu.GpuError
+    t := text_of("ds") else e
+        assert(false, "std.gpu.72: {e.why}")
+        return
+    assert(
+        not t.contains(" div.") and not t.contains(" rem."),
+        "std.gpu.72: a division by a power of two is left",
+    )
+    o := text_of("other") else e
+        assert(false, "std.gpu.72: {e.why}")
+        return
+    assert(
+        o.contains(" div.s32") and o.contains(" mul.lo.s32"),
+        "std.gpu.72: the divisions by 10 are gone",
+    )
+    dev := gpu.open() else
+        print("gpu divshift ok")
+        return
+    x := dev.buffer(4 * XS.len())?
+    x.write_i32(XS)
+    out := dev.buffer(40 * XS.len())?
+    dev.run(dev.pipeline(source(), "ds")?, [x, out], [], XS.len())?
+    got := out.read_i32(10 * XS.len())
+    for i in 0..XS.len()
+        v := XS[i]
+        u := v.bit_and(4294967295)
+        q := [quot(v, 8), 0, v, 0, u / 64, u % 64, quot(v, 1073741824), 0, quot(v, 4), 0]
+        want := [
+            q[0],
+            v - 8 * q[0],
+            v,
+            0,
+            q[4],
+            q[5],
+            q[6],
+            v - 1073741824 * q[6],
+            q[8],
+            v - 4 * q[8],
+        ]
+        for k in 0..10
+            assert(
+                got[10 * i + k] == wrap(want[k]),
+                "std.gpu.72: {v}, result {k}: {got[10 * i + k]}, want {want[k]}",
+            )
+    if dev.msl_simd()
+        dev.run_all([gpu.Job(
+            p: dev.pipeline(source(), "vs")?,
+            bufs: [x, out],
+            consts: [],
+            n: 64,
+            tg: 32,
+        )])?
+        sums := out.read_i32(64)
+        for g in 0..2
+            vs := [i * 7 % 31 - 9 for i in 32 * g..32 * g + 32]
+            mut sum := 0
+            mut hi := vs[0]
+            mut lo := vs[0]
+            for v in vs
+                sum += v
+                hi = hi.max(v)
+                lo = lo.min(v)
+            want := sum + 200 * sum + 10000 * (160 - sum) + 496 + hi * 3 - lo * 5 + 31 * 7
+            for i in 0..32
+                assert(
+                    sums[32 * g + i] == want,
+                    "std.gpu.61: vector reductions, thread {i}: {sums[32 * g + i]}, want {want}",
+                )
+    print("gpu divshift ok")

@@ -24,9 +24,15 @@ see a mix of the old and the new list.
   their left side first.
 - A method that changes what it is called on reaches it after its arguments, as an assignment reaches its place after the
   right-hand side: `c.xs.push(c.restart())` pushes onto the list `restart` left.
-- A method of the program's own type reaches `self` after its arguments, as before.
+- A method of the program's own type reaches `self` after its arguments, as before, also when `self` lies in a `ref` cell
+  (tests/cases/method_receiver_ref.ail).
 - An index or a slice is a place, reached after its index or ends. When they shorten the list, the bounds are checked
   against the shorter list (type.coll.4).
+- That holds at every level of a place: in `c.a.rows[f(c)][g(c)] = v` both indexes are evaluated, then `v`, then the
+  place is reached. Each index is evaluated once (tests/cases/place_after_index.ail).
+- A `mut` argument is the place itself: its indexes are evaluated once, in its turn, and it is reached after the
+  arguments that follow it, so nothing they change there is lost (tests/cases/mut_arg_place.ail).
+- `xs.get(i) else d` reads in the same order as `xs.get(i)`.
 - The compiler copies a value only where a later argument can write it while it is still in use; every other call is
   compiled as before.
 

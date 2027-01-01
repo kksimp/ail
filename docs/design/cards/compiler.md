@@ -2,9 +2,9 @@
 entry: main in main.ail
 tests: 16 (`ail test` lists them)
 
-## (root) (97 items)
+## (root) (100 items)
 
-## a64 (556 items)
+## a64 (560 items)
 
 ## api (346 items)
 
@@ -40,21 +40,21 @@ tests: 16 (`ail test` lists them)
 
 ## help (14 items)
 
-## load (209 items)
+## load (210 items)
 
-## mir (1965 items)
+## mir (1975 items)
 
-## msl (55 items)
+## msl (57 items)
 
 ## obj (73 items)
 
 ## pkg (79 items)
 
-## ptx (81 items)
+## ptx (82 items)
 
 ## scaffold (22 items)
 
-## shader (25 items)
+## shader (27 items)
 
 ## spirv (16 items)
 
@@ -64,6 +64,6 @@ tests: 16 (`ail test` lists them)
 
 ## watch (5 items)
 
-## x64 (1096 items)
+## x64 (1118 items)
 
 trimmed to fit 4000 tokens (~328); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)
