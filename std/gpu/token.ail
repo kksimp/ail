@@ -638,6 +638,7 @@ pub fn open_decoder(
         kcs.push(dev.buffer(2 * cfg.maxn * w)?)
         vcs.push(dev.buffer(2 * cfg.maxn * w)?)
     half := cfg.hd / 2
+    decoder_ahead(dev, cfg, layers, head)?
     k32 := layer.open32(dev)?
     Decoder(
         cfg: cfg,
@@ -660,7 +661,7 @@ pub fn open_decoder(
         sn: dev.buffer(4 * half)?,
         pa: make_pack(dev, cfg.dim, cfg.group, cfg.planes)?,
         pb: make_pack(dev, cfg.ffn, cfg.group, cfg.planes)?,
-        gemv: gemv_pipelines(dev, cfg, k32)?,
+        gemv: gemv_pipelines(dev, cfg, k32, has_mlx(layers, head))?,
         kqs: if uses_kquant(layers, head) then [
             kquant.open(dev)?.with_formats(dev, kquant_formats(layers, head))?,
         ] else [],
@@ -669,6 +670,21 @@ pub fn open_decoder(
         opt: if plain_of(cfg, layers, head) then [] else [open_opt(dev, cfg, layers, head)?],
         dec: dec_attn(dev, cfg)?,
     )
+
+## Compiles the kernels `open_decoder` asks for together (`Device.translate`): about fifty, which each start translates on
+## Vulkan and CUDA, and a program's first compiles on Metal.
+fn decoder_ahead(dev gpu.Device, cfg TokenCfg, layers List[TokenLayer], head QMat) ! gpu.GpuError
+    plan := dev.plan()
+    k32 := layer.open32(plan)?
+    _ := decode.open32(plan)?
+    _ := gemv_pipelines(plan, cfg, k32, has_mlx(layers, head))?
+    if uses_kquant(layers, head)
+        _ := kquant.open(plan)?.with_formats(plan, kquant_formats(layers, head))?
+    if not plain_of(cfg, layers, head)
+        _ := layer.open_prefill(plan)?
+        _ := opt_pipelines(plan)?
+    _ := dec_attn(plan, cfg)?
+    dev.translate(plan.planned())
 
 ## Makes the caches hold `maxn` positions, more than now, and keeps what the first `keep` hold (std.gpu.46). The buffers
 ## are replaced one at a time, so only one is there twice; where the device has no memory for the next one the decoder stays
@@ -807,6 +823,21 @@ fn plain_of(c TokenCfg, layers List[TokenLayer], head QMat) bool
             and not (l.o.has_bias or l.gu.has_bias or l.down.has_bias)
     ok
 
+## The kernels of `OPTS_MSL`, in the order the jobs count them (std.gpu.62).
+fn opt_pipelines(dev gpu.Device) List[gpu.Pipeline] ! gpu.GpuError
+    lib := dev.library(OPTS_MSL)?
+    mut ps := List[gpu.Pipeline]()
+    for e in [
+        "head_rms_tok_f32",
+        "geglu_tok_f32",
+        "attn_scores_opt_tok_f32",
+        "add_scale_f32",
+        "ln_tok_f32",
+        "act_tok_f32",
+    ]
+        ps.push(lib.pipeline(dev, e)?)
+    ps
+
 ## The option kernels and buffers of a model with options (std.gpu.62); every matrix is a K-quant one, so the products
 ## take `f32` inputs in both float modes.
 fn open_opt(dev gpu.Device, c TokenCfg, layers List[TokenLayer], head QMat) OptDec ! gpu.GpuError
@@ -822,23 +853,12 @@ fn open_opt(dev gpu.Device, c TokenCfg, layers List[TokenLayer], head QMat) OptD
             "std.gpu.62: q and k norms come after the qkv bias, which the step adds with RoPE",
         )
     assert(kq, "std.gpu.62: a model with options has K-quant matrices (std.gpu.53)")
-    lib := dev.library(OPTS_MSL)?
-    mut ps := List[gpu.Pipeline]()
-    for e in [
-        "head_rms_tok_f32",
-        "geglu_tok_f32",
-        "attn_scores_opt_tok_f32",
-        "add_scale_f32",
-        "ln_tok_f32",
-        "act_tok_f32",
-    ]
-        ps.push(lib.pipeline(dev, e)?)
     mut lo := List[LayerOpts]()
     for l in layers
         lo.push(layer_opts(dev, l)?)
     OptDec(
         pf: layer.open_prefill(dev)?,
-        ps: ps,
+        ps: opt_pipelines(dev)?,
         lo: lo,
         h: dev.buffer(4 * c.dim)?,
         att: dev.buffer(4 * c.nh * c.hd)?,
@@ -1085,6 +1105,16 @@ fn uses_kquant(layers List[TokenLayer], head QMat) bool
             return true
     false
 
+## Whether any matrix of the model is not GGUF blocks (`QMat.kparts`): then the products of MLX weights run (`gemv_pipelines`).
+fn has_mlx(layers List[TokenLayer], head QMat) bool
+    if head.kparts.is_empty()
+        return true
+    for l in layers
+        for m in [l.qkv, l.o, l.gu, l.down]
+            if m.rows > 0 and m.kparts.is_empty()
+                return true
+    false
+
 ## The GGUF formats of the model's matrices, each once (std.gpu.53).
 fn kquant_formats(layers List[TokenLayer], head QMat) List[int]
     mut out := List[int]()
@@ -1104,11 +1134,15 @@ fn kquant_formats(layers List[TokenLayer], head QMat) List[int]
 ## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6), `attn_sum_h4` (7), `argmax_h` (8), `attn_one_h` (9)
 ## and the stream form of each product class (10 to 13, `stream_shape`), `rope_qkv_pf32` and `attn_one_hp` (14, 15), and
 ## `attn_two_h` and `attn_two_hp` (16, 17), `attn_split_h`, `attn_split_hp` and `attn_merge_h` (18, 19, 20).
+## Without `mlx` (every matrix is GGUF blocks, `std.gpu.kquant`) the half-precision products (0 to 3, 10 to 13) are not
+## compiled: no job names them.
 fn gemv_pipelines(
     dev gpu.Device,
     cfg TokenCfg,
     k32 layer.Kernels32,
+    mlx bool,
 ) List[gpu.Pipeline] ! gpu.GpuError
+    pdev := if mlx then dev else dev.plan()
     mut ps := List[gpu.Pipeline]()
     if cfg.planes == 0
         for k in 0..4
@@ -1118,12 +1152,12 @@ fn gemv_pipelines(
         assert(cfg.group == 64, "std.gpu.52: half-precision activations need a group of 64")
         for k in 0..4
             sh := gemv_shape(k, true)
-            ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h", sh.0, sh.1, 1)?)
+            ps.push(quant.gemv_entry_pipeline(pdev, "gemv_u4h", sh.0, sh.1, 1)?)
         for e in ["rms_h", "swiglu_h", "attn_sum_h", "attn_sum_h4", "argmax_h", "attn_one_h"]
             ps.push(quant.gemv_entry_pipeline(dev, e, 1, 1, 1)?)
         for k in 0..4
             s := stream_shape(k)
-            ps.push(quant.gemv_s_pipeline(dev, s[0], s[1], s[2], s[3])?)
+            ps.push(quant.gemv_s_pipeline(pdev, s[0], s[1], s[2], s[3])?)
         # the position read from `posb` (`STEP_AHEAD`): RoPE and the cache write, and the one-job attention (14, 15)
         ps.push(k32.simd_lib.pipeline(dev, "rope_qkv_pf32")?)
         ps.push(quant.gemv_entry_pipeline(dev, "attn_one_hp", 1, 1, 1)?)
@@ -2050,16 +2084,7 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
     if not d.plain()
         for l in d.layers
             opts.push(layer_opts(dev, l)?)
-        lib := dev.library(OPTS_MSL)?
-        for e in [
-            "head_rms_tok_f32",
-            "geglu_tok_f32",
-            "attn_scores_opt_tok_f32",
-            "add_scale_f32",
-            "ln_tok_f32",
-            "act_tok_f32",
-        ]
-            opt_ps.push(lib.pipeline(dev, e)?)
+        opt_ps = opt_pipelines(dev)?
     # The integer sums of the biggest product of a batch: rows * groups * lanes, over the stacked gate and up, and the head
     # (one token at a time, `planes` lanes).
     gu_sums := 2 * c.ffn * groups * prefill_planes(c) * sub
@@ -2071,7 +2096,7 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         nmax: nmax,
         head_rows: 0,
         sums_len: gu_sums.max(head_sums),
-        pf: layer.open_prefill(dev)?,
+        pf: layer.open_prefill(dev.plan())?,
         pipes: ref PipeCache(m: Map[str, gpu.Pipeline]()),
         x: dev.buffer(4 * nmax * c.dim)?,
         h: dev.buffer(4 * nmax * c.dim)?,
@@ -2113,7 +2138,8 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         pend: List[gpu.Prepared](),
         pend_enc: List[int](),
     )
-    pf.mx_warm()?
+    pf.warm()?
+    pf.pf = layer.open_prefill(dev)?
     pf
 
 ## `Decoder.grow` for the prefiller's decoder and its own scratch (std.gpu.51), after the passes submitted. `self.dec` is then the
@@ -2166,7 +2192,7 @@ pub fn Prefiller.widen(mut self, nmax int) ! gpu.GpuError
     self.cs2_alt = longer(dev, self.cs2_alt, 2 * nmax * c.hd, 0)?
     self.sn2_alt = longer(dev, self.sn2_alt, 2 * nmax * c.hd, 0)?
     self.nmax = nmax
-    self.mx_warm()?
+    self.warm()?
 
 ## The `f32` numbers of a pass's attention scratch for each query head: for `sub` tokens the scores and the blocks of
 ## std.gpu.32 to std.gpu.34 over every position, or where every batch takes the attention in parts (`parts_only`) the parts
@@ -2591,21 +2617,36 @@ fn Prefiller.mx_plan(self, l TokenLayer, ntok int)(bool, bool, bool, bool)
     ah := glu and down_res and (env.get("AIL_GPU_MX_OH") else "") == "1"
     (o_res, glu, ah, down_res)
 
-## Makes the `gemm_mx` pipelines passes of up to `nmax` tokens take (std.gpu.55, `mx_plan`, `mx_runs`) when the Prefiller opens, so
-## a prompt does not wait for Metal's compiler; `AIL_GPU_MX_WARM=0` makes each at its first use.
+## `mx_warm` with the kernels it asks for, and the prompt pass's own, compiled together (`Device.translate`).
+fn Prefiller.warm(mut self) ! gpu.GpuError
+    dev := self.dec.dev
+    plan := dev.plan()
+    _ := layer.open_prefill(plan)?
+    mut w := self
+    w.dec.dev = plan
+    w.pipes = ref PipeCache(m: Map[str, gpu.Pipeline]())
+    w.mx_warm()?
+    dev.translate(plan.planned())
+    self.mx_warm()?
+
+## Makes the `gemm_mx` pipelines passes of up to `nmax` tokens take in any layer (std.gpu.55, `mx_plan`, `mx_runs`), and their
+## attention's, when the Prefiller opens, so a prompt does not wait for Metal's compiler; `AIL_GPU_MX_WARM=0` makes each at its
+## first use.
 fn Prefiller.mx_warm(mut self) ! gpu.GpuError
     if (env.get("AIL_GPU_MX_WARM") else "") == "0"
         or self.dec.layers.is_empty()
         or self.moe.len() > 0
         return
-    l := self.dec.layers[0]
     if self.nmax <= 16
         return
-    plan := self.mx_plan(l, self.nmax)
-    self.mx_warm_mat(l.qkv, false, false, false, false)?
-    self.mx_warm_mat(l.o, false, false, false, plan.0)?
-    self.mx_warm_mat(l.gu, false, plan.1, plan.2, false)?
-    self.mx_warm_mat(l.down, plan.2, false, false, plan.3)?
+    for l in self.dec.layers
+        plan := self.mx_plan(l, self.nmax)
+        self.mx_warm_mat(l.qkv, false, false, false, false)?
+        self.mx_warm_mat(l.o, false, false, false, plan.0)?
+        self.mx_warm_mat(l.gu, false, plan.1, plan.2, false)?
+        self.mx_warm_mat(l.down, plan.2, false, false, plan.3)?
+    if self.fmx_ok(0, self.nmax)
+        _ := self.attn_fmx_jobs(self.dec.kcs[0], self.dec.vcs[0], 0, self.nmax)?
 
 ## `mx_warm` for one matrix, with its epilogue's options (`mx_with`): a pipeline for each GGUF format of its parts.
 fn Prefiller.mx_warm_mat(mut self, m QMat, xh bool, glu bool, oh bool, res bool) ! gpu.GpuError

@@ -450,7 +450,9 @@ file. On Windows the view is a read-only view of the file's own mapping (`FILE_M
 the other as one view, read as `fs.map`'s (`std.fs.36`): the first file starts at 0 and each other one at the next
 multiple of 65536 after the end of the one before, on every system; the bytes between are 0, and the view ends
 where the last file does. The first file that cannot be mapped gives the error; an empty list gives empty `bytes`.
-`fs.unmap` releases the whole view. On Windows the result is a copy of the files for now. *(ADR 1400)*
+`fs.unmap` releases the whole view. On macOS the pages are the files' own, as `fs.map_shared`'s, so the files stay in
+the system's cache after the program ends; a file that changes meanwhile may show through on any system. On Windows
+the result is a copy of the files for now. *(ADR 1400)*
 
 ```ail norun rules=std.fs.56
 use std.fs

@@ -36,12 +36,20 @@ or a missing kernel, is a `GpuError` that starts `std.gpu.4` and carries the
 Metal compiler's text. `p.release()` frees it. A source the device already
 compiled is not compiled again: its library is kept for the device's life, so
 the pipelines of one source cost one compile. `dev.translate(kernels)`, on
-Vulkan and CUDA, translates a list of `(source, entry)` on every core and keeps
-the results, so `pipeline` of the same two only loads them; a kernel that does
-not translate is left to `pipeline`, which says why. `dense.open`, `conv.open`
+Vulkan and CUDA, translates a list of `(source, entry)` on every core, reading
+each source once, and keeps the results; on CUDA the driver also compiles and
+loads them there. A kernel that does not translate is left to `pipeline`, which
+says why. On Metal it compiles the sources' libraries together and then the
+pipelines, as many at a time as the system allows. `pipeline`, `library` and
+`Library.pipeline` take the results, and `AIL_GPU_AHEAD=0` makes `translate` do
+nothing. `dev.plan()` is a device that compiles
+nothing: `pipeline` and `library` on it note what they are asked and return
+pipelines that cannot run, and `planned()` lists them, so the functions that
+open a module's kernels also give the list for `translate`. `open_decoder` and
+`open_prefiller` of `std.gpu.token` do both. `dense.open`, `conv.open`
 and `conv.open2` do it for their own kernels, and `dense.kernels(dev, kind)` and
 `conv.kernels2(dev, kind)` give them to translate several modules' together.
-*(ADR 1319, ADR 1705)*
+*(ADR 1319, ADR 1705, ADR 1937)*
 
 **std.gpu.5** — `Device.run(p, bufs, consts, n) ! GpuError` runs `p` over `n`
 threads and waits for it to finish. `bufs` are bound to buffer indices
@@ -1462,7 +1470,8 @@ tests/cases/std_gpu_gemmc.ail checks the half sums, tests/cases/std_gpu_divshift
 *(ADR 1916)*
 
 **std.gpu.73** — *(experimental)* Pipelines made ahead. Vulkan's driver compiles a translated kernel for each threadgroup width
-at the first run that has it, one kernel after the other, and a large kernel takes it tens of milliseconds.
+at the first run that has it, several at a time where that run has several, and a large kernel takes it tens of milliseconds
+or more.
 `dev.make_ready([gpu.Ready(p: pipeline, tg: width), ...])` compiles them now, up to 8 at once; `tg` is the `Job.tg` of the jobs
 to come, 0 for the default. One that is there already is not made again. An error is the driver's for one of them, and the
 others are kept. On Metal and CUDA a pipeline is ready as soon as it is made and the call does nothing. Results are the same

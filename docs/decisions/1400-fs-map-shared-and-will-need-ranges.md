@@ -51,3 +51,11 @@ had to copy them into one file first, a second copy of tens of gigabytes on the 
 
 Rejected: a list of views (`List[bytes]`): every kernel that takes a `bytes` and an offset would need to know which
 view an offset is in. A rope type over several views: a second `bytes` layout (ADR 1016 rejects it).
+
+## Amendment (2027-01-01): `fs.map_all` maps shared on macOS
+
+- **Decided by:** AI (delegated, ADR 0076). **Criterion:** speed; nothing a program prints changes.
+
+macOS drops a large file that is mapped with `MAP_PRIVATE` from its file cache once the GPU has read it, and keeps one mapped
+with `MAP_SHARED` (kksimp/Ail-LLM pull request 830: 8 to 21% against 90 to 100% of a 3.4 GB model left), so a model in several
+parts was read from the disk again at each start. The parts are now mapped shared there. Linux keeps `MAP_PRIVATE`.
