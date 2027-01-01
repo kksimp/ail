@@ -24,6 +24,13 @@ fn source() str
         "    out[10 * i + 8] = int(long(v) / 4L);",
         "    out[10 * i + 9] = int(long(v) % 4L);",
         "}",
+        # reductions of vectors: on CUDA the shuffles of all components go side by side
+        "kernel void vs(device const int *x [[buffer(0)]], device int *out [[buffer(1)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) \{",
+        "    int v = int(i) * 7 % 31 - 9;",
+        "    int4 a = simd_sum(int4(v, v * 2, 5 - v, int(lane)));",
+        "    float3 b = simd_max(float3(float(v), float(-v), float(x[0] + int(lane))));",
+        "    out[i] = a.x + 100 * a.y + 10000 * a.z + a.w + int(b.x) * 3 + int(b.y) * 5 + int(b.z) * 7;",
+        "}",
         "kernel void other(device const int *x [[buffer(0)]], device int *out [[buffer(1)]], uint i [[thread_position_in_grid]]) \{",
         "    out[i] = x[i] / 10 + x[i] % 10;",
         "}",
@@ -91,4 +98,28 @@ fn main() ! gpu.GpuError
                 got[10 * i + k] == wrap(want[k]),
                 "std.gpu.72: {v}, result {k}: {got[10 * i + k]}, want {want[k]}",
             )
+    if dev.msl_simd()
+        dev.run_all([gpu.Job(
+            p: dev.pipeline(source(), "vs")?,
+            bufs: [x, out],
+            consts: [],
+            n: 64,
+            tg: 32,
+        )])?
+        sums := out.read_i32(64)
+        for g in 0..2
+            vs := [i * 7 % 31 - 9 for i in 32 * g..32 * g + 32]
+            mut sum := 0
+            mut hi := vs[0]
+            mut lo := vs[0]
+            for v in vs
+                sum += v
+                hi = hi.max(v)
+                lo = lo.min(v)
+            want := sum + 200 * sum + 10000 * (160 - sum) + 496 + hi * 3 - lo * 5 + 31 * 7
+            for i in 0..32
+                assert(
+                    sums[32 * g + i] == want,
+                    "std.gpu.61: vector reductions, thread {i}: {sums[32 * g + i]}, want {want}",
+                )
     print("gpu divshift ok")
