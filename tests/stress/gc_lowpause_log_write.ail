@@ -1,0 +1,45 @@
+# Low-pause (ADR 1953): a thread that writes a log line counts as parked while the system takes the line. Three tasks write lines
+# made just before and change their lists right after each write, while others allocate: a thread that ran on
+# while a stop was going on, or a line whose text was let go of, shows as a wrong sum or under AIL_GC_VERIFY=snapshot-poison.
+use std.io
+
+LINES := 400
+
+fn writer(k int) int
+    mut kept := [[i, k] for i in 0..64]
+    mut bad := 0
+    for t in 0..LINES
+        slot := (t * 7 + k) & 63
+        old := kept[slot]
+        io.eprint("task {k} line {t} {old[1]}")
+        if old[1] != k
+            bad += 1
+        kept[slot] = [t, k]
+        if t % 16 == 0
+            io.flush()
+    for row in kept
+        if row.len() != 2 or row[1] != k
+            bad += 1
+    bad
+
+fn churn(k int) int
+    mut live := [[i, k] for i in 0..20_000]
+    for t in 0..600_000
+        live[t * 7 % 20_000] = [t, k]
+    mut bad := 0
+    for row in live
+        if row[1] != k
+            bad += 1
+    bad
+
+fn main()
+    mut g := TaskGroup[int]()
+    for k in 0..3
+        g.add(spawn writer(k))
+    for k in 3..5
+        g.add(spawn churn(k))
+    done := g.wait_all() else [1]
+    if done.sum() > 0
+        print("STRESS RED {done.sum()} wrong")
+        io.exit(1)
+    print("STRESS GREEN")
