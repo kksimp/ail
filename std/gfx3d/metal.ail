@@ -1783,7 +1783,8 @@ SHADERS := """
                 }
                 if ((fx_set & 1) != 0 && k < casting && reach > 0.05) \{
                     // The first lamps cast shadows (std.gfx3d.58): the 9 texels
-                    // around the place in the lamp's square that faces it
+                    // around the place in the lamp's square that faces it, each by
+                    // how much of it a square of two texels covers
                     // (gfx3d.cube_side, lamp_face_at, lamp_depth, lamp_bias).
                     // Moved two texels along the normal first (gfx3d.lamp_shift).
                     float shift = 4.0 * far / float(casting <= 2 ? 256 : 170);
@@ -1809,8 +1810,14 @@ SHADERS := """
                         int square = k * 6 + face;
                         int left = 1024 + (square % across) * side;
                         int top = 1024 + (square / across) * side;
-                        int x = int(st.x * float(side));
-                        int y = int(st.y * float(side));
+                        float2 spot = st * float(side);
+                        int x = int(spot.x);
+                        int y = int(spot.y);
+                        // How much of each texel across and down a square of
+                        // two texels around the place covers, halved.
+                        float2 past = 0.5 * (spot - float2(float(x), float(y)));
+                        float3 across_by = float3(0.5 - past.x, 0.5, past.x);
+                        float3 down_by = float3(0.5 - past.y, 0.5, past.y);
                         float bias = 2.0 * deep / float(side) * (1.0 + 3.0 * (1.0 - saturate(abs(facing)))) + 0.01;
                         // Skin's wrapped light is not kept off by the thing itself.
                         bias += min(max(-facing, 0.0) * sinks, far * 0.9) * deep / far;
@@ -1818,8 +1825,8 @@ SHADERS := """
                         float seen = 0.0;
                         for (int down = -1; down <= 1; down++)
                             for (int i = -1; i <= 1; i++)
-                                seen += near <= map.read(uint2(left + clamp(x + i, 0, side - 1), top + clamp(y + down, 0, side - 1))) ? 1.0 : 0.0;
-                        fade *= seen / 9.0;
+                                seen += near <= map.read(uint2(left + clamp(x + i, 0, side - 1), top + clamp(y + down, 0, side - 1))) ? across_by[i + 1] * down_by[down + 1] : 0.0;
+                        fade *= seen;
                     }
                 }
                 float3 c = lamp.color.rgb * fade;

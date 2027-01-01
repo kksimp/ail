@@ -734,8 +734,10 @@ light's lamps cast shadows: at most `MAX_LAMP_SHADOWS` (4), at most the lamps
 there are, and none without `Light.shadows`; `scene.lamp_shadows()` gives the
 number. They are the lamps nearest the camera's eye, the nearest first
 (`scene.lamps_in_order()`; without an eye, the first in the list), and the
-other lamps light as before. Such a lamp lights a surface by the share of the
-9 texels around its place that hold nothing nearer the lamp, in the lamp's six
+other lamps light as before. Such a lamp lights a surface by the share of a
+square of two texels around its place whose texels hold nothing nearer the
+lamp, each of the 9 texels it may touch counted by how much of it the square
+covers *(ADR 1915)*, in the lamp's six
 squares of the shadow map, one for each side of a cube around it
 (`cube_side`): 256 texels a side for one or two lamps and 170 for more, in the
 map's last quarter (`lamp_face_side`, `lamp_face_at`). What casts into them is

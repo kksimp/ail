@@ -1634,3 +1634,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1899](1899-language-version-0-3.md) | The language version becomes 0.3: `ail new` writes `ail 0.3`, `ail 0.1` and `ail 0.2` trees stay accepted, `fix --migrate` rewrites the line *(delegated)* | Accepted | 2026-12-31 |
 | [1900](1900-starter-projects.md) | `ail new --tool\|--web\|--app` starters, `-` in a name, and `ail run` naming the window host (tool.new.7, std.app.10) *(delegated)* | Accepted | 2026-12-31 |
 | [1914](1914-gfx3d-lamp-sides.md) | A lamp's shadow squares draw only what reaches them, and Vulkan keeps those where nothing changed (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
+| [1915](1915-gfx3d-lamp-shadow-edges.md) | The edge of a lamp's shadow runs evenly: texels count by how much of them is covered (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
