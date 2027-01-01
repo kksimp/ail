@@ -22,7 +22,7 @@ v0.3.1 repairs faults of v0.3.0 and makes several things faster. No source has t
 - Methods and `mut` arguments when an argument changes the same object, such as `f(mut xs[next()], k)` or `c.box.grow(swap(c))`: an index ran twice, or a change was lost. Everything is now evaluated once, from left to right, and the place is reached last ([ADR 1796](docs/decisions/1796-order-of-a-receiver-and-its-arguments.md)).
 - `spawn f(b: x, a: y)` and `spawn` with defaults left out build ([#3412](https://github.com/kksimp/ail/issues/3412)), and a call that changes an object through a `ref` may stand on a line of its own.
 - A `close` from another task as a read began could be missed, so the read ran to its time limit ([#3547](https://github.com/kksimp/ail/issues/3547)).
-- `--accel` and `std.gpu` kernels: the remainder of a negative number on Vulkan (`-1 % 8` gave 7 on an NVIDIA card), range ends with side effects, small integer types, `round` of a half, and kernels with half constants that NVIDIA's assembler refused. Shaders written in AIL give the color their function gives.
+- `--accel` and `std.gpu` kernels: the remainder of a negative number on Vulkan (`-1 % 8` gave 7 on an NVIDIA card), range ends with side effects, small integer types, `round` of a half, and kernels with half constants that NVIDIA's assembler refused. Kernels written in Metal's language gave wrong results on CUDA where `select` had a vector of conditions (the first one counted for all), and on NVIDIA's Vulkan driver `float(half(x))` was not rounded; on CUDA, arithmetic of 8-bit numbers and swizzles such as `v.wzyx` stopped. Shaders written in AIL give the color their function gives.
 - `std.audio` keeps the end of an M4A file to the sample, `std.sqlite` no longer takes `Ä` and `ä` for one name, `std.base32` refuses letters such as `ı`, and `std.gfx3d.model` reads names with spaces.
 - Programs that start in the same millisecond no longer draw the same `std.random` numbers, and two `ail test` runs on one package no longer disturb each other ([ADR 1906](docs/decisions/1906-test-runs-at-once.md)).
 
@@ -34,7 +34,7 @@ v0.3.1 repairs faults of v0.3.0 and makes several things faster. No source has t
 
 **Faster.**
 - Builds: the compiler uses all cores. 100,000 lines built in 8.9 in place of 15.6 seconds on 4 cores.
-- Language models: prompts on an Apple GPU 15 to 26% faster for GGUF Q4_K_M and 2 to 9% for MLX 4-bit; writing with Q8_0 about twice as fast on an M2. Prompts on an NVIDIA card with CUDA about 26 to 40%. Prompts on the processor without AVX-VNNI: IQ4_NL about 24%, Q8_0 about 15%.
+- Language models: prompts on an Apple GPU 15 to 26% faster for GGUF Q4_K_M and 2 to 9% for MLX 4-bit (an M2, prompts of 75, 442 and 2,350 tokens); writing with Q8_0 about twice as fast on an M2. Prompts on an NVIDIA card with CUDA about 26 to 40%. Prompts on the processor without AVX-VNNI: IQ4_NL about 24%, Q8_0 about 15%.
 - A list field handed to a function by name alone is no longer copied ([#3072](https://github.com/kksimp/ail/issues/3072), [#3149](https://github.com/kksimp/ail/issues/3149)), and writing numbers and short text takes up to 15% less time.
 - With `--gc low-pause` on many cores, the thread that draws loses less time while the collector marks ([ADR 1903](docs/decisions/1903-a-quarter-of-the-pool-marks.md)).
 
