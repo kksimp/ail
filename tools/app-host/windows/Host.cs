@@ -3451,7 +3451,9 @@ static class Program
             form.BeginInvoke((Action)delegate { Application.Exit(); });
         });
         reader.IsBackground = true;
-        reader.Start();
+        // A program sends its first view at once, and a line is handed to the window's thread, so there must be a window by then.
+        bool reading = false; // the window can be made again
+        form.HandleCreated += delegate { if (!reading) { reading = true; reader.Start(); } };
         Application.Run(form);
     }
 }
