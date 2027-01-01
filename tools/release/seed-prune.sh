@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Delete interim seed tags from seeds.voltare.us (the designer's OK, 2026-12-04). Dry run unless --delete.
+# Delete dated seeds from seeds.voltare.us (the designer's OK, 2026-12-04). Dry run unless --delete. A release's own seed
+# (v0.3.1) is never deleted (ADR 1904).
 #   tools/release/seed-prune.sh [--delete] TAG...
 # Refuses a tag that anything still needs: the pin in this checkout (tools/release/SEED_TAG), the tag latest.json
-# names, a tag in KEEP_FILE (one tag a line: pins found in other repositories, branches and open pull requests), or a
+# names, the pin of a release (every v* git tag: fetch the tags first), a tag in KEEP_FILE (one tag a line: pins found in other repositories, branches and open pull requests), or a
 # tag with a GitHub release (gh). For each tag it lists the objects under ail/TAG/; with --delete it deletes them and
 # rebuilds index.json (seed-index.sh). Credentials as seed-publish.sh (env R2_*, else the Keychain).
 set -euo pipefail
@@ -20,12 +21,17 @@ s3() { curl -fsS --aws-sigv4 "aws:amz:auto:s3" --user "$key:$secret" "$@"; }
 pinned="$(cat "$here/SEED_TAG")"
 latest="$(curl -fsSL "$host/ail/latest.json" | tr -d '\n' | sed -E 's/.*"tag":"([^"]*)".*/\1/')"
 [ -n "$latest" ] || { echo "seed-prune: can't read $host/ail/latest.json" >&2; exit 1; }
+# A published release keeps building from its source: what its tag pins stays.
+git -C "$here" rev-parse -q --verify refs/tags/v0.3.0 >/dev/null || { echo "seed-prune: this checkout lacks the release tags (git fetch --tags)" >&2; exit 2; }
+released="$(for v in $(git -C "$here" tag -l 'v*'); do git -C "$here" show "$v:tools/release/SEED_TAG" 2>/dev/null | head -n 1 | sed "s/$/ $v/"; done)"
 total=0
 for tag in "$@"; do
-    case "$tag" in seed-[0-9]*) ;; *) echo "seed-prune: '$tag' isn't a seed tag" >&2; exit 2 ;; esac
+    case "$tag" in seed-[0-9]*) ;; *) echo "seed-prune: '$tag' isn't a dated seed" >&2; exit 2 ;; esac
     case "$tag" in *[!A-Za-z0-9._-]*) echo "seed-prune: bad tag '$tag'" >&2; exit 2 ;; esac
     [ "$tag" != "$pinned" ] || { echo "seed-prune: $tag is the pin (SEED_TAG); refusing" >&2; exit 1; }
     [ "$tag" != "$latest" ] || { echo "seed-prune: $tag is latest.json's; refusing" >&2; exit 1; }
+    v="$(printf '%s\n' "$released" | awk -v t="$tag" '$1 == t { printf "%s ", $2 }')"
+    [ -z "$v" ] || { echo "seed-prune: $tag is the pin of ${v% }; refusing" >&2; exit 1; }
     if [ -n "${KEEP_FILE:-}" ] && grep -qx "$tag" "$KEEP_FILE"; then echo "seed-prune: $tag is in $KEEP_FILE; refusing" >&2; exit 1; fi
     if command -v gh >/dev/null 2>&1 && gh api "repos/kksimp/ail/releases/tags/$tag" >/dev/null 2>&1; then
         echo "seed-prune: $tag has a GitHub release; refusing" >&2; exit 1
