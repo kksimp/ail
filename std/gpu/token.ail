@@ -2293,7 +2293,7 @@ fn Prefiller.kprods(
 ## Metal as `mx_ok`, for the formats `quant.gemm_x_block` names; `AIL_GPU_GEMM_KQ=0` keeps `gemm_k_pipeline` and `block_at`.
 fn Prefiller.kx_ok(self, fmt int, m QMat, ntok int) bool
     blk := quant.gemm_x_block(fmt)
-    if ntok <= 16 or blk == 0 or self.dec.dev.spirv() or not self.halfw()
+    if ntok <= mx_least() or blk == 0 or self.dec.dev.spirv() or not self.halfw()
         return false
     if (env.get("AIL_GPU_GEMM_KERNEL") else "") == "u4f"
         or (env.get("AIL_GPU_GEMM_KQ") else "") == "0"
@@ -2378,13 +2378,17 @@ fn Prefiller.gemm_cpipe(mut self, fmt int, bt int) gpu.Pipeline ! gpu.GpuError
 ## `AIL_GPU_GEMM_KERNEL=u4f`, more than 16 tokens, the weights' tile in half precision (`halfw`) and the columns a multiple of
 ## the step; its shape and options from `AIL_GPU_GEMM_MX` (`quant.gemm_x_knob`).
 fn Prefiller.mx_ok(self, m QMat, ntok int) bool
-    if ntok <= 16 or self.dec.dev.spirv() or not self.halfw()
+    if ntok <= mx_least() or self.dec.dev.spirv() or not self.halfw()
         return false
     # the M2 measured gemm_mx (32 64 32) 1.2x the u4f product, the prompt 568 -> 679 tok/s at 800 tokens, the same tokens;
     # `AIL_GPU_GEMM_KERNEL=u4f` keeps the u4f product
     if (env.get("AIL_GPU_GEMM_KERNEL") else "") == "u4f"
         return false
     m.cols % self.mx_shape(m, MX_TILE).bk == 0 and self.dec.cfg.group % 32 == 0
+
+## The most tokens of a batch whose products never take `gemm_mx`: 16; `AIL_GPU_MX_MIN=N` sets it (at least 8).
+fn mx_least() int
+    ((env.get("AIL_GPU_MX_MIN") else "").to_int() else 16).max(8)
 
 ## The tokens of the largest `gemm_mx` tile the Prefiller takes with no knob set.
 MX_TILE := 64
