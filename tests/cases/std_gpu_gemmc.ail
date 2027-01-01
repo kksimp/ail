@@ -53,6 +53,30 @@ fn coop_source() str
         "    threadgroup_barrier(mem_flags::mem_threadgroup);",
         "    for (int e = int(tid); e < 256; e += 32) out[e] = c[e];",
         "}",
+        # the same product with half sums added to `float` ones, and packed half arithmetic on the way in
+        "kernel void hs(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], uint tid [[thread_index_in_threadgroup]]) \{",
+        "    threadgroup half a[16 * 24];",
+        "    threadgroup half b[16 * 24];",
+        "    threadgroup float c[16 * 16];",
+        "    for (int i = int(tid); i < 96; i += 64) \{",
+        "        half4 v = half4(*(device const float4 *)(x + 4 * i));",
+        "        half4 u = fma(v, half4(3.0h, 3.0h, 3.0h, 3.0h), v) * 0.5h - v + half4(0.0h);",
+        "        u = u + v;",
+        "        for (int k = 0; k < 4; k++) \{ a[4 * i + k] = v[k]; b[4 * i + k] = u[k]; }",
+        "    }",
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+        "    coop_half16x16_a ma;",
+        "    coop_half16x16_b mb;",
+        "    coop_float16x16_acc acc = coop_float16x16_acc(0.5f);",
+        "    coop_half16x16_acc h = coop_half16x16_acc(0.0h);",
+        "    coop_load(ma, a, 24, 0);",
+        "    coop_load(mb, b + 8, 24, 1);",
+        "    coop_multiply_accumulate(h, ma, mb, h);",
+        "    coop_add(acc, h);",
+        "    coop_store(acc, c, 16, 0);",
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+        "    for (int e = int(tid); e < 256; e += 64) out[e] = c[e];",
+        "}",
         "kernel void bad(device half *x [[buffer(0)]]) \{",
         "    coop_half16x16_a ma;",
         "    coop_load(ma, x, 16, 0);",
@@ -84,6 +108,18 @@ fn translate() ! msl.MslError
             mmas == (if cc >= 80 then 2 else 4) and loads == 2,
             "std.gpu.61: the cooperative kernel for sm_{cc}: {mmas} mma, {loads} ldmatrix",
         )
+    hs := lib.kernel("hs")?
+    for cc in [75, 86]
+        text := ptx.from_spirv_for(hs.words, cc) else e
+            assert(false, "std.gpu.72: half sums for sm_{cc}: {e}")
+            return
+        shape := if cc >= 80 then "m16n8k16" else "m16n8k8"
+        mmas := text.split("mma.sync.aligned.{shape}.row.col.f16.f16.f16.f16").len() - 1
+        packed := text.split(".f16x2 ").len() - 1
+        assert(
+            mmas == (if cc >= 80 then 2 else 4) and packed == 10,
+            "std.gpu.72: half sums for sm_{cc}: {mmas} mma, {packed} packed half operations",
+        )
     bad := lib.kernel("bad") else e
         assert(e.why.starts_with("std.gpu.61"), "std.gpu.61: {e.why}")
         return
@@ -91,6 +127,21 @@ fn translate() ! msl.MslError
         false,
         "std.gpu.61: a cooperative load through a device pointer translated ({bad.words.len()} words)",
     )
+
+## Half sums on a device that has them: products of small whole numbers, exact in half precision, plus the 0.5 they start from.
+fn half_sums(dev gpu.Device) ! gpu.GpuError
+    xs := [((e * 7) % 11 - 5).to_float() for e in 0..384]
+    x := dev.buffer(4 * 384)?
+    x.write_f32(xs)
+    out := dev.buffer(4 * 256)?
+    p := dev.pipeline(coop_source(), "hs")?
+    dev.run(p, [x, out], [], 64)?
+    got := out.read_f32(256)
+    for i in 0..256
+        mut want := 0.5
+        for k in 0..16
+            want += xs[i / 16 * 24 + k] * xs[8 + i % 16 * 24 + k] * 2.0
+        assert(got[i] == want, "std.gpu.72: half sums element {i}: {got[i]}, want {want}")
 
 fn mlx(dev gpu.Device) ! gpu.GpuError
     for shape in SHAPES
@@ -265,6 +316,8 @@ fn main() ! gpu.GpuError
     if not dev.coop_matrix()
         print("gpu gemmc ok")
         return
+    if dev.coop_half_sums()
+        half_sums(dev)?
     mlx(dev)?
     kquant(dev)?
     print("gpu gemmc ok")

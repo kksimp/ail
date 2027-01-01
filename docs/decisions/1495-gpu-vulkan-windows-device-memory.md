@@ -101,3 +101,15 @@ replays the same run as a graph (ADR 1494). Now on Vulkan:
 Rejected: secondary command buffers per job (still a bind and dispatch recorded per job); keeping several shapes (a
 decode token has one, and the shape changes with the attention length only).
 `tests/cases/std_gpu_vk_replay.ail` checks replayed runs with new constants and buffers, and a new shape, against the CPU.
+
+## Amendment 2027-01-01 (small reads, device memory for caches)
+
+A language model reads one token number a step. Through the cached copy that was a second submission and wait a step.
+
+- Reads of at most 1,024 bytes of a mapped device-memory buffer are made in place (about 35 us at the 30 MB/s measured for
+  issue 2319; a submission alone costs about 60 us on the same card).
+- `Device.weight_buffer` is public: the API for kernel-only buffers this ADR left open. On a card whose mapped window is
+  small, `dev.buffer` takes host memory, and a model that repacks its weights with a kernel would read them over PCIe.
+
+`std_gpu_vk_local.ail` checks both on any Vulkan device with `force_local`. Rejected: a second buffer kind in cached host
+memory for results, as kernels would write it over PCIe and programs would choose between three kinds.

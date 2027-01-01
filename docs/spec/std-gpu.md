@@ -1323,7 +1323,9 @@ staging copy too. `dev.buffer(size)` stays host-visible: device memory the host 
 1 GiB, else host memory, and the small mapped window of device memory (256 MiB on a discrete GPU without Resizable
 BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. Where that memory is
 device memory the CPU does not cache (a discrete GPU's mapped window), `Buffer.take` and the `read_*` methods copy it on
-the device into host memory the CPU caches and read that copy, kept and grown between reads. A translated kernel's
+the device into host memory the CPU caches and read that copy, kept and grown between reads. A read of at most 1,024
+bytes is made in place, which costs less than the copy's submission. `dev.weight_buffer(size)` is a zeroed buffer of the kind
+`upload` fills, for weights, caches and scratch that only kernels use: device memory also where `dev.buffer` takes host memory. A translated kernel's
 argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. A `run_all` whose jobs are all
 translated kernels and whose kernels, thread counts, threadgroup widths and argument block sizes match the previous
 such run (in the same order and chunks, with the same argument buffer) writes its argument blocks and submits the command buffers
@@ -1439,3 +1441,23 @@ fn main() ! gpu.GpuError
     dev.run_all([gpu.Job(p: p, bufs: [x], consts: [], n: 4)])?
     print(x.read_f32(4))
 ```
+
+**std.gpu.72** — *(experimental)* Half sums. Where `dev.coop_half_sums()` is true (CUDA with `dev.coop_matrix()`, and NVIDIA's
+Vulkan driver, unless `AIL_GPU_VK_COOP=1`), the 16 x 16 cooperative matrices of std.gpu.61 have a fourth type,
+`coop_half16x16_acc`: an accumulator of halves, which NVIDIA's tensor cores sum at twice the rate of a `float` one. Every sum is
+rounded to half precision and is infinite beyond 65504, so a kernel sums a few steps in it and adds them to a `float`
+accumulator with `coop_add(d, h)` (`d += float(h)`).
+
+On CUDA, sums, differences, products and `fma` of half vectors are `f16x2` instructions, two elements each with the same
+results, and an integer division or remainder by a constant power of two is made of shifts, rounding to zero.
+On every device the remainder of a negative number has the sign of the number: `-1 % 8` is `-1`.
+tests/cases/std_gpu_gemmc.ail checks the half sums, tests/cases/std_gpu_divshift.ail the shifts.
+*(ADR 1916)*
+
+**std.gpu.73** — *(experimental)* Pipelines made ahead. Vulkan's driver compiles a translated kernel for each threadgroup width
+at the first run that has it, one kernel after the other, and a large kernel takes it tens of milliseconds.
+`dev.make_ready([gpu.Ready(p: pipeline, tg: width), ...])` compiles them now, up to 8 at once; `tg` is the `Job.tg` of the jobs
+to come, 0 for the default. One that is there already is not made again. An error is the driver's for one of them, and the
+others are kept. On Metal and CUDA a pipeline is ready as soon as it is made and the call does nothing. Results are the same
+with and without it. tests/cases/std_gpu_vk_replay.ail calls it.
+*(ADR 1916)*
