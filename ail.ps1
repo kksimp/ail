@@ -311,7 +311,8 @@ if ($route) {
         $bytes = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
         ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join ''
     }
-    if ($env:AIL_NATIVE_FRESH -ne '1') {
+    # A ready-built release (tools\release\RELEASE, ADR 1898) has its CLI and its sources from one build: nothing to compare.
+    if ($env:AIL_NATIVE_FRESH -ne '1' -and -not (Test-Path -LiteralPath (Join-Path $root 'tools\release\RELEASE'))) {
         $srcNow = Src-Stamp
         if (Test-Path $srcFile) {
             if ($srcNow -ne (Get-Content $srcFile -TotalCount 1)) { $stale = $true }
