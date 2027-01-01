@@ -1,0 +1,42 @@
+## A new upscale factor makes again only what has the scene's own size (std.gfx3d.65):
+## nothing before the first picture, and the surface of a view that copies its frames,
+## whose old picture stays on screen meanwhile (std.gfx3d.35).
+use std.app
+use std.gfx3d
+use std.gfx3d.render
+use std.gfx3d.viewport
+
+fn told(sent List[str]) str
+    mut out := List[str]()
+    for line in sent
+        j := parse_json(line) else Json.Null
+        keep := if line.contains("\"keep\":true") then "+keep" else ""
+        size := if j.text("t", "") == "surface" then " {j.int("w") else 0}x{j.int("h") else 0}" else ""
+        out.push("{j.text("t", "?")}{keep}{size}")
+    out.join(", ")
+
+fn vsync(text str) app.Event
+    mut ev := app.event(app.EventKind.Vsync)
+    ev.id = "v"
+    ev.text = text
+    ev
+
+fn main()
+    mut view := viewport.new("v", 60, 30)
+    mut r := render.software()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 2.0)
+    scene := gfx3d.scene(cam, [], 0x203040)
+    view.set_upscale(1.5)
+    _ := view.tick(app.event(app.EventKind.Start))
+    view.show(mut r, scene)
+    print("set before the first frame: {told(view.lines())}")
+    view.set_upscale(2.0)
+    view.show(mut r, scene)
+    print("set with no answer yet: {told(view.lines())}")
+    _ := view.tick(vsync("0"))
+    view.show(mut r, scene)
+    print("after the answer: {told(view.lines())}")
+    _ := view.tick(vsync("0"))
+    view.show(mut r, scene)
+    print("the next frame: {told(view.lines())}")
+    view.close(mut r)
