@@ -440,6 +440,36 @@ fn s32_block(
                 for i in 0..(cnt + 2) / 3 * 3
                     s32_widen(kd + (t0 + i.min(cnt - 1)) * step, ws + rs * i, hd, bf)
             mut j := 0
+            # Eight heads at a time in 512-bit registers (`s32_run8`), the rest four at a time.
+            while full > 0 and j + 8 <= hn and s32_eight(hd)
+                store64(blk, qh + rs * j)
+                store64(blk + 64, out + 8 * ((h0 + j) * n + t0))
+                store64(blk + 32, kw)
+                store64(blk + 40, if kin then step else rs)
+                store64(blk + 48, full)
+                s32_run8(
+                    blk,
+                    rs,
+                    8 * n,
+                    0,
+                    if kin then bf else 2,
+                    if direct then chunk * step + 32 * j else 0,
+                )
+                if cnt > 3 * full
+                    for half in 0..2
+                        for a in 0..4
+                            store64(blk + 8 * a, qh + rs * (j + 4 * half + a))
+                        store64(blk + 40, rs)
+                        s32_short(
+                            blk,
+                            ws + rs * 3 * full,
+                            hd,
+                            out + 8 * ((h0 + j + 4 * half) * n + t0 + 3 * full),
+                            n,
+                            4,
+                            cnt - 3 * full,
+                        )
+                j += 8
             while j < hn
                 for a in 0..4
                     jj := (j + a).min(hn - 1)
@@ -525,7 +555,38 @@ fn s32_slices(
                 s32_widen(kd + (t0 + i.min(cnt - 1)) * step + kb * s0, ws + 4 * ln * i, ln, bf)
             store64(blk + 56, ln)
             store64(blk + 112, (if s > 0 then 1 else 0) + (if last then 0 else 2))
+            eight := n_run > 0 and s32_eight(ln)
+            # Bytes from a key's numbers here to its next slice, or to the next chunk's first: fetched early, as rows from memory
+            # came in too late for the products.
+            ahead := if last then chunk * step - kb * s0 else kb * ks
             for g4 in 0..hg
+                # The full groups of eight heads in one call (`s32_run8`), made with the first four of them.
+                mut made := false
+                if eight and 8 * (g4 / 2) + 8 <= rep
+                    made = true
+                    if g4 % 2 == 0
+                        store64(
+                            blk,
+                            if ls == 2 then s32_q(
+                                qd,
+                                ls,
+                                4 * g4,
+                                hd,
+                            ) + 4 * s0 else qs + 4 * rep * s0 + 4 * ln * 4 * g4,
+                        )
+                        store64(blk + 64, out + 8 * (4 * g4 * n + t0))
+                        store64(blk + 104, acc + 768 * kg * g4)
+                        store64(blk + 32, if kin then kd + t0 * step + kb * s0 else ws)
+                        store64(blk + 40, if kin then step else 4 * ln)
+                        store64(blk + 48, n_run)
+                        s32_run8(
+                            blk,
+                            if ls == 2 then 4 * hd else 4 * ln,
+                            8 * n,
+                            768 * kg,
+                            if kin then bf else 2,
+                            if direct then ahead + 128 * g4 else 0,
+                        )
                 for a in 0..4
                     jj := (4 * g4 + a).min(rep - 1)
                     store64(
@@ -539,7 +600,7 @@ fn s32_slices(
                     )
                     store64(blk + 64 + 8 * a, out + 8 * (jj * n + t0))
                 store64(blk + 104, acc + 768 * kg * g4)
-                if n_run > 0
+                if n_run > 0 and not made
                     store64(blk + 32, if kin then kd + t0 * step + kb * s0 else ws)
                     store64(blk + 40, if kin then step else 4 * ln)
                     store64(blk + 48, n_run)
@@ -610,6 +671,27 @@ fn s32_f(blk int)
         vec_s32x4z(blk)
     else
         vec_s32x4(blk)
+
+## Whether full groups of rows of `hd` numbers go eight heads at a time (`s32_run8`): a key's conversion takes the same
+## two ports as the products, and eight heads share it.
+fn s32_eight(hd int) bool
+    hd % 16 == 0 and zmm_on()
+
+## `blk`'s groups with eight heads: `blk[0]` and `blk[64]` the first head's numbers and output, the next heads' `hs` and
+## `os` bytes on, the last four's partial sums `ps` past `blk[104]`. Words 16 to 19 hold the three and `pf` (`s32_short`'s
+## room, free here). Keys singles (`bf` 2), halves (0) or bfloat16 (1); the lines `pf` bytes past each are prefetched
+## (0: none), these heads' share of the next slice or chunk.
+fn s32_run8(blk int, hs int, os int, ps int, bf int, pf int)
+    store64(blk + 152, pf)
+    store64(blk + 128, hs)
+    store64(blk + 136, os)
+    store64(blk + 144, ps)
+    if bf == 2
+        vec_s32x8z(blk)
+    elif bf == 1
+        vec_s32x8bz(blk)
+    else
+        vec_s32x8hz(blk)
 
 fn s32_h(blk int)
     if zmm_on()
@@ -708,6 +790,32 @@ fn vec_s32x4hz(blk int)
 
 fn vec_s32x4bz(blk int)
     vec_s32x4b(blk)
+
+## The same three for eight heads (`s32_run8`): these bodies are their definition.
+fn vec_s32x8z(blk int)
+    s32x8_def(blk, 2)
+
+fn vec_s32x8hz(blk int)
+    s32x8_def(blk, 0)
+
+fn vec_s32x8bz(blk int)
+    s32x8_def(blk, 1)
+
+fn s32x8_def(blk int, bf int)
+    b2 := alloc(128, KIND_ATOMIC)
+    for h in 0..2
+        for k in 0..16
+            store64(b2 + 8 * k, load64(blk + 8 * k))
+        for a in 0..4
+            store64(b2 + 8 * a, load64(blk) + load64(blk + 128) * (4 * h + a))
+            store64(b2 + 64 + 8 * a, load64(blk + 64) + load64(blk + 136) * (4 * h + a))
+        store64(b2 + 104, load64(blk + 104) + load64(blk + 144) * h)
+        if bf == 2
+            vec_s32x4(b2)
+        elif bf == 1
+            vec_s32x4b(b2)
+        else
+            vec_s32x4h(b2)
 
 ## The definition of `vec_s32x4h` and `vec_s32x4b`: each group's keys widened, then `s32_def`'s group.
 fn s32_keys_def(blk int, bf int)
