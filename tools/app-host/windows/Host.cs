@@ -361,6 +361,7 @@ static class Dpi
 {
     public static double Scale = 1;
     public static bool Hover; // std.app.16: the last `view` carried "hover":true
+    public static bool Hold; // std.app.58: the last `view` carried "hold":true
 
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
@@ -1319,6 +1320,7 @@ class CanvasView : Control
         Focus();
         Capture = true;
         Held = this;
+        TakePointer(); // std.app.58: a press takes the pointer again
         heldButton = e.Button;
         Outbox.Send("down", ModArgs("id", CanvasId, "x", e.X / Dpi.Scale, "y", e.Y / Dpi.Scale, "text", ButtonName(e.Button), "clicks", Math.Min(Math.Max(e.Clicks, 1), 3)));
         Outbox.Send("click", ModArgs("id", CanvasId, "x", e.X / Dpi.Scale, "y", e.Y / Dpi.Scale, "text", ButtonName(e.Button), "clicks", Math.Min(Math.Max(e.Clicks, 1), 3)));
@@ -1398,20 +1400,90 @@ class CanvasView : Control
         }
     }
 
+    // std.app.58: the held pointer is hidden, clipped to the canvas and put back in its middle after
+    // each movement, which `move` reports as `dx` and `dy`.
+    public static CanvasView Holder;
+    public static bool Due; // newly asked for and not yet taken
+
+    public static CanvasView First(Control under)
+    {
+        var found = under as CanvasView;
+        if (found != null && found.Visible) return found;
+        foreach (Control c in under.Controls)
+        {
+            found = First(c);
+            if (found != null) return found;
+        }
+        return null;
+    }
+    Point heldAt, middle;
+    int movedX, movedY;
+
+    public void TakePointer()
+    {
+        Form f = FindForm();
+        if (Holder != null || !Dpi.Hold || f == null || Form.ActiveForm != f || Width < 2 || Height < 2) return;
+        Holder = this;
+        Due = false;
+        heldAt = PointToClient(Control.MousePosition);
+        middle = new Point(Width / 2, Height / 2);
+        System.Windows.Forms.Cursor.Hide();
+        System.Windows.Forms.Cursor.Clip = RectangleToScreen(ClientRectangle);
+        System.Windows.Forms.Cursor.Position = PointToScreen(middle);
+    }
+
+    /// At a window's opening the pointer is taken once the window has the keyboard.
+    public static void TakeDue(Control form)
+    {
+        if (!Due) return;
+        CanvasView first = First(form);
+        if (first != null) first.TakePointer();
+    }
+
+    public static void LetPointerGo()
+    {
+        if (Holder == null) return;
+        Holder = null;
+        System.Windows.Forms.Cursor.Clip = Rectangle.Empty;
+        System.Windows.Forms.Cursor.Show();
+    }
+
+    void SendHeld()
+    {
+        lastMove = DateTime.Now;
+        Outbox.Send("move", "id", CanvasId, "x", heldAt.X / Dpi.Scale, "y", heldAt.Y / Dpi.Scale,
+            "dx", movedX / Dpi.Scale, "dy", movedY / Dpi.Scale);
+        movedX = movedY = 0;
+    }
+
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (Holder == this)
+        {
+            if (e.Location == middle) return; // the movement that put it back
+            movedX += e.X - middle.X;
+            movedY += e.Y - middle.Y;
+            System.Windows.Forms.Cursor.Position = PointToScreen(middle);
+            if ((DateTime.Now - lastMove).TotalMilliseconds >= 16) { SendHeld(); return; }
+            if (flush == null) flush = MakeFlush();
+            if (!flush.Enabled) flush.Start();
+            return;
+        }
         UpdatePointer(e.Location);
         if (e.Button == MouseButtons.None && !Dpi.Hover) return;
         if ((DateTime.Now - lastMove).TotalMilliseconds >= 16) { SendMove(e.Location); return; }
         pending = e.Location;
         hasPending = true;
-        if (flush == null)
-        {
-            flush = new System.Windows.Forms.Timer { Interval = 16 };
-            flush.Tick += delegate { flush.Stop(); if (hasPending) SendMove(pending); };
-        }
+        if (flush == null) flush = MakeFlush();
         if (!flush.Enabled) flush.Start();
+    }
+
+    System.Windows.Forms.Timer MakeFlush()
+    {
+        var t = new System.Windows.Forms.Timer { Interval = 16 };
+        t.Tick += delegate { t.Stop(); if (movedX != 0 || movedY != 0) SendHeld(); else if (hasPending) SendMove(pending); };
+        return t;
     }
 
     protected override void OnMouseLeave(EventArgs e)
@@ -1932,6 +2004,39 @@ static class Pads
     [DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")] static extern uint Get14(uint user, out XState s);
     [DllImport("xinput9_1_0.dll", EntryPoint = "XInputGetState")] static extern uint Get910(uint user, out XState s);
 
+    // std.gfx.17
+    [StructLayout(LayoutKind.Sequential)]
+    struct XVibration { public ushort Low, High; }
+
+    [DllImport("xinput1_4.dll", EntryPoint = "XInputSetState")] static extern uint Set14(uint user, ref XVibration v);
+    [DllImport("xinput9_1_0.dll", EntryPoint = "XInputSetState")] static extern uint Set910(uint user, ref XVibration v);
+
+    static readonly List<uint> slots = new List<uint>(); // the XInput slot of each connected pad
+    static readonly System.Threading.Timer[] stops = new System.Threading.Timer[4];
+
+    static void Shake(uint slot, double low, double high)
+    {
+        var v = new XVibration { Low = (ushort)(Math.Max(0, Math.Min(low, 1)) * 65535), High = (ushort)(Math.Max(0, Math.Min(high, 1)) * 65535) };
+        if (dll == 1) Set14(slot, ref v);
+        else if (dll == 2) Set910(slot, ref v);
+    }
+
+    public static void Rumble(int pad, double low, double high, int ms)
+    {
+        uint slot;
+        lock (slots)
+        {
+            // `slots` is written by Poll on the window's thread.
+            if (pad < 0 || pad >= slots.Count || dll <= 0) return;
+            slot = slots[pad];
+        }
+        if (stops[slot] != null) stops[slot].Dispose();
+        stops[slot] = null;
+        if (ms <= 0) { Shake(slot, 0, 0); return; }
+        Shake(slot, low, high);
+        stops[slot] = new System.Threading.Timer(delegate { Shake(slot, 0, 0); }, null, ms, System.Threading.Timeout.Infinite);
+    }
+
     static int dll = 0; // 0 unknown, 1 xinput1_4, 2 xinput9_1_0, -1 none
     static readonly List<string> last = new List<string>();
 
@@ -1984,19 +2089,42 @@ static class Pads
 
     static double Trigger(byte t) { return t < 30 ? 0 : (t - 30) / 225.0; }
 
+    static System.Windows.Forms.Timer timer;
+
+    /// std.app.59: read 60 times a second while the app asks, surface or not. On the window's thread.
+    public static void Ask(bool on)
+    {
+        if (on && timer == null)
+        {
+            timer = new System.Windows.Forms.Timer { Interval = 16 };
+            timer.Tick += delegate { Poll(); };
+            timer.Start();
+        }
+        else if (!on && timer != null)
+        {
+            timer.Dispose();
+            timer = null;
+        }
+    }
+
     public static void Poll()
     {
         var now = new List<string>();
+        var found = new List<uint>();
         for (uint slot = 0; slot < 4; slot++)
         {
             XState s;
             if (!Read(slot, out s)) continue;
+            found.Add(slot);
             now.Add(string.Format(CultureInfo.InvariantCulture, "{0},{1:0.000},{2:0.000},{3:0.000},{4:0.000},{5:0.000},{6:0.000}",
                 Bits(s.Buttons), Stick(s.LX, 7849), Stick(s.LY, 7849), Stick(s.RX, 8689), Stick(s.RY, 8689), Trigger(s.LT), Trigger(s.RT)));
         }
+        lock (slots) { slots.Clear(); slots.AddRange(found); }
         for (int i = 0; i < now.Count; i++)
         {
             if (i < last.Count && last[i] == now[i]) continue;
+            // std.gfx.17: XInput shows only Xbox-style pads; the kind goes before the first state.
+            if (i >= last.Count) Outbox.Send("pad", "id", i.ToString(CultureInfo.InvariantCulture), "text", "kind,xbox");
             if (i < last.Count) last[i] = now[i]; else last.Add(now[i]);
             Outbox.Send("pad", "id", i.ToString(CultureInfo.InvariantCulture), "text", now[i]);
         }
@@ -2268,7 +2396,7 @@ static class Views
     public sealed class Job
     {
         public string Title, Focus;
-        public bool Hover, Edge, Drops;
+        public bool Hover, Edge, Drops, Hold, Pads;
         public List<object> Menus; // a `menus` line from before the first view
         public int W, H, LeastW, LeastH;
         public bool Full;
@@ -2360,7 +2488,14 @@ static class Views
         if (job.Menus != null) form.ShowMenus(job.Menus);
         Backdrop.Set(job.Back);
         form.ApplySize(job.W, job.H);
+        bool starts = job.Hold && !Dpi.Hold;
+        Dpi.Hold = job.Hold;
+        Pads.Ask(job.Pads); // std.app.59
         form.ShowView(job.Title.Length > 0 ? job.Title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", job.Focus, job.Tree, job.Hover, job.Edge, job.Drops);
+        // std.app.58: taken when the app starts asking; a canvas that went away lets go.
+        if (!job.Hold || (CanvasView.Holder != null && CanvasView.Holder.IsDisposed)) CanvasView.LetPointerGo();
+        if (!job.Hold) CanvasView.Due = false;
+        else if (starts) { CanvasView.Due = true; CanvasView.TakeDue(form); }
         form.SetLeast(job.LeastW, job.LeastH); form.SetFullScreen(job.Full);
         // std.app.40: paint what changed now, then tell the app which view line is on screen.
         form.Update();
@@ -2425,6 +2560,8 @@ class HostForm : Form
 
     public HostForm()
     {
+        Deactivate += delegate { CanvasView.LetPointerGo(); }; // std.app.58
+        Activated += delegate { CanvasView.TakeDue(this); };
         Text = AppName.Length > 0 ? AppName : "AIL";
         string envSize = Environment.GetEnvironmentVariable("AIL_APP_SIZE");
         int ew, eh;
@@ -3398,6 +3535,13 @@ static class Program
                     try { if (revealPath.Length > 0) Process.Start("explorer.exe", "/select,\"" + revealPath.Replace('/', '\\') + "\""); } catch (Exception) { }
                     continue;
                 }
+                if (kind == "rumble")
+                {
+                    // std.gfx.17
+                    Pads.Rumble((int)Json.Num(Json.Get(obj, "pad")), Json.Num(Json.Get(obj, "low")),
+                        Json.Num(Json.Get(obj, "high")), (int)Json.Num(Json.Get(obj, "ms")));
+                    continue;
+                }
                 if (kind == "awake")
                 {
                     // std.app.49: no idle sleep while on (SetThreadExecutionState on the form's thread).
@@ -3441,6 +3585,8 @@ static class Program
                 viewSeq++;
                 var job = new Views.Job();
                 job.Title = title; job.Focus = focus; job.Hover = hover; job.Edge = edge; job.Drops = drops;
+                job.Hold = Json.Flag(Json.Get(obj, "hold"));
+                job.Pads = Json.Flag(Json.Get(obj, "pads"));
                 job.Menus = early; job.W = zw; job.H = zh; job.Tree = tree; job.Seq = viewSeq;
                 job.LeastW = lw; job.LeastH = lh; job.Full = full;
                 object back = Json.Get(obj, "background");

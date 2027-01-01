@@ -1,0 +1,54 @@
+## To try by hand: a held pointer and a gamepad in a std.gfx window
+## (std.gfx.17, std.gfx.18). Enter holds or releases the pointer; the A button
+## shakes the pad. From the repository root:
+##   tools/app-host/macos/run.sh tools/app-host/try/game.ail
+##   tools\app-host\windows\run.ps1 tools\app-host\try\game.ail
+use std.gfx
+use std.gfx.host
+use std.ui
+
+struct Try
+    hold bool
+    turned float
+    risen float
+    seen str
+    shake bool
+
+impl gfx.Game for Try
+    fn update(mut self, input gfx.Input, dt float)
+        if gfx.pressed(input, ui.KeyCode.Enter)
+            self.hold = not self.hold
+        self.turned += input.dx
+        self.risen += input.dy
+        p := gfx.pad(input, 0)
+        kind := match p.kind
+            gfx.PadKind.Xbox => "Xbox"
+            gfx.PadKind.PlayStation => "PlayStation"
+            gfx.PadKind.Nintendo => "Nintendo"
+            gfx.PadKind.Other => "Other"
+        self.seen = "pad: {kind}, buttons {p.buttons}, left stick {p.lx} {p.ly}"
+        self.shake = gfx.pad_down(input, 0, A)
+
+    fn hold_pointer(self) bool
+        self.hold
+
+    fn draw(self, mut f gfx.Frame)
+        gfx.clear(mut f, 0x202830)
+        gfx.text(
+            mut f,
+            20.0,
+            40.0,
+            "Enter: hold or release the pointer (held: {self.hold})",
+            16.0,
+            0xffffff,
+        )
+        gfx.text(mut f, 20.0, 70.0, "moved while held: {self.turned} {self.risen}", 16.0, 0xffffff)
+        gfx.text(mut f, 20.0, 100.0, self.seen, 16.0, 0xffffff)
+        gfx.text(mut f, 20.0, 130.0, "hold A or Cross on the pad: it shakes", 16.0, 0xffffff)
+        if self.shake
+            gfx.rumble(mut f, 0, 0.8, 0.4, 100)
+
+fn main()
+    mut g := Try(hold: false, turned: 0.0, risen: 0.0, seen: "pad: none yet", shake: false)
+    host.run(mut g, "Pointer and gamepad", 640, 200) else err
+        print("no window: {err.why}")
