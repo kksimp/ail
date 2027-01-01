@@ -414,8 +414,8 @@ its body and the functions it calls, which may use `float` and `bool`
 arithmetic and comparisons, structs, locals, `if`, `for` between constants,
 `return`, constants and the methods `abs`, `floor`, `ceil`, `sqrt`, `sin`,
 `cos`, `tan`, `atan2`, `exp`, `ln`, `log2`, `pow`, `min` and `max`. Anything
-else, a function that calls itself, or more than 4096 operations is a compile
-error at its line. `add_shader` asks the GPU's driver for nothing: the first
+else, such as a `mut` parameter or `mut self`, a function that calls itself, or
+more than 4096 operations is a compile error at its line. `add_shader` asks the GPU's driver for nothing: the first
 `prepare` (std.gfx3d.63) or frame after it compiles all shaders added so far
 at once, and says there if the driver refuses one. A handle no shader has, or an item with `layers`, is drawn
 without one. The GPUs' pictures agree with the CPU's closely but not to the
