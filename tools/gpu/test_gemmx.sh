@@ -31,6 +31,11 @@ for cfg in "32 32 32 0 0 0 0 1 0 0 2 0 0 0" "32 32 32 0 0 0 0 0 0 0 2 0 0 0" "32
     build $cfg
     "$out/gemmx"
 done
+# the tile of long runs, 256 threads
+for cfg in "64 128 64 1 0 0 0 0 0 0 2 0 0 0" "64 128 64 1 0 0 0 0 0 0 2 1 0 0" "64 128 64 1 0 0 0 0 0 0 2 0 0 1"; do
+    build $cfg -DMX_NT=256
+    "$out/gemmx"
+done
 # Q8_0 weights (MX_FMT 8, kksimp/ail#2901): the tile shapes the benchmark times, each thread 8, 16 or 32 weights a step
 for cfg in "32 32 32 0 0 0 0 1 0 0 2 0 0 0" "32 64 32 0 0 0 0 1 0 0 2 0 0 0" "64 64 32 1 0 1 0 1 0 0 2 0 0 0" \
     "64 64 64 0 0 0 0 1 0 3 2 0 0 0" "32 128 32 0 0 0 0 1 0 0 1 0 0 0" "64 64 32 0 1 0 0 1 0 0 2 0 0 0" \

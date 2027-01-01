@@ -2868,13 +2868,9 @@ fn Prefiller.kx_ok(self, fmt int, m QMat, ntok int) bool
 ## or 32 64 32 where that has not 16 weights a thread. Q4_K and Q6_K by two whole tiles or more: 64 128 64 with 256 threads (a
 ## 1.5B Q4_K_M on an M2 read 300, 800 and 2,350 tokens 4% faster than with 64 64 32, and 75, one whole tile, 5% slower).
 fn Prefiller.kx_shape(self, fmt int, m QMat, bm int, n int) quant.GemmX
-    mut g := self.mx_shape(m, bm)
-    if bm == MX_TILE
-        and n >= 2 * MX_TILE
-        and (fmt == 4 or fmt == 6)
-        and m.cols % 64 == 0
-        and self.mx_free(m)
-        g = quant.GemmX(bm: bm, bn: 128, bk: 64, hmma: true, pf: false, nt: 256)
+    mut g := self.mx_shape(m, bm, bm)
+    if (fmt == 4 or fmt == 6) and self.mx_wide(m, bm, n)
+        g = mx_wide_shape()
     if g.bn * g.bk != 16 * g.nt and g.bn * g.bk != 32 * g.nt
         g = quant.GemmX()
     g.fmt = fmt
@@ -2955,7 +2951,7 @@ fn Prefiller.mx_ok(self, m QMat, ntok int) bool
     # `AIL_GPU_GEMM_KERNEL=u4f` keeps the u4f product
     if (env.get("AIL_GPU_GEMM_KERNEL") else "") == "u4f"
         return false
-    m.cols % self.mx_shape(m, MX_TILE).bk == 0 and self.dec.cfg.group % 32 == 0
+    m.cols % self.mx_shape(m, MX_TILE, self.nmax).bk == 0 and self.dec.cfg.group % 32 == 0
 
 ## The most tokens of a batch whose products never take `gemm_mx`: 16; `AIL_GPU_MX_MIN=N` sets it (at least 8).
 fn mx_least() int
@@ -3007,13 +3003,15 @@ fn Prefiller.mx_runs(self, m QMat, ntok int) List[MxRun]
         return [last]
     [MxRun(at: 0, n: last.at, bm: MX_TILE), last]
 
-## The `gemm_mx` shape of a product of `m` with tiles of `bm` tokens (std.gpu.55): the knob's (`mx_knob`) when one is set. Unset,
+## The `gemm_mx` shape of a run of `n` tokens of a product of `m` with tiles of `bm` (std.gpu.55): the knob's (`mx_knob`) when one is
+## set. Unset, MLX weights by two whole tiles or more `mx_wide_shape` (a 1.5B 4-bit on an M2 read 800 tokens at 880 a second against
+## 827, 2,350 at 852 against 798, and 75, one whole tile, 3% slower), else
 ## `bm` 64 32 hmma with no loads ahead of the products, for 16 tokens with the SIMD groups side by side along the rows (wm1): a
 ## 1.5B Q4_K_M read 442 tokens at 781 a second on an M2 in tiles of 64, against 621 with loads ahead and 32 64 32, and 2,350 at
 ## 757 against 657; its MLX 4-bit copy 823 against 762 and 789 against 770. Half fragments of the half tiles give the same sums
 ## (a product of two halves is exact in f32). `AIL_GPU_MX_LONG` sets the shape of the whole tiles of 64 and `AIL_GPU_MX_REST` of
 ## the smaller ones, with the runs of `mx_runs` (the first number is not used), for tuning.
-fn Prefiller.mx_shape(self, m QMat, bm int) quant.GemmX
+fn Prefiller.mx_shape(self, m QMat, bm int, n int) quant.GemmX
     knob := self.mx_knob(m)
     if knob != ""
         return quant.gemm_x_parse(knob)
@@ -3022,7 +3020,17 @@ fn Prefiller.mx_shape(self, m QMat, bm int) quant.GemmX
         mut g := quant.gemm_x_parse(own)
         g.bm = bm
         return g
+    if m.kparts.is_empty() and self.mx_wide(m, bm, n)
+        return mx_wide_shape()
     quant.GemmX(bm: bm, hmma: true, pf: false, wm: if bm == 16 then 1 else 2)
+
+## Whether a run of `n` tokens of `m` in tiles of `bm` takes `mx_wide_shape`: two whole tiles of 64 or more, no knob.
+fn Prefiller.mx_wide(self, m QMat, bm int, n int) bool
+    bm == MX_TILE and n >= 2 * MX_TILE and m.cols % 64 == 0 and self.mx_free(m)
+
+## 64 128 64 hmma nopf t256, the tile of long runs (std.gpu.55).
+fn mx_wide_shape() quant.GemmX
+    quant.GemmX(bm: MX_TILE, bn: 128, bk: 64, hmma: true, pf: false, nt: 256)
 
 ## Whether no knob sets the shape of the whole tiles of `m` (`mx_shape`).
 fn Prefiller.mx_free(self, m QMat) bool
@@ -3080,7 +3088,9 @@ fn Prefiller.mx_warm_mat(mut self, m QMat, xh bool, glu bool, oh bool, res bool)
                         res,
                     ))?
         if m.kparts.is_empty() and self.mx_ok(m, self.nmax)
-            _ := self.mx_pipe(mx_with(self.mx_shape(m, bm), xh, glu, oh, res))?
+            _ := self.mx_pipe(mx_with(self.mx_shape(m, bm, bm), xh, glu, oh, res))?
+            if bm == MX_TILE
+                _ := self.mx_pipe(mx_with(self.mx_shape(m, bm, self.nmax), xh, glu, oh, res))?
 
 ## `g` with the options of an epilogue (`xh`, `glu`, `oh`, `res`).
 fn mx_with(g quant.GemmX, xh bool, glu bool, oh bool, res bool) quant.GemmX
@@ -3135,7 +3145,7 @@ fn Prefiller.mx_glu_ok(self, l TokenLayer, ntok int) bool
         and c.act == 0
         and l.gu.rows == 2 * c.ffn
         and self.mx_epi_ok(l.gu, ntok, true)
-        and (self.mx_shape(l.gu, MX_TILE).bn * self.mx_shape(l.gu, MX_TILE).wm / (self.mx_shape(l.gu, MX_TILE).nt / 4)) % 2 == 0
+        and (self.mx_shape(l.gu, MX_TILE, MX_TILE).bn * self.mx_shape(l.gu, MX_TILE, MX_TILE).wm / (self.mx_shape(l.gu, MX_TILE, MX_TILE).nt / 4)) % 2 == 0
 
 ## The `gemm_mx` jobs (`mx_runs`) of `m` by `ntok` tokens of `x` (token-major, `m.cols` numbers each; half precision with `xh`) into `out`
 ## (`ostride` numbers a token) with an epilogue (std.gpu.55): `glu` the SwiGLU of the gated product (`ostride` the output's
@@ -3183,7 +3193,7 @@ fn Prefiller.mx_epi(
                 run.offs(up, xb, ob),
             ))
             continue
-        g := mx_with(self.mx_shape(m, run.bm), xh, glu, oh, has_res)
+        g := mx_with(self.mx_shape(m, run.bm, run.n), xh, glu, oh, has_res)
         jobs.push(quant.gemm_x_job_ex(
             self.mx_pipe(g)?,
             g,
@@ -3269,7 +3279,7 @@ fn Prefiller.fprods(
         return [self.fprod(m, x, out, rows, ntok, ostride, obase, offs)?]
     mut jobs := List[gpu.Job]()
     for run in self.mx_runs(m, ntok)
-        g := self.mx_shape(m, run.bm)
+        g := self.mx_shape(m, run.bm, run.n)
         jobs.push(quant.gemm_x_job(
             self.mx_pipe(g)?,
             g,
