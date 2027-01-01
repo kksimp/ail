@@ -17,7 +17,9 @@ with the GPU's own window.
 
 The Windows host had a worse fault in the same place. It opens the mapping of a `surface` line on the thread that reads
 the lines, and does a `viewoff` later, on the window's thread. The two come together, so the late `viewoff` threw away the
-new mapping: no picture and no further `vsync`. Under Wine that happened in each of four runs.
+new mapping: no picture and no further `vsync`, so the view stayed empty for good. On real Windows that happened in 60 of 60
+rounds of resizes (`tools/app-host/windows/KeepCheck.cs`), with the repaired host in none. It is as old as `view.resize`
+(seed 2026.12.23b), wherever frames are copied, which on Windows is the default.
 
 ## Decision
 
