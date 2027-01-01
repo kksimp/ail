@@ -113,6 +113,17 @@ pub fn gen_s32_kernel(mut a Asm, kf int)
     a.bind(l_group)
     a.lea(13, at_index(12, RCX, 1, 0))
     a.lea(14, at_index(13, RCX, 1, 0))
+    if kf != 2
+        # Two lines of each key's next slice or chunk, `blk[152]` bytes on, come into the second cache: sixteen calls (64 heads)
+        # cover 1,024 numbers.
+        l_near := a.label()
+        a.mov_rm(RBX, at(RDI, 152))
+        a.test_rr(RBX, RBX)
+        a.jcc(CC_E, l_near)
+        for b in 0..3
+            for l in 0..2
+                a.prefetch(at_index(12 + b, RBX, 1, 64 * l), 2)
+        a.bind(l_near)
     a.mov_rm(RBP, at(RSP, 200))
     # A row of one chunk with `mode` 0 (narrow products: attention's 64-wide heads): the accumulators start at zero
     # in their registers, the first pass's go to the buffer once and the second pass's stay for the tree (`s32_short_row`).

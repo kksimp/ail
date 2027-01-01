@@ -480,7 +480,7 @@ fn s32_block(
                     store64(blk + 40, if kin then step else rs)
                     store64(blk + 48, full)
                     if kin
-                        s32_run_keys(blk, hd, bf)
+                        s32_run_keys(blk, hd, bf, if direct then chunk * step + 32 * j else 0)
                     else
                         s32_run(blk, hd)
                 if cnt > 3 * full
@@ -605,7 +605,7 @@ fn s32_slices(
                     store64(blk + 40, if kin then step else 4 * ln)
                     store64(blk + 48, n_run)
                     if kin
-                        s32_run_keys(blk, ln, bf)
+                        s32_run_keys(blk, ln, bf, if direct then ahead + 128 * g4 else 0)
                     else
                         s32_run(blk, ln)
                 if not last and groups > n_run
@@ -642,8 +642,10 @@ fn s32_short(blk int, w int, hd int, o int, n int, hn int, m int)
         for b in 0..m
             storef(o + 8 * (n * a + b), loadf(tmp + 24 * a + 8 * b))
 
-## `vec_s32x4(blk)` for whole groups whose keys are as they are in memory.
-fn s32_run_keys(blk int, hd int, bf int)
+## `vec_s32x4(blk)` for whole groups whose keys are as they are in memory; word 19 is `pf`, as in `s32_run8`, for the
+## kernels of halves and bfloat16.
+fn s32_run_keys(blk int, hd int, bf int, pf int)
+    store64(blk + 152, pf)
     if bf == 2
         s32_run(blk, hd)
     elif bf == 1
@@ -802,7 +804,8 @@ fn vec_s32x8bz(blk int)
     s32x8_def(blk, 1)
 
 fn s32x8_def(blk int, bf int)
-    b2 := alloc(128, KIND_ATOMIC)
+    b2 := alloc(160, KIND_ATOMIC)
+    store64(b2 + 152, 0)
     for h in 0..2
         for k in 0..16
             store64(b2 + 8 * k, load64(blk + 8 * k))
