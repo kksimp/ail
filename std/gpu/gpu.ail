@@ -467,6 +467,12 @@ pub fn Buffer.take(self, n int) bytes
         return vk_read_back(self.rd, self.obj, n)
     copy_out(self.plain(), self.base, n)
 
+## The buffer as jobs see it from byte `at` on (a multiple of 256): a slice to bind, not to read, write or free.
+pub fn Buffer.from(self, at int) Buffer
+    mut b := self
+    b.at += at
+    b
+
 ## Stores `xs` as single-precision floats from the start of the buffer
 ## (std.gpu.3). Traps when they do not fit.
 pub fn Buffer.write_f32(self, xs List[float])
@@ -629,6 +635,9 @@ pub struct Job
     ## The byte offset each buffer of `bufs` is bound at, in order (a list shorter than `bufs` binds the rest at 0): a job over
     ## a slice of a big buffer. Offsets must be multiples of 256.
     pub offs List[int] = []
+    ## Metal with `ENC_CONCURRENT`: the job may run beside the job before it in its chunk and the ones that one may run beside, as
+    ## it reads nothing they write and writes nothing they read or write. Elsewhere it has no effect.
+    pub beside bool = false
 
 ## Encodes one dispatch of `p` into the compute encoder `enc`, after the dispatches already there (a serial encoder: a
 ## dispatch sees what the ones before it wrote, for the buffers `Device.buffer` makes, which Metal tracks).
@@ -712,9 +721,9 @@ pub fn Device.run_chunks(self, chunks List[List[Job]]) ! GpuError
     self.run_chunks_with(chunks, 0)?
 
 ## The encodings `run_chunks_with` takes (experimental, for tuning, ADR 1456): bit flags, 0 the serial encoder of
-## `run_chunks`. `ENC_CONCURRENT` makes each chunk's encoder a concurrent one with a buffer barrier before every job, so a
-## dispatch still sees what the ones before it wrote; with `ENC_NO_BARRIER` too there is no barrier (only for timing: the
-## numbers are undefined). `ENC_UNRETAINED` makes command buffers that do not retain the buffers they bind.
+## `run_chunks`. `ENC_CONCURRENT` makes each chunk's encoder a concurrent one with a buffer barrier before every job that is not
+## marked `beside`, so a dispatch still sees what the ones before it wrote; with `ENC_NO_BARRIER` too there is no barrier (only for
+## timing: the numbers are undefined). `ENC_UNRETAINED` makes command buffers that do not retain the buffers they bind.
 pub ENC_CONCURRENT := 1
 pub ENC_NO_BARRIER := 2
 pub ENC_UNRETAINED := 4
@@ -955,7 +964,7 @@ fn Device.encode_with(self, jobs List[Job], cbuf int, slot Map[int, int], opts i
         for j in jobs
             if j.n <= 0
                 continue
-            if barrier and not first
+            if barrier and not first and not j.beside
                 objc_msgSend(enc, s_bar, 1, 0, 0, 0)
             first = false
             if j.p.pso != pso

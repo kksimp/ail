@@ -7,6 +7,7 @@
 - **Spec rules:** std.gpu.50 ([std-gpu.md](../spec/std-gpu.md))
 - **Landed in:** #2507
 - **Relates to:** [ADR 1552](1552-gpu-prefill-attention-split.md)
+- **Amended by:** [ADR 1938](1938-gguf-on-metal-side-by-side.md)
 
 ## Context
 

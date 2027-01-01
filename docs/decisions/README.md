@@ -1659,6 +1659,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1934](1934-gfx3d-flat-mirror.md) | Shop windows and wall mirrors show the scene as it is now: one picture from behind the glass (std.gfx3d.160) *(delegated)* | Accepted | 2027-01-01 |
 | [1935](1935-gfx3d-far-backdrop.md) | Far hills and woods can be kept as a picture behind the frame, redrawn a side at a time when the game says (std.gfx3d.161) *(delegated)* | Accepted | 2027-01-01 |
 | [1936](1936-gfx3d-light-kept-to-the-end.md) | With `Grade.hdr` light brighter than white is kept to the end of the frame and the tone is applied last (std.gfx3d.162) *(delegated)* | Accepted | 2027-01-01 |
+| [1938](1938-gguf-on-metal-side-by-side.md) | `std.gpu` on Metal: the step's attention by matrix blocks, prompt tiles of 256 threads, independent jobs side by side (`gpu.Job.beside`; std.gpu.50, .51, .55, .64) *(delegated)* | Accepted | 2027-01-01 |
 | [1939](1939-gfx3d-materials.md) | A material is one thing worn by many items, and its rule is one AIL function that the GPUs run too (std.gfx3d.163) *(delegated)* | Accepted | 2027-01-01 |
 | [1940](1940-gfx3d-material-places.md) | A material differs by piece, patch, shape and age, with noise every renderer agrees on (std.gfx3d.164) *(delegated)* | Accepted | 2027-01-01 |
 | [1941](1941-gfx3d-patterns.md) | `std.gfx3d.pattern`: color, heights and roughness of brick, boards, asphalt and flaking paint from one description, with no seam (std.gfx3d.165) *(delegated)* | Accepted | 2027-01-01 |

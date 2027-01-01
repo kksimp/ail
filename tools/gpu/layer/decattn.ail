@@ -1,0 +1,125 @@
+## The time of one token's attention over a long key and value cache (std.gpu.50), by kernel shape, Metal only: 28 layers of 12
+## query heads on 2 KV heads of 128, each layer with a cache of its own, so memory's speed counts.
+## `ail run tools/gpu/layer/decattn.ail REPS "POSITIONS ..." "SHAPE;SHAPE"`, a shape as in `AIL_GPU_DEC_SHAPE`
+## ("32 2 4 16", or "64 4 2 4 mat" for the matrix form). Prints the best of REPS in ms a token, and the largest difference of the
+## output from the first shape's.
+use std.gpu
+use std.gpu.decode
+use std.gpu.quant
+use std.env
+use std.time
+
+LAYERS := 28
+NKV := 2
+REP := 6
+HD := 128
+
+## Makes halves between -1 and 1.
+FILL := """
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void fill(device half *w [[buffer(0)]], constant int &s [[buffer(1)]], uint i [[thread_position_in_grid]]) \{
+        w[i] = half(float(int((i * 37u + i / 11u + uint(s) * 7u) % 2001u) - 1000) / 1000.0f);
+    }
+    """
+
+fn filled(dev gpu.Device, p gpu.Pipeline, n int, seed int) gpu.Buffer ! gpu.GpuError
+    b := dev.buffer(2 * n)?
+    dev.run_all([gpu.Job(p: p, bufs: [b], consts: [seed], n: n)])?
+    b
+
+fn shape(
+    dev gpu.Device,
+    mat bool,
+    nsg int,
+    u int,
+    nc int,
+    minr int,
+) List[gpu.Pipeline] ! gpu.GpuError
+    if mat
+        return quant.attn_decm_pipelines(dev, HD, REP, nsg, u, nc, minr, false)
+    quant.attn_dec_pipelines(dev, HD, REP, nsg, u, nc, minr, false)
+
+fn main() ! gpu.GpuError
+    args := env.args()
+    if args.len() < 3
+        print("decattn REPS \"POSITIONS ...\" \"SHAPE;SHAPE\"")
+        return
+    reps := args[0].to_int() else 20
+    dev := gpu.open()?
+    print("device {dev.name()}")
+    if dev.spirv()
+        print("decattn runs on Metal only")
+        return
+    deps := [(w.to_int() else 1024).max(1) for w in args[1].split(" ")]
+    mut most := 1
+    for d in deps
+        most = most.max(d)
+    fp := dev.pipeline(FILL, "fill")?
+    size := most * NKV * HD
+    mut kcs := List[gpu.Buffer]()
+    mut vcs := List[gpu.Buffer]()
+    for l in 0..LAYERS
+        k := filled(dev, fp, size, 2 * l)?
+        v := filled(dev, fp, size, 2 * l + 1)?
+        kcs.push(k)
+        vcs.push(v)
+    nh := NKV * REP
+    q := dev.buffer(4 * (nh + 2 * NKV) * HD)?
+    q.write_f32([((i * 31) % 17 - 8).to_float() / 8.0 for i in 0..(nh + 2 * NKV) * HD])
+    part := dev.buffer(4 * nh * 64 * (HD + 4))?
+    out := dev.buffer(4 * nh * HD)?
+    posb := dev.buffer(8)?
+    sb := decode.f32_bits(1.0.to_f32() / HD.to_f32().sqrt())
+    mut firsts := List[List[float]]()
+    for sh in args[2].split(";")
+        w := sh.trim().split(" ")
+        if w.len() < 4
+            print("{sh}: four numbers, then `mat`")
+            continue
+        nc := w[0].to_int() else 32
+        nsg := w[1].to_int() else 2
+        u := w[2].to_int() else 4
+        minr := w[3].to_int() else 16
+        mat := w.len() > 4
+        ps := shape(dev, mat, nsg, u, nc, minr) else e
+            print("{sh}: {e.why}")
+            continue
+        tg := if mat then nsg * 32 else REP * nsg * 32
+        per := if mat then 32 else tg
+        mut js := List[gpu.Job]()
+        for l in 0..LAYERS
+            js.push(gpu.Job(
+                p: ps[0],
+                bufs: [q, kcs[l], vcs[l], part, posb],
+                consts: [NKV, sb],
+                n: NKV * nc * per,
+                tg: tg,
+            ))
+            js.push(gpu.Job(
+                p: ps[1],
+                bufs: [part, out, posb],
+                consts: [],
+                n: nh * HD / 4,
+                tg: HD / 4,
+            ))
+        mut line := "{sh}:"
+        for di in 0..deps.len()
+            d := deps[di]
+            posb.write_i32([d - 1, d])
+            dev.run_all(js)?
+            mut best := 1.0e30
+            for _ in 0..reps
+                t0 := time.mono_ns()
+                dev.run_all(js)?
+                best = best.min((time.mono_ns() - t0).to_float() / 1.0e6)
+            o := out.read_f32(nh * HD)
+            if firsts.len() <= di
+                firsts.push(o)
+            mut far := 0.0
+            for i in 0..o.len()
+                e := (o[i] - firsts[di][i]).abs()
+                # a number that is not finite counts as far
+                far = if e <= 1.0e30 then far.max(e) else 1.0e30
+            line = "{line}  {d}: {best:.3} ms ({far:.1e})"
+        print(line)

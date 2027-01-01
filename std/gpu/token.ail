@@ -606,13 +606,14 @@ pub struct Decoder
     dec List[DecAttn]
 
 ## The decode step's flash-decoding attention (std.gpu.50, `STEP_DEC`): `attn_dec` and `attn_dec_merge`
-## (`tools/gpu/msl/attndec.h`), its most parts a KV head `nc`, the threads of its threadgroups, and the position from which
-## `step` takes it.
+## (`tools/gpu/msl/attndec.h`), its most parts a KV head `nc`, the threads of its threadgroups and of a part (fewer in the matrix
+## form, whose threadgroups hold several parts), and the position from which `step` takes it.
 struct DecAttn
     part gpu.Pipeline
     merge gpu.Pipeline
     nc int
     threads int
+    per int
     from int
 
 ## What `Decoder.step` needs for a model with options (std.gpu.62): the prefill kernels of the attention and SwiGLU, the
@@ -775,9 +776,12 @@ pub STEP_DEC_FROM := 1024
 
 ## The flash-decoding attention of `STEP_DEC` for `c` (std.gpu.50), or none: on Metal, in the float modes, with `hd / 4` a power
 ## of two up to 64 and at most 16 query heads a KV head, unless `AIL_GPU_DEC_ATTN=0`. At most 32 parts a KV head (as many as the
-## scratch holds), at least 16 rows a row group before a further part is used, 2 SIMD groups a query head (fewer where the
-## threadgroup would pass 32 SIMD groups or 32 KiB), 4 rows loaded at a time; `AIL_GPU_DEC_SHAPE="NC NSG U MINR"` sets them,
-## for tuning.
+## scratch holds). Where the heads allow it (`hd / 4` from 2 to 32, at most 8 query heads a KV head) the matrix form
+## (`quant.attn_decm_pipelines`), which loads each key once for all the query heads: 4 SIMD groups a threadgroup, 2 blocks of rows
+## at a time, at least 4 a part. An M2 wrote 70.9, 69.3 and 66.1 tokens a second with a 1.5B Q4_K_M at positions 1,100, 2,000 and
+## 4,000 with it, 67.7, 64.9 and 58.8 with the other form: at least 16 rows a row group before a further part is used, 2 SIMD groups
+## a query head (fewer where the threadgroup would pass 32 SIMD groups or 32 KiB), 4 rows loaded at a time.
+## `AIL_GPU_DEC_SHAPE="NC NSG U MINR"` sets that form and its numbers for tuning, with a fifth word `mat` the matrix form's.
 fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
     knob := env.get("AIL_GPU_DEC_ATTN") else ""
     from := if knob == "" then STEP_DEC_FROM else (knob.to_int() else STEP_DEC_FROM)
@@ -792,13 +796,37 @@ fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
     mut nsg := 2
     mut u := 4
     mut minr := 16
-    if sh.len() == 4
+    if sh.len() >= 4
         nc = sh[0].to_int() else nc
         nsg = sh[1].to_int() else nsg
         u = sh[2].to_int() else u
         minr = sh[3].to_int() else minr
     nc = nc.min(dec_room(c)).min(64).max(1)
     nsg = nsg.max(1)
+    mut mat := sh.len() == 5 and sh[4] == "mat"
+    if sh.len() < 4
+        mat = true
+        nsg = 4
+        u = 2
+        minr = 4
+    if mat and h4 >= 2 and h4 <= 32 and rep <= 8
+        nsg = nsg.min(32).min(nc)
+        nc = nc / nsg * nsg
+        pm := quant.attn_decm_pipelines(
+            dev,
+            c.hd,
+            rep,
+            nsg,
+            u.max(1).min(2),
+            nc,
+            minr.max(1),
+            c.planes < 0,
+        )?
+        return [DecAttn(part: pm[0], merge: pm[1], nc: nc, threads: nsg * 32, per: 32, from: from)]
+    if sh.len() < 4
+        nsg = 2
+        u = 4
+        minr = 16
     while nsg > 1 and (rep * nsg > 32 or quant.attn_dec_tg_bytes(c.hd, rep, nsg) > 32768)
         nsg -= 1
     ps := quant.attn_dec_pipelines(
@@ -811,7 +839,14 @@ fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
         minr.max(1),
         c.planes < 0,
     )?
-    [DecAttn(part: ps[0], merge: ps[1], nc: nc, threads: rep * nsg * 32, from: from)]
+    [DecAttn(
+        part: ps[0],
+        merge: ps[1],
+        nc: nc,
+        threads: rep * nsg * 32,
+        per: rep * nsg * 32,
+        from: from,
+    )]
 
 ## The most parts a KV head of `dec_attn` by default.
 DEC_PARTS := 32
@@ -961,6 +996,28 @@ fn Decoder.opt_attn_ok(self) bool
 fn Decoder.opt_ahead_ok(self) bool
     self.opt_attn_ok() and (self.cfg.swa == 0 or not self.layers.any(|l| l.swa))
 
+## The flash-decoding attention (`STEP_DEC`, std.gpu.50) with the scores' scale `sb` into `out`, its parts in the scratch, the
+## positions from `posb`.
+fn Decoder.dec_jobs(self, kc gpu.Buffer, vc gpu.Buffer, out gpu.Buffer, sb int) List[gpu.Job]
+    c := self.cfg
+    d := self.dec[0]
+    [
+        gpu.Job(
+            p: d.part,
+            bufs: [self.qkv, kc, vc, self.scratch, self.posb],
+            consts: [c.nkv, sb],
+            n: c.nkv * d.nc * d.per,
+            tg: d.threads,
+        ),
+        gpu.Job(
+            p: d.merge,
+            bufs: [self.scratch, out, self.posb],
+            consts: [],
+            n: c.nh * (c.hd / 4),
+            tg: c.hd / 4,
+        ),
+    ]
+
 ## That attention of the token at `pos` with the scores' scale `sb`, into `out` as halves; with `ahead` the position is read from
 ## `posb`.
 fn Decoder.opt_attn(
@@ -1018,6 +1075,99 @@ fn Decoder.opt_attn(
         gpu.Job(p: self.gemv[20], bufs: [self.scratch, out], consts: [c.hd], n: c.nh * 32, tg: 32),
     ]
 
+## Whether layer `l` of a model with options runs as `flow_jobs`: a plain feed-forward's block with nothing between a product and the
+## sum it goes to but a bias, where the block is parallel or has such a bias. On Metal; `AIL_GPU_OPT_FLOW=0` turns it off, 1 takes it
+## on the other devices too.
+fn Decoder.flow_ok(self, l TokenLayer) bool
+    knob := env.get("AIL_GPU_OPT_FLOW") else ""
+    knob != "0"
+        and (knob == "1" or not self.dev.spirv())
+        and (self.cfg.parallel or l.o.has_bias or l.down.has_bias)
+        and l.post1.is_empty()
+        and l.post2.is_empty()
+        and l.moe.is_empty()
+        and l.gu.rows > 0
+        and self.cfg.res_scale == 1.0
+
+## The rest of a layer of `flow_ok` in an order with jobs side by side (`gpu.Job.beside`). `norm1`, `qkv`, `heads` (the q and k
+## norms, RoPE and the cache write) and `attn` are the jobs up to the attention's output `o.att` (halves where `half_x`). The
+## biases of the o and down products are added to the residual beside a norm, so each product adds its residual itself. A parallel block
+## (std.gpu.64) runs its feed-forward beside its attention: both read the layer's input, and the o product adds the sum of both.
+fn Decoder.flow_jobs(
+    self,
+    l TokenLayer,
+    lo LayerOpts,
+    norm1 List[gpu.Job],
+    qkv List[gpu.Job],
+    heads List[gpu.Job],
+    attn List[gpu.Job],
+    half_x bool,
+) List[gpu.Job]
+    c := self.cfg
+    o := self.opt[0]
+    fw := l.down.cols
+    ob := l.o.has_bias
+    db := l.down.has_bias
+    act := |_u int| if not l.gated then gpu.Job(
+        p: o.ps[5],
+        bufs: [self.gu, o.a],
+        consts: [fw, c.act],
+        n: fw,
+    ) elif c.act == 1 then gpu.Job(p: o.ps[1], bufs: [self.gu, o.a], consts: [fw], n: fw) else o.pf.swiglu(self.gu, o.a, fw, 1)
+    mut jobs := List[gpu.Job]()
+    if c.parallel
+        mut first := norm1
+        if l.pre2
+            first.push(self.opt_norm(self.x, l.ln2, lo.ln2b, not l.ln2b.is_empty(), o.t2, 1))
+        if ob or db
+            first.push(self.o32.add(self.x, lo.odb, o.t1, c.dim))
+        fx := if l.pre2 then o.t2 elif l.pre1 then o.h else self.x
+        jobs.extend(beside(first))
+        jobs.extend(beside(qkv.concat(self.kjobs(l.gu, fx, self.gu, l.gu.bias, l.gu.has_bias))))
+        jobs.extend(beside([act(0), heads[0]]))
+        jobs.extend(heads[1..heads.len()])
+        jobs.extend(beside([attn[0]].concat(self.kjobs(
+            l.down,
+            o.a,
+            self.x2,
+            if ob or db then o.t1 else self.x,
+            true,
+        ))))
+        jobs.extend(attn[1..attn.len()])
+        jobs.extend(beside(self.kjobs(l.o, o.att, self.x, self.x2, true, half_x: half_x)))
+        return jobs
+    jobs.extend(norm1)
+    if ob
+        jobs.push(self.o32.add(self.x, lo.ob, o.t1, c.dim))
+    jobs = beside(jobs)
+    jobs.extend(beside(qkv))
+    jobs.extend(heads)
+    jobs.extend(attn)
+    jobs.extend(beside(self.kjobs(
+        l.o,
+        o.att,
+        self.x2,
+        if ob then o.t1 else self.x,
+        true,
+        half_x: half_x,
+    )))
+    mut second := List[gpu.Job]()
+    if l.pre2
+        second.push(self.opt_norm(self.x2, l.ln2, lo.ln2b, not l.ln2b.is_empty(), o.h, 1))
+    if db
+        second.push(self.o32.add(self.x2, lo.db, o.t1, c.dim))
+    jobs.extend(beside(second))
+    jobs.extend(beside(self.kjobs(
+        l.gu,
+        if l.pre2 then o.h else self.x2,
+        self.gu,
+        l.gu.bias,
+        l.gu.has_bias,
+    )))
+    jobs.push(act(0))
+    jobs.extend(beside(self.kjobs(l.down, o.a, self.x, if db then o.t1 else self.x2, true)))
+    jobs
+
 ## The jobs of one token at `pos` of a model with options (std.gpu.62), every product a K-quant one with `f32` inputs:
 ## the norms, the q and k norms, RoPE and the cache write of `Kernels32.rope_qkv`, the attention of std.gpu.32 to std.gpu.35
 ## with the options' scores, the post norms and GeGLU where the model has them, the head and the argmax.
@@ -1041,9 +1191,12 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
         lo := o.lo[li]
         kc := self.kcs[li]
         vc := self.vcs[li]
+        s0 := jobs.len()
         if l.pre1
             jobs.push(self.opt_norm(self.x, l.ln1, lo.ln1b, not l.ln1b.is_empty(), o.h, 1))
+        s1 := jobs.len()
         jobs.extend(self.kjobs(l.qkv, if l.pre1 then o.h else self.x, self.qkv, self.qkv, false))
+        s2 := jobs.len()
         for which in 0..2
             ws := if which == 0 then l.qn else l.kn
             if not ws.is_empty()
@@ -1059,7 +1212,11 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
                 ))
         lt := swa_t and l.swa
         # the rotation and the cache write in the attention's job
-        turned := ap and not o.rope.is_empty() and pos < STEP_SPLIT_FROM
+        turned := ap
+            and not o.rope.is_empty()
+            and pos < STEP_SPLIT_FROM
+            and opts / STEP_DEC % 2 == 0
+            and not self.flow_ok(l)
         if turned
             jobs.push(gpu.Job(
                 p: o.rope[0],
@@ -1092,8 +1249,19 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
             ))
         # a layer whose scores are at most scaled takes the plain models' attention, in one job or split (`STEP_ATTN3`)
         one := short and (not l.swa or c.swa == 0)
+        s3 := jobs.len()
         if one and not turned
-            jobs.extend(self.opt_attn(kc, vc, o.att, pos, sb, ap))
+            jobs.extend(
+                if opts / STEP_DEC % 2 == 1
+                    and self.dec.len() > 0 then self.dec_jobs(kc, vc, o.att, sb) else self.opt_attn(
+                        kc,
+                        vc,
+                        o.att,
+                        pos,
+                        sb,
+                        ap,
+                    ),
+            )
         rest := if one then List[gpu.Job]() else o.pf.attn(
             self.qkv,
             kc,
@@ -1130,6 +1298,21 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
             ))
         for k in 1..rest.len()
             jobs.push(rest[k])
+        if self.flow_ok(l)
+            part := self.flow_jobs(
+                l,
+                lo,
+                jobs[s0..s1],
+                jobs[s1..s2],
+                jobs[s2..s3],
+                jobs[s3..jobs.len()],
+                one,
+            )
+            jobs = jobs[0..s0].concat(part)
+            if not ap and li % BIG_CHUNK_LAYERS == BIG_CHUNK_LAYERS - 1 and li < c.layers - 1
+                chunks.push(jobs)
+                jobs = List[gpu.Job]()
+            continue
         # std.gpu.63's scale in the product itself, where its kernel takes one
         o_fold := if l.post1.is_empty() and not l.o.has_bias then self.kqs[0].scaled(
             self.kjobs(l.o, o.att, self.x2, self.x, true, half_x: one),
@@ -1216,9 +1399,22 @@ fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
             jobs = List[gpu.Job]()
     jobs.push(self.opt_norm(self.x, self.lnf, o.lnfb, not c.lnf_b.is_empty(), o.h, 1))
     jobs.extend(self.kjobs(self.head, o.h, self.logits, self.head.bias, self.head.has_bias))
-    jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
+    jobs.push(self.pick_job(opts))
     chunks.push(jobs)
     chunks
+
+## The argmax of the logits into `tok`: with `STEP_ARGMAX` and half-precision activations `argmax_h`.
+fn Decoder.pick_job(self, opts int) gpu.Job
+    c := self.cfg
+    if c.planes < 0 and opts / STEP_ARGMAX % 2 == 1
+        return gpu.Job(
+            p: self.gemv[8],
+            bufs: [self.logits, self.tok],
+            consts: [c.vocab],
+            n: 1024,
+            tg: 1024,
+        )
+    self.o32.argmax(self.logits, self.tok, c.vocab)
 
 ## Whether the option models take the joined norms and RoPE (std.gpu.62): on Metal, `AIL_GPU_OPT_JOIN=0` turns them off.
 fn Decoder.opt_join(self) bool
@@ -1713,23 +1909,6 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         ),
         gpu.Job(p: self.gemv[20], bufs: [self.scratch, xf], consts: [c.hd], n: c.nh * 32, tg: 32),
     ]
-    # std.gpu.50: the flash-decoding attention (`STEP_DEC`), its parts in the scratch, the positions from `posb`
-    decj := |kc gpu.Buffer, vc gpu.Buffer, xf gpu.Buffer| [
-        gpu.Job(
-            p: self.dec[0].part,
-            bufs: [self.qkv, kc, vc, self.scratch, self.posb],
-            consts: [c.nkv, sb],
-            n: c.nkv * self.dec[0].nc * self.dec[0].threads,
-            tg: self.dec[0].threads,
-        ),
-        gpu.Job(
-            p: self.dec[0].merge,
-            bufs: [self.scratch, xf, self.posb],
-            consts: [],
-            n: c.nh * (c.hd / 4),
-            tg: c.hd / 4,
-        ),
-    ]
     n := pos + 1
     w := c.nkv * c.hd
     mut chunks := List[List[gpu.Job]]()
@@ -1751,7 +1930,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 n: (c.nh + c.nkv) * (c.hd / 2),
             ))
             if dec
-                jobs.extend(decj(kc, vc, pa.xf))
+                jobs.extend(self.dec_jobs(kc, vc, pa.xf, sb))
             elif at3
                 jobs.extend(split(kc, vc, pa.xf, true))
             else
@@ -1783,7 +1962,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 pairs: c.pairs,
             ))
         if dec and not ap
-            jobs.extend(decj(kc, vc, pa.xf))
+            jobs.extend(self.dec_jobs(kc, vc, pa.xf, sb))
         elif a1 and not ap and at3
             jobs.extend(split(kc, vc, pa.xf, false))
         elif a1 and not ap
@@ -1842,16 +2021,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     pa := self.pa
     jobs.push(self.norm(self.x, self.lnf, pa))
     jobs.extend(self.products(self.head, pa, self.logits, self.logits, false, st))
-    if c.planes < 0 and opts / STEP_ARGMAX % 2 == 1
-        jobs.push(gpu.Job(
-            p: self.gemv[8],
-            bufs: [self.logits, self.tok],
-            consts: [c.vocab],
-            n: 1024,
-            tg: 1024,
-        ))
-    else
-        jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
+    jobs.push(self.pick_job(opts))
     chunks.push(jobs)
     chunks
 
@@ -1888,9 +2058,12 @@ pub fn Decoder.step(self, x List[float], pos int) int ! gpu.GpuError
 ## The options `step` runs a token at `pos` with: from the position of `DecAttn.from` the flash-decoding attention
 ## (`STEP_DEC`), else from `STEP_SPLIT_FROM` the split attention (`STEP_ATTN3`).
 fn Decoder.step_opts(self, pos int) int
+    # a model with options whose layers have jobs to run side by side (`flow_jobs`)
+    base := STEP_DEFAULT
+        + (if self.opt.len() > 0 and self.layers.any(|l| self.flow_ok(l)) then gpu.ENC_CONCURRENT else 0)
     if self.dec.len() > 0 and pos >= self.dec[0].from
-        return STEP_DEFAULT + STEP_DEC
-    if pos >= STEP_SPLIT_FROM then STEP_DEFAULT + STEP_ATTN3 else STEP_DEFAULT
+        return base + STEP_DEC
+    if pos >= STEP_SPLIT_FROM then base + STEP_ATTN3 else base
 
 ## The position from which `step` splits the attention (issue 2147). M2, 1.5B shape, a step in ms without and with the split:
 ## 10.45 and 10.76 at position 64, 10.64 and 10.88 at 255, 11.52 and 11.24 at 1023, 12.72 and 11.75 at 2000; the two cross near
@@ -2203,13 +2376,25 @@ struct LayerOpts
     post2 gpu.Buffer
     ln1b gpu.Buffer
     ln2b gpu.Buffer
+    ## The bias of the attention's output product, of the down product, and their sum (`Decoder.flow_ok`).
+    ob gpu.Buffer
+    db gpu.Buffer
+    odb gpu.Buffer
     ## The experts' `sel_bias` and `sh_gate` (std.gpu.62).
     sel gpu.Buffer
     shg gpu.Buffer
 
 ## The option buffers of `l` (std.gpu.62).
 fn layer_opts(dev gpu.Device, l TokenLayer) LayerOpts ! gpu.GpuError
+    both := l.o.has_bias and l.down.has_bias
+    sums := if both then plus(
+        l.o.bias.read_f32(l.o.rows),
+        l.down.bias.read_f32(l.down.rows),
+    ) else []
     LayerOpts(
+        ob: l.o.bias,
+        db: l.down.bias,
+        odb: if both then upload_f32(dev, sums)? elif l.o.has_bias then l.o.bias else l.down.bias,
         qn: opt_buf(dev, l.qn)?,
         kn: opt_buf(dev, l.kn)?,
         post1: opt_buf(dev, l.post1)?,
@@ -2219,6 +2404,9 @@ fn layer_opts(dev gpu.Device, l TokenLayer) LayerOpts ! gpu.GpuError
         sel: opt_buf(dev, if l.moe.is_empty() then [] else l.moe[0].sel_bias)?,
         shg: opt_buf(dev, if l.moe.is_empty() then [] else l.moe[0].sh_gate)?,
     )
+
+fn plus(a List[float], b List[float]) List[float]
+    [a[i] + b[i] for i in 0..a.len()]
 
 ## `xs` on the device, or a buffer of one number for none (std.gpu.62).
 fn opt_buf(dev gpu.Device, xs List[float]) gpu.Buffer ! gpu.GpuError
@@ -2614,7 +2802,7 @@ fn Prefiller.kprods(
                 j.offs = [0, 4 * cols * (tok0 + t), 0, 4 * m.rows * t]
                 jobs.push(j)
                 at += k.rows
-        return jobs
+        return beside(jobs)
     for k in m.kparts
         if self.kx_ok(k.fmt, m, ntok)
             jobs.extend(
@@ -2657,24 +2845,35 @@ fn Prefiller.kprods(
             [0, 0, 0, 4 * cols * tok0],
         ))
         at += k.rows
-    jobs
+    beside(jobs)
+
+## `jobs`, each from the second marked to run beside the one before it (`gpu.Job.beside`): the parts and runs of one product, which
+## read the same activations and write rows or tokens of their own.
+fn beside(jobs List[gpu.Job]) List[gpu.Job]
+    mut out := jobs
+    for i in 1..out.len()
+        out[i].beside = true
+    out
 
 ## Whether a part in the GGUF format `fmt` of `m` by `ntok` tokens takes the MLX-shaped product (`quant.GemmX.fmt`, std.gpu.55): on
 ## Metal as `mx_ok`, for the formats `quant.gemm_x_block` names; `AIL_GPU_GEMM_KQ=0` keeps `gemm_k_pipeline` and `block_at`.
 fn Prefiller.kx_ok(self, fmt int, m QMat, ntok int) bool
     blk := quant.gemm_x_block(fmt)
-    if ntok <= 16 or blk == 0 or self.dec.dev.spirv() or not self.halfw()
+    if ntok <= mx_least() or blk == 0 or self.dec.dev.spirv() or not self.halfw()
         return false
     if (env.get("AIL_GPU_GEMM_KERNEL") else "") == "u4f"
         or (env.get("AIL_GPU_GEMM_KQ") else "") == "0"
         return false
-    m.cols % blk == 0 and m.cols % self.kx_shape(fmt, m, MX_TILE).bk == 0
+    m.cols % blk == 0 and m.cols % self.kx_shape(fmt, m, MX_TILE, ntok).bk == 0
 
-## The shape of the MLX-shaped product of a GGUF part with tiles of `bm` tokens: a knob's or the default (`mx_shape`), or 32 64
-## 32 where that has not 16 weights a thread.
-fn Prefiller.kx_shape(self, fmt int, m QMat, bm int) quant.GemmX
-    mut g := self.mx_shape(m, bm)
-    if g.bn * g.bk != 2048
+## The shape of the MLX-shaped product of a GGUF part by a run of `n` tokens in tiles of `bm`: a knob's or the default (`mx_shape`),
+## or 32 64 32 where that has not 16 weights a thread. Q4_K and Q6_K by two whole tiles or more: 64 128 64 with 256 threads (a
+## 1.5B Q4_K_M on an M2 read 300, 800 and 2,350 tokens 4% faster than with 64 64 32, and 75, one whole tile, 5% slower).
+fn Prefiller.kx_shape(self, fmt int, m QMat, bm int, n int) quant.GemmX
+    mut g := self.mx_shape(m, bm, bm)
+    if (fmt == 4 or fmt == 6) and self.mx_wide(m, bm, n)
+        g = mx_wide_shape()
+    if g.bn * g.bk != 16 * g.nt and g.bn * g.bk != 32 * g.nt
         g = quant.GemmX()
     g.fmt = fmt
     g
@@ -2695,7 +2894,7 @@ fn Prefiller.kx_jobs(
 ) List[gpu.Job] ! gpu.GpuError
     mut jobs := List[gpu.Job]()
     for run in self.mx_runs(m, ntok)
-        g := self.kx_shape(k.fmt, m, run.bm)
+        g := self.kx_shape(k.fmt, m, run.bm, run.n)
         jobs.push(quant.gemm_x_job_k(
             self.mx_pipe(g)?,
             g,
@@ -2713,7 +2912,7 @@ fn Prefiller.kx_jobs(
             obase,
             run.offs(offs, 4 * m.cols, 4 * ostride),
         ))
-    jobs
+    beside(jobs)
 
 ## The most tokens whose K-quant products are the decode step's, once a token (`kprods`): none by default (an RTX 3070 ran
 ## passes of 2 to 8 tokens in 334 to 411 ms with 4 or 8, against 151 to 170 ms with the tile of 8: a job a token and part,
@@ -2748,13 +2947,17 @@ fn Prefiller.gemm_cpipe(mut self, fmt int, bt int) gpu.Pipeline ! gpu.GpuError
 ## `AIL_GPU_GEMM_KERNEL=u4f`, more than 16 tokens, the weights' tile in half precision (`halfw`) and the columns a multiple of
 ## the step; its shape and options from `AIL_GPU_GEMM_MX` (`quant.gemm_x_knob`).
 fn Prefiller.mx_ok(self, m QMat, ntok int) bool
-    if ntok <= 16 or self.dec.dev.spirv() or not self.halfw()
+    if ntok <= mx_least() or self.dec.dev.spirv() or not self.halfw()
         return false
     # the M2 measured gemm_mx (32 64 32) 1.2x the u4f product, the prompt 568 -> 679 tok/s at 800 tokens, the same tokens;
     # `AIL_GPU_GEMM_KERNEL=u4f` keeps the u4f product
     if (env.get("AIL_GPU_GEMM_KERNEL") else "") == "u4f"
         return false
-    m.cols % self.mx_shape(m, MX_TILE).bk == 0 and self.dec.cfg.group % 32 == 0
+    m.cols % self.mx_shape(m, MX_TILE, self.nmax).bk == 0 and self.dec.cfg.group % 32 == 0
+
+## The most tokens of a batch whose products never take `gemm_mx`: 16; `AIL_GPU_MX_MIN=N` sets it (at least 8).
+fn mx_least() int
+    ((env.get("AIL_GPU_MX_MIN") else "").to_int() else 16).max(8)
 
 ## The tokens of the largest `gemm_mx` tile the Prefiller takes with no knob set.
 MX_TILE := 64
@@ -2787,29 +2990,53 @@ fn Prefiller.mx_knob(self, m QMat) str
 ## tiles of 64 tokens, then what is left: more than 32 tokens in a tile of 64 too, more than 16 in one of 32, else one of 16, so a
 ## tile multiplies few tokens that are not there (a 1.5B Q4_K_M on an M2 read 75 tokens at 408 a second in two tiles of 64, at 500
 ## so). 33 to 48 tokens in a tile of 32 and one of 16 were 3 to 10% slower than one of 64. `AIL_GPU_MX_SPLIT=32` never takes the
-## tile of 16, `AIL_GPU_MX_SPLIT=0` one run alone, as a knob does: 32 tokens a tile up to 32, else 64.
+## tile of 16, `AIL_GPU_MX_SPLIT=16` takes only tiles of 16 for up to 48 left over, `AIL_GPU_MX_SPLIT=0` one run alone, as a knob
+## does: 32 tokens a tile up to 32, else 64.
 fn Prefiller.mx_runs(self, m QMat, ntok int) List[MxRun]
     split := env.get("AIL_GPU_MX_SPLIT") else ""
     if split == "0" or self.mx_knob(m) != ""
         return [MxRun(at: 0, n: ntok, bm: if ntok > 32 then MX_TILE else 32)]
     left := ntok % MX_TILE
-    if left == 0 or left > 32
+    if left == 0 or left > (if split == "16" then 48 else 32)
         return [MxRun(at: 0, n: ntok, bm: MX_TILE)]
-    last := MxRun(at: ntok - left, n: left, bm: if left <= 16 and split != "32" then 16 else 32)
+    small := split == "16" or left <= 16 and split != "32"
+    last := MxRun(at: ntok - left, n: left, bm: if small then 16 else 32)
     if last.at == 0
         return [last]
     [MxRun(at: 0, n: last.at, bm: MX_TILE), last]
 
-## The `gemm_mx` shape of a product of `m` with tiles of `bm` tokens (std.gpu.55): the knob's (`mx_knob`) when one is set. Unset,
+## The `gemm_mx` shape of a run of `n` tokens of a product of `m` with tiles of `bm` (std.gpu.55): the knob's (`mx_knob`) when one is
+## set. Unset, MLX weights by two whole tiles or more `mx_wide_shape` (a 1.5B 4-bit on an M2 read 800 tokens at 880 a second against
+## 827, 2,350 at 852 against 798, and 75, one whole tile, 3% slower), else
 ## `bm` 64 32 hmma with no loads ahead of the products, for 16 tokens with the SIMD groups side by side along the rows (wm1): a
 ## 1.5B Q4_K_M read 442 tokens at 781 a second on an M2 in tiles of 64, against 621 with loads ahead and 32 64 32, and 2,350 at
 ## 757 against 657; its MLX 4-bit copy 823 against 762 and 789 against 770. Half fragments of the half tiles give the same sums
-## (a product of two halves is exact in f32).
-fn Prefiller.mx_shape(self, m QMat, bm int) quant.GemmX
+## (a product of two halves is exact in f32). `AIL_GPU_MX_LONG` sets the shape of the whole tiles of 64 and `AIL_GPU_MX_REST` of
+## the smaller ones, with the runs of `mx_runs` (the first number is not used), for tuning.
+fn Prefiller.mx_shape(self, m QMat, bm int, n int) quant.GemmX
     knob := self.mx_knob(m)
     if knob != ""
         return quant.gemm_x_parse(knob)
+    own := env.get(if bm == MX_TILE then "AIL_GPU_MX_LONG" else "AIL_GPU_MX_REST") else ""
+    if own != ""
+        mut g := quant.gemm_x_parse(own)
+        g.bm = bm
+        return g
+    if m.kparts.is_empty() and self.mx_wide(m, bm, n)
+        return mx_wide_shape()
     quant.GemmX(bm: bm, hmma: true, pf: false, wm: if bm == 16 then 1 else 2)
+
+## Whether a run of `n` tokens of `m` in tiles of `bm` takes `mx_wide_shape`: two whole tiles of 64 or more, no knob.
+fn Prefiller.mx_wide(self, m QMat, bm int, n int) bool
+    bm == MX_TILE and n >= 2 * MX_TILE and m.cols % 64 == 0 and self.mx_free(m)
+
+## 64 128 64 hmma nopf t256, the tile of long runs (std.gpu.55).
+fn mx_wide_shape() quant.GemmX
+    quant.GemmX(bm: MX_TILE, bn: 128, bk: 64, hmma: true, pf: false, nt: 256)
+
+## Whether no knob sets the shape of the whole tiles of `m` (`mx_shape`).
+fn Prefiller.mx_free(self, m QMat) bool
+    self.mx_knob(m) == "" and (env.get("AIL_GPU_MX_LONG") else "") == ""
 
 ## The `gemm_mx` pipeline of `g`, made once (std.gpu.55).
 fn Prefiller.mx_pipe(mut self, g quant.GemmX) gpu.Pipeline ! gpu.GpuError
@@ -2853,9 +3080,19 @@ fn Prefiller.mx_warm_mat(mut self, m QMat, xh bool, glu bool, oh bool, res bool)
     for bm in [MX_TILE, 32, 16]
         for k in m.kparts
             if self.kx_ok(k.fmt, m, self.nmax)
-                _ := self.mx_pipe(mx_with(self.kx_shape(k.fmt, m, bm), xh, glu, oh, res))?
+                _ := self.mx_pipe(mx_with(self.kx_shape(k.fmt, m, bm, bm), xh, glu, oh, res))?
+                if bm == MX_TILE
+                    _ := self.mx_pipe(mx_with(
+                        self.kx_shape(k.fmt, m, bm, self.nmax),
+                        xh,
+                        glu,
+                        oh,
+                        res,
+                    ))?
         if m.kparts.is_empty() and self.mx_ok(m, self.nmax)
-            _ := self.mx_pipe(mx_with(self.mx_shape(m, bm), xh, glu, oh, res))?
+            _ := self.mx_pipe(mx_with(self.mx_shape(m, bm, bm), xh, glu, oh, res))?
+            if bm == MX_TILE
+                _ := self.mx_pipe(mx_with(self.mx_shape(m, bm, self.nmax), xh, glu, oh, res))?
 
 ## `g` with the options of an epilogue (`xh`, `glu`, `oh`, `res`).
 fn mx_with(g quant.GemmX, xh bool, glu bool, oh bool, res bool) quant.GemmX
@@ -2910,7 +3147,7 @@ fn Prefiller.mx_glu_ok(self, l TokenLayer, ntok int) bool
         and c.act == 0
         and l.gu.rows == 2 * c.ffn
         and self.mx_epi_ok(l.gu, ntok, true)
-        and (self.mx_shape(l.gu, MX_TILE).bn * self.mx_shape(l.gu, MX_TILE).wm / 32) % 2 == 0
+        and (self.mx_shape(l.gu, MX_TILE, MX_TILE).bn * self.mx_shape(l.gu, MX_TILE, MX_TILE).wm / (self.mx_shape(l.gu, MX_TILE, MX_TILE).nt / 4)) % 2 == 0
 
 ## The `gemm_mx` jobs (`mx_runs`) of `m` by `ntok` tokens of `x` (token-major, `m.cols` numbers each; half precision with `xh`) into `out`
 ## (`ostride` numbers a token) with an epilogue (std.gpu.55): `glu` the SwiGLU of the gated product (`ostride` the output's
@@ -2935,7 +3172,7 @@ fn Prefiller.mx_epi(
     for run in self.mx_runs(m, ntok)
         if m.kparts.len() > 0
             k := m.kparts[0]
-            gk := mx_with(self.kx_shape(k.fmt, m, run.bm), xh, glu, oh, has_res)
+            gk := mx_with(self.kx_shape(k.fmt, m, run.bm, run.n), xh, glu, oh, has_res)
             up := if glu and m.kparts.len() == 1 then [
                 0,
                 rows * kquant.row_bytes(k.fmt, m.cols),
@@ -2958,7 +3195,7 @@ fn Prefiller.mx_epi(
                 run.offs(up, xb, ob),
             ))
             continue
-        g := mx_with(self.mx_shape(m, run.bm), xh, glu, oh, has_res)
+        g := mx_with(self.mx_shape(m, run.bm, run.n), xh, glu, oh, has_res)
         jobs.push(quant.gemm_x_job_ex(
             self.mx_pipe(g)?,
             g,
@@ -2979,7 +3216,7 @@ fn Prefiller.mx_epi(
             0,
             run.offs([], xb, ob),
         ))
-    jobs
+    beside(jobs)
 
 ## The float batched product's tile: 8 tokens for a batch of up to 8, 16 up to 16, else 32 (`AIL_GPU_GEMM_TILE` sets 8, 16, 32 or 64; 64 measured
 ## 3.7 times slower than 32 for a batch of 64 on the M2).
@@ -3044,7 +3281,7 @@ fn Prefiller.fprods(
         return [self.fprod(m, x, out, rows, ntok, ostride, obase, offs)?]
     mut jobs := List[gpu.Job]()
     for run in self.mx_runs(m, ntok)
-        g := self.mx_shape(m, run.bm)
+        g := self.mx_shape(m, run.bm, run.n)
         jobs.push(quant.gemm_x_job(
             self.mx_pipe(g)?,
             g,
@@ -3064,7 +3301,7 @@ fn Prefiller.fprods(
             obase,
             run.offs(offs, 4 * m.cols, 4 * ostride),
         ))
-    jobs
+    beside(jobs)
 
 ## The float product of rows of `m` (`rows` of them, the slice `offs` binds) by `ntok` tokens of `x` into `out` (std.gpu.55): the
 ## small-batch product for 1 or 2 tokens (M2: 14.8 and 25.2 ms a batch against 32.5 and 32.8 with the tile of 8, but 45.8 at 4;
@@ -3327,7 +3564,7 @@ fn Prefiller.apply(
                     )?,
                 )
                 at += part.rows
-            return pj
+            return beside(pj)
         return self.fprods(m, x, out, m.rows, ntok, m.rows, 0, [0, 0, 0, 4 * cols * tok0])
     mut jobs := [self.pack(x, cols, ntok, tok0)]
     jobs.extend(self.product(m, out, ntok, tok0)?)
@@ -4030,6 +4267,23 @@ pub fn Prefiller.keep(mut self, pos0 int, path List[int]) ! gpu.GpuError
         jobs.push(pick(self.vt, d.vcs[li], 0, pos0, 0))
     d.dev.run_all(jobs)?
 
+## The tokens the last layer of a pass runs after its attention, where only the last one's output is read: one tile of the products.
+PREFILL_TAIL := 32
+
+## Whether a pass of `ntok` tokens runs the end of its last layer for `PREFILL_TAIL` tokens alone: where only the last token's output
+## is read (`last`), with the float products and no experts, on Metal (`AIL_GPU_PREFILL_TAIL=1` elsewhere too, 0 never).
+fn Prefiller.tail_ok(self, ntok int, last bool) bool
+    knob := env.get("AIL_GPU_PREFILL_TAIL") else ""
+    c := self.dec.cfg
+    last
+        and ntok > PREFILL_TAIL
+        and knob != "0"
+        and (knob == "1" or not self.dec.dev.spirv())
+        and self.float_products()
+        and self.moe.is_empty()
+        and c.dim % 64 == 0
+        and c.nh * c.hd % 64 == 0
+
 ## A pass with the head and its tokens where `head`, waited for where `wait` (else, with Metal, only committed; `submit`).
 fn Prefiller.pass(
     mut self,
@@ -4137,6 +4391,7 @@ fn Prefiller.pass(
     per := if small then BIG_CHUNK_LAYERS else prefill_chunk_layers()
     # `AIL_GPU_PREFILL_LAST=1` (timing only): a pass with no head runs its last layer to the end all the same
     whole := (env.get("AIL_GPU_PREFILL_LAST") else "") == "1"
+    mut n := ntok
     for li in 0..c.layers
         l := d.layers[li]
         kc := d.kcs[li]
@@ -4181,18 +4436,29 @@ fn Prefiller.pass(
             break
         jobs.extend(self.attn_all(kc, vc, pos0, ntok, tree, has_opts, l.swa)?)
         names = tagged(names, jobs.len(), "attn")
+        # std.gpu.51: after the last layer's attention only the last token counts, so a pass that chooses after it alone runs the
+        # rest for the last `PREFILL_TAIL` tokens
+        mut att := self.att
+        mut h1 := self.h
+        if li == c.layers - 1 and self.tail_ok(ntok, head and not all)
+            t0 := ntok - PREFILL_TAIL
+            att = self.att.from(4 * qd * t0)
+            xb = xb.from(4 * c.dim * t0)
+            # a parallel block's feed-forward may read the attention's normed input
+            h1 = self.h.from(4 * c.dim * t0)
+            n = PREFILL_TAIL
         rs1 := c.res_scale == 1.0
         mut normed := false
-        if self.st_ok(l.o, ntok) and l.post1.is_empty() and rs1
+        if self.st_ok(l.o, n) and l.post1.is_empty() and rs1
             # issue 2144: the residual added in the product (one dispatch fewer)
-            jobs.extend(self.st_res(l.o, self.att, self.x2, xb, ntok)?)
+            jobs.extend(self.st_res(l.o, att, self.x2, xb, n)?)
             names = tagged(names, jobs.len(), "pack+product o")
-        elif self.mx_plan(l, ntok).0
+        elif self.mx_plan(l, n).0
             # std.gpu.55: the residual added in gemm_mx's epilogue
-            jobs.extend(self.mx_epi(l.o, self.att, self.x2, xb, ntok, false, false, false, true)?)
+            jobs.extend(self.mx_epi(l.o, att, self.x2, xb, n, false, false, false, true)?)
             names = tagged(names, jobs.len(), "pack+product o")
         else
-            jobs.extend(self.apply(l.o, self.att, qd, self.ov, ntok, 0)?)
+            jobs.extend(self.apply(l.o, att, qd, self.ov, n, 0)?)
             names = tagged(names, jobs.len(), "pack+product o")
             if not l.post1.is_empty()
                 # std.gpu.62: the attention's output normalised before it is added (`h` is free once q, k and v are made)
@@ -4204,47 +4470,47 @@ fn Prefiller.pass(
                     eps_bits,
                     1,
                     0,
-                    ntok,
+                    n,
                 ))
-                jobs.push(self.add_res(xb, self.h, self.x2, ntok * c.dim))
+                jobs.push(self.add_res(xb, self.h, self.x2, n * c.dim))
             elif joined and l.pre2 and not c.parallel and not c.norm_ln
                 # the sum and the norm of it in one job
-                jobs.push(d.add_norm(self.opt_ps[6], xb, [self.ov], l.ln2, self.h2, self.x2, ntok))
+                jobs.push(d.add_norm(self.opt_ps[6], xb, [self.ov], l.ln2, self.h2, self.x2, n))
                 normed = true
             else
-                jobs.push(self.add_res(xb, self.ov, self.x2, ntok * c.dim))
+                jobs.push(self.add_res(xb, self.ov, self.x2, n * c.dim))
         # std.gpu.64's parallel block: the feed-forward reads the layer's input (`xb`), or the attention's normed input.
         fin := if c.parallel then xb else self.x2
         if l.pre2 and not normed
-            jobs.push(self.opt_norm(fin, l.ln2, li, 2, self.h2, ntok))
+            jobs.push(self.opt_norm(fin, l.ln2, li, 2, self.h2, n))
             names = tagged(names, jobs.len(), "add+rms+pack")
-        gin := if l.pre2 then self.h2 elif c.parallel and l.pre1 then self.h else fin
+        gin := if l.pre2 then self.h2 elif c.parallel and l.pre1 then h1 else fin
         shared := l.gu.rows > 0
         moe_res := not shared and l.post2.is_empty() and self.moe.any(|b| not b.ks.metal.is_empty())
         for m in l.moe
             b := self.moe[0]
-            jobs.extend(self.apply(m.router, if m.raw then xb else gin, c.dim, b.lg, ntok, 0)?)
+            jobs.extend(self.apply(m.router, if m.raw then xb else gin, c.dim, b.lg, n, 0)?)
             jobs.extend(moe_jobs(
                 b,
                 m,
                 self.opts[li].sel,
                 gin,
                 if moe_res then self.x elif shared then b.y else self.dn,
-                ntok,
+                n,
                 res: if moe_res then [self.x2] else [],
                 res_scale: c.res_scale,
             ))
             names = tagged(names, jobs.len(), "experts")
         # std.gpu.55: the SwiGLU in gemm_mx's epilogue (as half precision read by down with `xh` if `ah`)
-        plan := if l.moe.is_empty() then self.mx_plan(l, ntok) else (false, false, false, false)
+        plan := if l.moe.is_empty() then self.mx_plan(l, n) else (false, false, false, false)
         glu := plan.1
         ah := plan.2
         down_res := plan.3
         if glu
-            jobs.extend(self.mx_epi(l.gu, gin, self.a, self.a, ntok, false, true, ah, false)?)
+            jobs.extend(self.mx_epi(l.gu, gin, self.a, self.a, n, false, true, ah, false)?)
             names = tagged(names, jobs.len(), "product gu")
         elif shared
-            jobs.extend(self.apply(l.gu, gin, c.dim, self.gu, ntok, 0)?)
+            jobs.extend(self.apply(l.gu, gin, c.dim, self.gu, n, 0)?)
             names = tagged(names, jobs.len(), "product gu")
         fw := l.down.cols
         if glu or not shared
@@ -4254,29 +4520,24 @@ fn Prefiller.pass(
             jobs.push(gpu.Job(
                 p: self.opt_ps[5],
                 bufs: [self.gu, self.a],
-                consts: [ntok * fw, c.act],
-                n: ntok * fw,
+                consts: [n * fw, c.act],
+                n: n * fw,
             ))
         elif c.act == 1
-            jobs.push(gpu.Job(
-                p: self.opt_ps[1],
-                bufs: [self.gu, self.a],
-                consts: [fw],
-                n: ntok * fw,
-            ))
+            jobs.push(gpu.Job(p: self.opt_ps[1], bufs: [self.gu, self.a], consts: [fw], n: n * fw))
         else
-            jobs.push(self.pf.swiglu(self.gu, self.a, fw, ntok))
+            jobs.push(self.pf.swiglu(self.gu, self.a, fw, n))
         names = tagged(names, jobs.len(), "swiglu+pack")
         # The layer's output goes back to `x`, the next layer's input.
-        if self.st_ok(l.down, ntok) and l.moe.is_empty() and l.post2.is_empty() and rs1
-            jobs.extend(self.st_res(l.down, self.a, self.x, self.x2, ntok)?)
+        if self.st_ok(l.down, n) and l.moe.is_empty() and l.post2.is_empty() and rs1
+            jobs.extend(self.st_res(l.down, self.a, self.x, self.x2, n)?)
             names = tagged(names, jobs.len(), "product down")
         elif down_res
-            jobs.extend(self.mx_epi(l.down, self.a, self.x, self.x2, ntok, ah, false, false, true)?)
+            jobs.extend(self.mx_epi(l.down, self.a, self.x, self.x2, n, ah, false, false, true)?)
             names = tagged(names, jobs.len(), "product down")
         elif not moe_res
             if shared
-                jobs.extend(self.apply(l.down, self.a, fw, self.dn, ntok, 0)?)
+                jobs.extend(self.apply(l.down, self.a, fw, self.dn, n, 0)?)
                 for m in l.moe
                     b := self.moe[0]
                     jobs.push(b.ks.shared_job(
@@ -4286,7 +4547,7 @@ fn Prefiller.pass(
                         b.y,
                         self.dn,
                         c.dim,
-                        ntok,
+                        n,
                     ))
             names = tagged(names, jobs.len(), "product down")
             if not l.post2.is_empty()
@@ -4298,11 +4559,11 @@ fn Prefiller.pass(
                     eps_bits,
                     1,
                     0,
-                    ntok,
+                    n,
                 ))
-                jobs.push(self.add_res(self.x2, self.h2, self.x, ntok * c.dim))
+                jobs.push(self.add_res(self.x2, self.h2, self.x, n * c.dim))
             else
-                jobs.push(self.add_res(self.x2, self.dn, self.x, ntok * c.dim))
+                jobs.push(self.add_res(self.x2, self.dn, self.x, n * c.dim))
             names = tagged(names, jobs.len(), "add")
         xb = self.x
         if li % per == per - 1
@@ -4310,28 +4571,30 @@ fn Prefiller.pass(
             chunk_names.push(names)
             jobs = List[gpu.Job]()
             names = List[str]()
-    batched := all and ntok > 1
-    first := if all then 0 else ntok - 1
+    batched := all and n > 1
+    first := if all then 0 else n - 1
     # `submit`: no final norm, head or argmax
     if head
-        jobs.push(self.opt_norm(self.x, d.lnf, -1, 0, self.h, ntok))
+        jobs.push(self.opt_norm(self.x, d.lnf, -1, 0, self.h, n))
         names = tagged(names, jobs.len(), "rms final")
         if batched and self.float_products()
-            jobs.extend(self.head_jobs_f(ntok)?)
+            jobs.extend(self.head_jobs_f(n)?)
             names = tagged(names, jobs.len(), "head")
         elif batched
-            jobs.push(self.pack(self.h, c.dim, ntok, 0))
-            jobs.extend(self.head_jobs(ntok)?)
+            jobs.push(self.pack(self.h, c.dim, n, 0))
+            jobs.extend(self.head_jobs(n)?)
             names = tagged(names, jobs.len(), "head")
         else
-            for t in first..ntok
+            for t in first..n
                 jobs.extend(self.apply(d.head, self.h, c.dim, self.hs, 1, t)?)
                 jobs.push(d.o32.argmax(self.hs, self.ctoks[t - first], c.vocab))
                 names = tagged(names, jobs.len(), "head")
     chunks.push(jobs)
     chunk_names.push(names)
     t_built := time.mono_ns()
-    enc := if small then gpu.ENC_SPIN else 0
+    # the parts and runs of a product side by side (`beside`); `AIL_GPU_PREFILL_BESIDE=0` one after another
+    both := not d.dev.spirv() and (env.get("AIL_GPU_PREFILL_BESIDE") else "") != "0"
+    enc := (if small then gpu.ENC_SPIN else 0) + (if both then gpu.ENC_CONCURRENT else 0)
     timing := (env.get("AIL_GPU_PREFILL_TIMING") else "") == "1"
     if not wait
         and not timing
@@ -4392,8 +4655,8 @@ fn Prefiller.pass(
     if not head
         return List[int]()
     if batched
-        return self.btoks.read_i32(ntok)
-    [self.ctoks[t - first].read_i32(1)[0] for t in first..ntok]
+        return self.btoks.read_i32(n)
+    [self.ctoks[t - first].read_i32(1)[0] for t in first..n]
 
 # The kernels of the model options (std.gpu.62), compiled only for a model that has them.
 OPTS_MSL := "#include <metal_stdlib>\nusing namespace metal;\n\n// The RMSNorm, in place, of `heads` vectors of `width` numbers of each token's row of `stride` numbers, the first at `base`:\n// one threadgroup of 64 a (token, vector), the weights `w` the vector's.\nkernel void head_rms_tok_f32(\n    device float *x [[buffer(0)]],\n    device const float *w [[buffer(1)]],\n    constant int &stride [[buffer(2)]],\n    constant int &base [[buffer(3)]],\n    constant int &width [[buffer(4)]],\n    constant int &heads [[buffer(5)]],\n    constant int &eps_bits [[buffer(6)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float part[64];\n    int t = int(gid) / heads;\n    int h = int(gid) % heads;\n    device float *v = x + t * stride + base + h * width;\n    float s = 0.0f;\n    for (int j = int(lid); j < width; j += 64) s = s + v[j] * v[j];\n    part[lid] = s;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (lid == 0) \{\n        float ss = 0.0f;\n        for (int l = 0; l < 64; l++) ss = ss + part[l];\n        part[0] = 1.0f / sqrt(ss / float(width) + as_type<float>(eps_bits));\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float k = part[0];\n    for (int j = int(lid); j < width; j += 64) v[j] = v[j] * k * w[j];\n}\n\n// GeGLU of a batch from the stacked gate and up product: GELU in its tanh form of the gate times the up. One thread a\n// (token, number).\nkernel void geglu_tok_f32(\n    device const float *gu [[buffer(0)]],\n    device float *out [[buffer(1)]],\n    constant int &n [[buffer(2)]],\n    uint i [[thread_position_in_grid]])\n\{\n    int t = int(i) / n;\n    int k = int(i) % n;\n    float g = gu[t * 2 * n + k];\n    float y = 0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));\n    out[i] = y * gu[t * 2 * n + n + k];\n}\n\n// The scores of `attn_scores_tok_f32` (std.gpu.32) with the options: times `scale`, plus ALiBi's `slopes[h]` times the\n// position less the query's where `alibi` (std.gpu.65), then `cap * tanh(s / cap)` where `cap`\n// is not 0, and with a window `win` (not 0) a position more than `win - 1` before the token's scores -1e30 (its weight is\n// then 0). Threadgroups of 64, one per (token, head, block of 4 positions).\nkernel void attn_scores_opt_tok_f32(\n    device const float *q [[buffer(0)]],\n    device const ushort *kc [[buffer(1)]],\n    device float *sc [[buffer(2)]],\n    device const float *slopes [[buffer(3)]],\n    constant int &pos0 [[buffer(4)]],\n    constant int &nkv [[buffer(5)]],\n    constant int &rep [[buffer(6)]],\n    constant int &hd [[buffer(7)]],\n    constant int &maxn [[buffer(8)]],\n    constant int &scale_bits [[buffer(9)]],\n    constant int &nh [[buffer(10)]],\n    constant int &qstride [[buffer(11)]],\n    constant int &cap_bits [[buffer(12)]],\n    constant int &win [[buffer(13)]],\n    constant int &alibi [[buffer(14)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float tp[64];\n    int bm = (maxn + 3) / 4;\n    int th = int(gid) / bm;\n    int blk = int(gid) % bm;\n    int tok = th / nh;\n    int h = th % nh;\n    int n = pos0 + tok + 1;\n    int t = blk * 4 + int(lid) / 16;\n    int l = int(lid) % 16;\n    int kvh = h / rep;\n    float acc = 0.0f;\n    if (t < n) \{\n        device const ushort *kp = kc + (t * nkv + kvh) * hd;\n        device const float *qh = q + tok * qstride + h * hd;\n        for (int j = l; j < hd; j += 16) acc = acc + qh[j] * float(as_type<half>(kp[j]));\n    }\n    tp[lid] = acc;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (l == 0 && t < n) \{\n        float r = 0.0f;\n        for (int k = 0; k < 16; k++) r = r + tp[lid + k];\n        float s = r * as_type<float>(scale_bits);\n        if (alibi != 0) s = s + slopes[h] * float(t - (n - 1));\n        float cap = as_type<float>(cap_bits);\n        if (cap > 0.0f) s = cap * precise::tanh(s / cap);\n        if (win > 0 && t < n - win) s = -1.0e30f;\n        sc[th * (maxn + hd * ((maxn + 15) / 16)) + t] = s;\n    }\n}\n\n// The residual add of a scaled branch (std.gpu.63): `out = x + s * y`, one thread a number.\nkernel void add_scale_f32(\n    device const float *x [[buffer(0)]],\n    device const float *y [[buffer(1)]],\n    device float *out [[buffer(2)]],\n    constant int &n [[buffer(3)]],\n    constant int &s_bits [[buffer(4)]],\n    uint i [[thread_position_in_grid]])\n\{\n    if (int(i) < n) out[i] = x[i] + as_type<float>(s_bits) * y[i];\n}\n\n// LayerNorm of each token's row of `n` numbers (std.gpu.64): one threadgroup of 64 a token; the mean, then the mean of\n// the squares of the differences, then times `w` and plus `b` where `has_b`.\nkernel void ln_tok_f32(\n    device const float *x [[buffer(0)]],\n    device const float *w [[buffer(1)]],\n    device const float *b [[buffer(2)]],\n    device float *y [[buffer(3)]],\n    constant int &n [[buffer(4)]],\n    constant int &eps_bits [[buffer(5)]],\n    constant int &has_b [[buffer(6)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float part[64];\n    device const float *v = x + int(gid) * n;\n    device float *o = y + int(gid) * n;\n    float s = 0.0f;\n    for (int j = int(lid); j < n; j += 64) s = s + v[j];\n    part[lid] = s;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (lid == 0) \{\n        float t = 0.0f;\n        for (int l = 0; l < 64; l++) t = t + part[l];\n        part[0] = t / float(n);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float mean = part[0];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float q = 0.0f;\n    for (int j = int(lid); j < n; j += 64) \{\n        float dv = v[j] - mean;\n        q = q + dv * dv;\n    }\n    part[lid] = q;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (lid == 0) \{\n        float t = 0.0f;\n        for (int l = 0; l < 64; l++) t = t + part[l];\n        part[0] = 1.0f / sqrt(t / float(n) + as_type<float>(eps_bits));\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float k = part[0];\n    for (int j = int(lid); j < n; j += 64) o[j] = (v[j] - mean) * k * w[j] + (has_b != 0 ? b[j] : 0.0f);\n}\n\n// GELU in its erf form, as `std.gpu.dense`'s (tools/gpu/msl/tile.h).\nstatic inline float gelu_erf(float x) \{\n    float a = fabs(x);\n    float t = 1.0f / (1.0f + 0.19f * a);\n    float p = -8.815015852e-02f;\n    p = p * t + 4.198145866e-01f;\n    p = p * t + -6.891824603e-01f;\n    p = p * t + 7.964210510e-01f;\n    p = p * t + -4.683788717e-01f;\n    p = p * t + 2.969620824e-01f;\n    p = p * t + -4.734616727e-03f;\n    p = p * t + 8.716190606e-02f;\n    p = p * t + 7.420854270e-02f;\n    p = p * t + 7.587796450e-02f;\n    float q = p * t * exp(-0.5f * a * a);\n    return (x > 0.0f ? x : 0.0f) - a * q;\n}\n\n// The activation of a plain feed-forward (std.gpu.64): `kind` 0 SiLU, 1 GELU in its tanh form, 2 ReLU squared, 3 GELU in its\n// erf form, 4 ReLU, of the first `n` numbers. One thread a number.\nkernel void act_tok_f32(\n    device const float *u [[buffer(0)]],\n    device float *out [[buffer(1)]],\n    constant int &n [[buffer(2)]],\n    constant int &kind [[buffer(3)]],\n    uint i [[thread_position_in_grid]])\n\{\n    if (int(i) >= n) return;\n    float g = u[i];\n    float y;\n    if (kind == 1) y = 0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));\n    else if (kind == 2) y = g > 0.0f ? g * g : 0.0f;\n    else if (kind == 3) y = gelu_erf(g);\n    else if (kind == 4) y = g > 0.0f ? g : 0.0f;\n    else y = g / (1.0f + exp(-g));\n    out[i] = y;\n}\n\n// `y = norm(s)` of each token's row of `n` numbers, `s = x + scale * r` where `flags` has bit 0 (written out too), else\n// `x` alone: the residual add of a branch (std.gpu.63) and the RMSNorm after it in one job, by 32 threads a token on four\n// numbers at a time. The squares are summed in this kernel's order.\nkernel void add_norm_tok_f32(\n    device const float *x [[buffer(0)]],\n    device const float *r [[buffer(1)]],\n    device const float *w [[buffer(2)]],\n    device float *y [[buffer(3)]],\n    device float *s [[buffer(4)]],\n    constant int &n [[buffer(5)]],\n    constant int &eps_bits [[buffer(6)]],\n    constant int &flags [[buffer(7)]],\n    constant int &s_bits [[buffer(8)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float part[32];\n    int base = int(gid) * n;\n    bool add = (flags & 1) != 0;\n    float scale = as_type<float>(s_bits);\n    float4 q = float4(0.0f);\n    for (int j = int(lid) * 4; j < n; j += 128) \{\n        float4 v = *(device const packed_float4 *)(x + base + j);\n        if (add) \{\n            v = v + scale * float4(*(device const packed_float4 *)(r + base + j));\n            *(device packed_float4 *)(s + base + j) = packed_float4(v);\n        }\n        q = q + v * v;\n    }\n    part[lid] = q.x + q.y + q.z + q.w;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float t = 0.0f;\n    for (int l = 0; l < 32; l++) t = t + part[l];\n    float k = 1.0f / sqrt(t / float(n) + as_type<float>(eps_bits));\n    for (int j = int(lid) * 4; j < n; j += 128) \{\n        float4 v = *(device const packed_float4 *)(x + base + j);\n        if (add) v = v + scale * float4(*(device const packed_float4 *)(r + base + j));\n        *(device packed_float4 *)(y + base + j) = packed_float4(v * k * float4(*(device const packed_float4 *)(w + j)));\n    }\n}\n\n// RoPE of a batch's queries, in place, and of its keys on the way to the cache, with the values copied beside them:\n// `rope_tok_f32` and `kv_append_tok_f32` (std.gpu.30, std.gpu.31) in one job. One thread a (token, head, four pairs); heads\n// `nh ..` are the keys'. The keys and values of `qkv` stay as they were. `flags` bit 1 as in `rope_qkv_f32` (std.gpu.46).\nkernel void rope_kv_tok_f32(\n    device float *qkv [[buffer(0)]],\n    device const float *cs [[buffer(1)]],\n    device const float *sn [[buffer(2)]],\n    device half *kc [[buffer(3)]],\n    device half *vc [[buffer(4)]],\n    constant int &hd [[buffer(5)]],\n    constant int &pos0 [[buffer(6)]],\n    constant int &nh [[buffer(7)]],\n    constant int &w [[buffer(8)]],\n    constant int &flags [[buffer(9)]],\n    uint i [[thread_position_in_grid]])\n\{\n    bool pairs = (flags & 2) != 0;\n    int half_ = hd / 2;\n    int per = hd / 8;\n    int heads = nh + w / hd;\n    int k = (int(i) % per) * 4;\n    int th = int(i) / per;\n    int h = th % heads;\n    int t = th / heads;\n    int o0 = pairs ? 2 * k : k;\n    int o1 = pairs ? 2 * k + 4 : k + half_;\n    device float *v = qkv + t * (nh * hd + 2 * w) + h * hd;\n    float4 c = *(device const packed_float4 *)(cs + t * half_ + k);\n    float4 s = *(device const packed_float4 *)(sn + t * half_ + k);\n    float4 a = *(device const packed_float4 *)(v + o0);\n    float4 b = *(device const packed_float4 *)(v + o1);\n    if (pairs) \{\n        float4 e = float4(a.x, a.z, b.x, b.z);\n        b = float4(a.y, a.w, b.y, b.w);\n        a = e;\n    }\n    float4 r0 = a * c - b * s;\n    float4 r1 = b * c + a * s;\n    if (pairs) \{\n        float4 e = float4(r0.x, r1.x, r0.y, r1.y);\n        r1 = float4(r0.z, r1.z, r0.w, r1.w);\n        r0 = e;\n    }\n    if (h < nh) \{\n        *(device packed_float4 *)(v + o0) = packed_float4(r0);\n        *(device packed_float4 *)(v + o1) = packed_float4(r1);\n        return;\n    }\n    int at = (pos0 + t) * w + (h - nh) * hd;\n    *(device packed_half4 *)(kc + at + o0) = packed_half4(half4(r0));\n    *(device packed_half4 *)(kc + at + o1) = packed_half4(half4(r1));\n    *(device packed_half4 *)(vc + at + o0) = packed_half4(half4(float4(*(device const packed_float4 *)(v + w + o0))));\n    *(device packed_half4 *)(vc + at + o1) = packed_half4(half4(float4(*(device const packed_float4 *)(v + w + o1))));\n}\n"

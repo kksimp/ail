@@ -6,6 +6,7 @@
 - **Topic:** 13 — GPU
 - **Spec rules:** [std.gpu.50](../spec/std-gpu.md)
 - **Relates to:** [ADR 1460](1460-gpu-token-ahead.md), [ADR 1462](1462-gpu-attention-short-runs.md)
+- **Amended by:** [ADR 1938](1938-gguf-on-metal-side-by-side.md)
 
 ## Context
 

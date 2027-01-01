@@ -651,8 +651,12 @@ first failure. On Vulkan each chunk is its own queue submission, waited before t
 longer than Windows allows one submission (about 2 s, after which it resets the driver) finishes where no chunk does. A run
 whose last run with the same kernels and thread counts, chunk by chunk, took under 0.2 s is submitted as one, since a
 submission of its own costs about 60 us a chunk; a first run is always split. `Device.run_chunks_with(chunks, opts)` is the same with an encoding of `opts` (bit flags, 0 that of `run_chunks`):
-`gpu.ENC_SPIN` waits for the last chunk by reading its status in a loop, the earlier ones as before; `gpu.ENC_CONCURRENT`,
-`gpu.ENC_NO_BARRIER` and `gpu.ENC_UNRETAINED` are for measuring only (`ENC_NO_BARRIER` leaves the numbers undefined).
+`gpu.ENC_SPIN` waits for the last chunk by reading its status in a loop, the earlier ones as before; `gpu.ENC_CONCURRENT` (Metal)
+puts a barrier between the jobs of a chunk in place of the serial order, but none before a job with `Job.beside`, which may then
+run beside the job before it and the ones that one may run beside: the program marks only a job that reads nothing they write and
+writes nothing they read or write (without `ENC_CONCURRENT`, and on the other devices, `beside` has no effect); `gpu.ENC_NO_BARRIER` and
+`gpu.ENC_UNRETAINED` are for measuring only (`ENC_NO_BARRIER` leaves the numbers undefined). `Buffer.from(at)` is the buffer from
+byte `at` (a multiple of 256) on, for a job to bind.
 `Decoder.step` (std.gpu.46) runs a token as one chunk for the first layer, then one for every nine (the last also has the head
 and the argmax), spins on the last, and, with half-precision activations and `maxn` a multiple of 64, sums the attention with
 128-bit loads in the same order and finds the largest logit with 1024 threads (the same token for finite logits), and below
@@ -679,11 +683,15 @@ over 16 threadgroups, each a sixteenth of the positions (every sixteenth), then 
 part of the positions, its SIMD groups the head's query heads walking the same key and value rows (read from memory once for
 the group) with an online softmax, the parts in use growing with the positions (at least 16 rows a row group, at most 32
 parts), then one job adding them; it reads the number of positions from the position buffer, so with half activations a token
-stays one buffer encoded ahead at any position, past 2048 too (the sums in another order, within the float mode's error;
-`AIL_GPU_DEC_SHAPE="NC NSG U MINR"` sets the most parts, SIMD groups a query head, rows loaded at a time and fewest rows a row
-group, for tuning). tools/gpu/test_attndec.sh runs the kernels as C++ against a double-precision reference at 1 to 8000
+stays one buffer encoded ahead at any position, past 2048 too (the sums in another order, within the float mode's error).
+Where the head dimension is 8 to 128 and a KV head has at most 8 query heads the parts are `attn_decm`'s: a SIMD group is one part
+for all of a KV head's query heads and multiplies 8 x 8 blocks, so it reads each key and value once, 4 parts a threadgroup, at
+least 4 blocks a part; an M2 wrote a 1.5B Q4_K_M's tokens 5% faster at position 1,100 and 12% at 4,000 than with `attn_dec`.
+`AIL_GPU_DEC_SHAPE="NC NSG U MINR"` sets `attn_dec` and its most parts, SIMD groups a query head, rows loaded at a time and fewest
+rows a row group, for tuning, with a fifth word `mat` `attn_decm` and its parts, parts a threadgroup, 1 or 2 loads at a time and
+fewest blocks. tools/gpu/test_attndec.sh runs the kernels as C++ against a double-precision reference at 1 to 8000
 positions. *(ADR 1438, ADR 1456, ADR 1459, ADR 1460,
-ADR 1462, ADR 1491, ADR 1678)*
+ADR 1462, ADR 1491, ADR 1678, ADR 1938)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most
 `token.PREFILL_MAX`, 1024) tokens over a `Decoder`'s weights and caches. Its activations' buffers are made for `nmax` tokens; its
@@ -703,7 +711,11 @@ With `all` and more than one token the head is batched too: the vocabulary is cu
 default as many as the sums' buffer holds, a multiple of 256), each slice's product reads its weights once for every token,
 its logits are reduced to each token's first largest (`argmax_part_f32`), and `argmax_merge_f32` takes the first largest over
 the slices, so no logits of the whole vocabulary are held and the head weights are read once a batch, not once a token. The
-tokens are those of one-token heads (the first largest of the same logits). `Job.offs` binds a job's buffers at byte offsets
+tokens are those of one-token heads (the first largest of the same logits). On Metal a pass is encoded with `gpu.ENC_CONCURRENT`,
+the parts of one product (the formats of q, k and v, the tiles of 64 and of the rest) marked `beside`
+(`AIL_GPU_PREFILL_BESIDE=0`: one after another), and a pass of more than 32 tokens in a float mode that chooses after the last
+token alone runs the end of its last layer, after the attention, for the last 32 tokens only (`AIL_GPU_PREFILL_TAIL=0` for all, 1
+on the other devices too): the same numbers. `Job.offs` binds a job's buffers at byte offsets
 (multiples of 256), which the slices use for their scales.
 `Prefiller.run_tree(xs, pos0, parents)` checks a tree of tokens in one pass: `parents[i]` is the batch index of token `i`'s
 parent, below `i`, or -1 for a child of the token at `pos0 - 1` (else a trap). Token `i` is at position `pos0` plus its depth in
@@ -971,18 +983,19 @@ word `q8`; 0, the default, is the MLX matrix) the pipeline multiplies a Q8_0 mat
 `quant.gemm_x_job_q8(p, g, w, x, bias, out, rows, cols, ntok, hasb, ostride, obase, offs)` is its job, with the arguments and
 results of `gemm_k_job`, within the same error. `g.fmt` (the word `fmtN`) also takes the other GGUF formats of `quant.gemm_x_block(fmt)`,
 which gives the weights of a block (256 for 2 to 6, Q2_K to Q6_K; 32 for 8 Q8_0, 16 F16, 17 BF16, 40 Q4_0, 41 Q4_1, 50 Q5_0 and 51 Q5_1;
-0 for a format without a kernel), in the shapes with `bn * bk` 2048 (any other traps; Q8_0 any shape), and
+0 for a format without a kernel), in the shapes with `bn * bk` 16 or 32 times `g.nt`, the threads of a threadgroup (128, or 256 with the word `t256`; any other traps; Q8_0 any shape), and
 `quant.gemm_x_job_k(p, g, w, up, x, bias, out, res, rows, cols, ntok, hasb, ostride, obase, offs)` is their job, `cols` whole blocks,
 with the epilogues below; with `g.glu` `w` holds the gate's `rows` rows and `up` the up product's, else `up` is not read. On Metal a
 `Prefiller` whose weights' tile is half precision runs its GGUF products of more than 16 tokens this way, the head's too
-(`AIL_GPU_GEMM_KQ=0` or `AIL_GPU_GEMM_KERNEL=u4f` keep `gemm_k_pipeline` and `KQuant.block_at`), in 64 64 32 hmma nopf (32 64 32
-hmma nopf up to 32 tokens; up to 32 tokens left after whole tiles of 64 in a tile of 32 or 16, `AIL_GPU_MX_SPLIT=0` off) or the shape of a knob below (one with another `bn * bk` runs as 32 64 32) and with the epilogues of
+(`AIL_GPU_GEMM_KQ=0` or `AIL_GPU_GEMM_KERNEL=u4f` keep `gemm_k_pipeline` and `KQuant.block_at`), in 64 64 32 hmma nopf (Q4_K and Q6_K
+by 128 tokens or more in 64 128 64 hmma nopf t256; 32 64 32
+hmma nopf up to 32 tokens; up to 32 tokens left after whole tiles of 64 in a tile of 32 or 16, `AIL_GPU_MX_SPLIT=0` off) or the shape of a knob below (one with another `bn * bk` runs as 32 64 32; `AIL_GPU_MX_LONG` and `AIL_GPU_MX_REST` set the shape of the tiles of 64 and of the smaller ones) and with the epilogues of
 the MLX products, the SwiGLU where gate and up have
 one format; tools/gpu/layer/kxbench.ail times each format against the product it replaces. On Metal (unless
 `AIL_GPU_GEMM_KERNEL=u4f`) a `Prefiller` whose weights' tile is half precision runs its MLX products of more than 16 tokens
 this way, the shape from `AIL_GPU_GEMM_MX` ("BM BN BK" then any of hmma, xf, sgl, db, nopf; `quant.gemm_x_knob()`, named
 by `GemmX.name()`; also wm1, wm4, xh), or per product from `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`,
-`AIL_GPU_MX_GU` and `AIL_GPU_MX_DOWN` when set; with neither knob set 64 64 32 hmma nopf, the M2's fastest,
+`AIL_GPU_MX_GU` and `AIL_GPU_MX_DOWN` when set; with neither knob set 64 64 32 hmma nopf, by 128 tokens or more 64 128 64 hmma nopf t256,
 and the smaller tiles named above (16 64 32 with wm1). A `Prefiller` makes the pipelines its passes take
 when it opens (`AIL_GPU_MX_WARM=0`: at first use). `quant.gemm_x_job_ex(p, g, w, sc, bi, x, bias, out, res, rows, ...)` adds the
 epilogues: with `g.res` each output is `res` at the same place plus the product (`Ops32.add`'s bits); with `g.glu` the weights'
@@ -994,7 +1007,7 @@ it off) and makes the SwiGLU of a gated SiLU feed-forward in the gate_up product
 separate passes, with three dispatches a layer fewer. tests/cases/std_gpu_gemmf.ail checks every shape and epilogue on Metal,
 tools/gpu/test_gemmx.sh runs the kernel as C++ against a double-precision product and the epilogues' bits against the plain
 kernel followed by the passes, and tools/gpu/layer/mxbench.ail times it against `gemm_u4f`.
-*(ADR 1468, ADR 1476, ADR 1477, ADR 1552)*
+*(ADR 1468, ADR 1476, ADR 1477, ADR 1552, ADR 1938)*
 
 ```ail rules=std.gpu.55 norun
 use std.gpu
@@ -1057,7 +1070,7 @@ with K-quant matrices only: `Decoder.step` then runs its own plan (the products 
 RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the options' scores, the post norms, GeGLU),
 and `Prefiller.run` the same options over a batch (no tree pass). `STEP_AHEAD` works on Metal for a model whose layers all have the plain attention below and one table of rotations. On Metal the attention is the plain model's, `attn_fmx` for a batch
 and `attn_two_h` or its split form for a step, where the options leave it plain scores: at most a scale of its own (`att_scale`),
-no cap and no window; else it is the generic one (`AIL_GPU_OPT_ATTN=0` keeps that for a step). Metal also joins small steps: the scaled add before a norm
+no cap and no window (`attn_decm` of std.gpu.50 from position 1,024 for a step); else it is the generic one (`AIL_GPU_OPT_ATTN=0` keeps that for a step). Metal also joins small steps: the scaled add before a norm
 and the RMSNorm (`add_norm_tok_f32`, the squares summed in its own order), and a batch's RoPE and cache write (`rope_kv_tok_f32`, the
 bits of std.gpu.30 and std.gpu.31); `AIL_GPU_OPT_JOIN=0` keeps them apart. `Prefiller.read_logits()` is the last token's logits after a run without `all`.
 The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR 1677)*
@@ -1098,8 +1111,11 @@ before the attention and the feed-forward and the final norm are LayerNorm (the 
 the attention's normed input) and the attention's and the feed-forward's outputs both join that input. A layer with
 `TokenLayer.gated` false has a plain feed-forward, `down(act(up))`: its `gu` holds the up rows only and `TokenCfg.act` is 0
 (SiLU), 1 (GELU in its tanh form), 2 (ReLU squared), 3 (GELU in its erf form) or 4 (ReLU) (`act_tok_f32`). A model with any of them is not `plain()` and runs
-as std.gpu.62's do. tests/cases/std_gpu_token_ln.ail checks the steps' logits against a double-precision reference and
-the batch's tokens against the steps'. *(ADR 1677)*
+as std.gpu.62's do. On Metal a step encodes a parallel block, or one whose o or down product has a bias, with
+`gpu.ENC_CONCURRENT`: the feed-forward's product beside q, k and v, its activation beside the RoPE and cache write, and the bias added
+to the residual beside a norm (`AIL_GPU_OPT_FLOW=0` for one job after another, 1 on the other devices too): the same numbers but for
+the order of those sums. tests/cases/std_gpu_token_ln.ail checks the steps' logits against a double-precision reference and
+the batch's tokens against the steps'. *(ADR 1677, ADR 1938)*
 
 **std.gpu.65** — *(experimental)* ALiBi. `TokenCfg.alibi` holds each query head's slope (empty for none): a head's score
 of the key at position `t` for the query at `p` gains `slope * (t - p)` after the scale and before the soft cap and the

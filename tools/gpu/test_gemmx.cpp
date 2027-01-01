@@ -69,8 +69,8 @@ namespace mem_flags { enum { mem_none, mem_threadgroup }; }
 
 // the threadgroup's barrier, each SIMD group's barrier and exchange
 static std::barrier<> *tgbar;
-static std::barrier<> *sgbar[4];
-static float xa[4][64], xb[4][64], xc[4][64];
+static std::barrier<> *sgbar[8];
+static float xa[8][64], xb[8][64], xc[8][64];
 thread_local int my_sg, my_lane;
 static void threadgroup_barrier(int) { tgbar->arrive_and_wait(); }
 static void simdgroup_barrier(int) { sgbar[my_sg]->arrive_and_wait(); }
@@ -226,12 +226,13 @@ static int run(const Case &cs, std::mt19937 &rng, double &worst, const char *dum
     int nrt = (cs.rows + MX_OR - 1) / MX_OR, ntt = (cs.ntok + MX_BM - 1) / MX_BM;
     int hb = cs.hasb ? 1 : 0;
     for (int tg = 0; tg < nrt * ntt; tg++) {
-        std::barrier<> tb(128);
-        std::barrier<> s0(32), s1(32), s2(32), s3(32);
+        std::barrier<> tb(MX_NT);
+        std::barrier<> s0(32), s1(32), s2(32), s3(32), s4(32), s5(32), s6(32), s7(32);
         tgbar = &tb;
         sgbar[0] = &s0; sgbar[1] = &s1; sgbar[2] = &s2; sgbar[3] = &s3;
+        sgbar[4] = &s4; sgbar[5] = &s5; sgbar[6] = &s6; sgbar[7] = &s7;
         std::vector<std::thread> th;
-        for (int tid = 0; tid < 128; tid++)
+        for (int tid = 0; tid < MX_NT; tid++)
             th.emplace_back([&, tid] {
                 my_sg = tid / 32;
                 my_lane = tid % 32;
@@ -334,7 +335,7 @@ int main() {
         if (c.cols % MX_BK) continue;
         bad += run(c, rng, worst);
     }
-    printf("gemm_mx BM %d BN %d BK %d hmma %d xf %d sgl %d db %d pf %d xh %d wm %d glu %d oh %d res %d order %d fmt %d: worst %.3e, %d bad\n",
-           MX_BM, MX_BN, MX_BK, MX_HMMA, MX_XF, MX_SGL, MX_DB, MX_PF, MX_XH, MX_WM, MX_GLU, MX_OH, MX_RES, MF_ORDER, MX_FMT, worst, bad);
+    printf("gemm_mx BM %d BN %d BK %d hmma %d xf %d sgl %d db %d pf %d xh %d wm %d glu %d oh %d res %d order %d fmt %d cb %d nt %d: worst %.3e, %d bad\n",
+           MX_BM, MX_BN, MX_BK, MX_HMMA, MX_XF, MX_SGL, MX_DB, MX_PF, MX_XH, MX_WM, MX_GLU, MX_OH, MX_RES, MF_ORDER, MX_FMT, MX_CB, MX_NT, worst, bad);
     return bad ? 1 : 0;
 }
