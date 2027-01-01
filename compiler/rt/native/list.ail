@@ -113,6 +113,38 @@ fn list_clear(xs List[int])
         store_wb_list(p, 0, load64(p))
     store64(p, 0)
 
+## The next row of the list `outer` under construction (native.reuse.4): row
+## `base + len(outer)` of `spare`, a list nothing else reaches (mir/rowreuse.ail),
+## emptied when its block holds `cap` elements; else a new row of scalars. Rows
+## from `end` on belong to another chunk of the same loop and are left alone.
+fn row_take(spare List[int], outer List[int], base int, end int, cap int) List[int]
+    n := base + load64(list_addr(outer))
+    s := list_addr(spare)
+    if n < end and n < load64(s)
+        row := load64(load64(s + 16) + 8 * n)
+        if load64(row + 8) >= cap
+            store64(row, 0)
+            return list_at(row)
+    list_news(cap)
+
+## `row_take` for a row made by `list_new_fors(lo, hi, per)`.
+fn row_take_for(
+    spare List[int],
+    outer List[int],
+    base int,
+    end int,
+    lo int,
+    hi int,
+    per int,
+) List[int]
+    mut want := hi - lo
+    most := list_most(8)
+    if want > most
+        want = most
+    if want < 0
+        want = 0
+    row_take(spare, outer, base, end, want * per)
+
 ## `xs.pop()` after the caller has seen the list is not empty.
 fn list_drop_last(xs List[int])
     p := list_addr(xs)
