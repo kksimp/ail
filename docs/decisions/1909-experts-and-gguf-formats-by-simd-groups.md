@@ -23,6 +23,7 @@ std.gpu.62 is amended, on Metal:
 - A batch's tokens are grouped by expert: picks sorted by a count, cut into tiles of 16, 32 or 64 tokens, and multiplied by `gemm_mx`
   (`MX_MOE`), which reads each weight once for a tile. The gate, the up product and the activation are one kernel. The tile follows the
   mean picks of an expert, from the model's shape and the batch alone, so the same prompt takes the same path each time.
+- The residual, scaled or not (std.gpu.63), is added in the product or the experts' sum before it: two dispatches a layer fewer.
 - A model whose options leave plain scores, or only scale them, takes the plain model's attention.
 
 The picks and their weights keep their bits. The sums keep std.gpu.53's bound, not their bits. Vulkan and CUDA are unchanged.

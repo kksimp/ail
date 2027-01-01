@@ -1071,7 +1071,7 @@ attention's and the feed-forward's outputs, after their post norms, before each 
 `TokenLayer.pre1` and `pre2` (default true) say whether the RMSNorm `ln1` comes before the attention and `ln2` before the
 feed-forward: where false that product reads the residual itself and the norm's buffer is not read (models that norm only
 after). A model with any of them is not `plain()` and runs as std.gpu.62's do, in `Decoder.step` and `Prefiller.run`; the
-scaled add is one job (`add_scale_f32`). tests/cases/std_gpu_token_res.ail checks the steps' logits against a
+scaled add is one job (`add_scale_f32`), or on Metal in a step part of the product before it, as is the experts' sum of std.gpu.62 (ADR 1909). tests/cases/std_gpu_token_res.ail checks the steps' logits against a
 double-precision reference and the batch's tokens against the steps'. *(ADR 1677)*
 
 **std.gpu.64** — *(experimental)* LayerNorm, parallel blocks and plain feed-forwards. With `TokenCfg.norm_ln` the norms

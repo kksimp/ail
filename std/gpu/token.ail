@@ -482,6 +482,8 @@ fn moe_jobs(
     x gpu.Buffer,
     out gpu.Buffer,
     ntok int,
+    res List[gpu.Buffer] = [],
+    res_scale float = 1.0,
 ) List[gpu.Job]
     e := m.shape
     g := m.gate.kparts[0]
@@ -509,6 +511,8 @@ fn moe_jobs(
                 b.g,
                 out,
                 ntok,
+                res: res,
+                res_scale: res_scale,
             ),
         )
     [
@@ -526,7 +530,20 @@ fn moe_jobs(
             m.gate.has_bias,
             ntok,
         ),
-        b.ks.down_job(e, d.fmt, d.w, b.a, b.ids, b.wt, out, m.down.bias, m.down.has_bias, ntok),
+        b.ks.down_job(
+            e,
+            d.fmt,
+            d.w,
+            b.a,
+            b.ids,
+            b.wt,
+            out,
+            m.down.bias,
+            m.down.has_bias,
+            ntok,
+            res: res,
+            res_scale: res_scale,
+        ),
     ]
 
 ## The buffers a packing writes: the digit planes (one buffer for the three, or the first only), the scale of each group,
@@ -992,8 +1009,15 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
             ))
         for k in 1..rest.len()
             jobs.push(rest[k])
+        # std.gpu.63's scale in the product itself, where its kernel takes one
+        o_fold := if l.post1.is_empty() and not l.o.has_bias then self.kqs[0].scaled(
+            self.kjobs(l.o, o.att, self.x2, self.x, true, half_x: one),
+            c.res_scale,
+        ) else []
         if l.post1.is_empty() and c.res_scale == 1.0 and not l.o.has_bias
             jobs.extend(self.kjobs(l.o, o.att, self.x2, self.x, true, half_x: one))
+        elif not o_fold.is_empty()
+            jobs.extend(o_fold[0])
         else
             jobs.extend(self.kjobs(l.o, o.att, o.t1, l.o.bias, l.o.has_bias, half_x: one))
             if not l.post1.is_empty()
@@ -1013,6 +1037,8 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
         fx := if l.pre2 or (c.parallel and l.pre1) then o.h else fin
         shared := l.gu.rows > 0
         fw := l.down.cols
+        # on Metal the experts' sum is added to the residual in the job that makes it
+        moe_res := not shared and l.post2.is_empty() and o.moe.any(|b| not b.ks.metal.is_empty())
         for m in l.moe
             b := o.moe[0]
             jobs.extend(self.kjobs(
@@ -1022,7 +1048,16 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
                 m.router.bias,
                 m.router.has_bias,
             ))
-            jobs.extend(moe_jobs(b, m, lo.sel, fx, if shared then b.y else o.t1, 1))
+            jobs.extend(moe_jobs(
+                b,
+                m,
+                lo.sel,
+                fx,
+                if moe_res then self.x elif shared then b.y else o.t1,
+                1,
+                res: if moe_res then [self.x2] else [],
+                res_scale: c.res_scale,
+            ))
         if shared
             jobs.extend(self.kjobs(l.gu, fx, self.gu, l.gu.bias, l.gu.has_bias))
             if not l.gated
@@ -1033,7 +1068,7 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
                 jobs.push(o.pf.swiglu(self.gu, o.a, fw, 1))
         if l.post2.is_empty() and c.res_scale == 1.0 and not l.down.has_bias and l.moe.is_empty()
             jobs.extend(self.kjobs(l.down, o.a, self.x, self.x2, true))
-        else
+        elif not moe_res
             if shared
                 jobs.extend(self.kjobs(l.down, o.a, o.t1, l.down.bias, l.down.has_bias))
                 for m in l.moe
@@ -3923,6 +3958,7 @@ fn Prefiller.pass(
             names = tagged(names, jobs.len(), "add+rms+pack")
         gin := if l.pre2 then self.h2 elif c.parallel and l.pre1 then self.h else fin
         shared := l.gu.rows > 0
+        moe_res := not shared and l.post2.is_empty() and self.moe.any(|b| not b.ks.metal.is_empty())
         for m in l.moe
             b := self.moe[0]
             jobs.extend(self.apply(m.router, if m.raw then xb else gin, c.dim, b.lg, ntok, 0)?)
@@ -3931,8 +3967,10 @@ fn Prefiller.pass(
                 m,
                 self.opts[li].sel,
                 gin,
-                if shared then b.y else self.dn,
+                if moe_res then self.x elif shared then b.y else self.dn,
                 ntok,
+                res: if moe_res then [self.x2] else [],
+                res_scale: c.res_scale,
             ))
             names = tagged(names, jobs.len(), "experts")
         # std.gpu.55: the SwiGLU in gemm_mx's epilogue (as half precision read by down with `xh` if `ah`)
@@ -3974,7 +4012,7 @@ fn Prefiller.pass(
         elif down_res
             jobs.extend(self.mx_epi(l.down, self.a, self.x, self.x2, ntok, ah, false, false, true)?)
             names = tagged(names, jobs.len(), "product down")
-        else
+        elif not moe_res
             if shared
                 jobs.extend(self.apply(l.down, self.a, fw, self.dn, ntok, 0)?)
                 for m in l.moe

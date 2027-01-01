@@ -164,6 +164,13 @@ static void feed(int n, int used, int ntok, int dim, int ffn, bool inter, int ac
         same("experts_down", r, std::vector<float>(o0.begin(), o0.begin() + dim), 1e-4);
     }
     int per = (ffn + RPSN - 1) / RPSN, pd = (dim + RPSN - 1) / RPSN;
+    // the sums with the residual `x` added: not at all, as it is, or scaled by 0.22
+    int rs = ntok % 3 == 0 ? 0 : ntok % 3 == 1 ? as_type<int>(0.22f) : 1;
+    float rk = ntok % 3 == 1 ? 0.22f : 1.0f;
+    auto res_plus = [&](std::vector<float> v) {
+        for (size_t i = 0; rs != 0 && i < v.size(); i++) v[i] = x[i] + rk * v[i];
+        return v;
+    };
     // a few tokens: the SIMD-group kernels
     if (ntok <= 4) {
         for (int h : {0, 1}) {
@@ -175,9 +182,9 @@ static void feed(int n, int used, int ntok, int dim, int ffn, bool inter, int ac
             same("experts_gu_s", a0, conv<float>(a1), 8e-3);
         }
         run_groups((ntok * pd + 3) / 4, [&](uint tg, uint, uint sg, uint lane) {
-            experts_down_f32s(wd.data(), ah.data(), ids.data(), wt.data(), o1.data(), bd.data(), dim, ntok, ffn, used, hb, tg, sg, 4, lane);
+            experts_down_f32s(wd.data(), ah.data(), ids.data(), wt.data(), o1.data(), bd.data(), x.data(), dim, ntok, ffn, used, hb, rs, tg, sg, 4, lane);
         });
-        same("experts_down_s", o0, o1, 1e-4);
+        same("experts_down_s", res_plus(o0), o1, 1e-4);
     }
 #if MX_MOE
     // a batch: the picks by expert, then the products a tile of one expert's picks at a time
@@ -209,8 +216,8 @@ static void feed(int n, int used, int ntok, int dim, int ffn, bool inter, int ac
         gemm_mx(wd.data(), wd.data(), tl.data(), ai.data(), bd.data(), y.data(), ord.data(), bd.data(), dim, ffn, one, act, hb, dim, zero, zero, tg, tid, sg, lane);
     });
     std::vector<float> om(no, NAN);
-    for (size_t i = 0; i < no / 4; i++) experts_sum_h((const half4 *)y.data(), wt.data(), (float4 *)om.data(), dim, used, uint(i));
-    same("gemm_mx down", o0, om, 2e-2);
+    for (size_t i = 0; i < no / 4; i++) experts_sum_h((const half4 *)y.data(), wt.data(), (float4 *)om.data(), (const float4 *)x.data(), dim, used, rs, uint(i));
+    same("gemm_mx down", res_plus(o0), om, 2e-2);
 #endif
     (void)one; (void)zero;
 #endif

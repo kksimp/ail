@@ -115,20 +115,22 @@ kernel void experts_tiles(
 }
 
 // `out[t * dim + r]`: the outputs `y` of token `t`'s picks (`dim` numbers a pick, halves or f32) times their weights, added in
-// order. A thread makes four numbers.
+// order, plus `res` as gk_res does. A thread makes four numbers.
 #define EXPERTS_SUM(NAME, T4)                                                                         \
 kernel void NAME(                                                                                     \
     device const T4 *y [[buffer(0)]],                                                                 \
     device const float *wt [[buffer(1)]],                                                             \
     device float4 *out [[buffer(2)]],                                                                 \
-    constant int &dim [[buffer(3)]],                                                                  \
-    constant int &used [[buffer(4)]],                                                                 \
+    device const float4 *res [[buffer(3)]],                                                           \
+    constant int &dim [[buffer(4)]],                                                                  \
+    constant int &used [[buffer(5)]],                                                                 \
+    constant int &has_res [[buffer(6)]],                                                              \
     uint i [[thread_position_in_grid]])                                                               \
 {                                                                                                     \
     int d4 = dim / 4, t = int(i) / d4, c = int(i) % d4;                                               \
     float4 a = float4(0.0f);                                                                          \
     for (int s = t * used; s < (t + 1) * used; s++) a = fma(float4(wt[s]), float4(y[s * d4 + c]), a); \
-    out[i] = a;                                                                                       \
+    out[i] = has_res == 0 ? a : fma(float4(has_res == 1 ? 1.0f : as_type<float>(has_res)), a, res[i]); \
 }
 EXPERTS_SUM(experts_sum, float4)
 EXPERTS_SUM(experts_sum_h, half4)
@@ -186,11 +188,13 @@ kernel void experts_down_##NAME(                                                
     device const float *wt [[buffer(3)]],                                                                             \
     device float *out [[buffer(4)]],                                                                                  \
     device const float *bd [[buffer(5)]],                                                                             \
-    constant int &dim [[buffer(6)]],                                                                                  \
-    constant int &ntok [[buffer(7)]],                                                                                 \
-    constant int &ffn [[buffer(8)]],                                                                                  \
-    constant int &used [[buffer(9)]],                                                                                 \
-    constant int &has_b [[buffer(10)]],                                                                               \
+    device const float *res [[buffer(6)]],                                                                            \
+    constant int &dim [[buffer(7)]],                                                                                 \
+    constant int &ntok [[buffer(8)]],                                                                                \
+    constant int &ffn [[buffer(9)]],                                                                                 \
+    constant int &used [[buffer(10)]],                                                                               \
+    constant int &has_b [[buffer(11)]],                                                                              \
+    constant int &has_res [[buffer(12)]],                                                                            \
     uint tg [[threadgroup_position_in_grid]],                                                                         \
     uint sg [[simdgroup_index_in_threadgroup]],                                                                       \
     uint nsg [[simdgroups_per_threadgroup]],                                                                          \
@@ -213,6 +217,7 @@ kernel void experts_down_##NAME(                                                
         float v = simd_sum(y[r]);                                                                                     \
         if (lane != 0u || r0 + r >= dim) continue;                                                                    \
         if (has_b != 0) for (int s = t * used; s < (t + 1) * used; s++) v = fma(wt[s], bd[ids[s] * dim + r0 + r], v); \
-        out[t * dim + r0 + r] = v;                                                                                    \
+        int o = t * dim + r0 + r;                                                                                     \
+        out[o] = gk_res(has_res, res + o, v);                                                                         \
     }                                                                                                                 \
 }

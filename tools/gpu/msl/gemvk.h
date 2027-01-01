@@ -408,6 +408,13 @@ static inline void gk6bs_lane_##RPS(GK_DEV const uchar *w, GK_DEV const void *x,
 }
 
 
+// A row's output: the sum `t` (`has_res` 0), `*res + t` (1), or `*res + k * t` with `has_res` the bits of the f32 `k` (a model
+// that scales its residual branches, std.gpu.63; 1 is no such bits, it would be a subnormal number).
+static inline float gk_res(int has_res, GK_DEV const float *res, float t)
+{
+    return has_res == 0 ? t : has_res == 1 ? *res + t : fma(as_type<float>(has_res), t, *res);
+}
+
 #ifdef __METAL_VERSION__
 // Buffers: 0 weights (rows of nb blocks), 1 x (f32, or half with XH), 2 res, 3 out. Constants: 4 rows, 5 nb, 6 has_res,
 // 7 obase (row r writes out[obase + r] and adds res[obase + r]: the parts of a stacked matrix in their own formats).
@@ -433,7 +440,7 @@ kernel void NAME(                                                               
     for (int r = 0; r < RPS; r++) {                                                                                     \
         float t = simd_sum(part[r]);                                                                                    \
         int o = obase + row0 + r;                                                                                       \
-        if (lane == 0u && row0 + r < rows) out[o] = has_res != 0 ? res[o] + t : t;                                      \
+        if (lane == 0u && row0 + r < rows) out[o] = gk_res(has_res, res + o, t);                                        \
     }                                                                                                                   \
 }
 // With GK_LANES_ONLY the library makes its own lanes and kernels from the macros (std/gpu/kquant.ail, the experts' kernels).
@@ -500,7 +507,7 @@ kernel void NAME(                                                               
     for (int r = 0; r < RPS; r++) {                                                                                     \
         float t = simd_sum(part[r]);                                                                                    \
         int o = obase + row0 + r;                                                                                       \
-        if (lane == 0u && row0 + r < rows) out[o] = has_res != 0 ? res[o] + t : t;                                      \
+        if (lane == 0u && row0 + r < rows) out[o] = gk_res(has_res, res + o, t);                                        \
     }                                                                                                                   \
 }
 // The stream form of the K-quant products (std.gpu.53, ADR 1461): the lanes above with a stride, so `KS` SIMD groups of a
@@ -539,7 +546,7 @@ kernel void NAME(                                                               
     }                                                                                                                   \
     if (ks == 0 && lane == 0u && row0 < rows) for (int r = 0; r < RPS; r++) {                                           \
         int o = obase + row0 + r;                                                                                       \
-        if (row0 + r < rows) out[o] = has_res != 0 ? res[o] + part[r] : part[r];                                        \
+        if (row0 + r < rows) out[o] = gk_res(has_res, res + o, part[r]);                                                \
     }                                                                                                                   \
 }
 #ifndef GK_LANES_ONLY
