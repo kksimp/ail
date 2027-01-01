@@ -673,7 +673,9 @@ the group) with an online softmax, the parts in use growing with the positions (
 parts), then one job adding them; it reads the number of positions from the position buffer, so with half activations a token
 stays one buffer encoded ahead at any position, past 2048 too (the sums in another order, within the float mode's error;
 `AIL_GPU_DEC_SHAPE="NC NSG U MINR"` sets the most parts, SIMD groups a query head, rows loaded at a time and fewest rows a row
-group, for tuning). tools/gpu/test_attndec.sh runs the kernels as C++ against a double-precision reference at 1 to 8000
+group, for tuning; a fifth word `mat` takes the parts of `attn_decm`, where a SIMD group is one part for all of a KV head's query
+heads and multiplies 8 x 8 blocks, so it reads each key and value once: head dimensions of 8 to 128, at most 8 query heads a KV
+head, NSG parts a threadgroup, U 1 or 2). tools/gpu/test_attndec.sh runs the kernels as C++ against a double-precision reference at 1 to 8000
 positions. *(ADR 1438, ADR 1456, ADR 1459, ADR 1460,
 ADR 1462, ADR 1491, ADR 1678)*
 

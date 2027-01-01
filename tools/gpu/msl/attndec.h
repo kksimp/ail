@@ -21,8 +21,15 @@
 //   AD_U rows a SIMD group loads at a time (1 to 8); AD_NC the most parts a KV head; AD_MINR the fewest rows a row group walks
 //   before a further part is used
 //   AD_OUTH 1: `attn_dec_merge` writes halves (half-precision activations), 0: `f32`
+//   AD_MAT 1: the parts by `attn_decm` in place of `attn_dec` (below): `AD_HD` a multiple of 8 up to 128, `AD_REP` at most 8;
+//   AD_NSG the SIMD groups of a threadgroup (each a part of its own), AD_U 1 or 2 (2: a block's values loaded with its keys)
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
+
+#ifndef AD_MAT
+#define AD_MAT 0
+#endif
 
 #ifndef AD_HD
 #define AD_HD 128
@@ -50,13 +57,123 @@ using namespace metal;
 #define AD_LPR (AD_H4 < 32 ? AD_H4 : 32)
 #define AD_EPL (AD_H4 / AD_LPR)
 #define AD_RPS (32 / AD_LPR)
+#if AD_MAT
+#define AD_NG 8
+#else
 #define AD_NG (AD_NSG * AD_RPS)
+#endif
 
 // The parts in use at `n` positions: enough that a row group walks at least `AD_MINR` rows, 1 to `AD_NC`.
 static inline int attn_dec_parts(int n) {
     return clamp((n + AD_NG * AD_MINR - 1) / (AD_NG * AD_MINR), 1, AD_NC);
 }
 
+#if AD_MAT
+#if AD_HD % 8 != 0 || AD_HD > 128 || AD_REP > 8
+#error "attn_decm: a head dimension that is a multiple of 8 up to 128, and at most 8 query heads a KV head"
+#endif
+#define AD_UNROLL _Pragma("clang loop unroll(full)")
+// `attn_dec`'s parts made with SIMD-group matrices: a SIMD group is one part of one KV head for all of its query heads, the rows
+// of its 8 x 8 fragments (rows past `AD_REP` are zeros), so a key and a value are read once for the heads. It walks blocks of 8
+// positions, every `ncu`th: the scores `Q K^T` of a block, the online softmax on each lane's two numbers of a row (the row's
+// largest and sum across its four lanes, `simd_shuffle_xor` 1 and 8), then `O += P V`. No threadgroup memory and no barrier. SIMD
+// group `g * AD_NSG + sg` is part `% AD_NC` of KV head `/ AD_NC`. Buffers and constants as `attn_dec`. A position past the last is
+// read as the last and weighs 0.
+kernel void attn_decm(
+    device const float *qkv [[buffer(0)]],
+    device const half *kc [[buffer(1)]],
+    device const half *vc [[buffer(2)]],
+    device float *part [[buffer(3)]],
+    device const int *posb [[buffer(4)]],
+    constant int &nkv [[buffer(5)]],
+    constant int &scale_bits [[buffer(6)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    int n = posb[1];
+    int ncu = attn_dec_parts(n);
+    int id = int(g) * AD_NSG + int(sg);
+    int kvh = id / AD_NC;
+    int c = id % AD_NC;
+    if (c >= ncu) return;
+    // this lane's two numbers of a fragment: row `fm`, columns `fn` and `fn + 1`
+    int qid = int(lane) / 4;
+    int fm = (qid & 4) + (int(lane) / 2) % 4;
+    int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+    float scale = as_type<float>(scale_bits);
+    simdgroup_float8x8 q[AD_HD / 8];
+    simdgroup_float8x8 o[AD_HD / 8];
+    AD_UNROLL
+    for (int j = 0; j < AD_HD / 8; j++) {
+        device const float *qp = qkv + (kvh * AD_REP + min(fm, AD_REP - 1)) * AD_HD + 8 * j + fn;
+        reinterpret_cast<thread float2 &>(q[j].thread_elements()) = fm < AD_REP ? float2(qp[0], qp[1]) * scale : float2(0.0f);
+        reinterpret_cast<thread float2 &>(o[j].thread_elements()) = float2(0.0f);
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+    int rs = nkv * AD_HD;
+    device const half *kb = kc + kvh * AD_HD + fm;
+    device const half *vb = vc + kvh * AD_HD + fn;
+    for (int t0 = 8 * c; t0 < n; t0 += 8 * ncu) {
+        simdgroup_half8x8 k[AD_HD / 8];
+        // the keys' fragments transposed: row a number of the head, column a position
+        device const half *k0 = kb + min(t0 + fn, n - 1) * rs;
+        device const half *k1 = kb + min(t0 + fn + 1, n - 1) * rs;
+        device const half *v0 = vb + min(t0 + fm, n - 1) * rs;
+        AD_UNROLL
+        for (int j = 0; j < AD_HD / 8; j++) reinterpret_cast<thread half2 &>(k[j].thread_elements()) = half2(k0[8 * j], k1[8 * j]);
+#if AD_U > 1
+        simdgroup_half8x8 v[AD_HD / 8];
+        AD_UNROLL
+        for (int j = 0; j < AD_HD / 8; j++) reinterpret_cast<thread half2 &>(v[j].thread_elements()) = half2(v0[8 * j], v0[8 * j + 1]);
+#endif
+        simdgroup_barrier(mem_flags::mem_none);
+        simdgroup_float8x8 sc = simdgroup_float8x8(0.0f);
+        AD_UNROLL
+        for (int j = 0; j < AD_HD / 8; j++) simdgroup_multiply_accumulate(sc, q[j], k[j], sc);
+        float2 s = reinterpret_cast<thread float2 &>(sc.thread_elements());
+        if (t0 + fn >= n) s.x = -INFINITY;
+        if (t0 + fn + 1 >= n) s.y = -INFINITY;
+        float mn = max(m, max(s.x, s.y));
+        mn = max(mn, simd_shuffle_xor(mn, ushort(1)));
+        mn = max(mn, simd_shuffle_xor(mn, ushort(8)));
+        float f = exp(m - mn);
+        float2 p = float2(exp(s.x - mn), exp(s.y - mn));
+        float ps = p.x + p.y;
+        ps += simd_shuffle_xor(ps, ushort(1));
+        ps += simd_shuffle_xor(ps, ushort(8));
+        l = fma(l, f, ps);
+        m = mn;
+        simdgroup_float8x8 pm;
+        reinterpret_cast<thread float2 &>(pm.thread_elements()) = p;
+        AD_UNROLL
+        for (int j = 0; j < AD_HD / 8; j++) {
+            thread float2 &oj = reinterpret_cast<thread float2 &>(o[j].thread_elements());
+            oj = oj * f;
+        }
+#if AD_U <= 1
+        simdgroup_half8x8 v[AD_HD / 8];
+        AD_UNROLL
+        for (int j = 0; j < AD_HD / 8; j++) reinterpret_cast<thread half2 &>(v[j].thread_elements()) = half2(v0[8 * j], v0[8 * j + 1]);
+#endif
+        simdgroup_barrier(mem_flags::mem_none);
+        AD_UNROLL
+        for (int j = 0; j < AD_HD / 8; j++) simdgroup_multiply_accumulate(o[j], pm, v[j], o[j]);
+    }
+    if (fm >= AD_REP) return;
+    device float *pp = part + ulong((kvh * AD_REP + fm) * AD_NC + c) * ulong(AD_HD + 4);
+    AD_UNROLL
+    for (int j = 0; j < AD_HD / 8; j++) {
+        float2 e = reinterpret_cast<thread float2 &>(o[j].thread_elements());
+        pp[4 + 8 * j + fn] = e.x;
+        pp[5 + 8 * j + fn] = e.y;
+    }
+    if (fn == 0) {
+        pp[0] = m;
+        pp[1] = l;
+    }
+}
+#else
 // Threadgroup `g` (`AD_REP * AD_NSG` SIMD groups) is part `g % AD_NC` of KV head `g / AD_NC`; SIMD group `sg` is query head
 // `kvh * AD_REP + sg % AD_REP`. Buffers: 0 the stacked q, k, v (`f32`, the query of head `h` at `h * hd`), 1 the key cache,
 // 2 the value cache (halves, position-major: position `t` of KV head `kvh` at `(t * nkv + kvh) * hd`), 3 the parts
@@ -170,6 +287,8 @@ kernel void attn_dec(
         }
     }
 }
+
+#endif
 
 // The parts in use of each query head added (threadgroup `h`, `hd / 4` threads): the sum over the parts of each part's sums times
 // `exp(its largest - the largest)`, over the same sum of the parts' exponentials, as `attn_merge_body`; to `out + h * hd`, halves

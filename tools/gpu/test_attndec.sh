@@ -9,7 +9,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 # the Metal-only lines and address spaces out; the threadgroup arrays static, shared by the threadgroup's threads
 sed -E -e '/^#include/d' -e '/^using namespace metal;/d' -e 's/^    threadgroup (float4|float) ([a-z0-9]*)\[/    static \1 \2[/' \
-    tools/gpu/msl/attndec.h > "$out/attndec.cpp.h"
+    -e 's/^( *)thread /\1/' -e 's/<thread /</g' tools/gpu/msl/attndec.h > "$out/attndec.cpp.h"
 grep -q 'static float4 red4\[' "$out/attndec.cpp.h" && grep -q 'static float redl\[' "$out/attndec.cpp.h"
 flags=(-O2)
 arg=""
@@ -22,6 +22,14 @@ for cfg in "128 6 2 4 32 16 1" "128 6 2 4 32 16 0" "128 6 4 2 64 8 0" "128 6 1 1
     "64 1 8 3 24 2 1" "256 2 4 4 32 16 0" "32 4 2 4 5 16 0" "128 1 1 1 1 16 0" "16 2 4 2 64 1 0"; do
     set -- $cfg
     g++ "${flags[@]}" -std=c++20 -Wno-attributes -DAD_HD=$1 -DAD_REP=$2 -DAD_NSG=$3 -DAD_U=$4 -DAD_NC=$5 -DAD_MINR=$6 \
+        -DAD_OUTH=$7 -I"$out" -o "$out/attndec" tools/gpu/test_attndec.cpp
+    "$out/attndec" $arg
+done
+# the SIMD-group matrix form (`attn_decm`)
+for cfg in "128 6 4 2 64 4 1" "128 6 4 1 64 4 0" "128 6 1 2 32 8 0" "128 7 2 2 16 2 0" "64 8 4 2 32 4 0" "64 1 8 1 64 1 0" \
+    "32 4 2 2 8 16 0" "128 1 1 2 1 16 0"; do
+    set -- $cfg
+    g++ "${flags[@]}" -std=c++20 -Wno-attributes -DAD_MAT=1 -DAD_HD=$1 -DAD_REP=$2 -DAD_NSG=$3 -DAD_U=$4 -DAD_NC=$5 -DAD_MINR=$6 \
         -DAD_OUTH=$7 -I"$out" -o "$out/attndec" tools/gpu/test_attndec.cpp
     "$out/attndec" $arg
 done
