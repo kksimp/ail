@@ -10621,11 +10621,24 @@ pub fn looked(block List[float], r float, g float, b float, x int, y int)(float,
 fn look_part(block List[float], grey float, t float, dim float, way float, k int) float
     toned := block[12 + k] + (block[16 + k] - block[12 + k]) * grey
     colored := (grey + (t - grey) * block[3]) * (1.0 + way * block[8] * (2.0 * grey - 1.0)) * toned
-    pushed := if block[10] > 0.5 then colored
-        * (((grey - 0.5) * block[4] + 0.5).max(0.0) / grey.max(0.0001)) else (colored - 0.5)
-        * block[4]
-        + 0.5
+    pushed := if block[10] > 0.5 then colored * look_push(
+        grey,
+        block[4],
+    ) else (colored - 0.5) * block[4] + 0.5
     (pushed * dim).max(0.0).min(1.0)
+
+## How gently `keep_hue` bends the line of the contrast above black. Metal's
+## shader has the number written out.
+pub LOOK_TOE := 0.3
+
+## What `keep_hue` multiplies the colors of a pixel as bright as `grey` by. The
+## line `(grey - 0.5) * contrast + 0.5` falls under 0 for what is dark: bent
+## towards 0 in place of cut off there, it leaves what is dark a little of its
+## color, where cut off a dark door turned wholly black.
+fn look_push(grey float, contrast float) float
+    line := (grey - 0.5) * contrast + 0.5
+    soft := LOOK_TOE * (contrast - 1.0).max(0.0) * grey * (1.0 - grey).max(0.0)
+    0.5 * (line + (line * line + soft).sqrt()) / grey.max(0.0001)
 
 ## Where the red (`share` 0.5) and the blue (1) of the pixel `x`, `y` are read
 ## (`Look.fringe`): nearer the middle, the farther out the pixel is.

@@ -1406,7 +1406,10 @@ from 0 to 1. *(ADR 1751)*
 
 `Look.keep_hue`, false by default, keeps the three colors in proportion under
 `contrast`: in place of `(c - 0.5) * contrast + 0.5` each is multiplied by
-`max((grey - 0.5) * contrast + 0.5, 0) / max(grey, 0.0001)`, `grey` as above.
+`(line + sqrt(line * line + soft)) / 2 / max(grey, 0.0001)`, where `line` is
+`(grey - 0.5) * contrast + 0.5`, `soft` is `0.3 * max(contrast - 1, 0) * grey *
+max(1 - grey, 0)` and `grey` is as above. So what is dark nears black without
+being cut off there.
 Pushed each for itself, the colors of what lies in shade shift in hue, skin,
 wood and brick towards orange. *(ADR 1928)*
 

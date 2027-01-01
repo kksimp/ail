@@ -12347,6 +12347,7 @@ pub fn look_fragment_words() List[int]
     wg := crease_float(mut m, c, float_bits32(0.7152))
     wb := crease_float(mut m, c, float_bits32(0.0722))
     least := crease_float(mut m, c, float_bits32(0.0001))
+    toe := crease_float(mut m, c, float_bits32(gfx3d.LOOK_TOE))
     m.op(54, [c.void_t, entry, 0, c.fn_t])
     m.op(248, [m.id()])
     first := crease_row(mut m, c, [c.c0, c.c1], 0)
@@ -12425,14 +12426,39 @@ pub fn look_fragment_words() List[int]
         half,
     ])])
     # With `keep_hue` the three colors are multiplied by one number, which takes
-    # the pixel's brightness where the contrast takes it. FMax is 40.
+    # the pixel's brightness along the contrast's line, bent above black
+    # (`gfx3d.look_push`). FMax is 40, Sqrt 31.
     keeps := emit(mut m, 186, c.bool_t, [emit(mut m, 81, c.float_t, [third, 2]), half])
-    aim := emit(mut m, 129, c.float_t, [
+    line := emit(mut m, 129, c.float_t, [
         emit(mut m, 133, c.float_t, [emit(mut m, 131, c.float_t, [grey, half]), contrast]),
         half,
     ])
+    over := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        40,
+        emit(mut m, 131, c.float_t, [contrast, c.one]),
+        c.zero,
+    ])
+    under := emit(mut m, 12, c.float_t, [
+        c.glsl,
+        40,
+        emit(mut m, 131, c.float_t, [c.one, grey]),
+        c.zero,
+    ])
+    soft := emit(mut m, 133, c.float_t, [
+        emit(mut m, 133, c.float_t, [emit(mut m, 133, c.float_t, [toe, over]), grey]),
+        under,
+    ])
     push := emit(mut m, 136, c.float_t, [
-        emit(mut m, 12, c.float_t, [c.glsl, 40, aim, c.zero]),
+        emit(mut m, 133, c.float_t, [half, emit(mut m, 129, c.float_t, [line, emit(
+            mut m,
+            12,
+            c.float_t,
+            [c.glsl, 31, emit(mut m, 129, c.float_t, [
+                emit(mut m, 133, c.float_t, [line, line]),
+                soft,
+            ])],
+        )])]),
         emit(mut m, 12, c.float_t, [c.glsl, 40, grey, least]),
     ])
     mut parts := List[int]()

@@ -16,11 +16,15 @@ Living Chronicle found it and sent a repair that it uses: one factor for the thr
 ## Decision
 
 `Look.keep_hue`, false by default. With it each color is multiplied by
-`max((grey - 0.5) * contrast + 0.5, 0) / max(grey, 0.0001)`, so the brightness goes where plain contrast takes it and
-the proportions stay. Red over green of a brown in shade (0.30, 0.20, 0.16) at a contrast of 1.2: 1.50 before, 1.86
+`(line + sqrt(line * line + soft)) / 2 / max(grey, 0.0001)`: `line` is `(grey - 0.5) * contrast + 0.5`, where plain
+contrast takes the brightness, and `soft`, `0.3 * max(contrast - 1, 0) * grey * max(1 - grey, 0)`, bends it above
+black. The proportions stay. Red over green of a brown in shade (0.30, 0.20, 0.16) at a contrast of 1.2: 1.50 before, 1.86
 pushed each for itself, 1.50 kept. The processor, Vulkan and Metal have the same sum. No pass is added.
 
 ## Rejected alternatives
+
+- **The line held at 0, with no bend.** The first version of the same repair. Everything darker than the line's zero
+  turned wholly black, a front door in the game for one, where plain contrast left its strongest color.
 
 - **The new sum for every look.** It changes the picture of every program that sets a contrast, some of which were tuned
   by eye with the old one, and the stronger colors are what many want of a contrast.
