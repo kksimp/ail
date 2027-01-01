@@ -49,6 +49,9 @@ in registers. The same call fetches a part of the keys' next slice or chunk earl
 fifth slower than rows in the cache, now they are level. The same bits. On a cloud machine (4 cores, noisy), a 493-token
 prompt of a 1.5B F16 model is 15% faster on 1 and on 4 threads.
 
+The 256-bit kernels for half precision and bfloat16 (`rt.vec_s32x4h`, `_b`) fetch the next slice or chunk early too: with
+`AIL_VNNI=0` the same prompt is 9% faster on 4 threads and 7% on 1.
+
 Tried and left out: copying the heads so that no load crosses a cache line (the copy cost what it gave), widening the
 keys to a buffer once for 64 heads (5 to 8% slower than widening as they are loaded), and slices of 512 or 768 numbers.
 
