@@ -141,8 +141,8 @@ block does not. Objects are scanned precisely by kind (a string or a block of
 scalars holds no pointers). A list's element block that a stack or register word
 points into is scanned whole; the end a growing list has not used is cleared, except in blocks under 512 bytes.
 A thread asleep in the runtime's own waits counts as parked, and so does one that waits for the graphics card in
-`std.gfx3d` or `std.gpu`; it does not go on while the threads are stopped. A thread in any other C call
-delays a collection until the call returns (ADR 1877).
+`std.gfx3d` or `std.gpu`, or is in a call of the Vulkan driver there that can take long; it does not go on while the
+threads are stopped. A thread in any other C call delays a collection until the call returns (ADR 1877, ADR 1945).
 With tasks on threads, every other thread parks at
 its next allocation, lock wait, task wait or loop turn before the collector
 scans its stack. In a program that may start threads, each turn of a loop in
