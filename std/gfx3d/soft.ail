@@ -2807,7 +2807,9 @@ fn paint_sky(
         up := 1.0 - (y.to_float() + 0.5) / h.to_float() * 2.0
         for x in 0..w
             right := (x.to_float() + 0.5) / w.to_float() * 2.0 - 1.0
-            seen := cube_smoothed(cube, 0, middle.plus(side.times(right)).plus(rise.times(up)))
+            mut seen := cube_smoothed(cube, 0, middle.plus(side.times(right)).plus(rise.times(up)))
+            if cube.bright
+                seen = seen.times(gfx3d.LIVE_SCALE)
             at := (y * w + x) * 4
             if grade := graded
                 r, g, b := toned(
@@ -2853,9 +2855,36 @@ pub fn draw(
     )
     px
 
+## A frame whose light is kept, through the tone it ends with, `tone` from
+## `gfx3d.Scene.final_tone` (std.gfx3d.162). Alpha is not changed.
+fn toned_last(px List[u8], tone float, w int, h int) List[u8]
+    mut out := px
+    dithers := tone - tone.floor() > 0.1
+    for y in 0..h
+        for x in 0..w
+            at := (y * w + x) * 4
+            r, g, b := gfx3d.kept_seen(
+                px[at].to_int().to_float() / 255.0,
+                px[at + 1].to_int().to_float() / 255.0,
+                px[at + 2].to_int().to_float() / 255.0,
+                tone,
+            )
+            grain := if dithers then gfx3d.grain(x, y) else 0.5
+            out[at] = (r * 255.0 + grain).to_int().min(255).to_u8()
+            out[at + 1] = (g * 255.0 + grain).to_int().min(255).to_u8()
+            out[at + 2] = (b * 255.0 + grain).to_int().min(255).to_u8()
+    out
+
 ## A frame graded (std.gfx3d.76): every pixel of `px` through `gfx3d.looked`,
 ## with `block` from `gfx3d.Scene.look_block`. Alpha is not changed.
 pub fn graded(px List[u8], block List[float], w int, h int) List[u8]
+    if block[11] > 0.0
+        ended := toned_last(px, block[11], w, h)
+        if not gfx3d.look_changes(block)
+            return ended
+        mut rest := block
+        rest[11] = 0.0
+        return graded(ended, rest, w, h)
     mut out := px
     for y in 0..h
         for x in 0..w
@@ -2875,6 +2904,17 @@ pub fn graded(px List[u8], block List[float], w int, h int) List[u8]
             out[at + 2] = (b * 255.0 + 0.5).to_int().to_u8()
     out
 
+## What a blur adds up for each byte of the frame: the byte itself, and for a
+## frame whose light is kept the light it stands for, so that a blurred lamp
+## stays bright (std.gfx3d.162).
+fn blur_reads(kept bool) List[float]
+    [if kept then gfx3d.kept_light(k.to_float() / 255.0) else k.to_float() for k in 0..256]
+
+## The byte of a blur's mean of `blur_reads`.
+fn blur_writes(mean float, kept bool) u8
+    v := if kept then gfx3d.kept_value(mean) * 255.0 else mean
+    (v + 0.5).to_int().max(0).min(255).to_u8()
+
 ## A frame with what is far blurred (std.gfx3d.79): `px` with the solid
 ## items' depths `depth` and `block` from `gfx3d.Scene.focus_block`. A pixel
 ## blurred by the share `s` is the mean of itself and of the 16 pixels of
@@ -2883,6 +2923,7 @@ pub fn graded(px List[u8], block List[float], w int, h int) List[u8]
 ## it. A pixel whose share is 0 is not changed, and no alpha is.
 pub fn focused(px List[u8], depth List[float], block List[float], w int, h int) List[u8]
     requires depth.len() == w * h and px.len() == w * h * 4
+    read := blur_reads(block[7] > 0.5)
     ring := gfx3d.occlusion_ring()
     mut out := px
     for y in 0..h
@@ -2892,11 +2933,7 @@ pub fn focused(px List[u8], depth List[float], block List[float], w int, h int) 
                 continue
             at := (y * w + x) * 4
             wide := own * block[4]
-            mut sum := [
-                px[at].to_int().to_float(),
-                px[at + 1].to_int().to_float(),
-                px[at + 2].to_int().to_float(),
-            ]
+            mut sum := [read[px[at].to_int()], read[px[at + 1].to_int()], read[px[at + 2].to_int()]]
             mut weight := 1.0
             for k in 0..gfx3d.OCCLUSION_TAPS
                 tx := (x.to_float() + 0.5 + ring[k * 2] * wide).floor().to_int().max(0).min(w - 1)
@@ -2908,16 +2945,17 @@ pub fn focused(px List[u8], depth List[float], block List[float], w int, h int) 
                 share := gfx3d.focus_share(block, depth[ty * w + tx])
                 there := (ty * w + tx) * 4
                 for c in 0..3
-                    sum[c] = sum[c] + px[there + c].to_int().to_float() * share
+                    sum[c] = sum[c] + read[px[there + c].to_int()] * share
                 weight += share
             for c in 0..3
-                out[at + c] = (sum[c] / weight + 0.5).to_int().max(0).min(255).to_u8()
+                out[at + c] = blur_writes(sum[c] / weight, block[7] > 0.5)
     filled(out, depth, block, w, h)
 
 ## The gaps between the places of `focused` closed: a pixel whose radius is
 ## `gfx3d.FOCUS_FILL` or more becomes the mean of itself and its 8 neighbours,
 ## each counted by its share.
 fn filled(px List[u8], depth List[float], block List[float], w int, h int) List[u8]
+    read := blur_reads(block[7] > 0.5)
     mut out := px
     for y in 0..h
         for x in 0..w
@@ -2930,10 +2968,10 @@ fn filled(px List[u8], depth List[float], block List[float], w int, h int) List[
                     n := (y + j).max(0).min(h - 1) * w + (x + i).max(0).min(w - 1)
                     share := gfx3d.focus_share(block, depth[n])
                     for c in 0..3
-                        sum[c] = sum[c] + px[n * 4 + c].to_int().to_float() * share
+                        sum[c] = sum[c] + read[px[n * 4 + c].to_int()] * share
                     weight += share
             for c in 0..3
-                out[(y * w + x) * 4 + c] = (sum[c] / weight + 0.5).to_int().max(0).min(255).to_u8()
+                out[(y * w + x) * 4 + c] = blur_writes(sum[c] / weight, block[7] > 0.5)
     out
 
 ## A frame with what the camera's move carries across it streaked
@@ -2948,6 +2986,7 @@ pub fn streaked(px List[u8], depth List[float], block List[float], w int, h int)
     requires depth.len() == w * h and px.len() == w * h * 4
     mut out := px
     taps := gfx3d.MOTION_TAPS
+    read := blur_reads(block[20] > 0.5)
     for y in 0..h
         for x in 0..w
             mx := x.to_float() + 0.5
@@ -2957,11 +2996,7 @@ pub fn streaked(px List[u8], depth List[float], block List[float], w int, h int)
             if long < 1.0
                 continue
             at := (y * w + x) * 4
-            mut sum := [
-                px[at].to_int().to_float(),
-                px[at + 1].to_int().to_float(),
-                px[at + 2].to_int().to_float(),
-            ]
+            mut sum := [read[px[at].to_int()], read[px[at + 1].to_int()], read[px[at + 2].to_int()]]
             mut weight := 1.0
             for k in 0..taps
                 along := (k.to_float() + 0.5) / taps.to_float() - 0.5
@@ -2976,10 +3011,10 @@ pub fn streaked(px List[u8], depth List[float], block List[float], w int, h int)
                 share := ((other.0 * other.0 + other.1 * other.1).sqrt() / long).min(1.0)
                 there := (ty * w + tx) * 4
                 for c in 0..3
-                    sum[c] = sum[c] + px[there + c].to_int().to_float() * share
+                    sum[c] = sum[c] + read[px[there + c].to_int()] * share
                 weight += share
             for c in 0..3
-                out[at + c] = (sum[c] / weight + 0.5).to_int().max(0).min(255).to_u8()
+                out[at + c] = blur_writes(sum[c] / weight, block[20] > 0.5)
     out
 
 ## A frame smoothed with the one before (std.gfx3d.70): `px` drawn now with
@@ -3086,7 +3121,7 @@ pub fn draw_deep(
     # The grade with the exposure the eye has come to (std.gfx3d.77).
     graded := scene.eyed(eye)
     mut px := [0.to_u8() for _ in 0..w * h * 4]
-    back := scene.background
+    back := scene.backdrop()
     for at in 0..w * h
         px[at * 4] = (back / 65536 % 256).to_u8()
         px[at * 4 + 1] = (back / 256 % 256).to_u8()
@@ -4585,6 +4620,10 @@ fn glow(mut px List[u8], block List[float], w int, h int)
     qw := (w + shrink - 1) / shrink
     qh := (h + shrink - 1) / shrink
     threshold := block[0]
+    # With the frame's light kept (std.gfx3d.162) the glow is of light, which
+    # may be above white.
+    kept := block[21] > 0.5
+    whole := if kept then 1.0 else 1.0 - threshold
     share := 1.0 / (shrink * shrink).to_float()
     mut bright := [0.0 for _ in 0..qw * qh * 3]
     for j in 0..qh
@@ -4592,12 +4631,16 @@ fn glow(mut px List[u8], block List[float], w int, h int)
             for y in 0..shrink
                 for x in 0..shrink
                     at := ((j * shrink + y).min(h - 1) * w + (i * shrink + x).min(w - 1)) * 4
-                    r := px[at].to_int().to_float() / 255.0
-                    g := px[at + 1].to_int().to_float() / 255.0
-                    b := px[at + 2].to_int().to_float() / 255.0
+                    mut r := px[at].to_int().to_float() / 255.0
+                    mut g := px[at + 1].to_int().to_float() / 255.0
+                    mut b := px[at + 2].to_int().to_float() / 255.0
+                    if kept
+                        r = gfx3d.kept_light(r)
+                        g = gfx3d.kept_light(g)
+                        b = gfx3d.kept_light(b)
                     most := r.max(g).max(b)
                     # The share above the threshold, in the pixel's own hue.
-                    keep := (most - threshold).max(0.0) / (1.0 - threshold) / most.max(0.0001)
+                    keep := (most - threshold).max(0.0) / whole / most.max(0.0001)
                     bright[(j * qw + i) * 3] += r * keep * share
                     bright[(j * qw + i) * 3 + 1] += g * keep * share
                     bright[(j * qw + i) * 3 + 2] += b * keep * share
@@ -4623,7 +4666,12 @@ fn glow(mut px List[u8], block List[float], w int, h int)
                     + spread[(bottom + right) * 3 + c] * fx
                 added := (above * (1.0 - fy) + below * fy) * block[1]
                 if added > 0.0
-                    px[at + c] = lit_over(px[at + c], added)
+                    # With the light kept the glow is added to it
+                    # (std.gfx3d.162); else it is laid over the color.
+                    px[at + c] = if kept then byte_of(gfx3d.kept_value(gfx3d.kept_light(px[at + c].to_int().to_float() / 255.0) + added)) else lit_over(
+                        px[at + c],
+                        added,
+                    )
 
 # ---- Enlarging and sharpening (std.gfx3d.99) ----
 #

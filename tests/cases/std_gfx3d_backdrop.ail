@@ -1,0 +1,50 @@
+## Far land kept as a picture (std.gfx3d.161): a side is drawn when asked, the
+## sky shows it behind the frame at its full light, graded or not.
+
+use std.gfx3d
+use std.gfx3d.render
+use std.image
+
+fn red(a image.Image, x int, y int) int
+    (a.pixel(x, y) >> 24) & 255
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    cube := r.add_mesh(gfx3d.box(1.0, 1.0, 1.0))
+    land := r.add_live_environment(size: 64)
+    cam := gfx3d.camera(gfx3d.v3(0.0, 1.0, 0.0), gfx3d.v3(0.0, 1.0, -1.0), 60.0, 1.0)
+    # A white hill far ahead, and nothing else: the game's frame is empty.
+    hill := gfx3d.Instance(
+        mesh: cube,
+        at: gfx3d.v3(0.0, 0.0, -500.0),
+        color: 0xffffff,
+        scale: gfx3d.v3(200.0, 200.0, 10.0),
+    )
+    mut far := gfx3d.scene(cam, [hill], 0x102030)
+    far.light.ambient = 1.0
+    mut near := gfx3d.scene(cam, [], 0x000000)
+    near.environment = land
+    near.sky = true
+    eye := gfx3d.v3(0.0, 1.0, 0.0)
+    print("drawn: {r.refresh_backdrop(land, far, eye)?}")
+    seen := r.render(near, 64, 64)?
+    print("hill {red(seen, 32, 32)}, sky {red(seen, 32, 4)}")
+    # Six more calls, one side each: the hill gone from the side ahead.
+    far.items = []
+    mut gone := 0
+    for k in 0..6
+        _ := r.refresh_backdrop(land, far, eye)?
+        if red(r.render(near, 64, 64)?, 32, 32) < 100 and gone == 0
+            gone = k + 1
+    print("gone after {gone} calls")
+    far.items = [hill]
+    print("cut draws all six: {r.refresh_backdrop(land, far, eye, cut: true)?}")
+    print("hill {red(r.render(near, 64, 64)?, 32, 32)}")
+    # Graded: the picture holds light past white and shows as light.
+    far.grade = gfx3d.Grade()
+    near.grade = gfx3d.Grade()
+    _ := r.refresh_backdrop(land, far, eye)?
+    print("graded hill bright: {red(r.render(near, 64, 64)?, 32, 32) > 150}")
+    _ := r.refresh_backdrop(99, far, eye) else err
+        print(err.why)
+        false

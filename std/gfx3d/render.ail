@@ -990,6 +990,83 @@ fn Stage.refresh_environment(
     self.put_walls(handle, walls)
     true
 
+## Draws one side of `handle` from `scene` and shows it whole, the other five
+## as they are (std.gfx3d.161). All six where none is there yet.
+fn Stage.refresh_backdrop(
+    mut self,
+    handle int,
+    scene gfx3d.Scene,
+    at gfx3d.Vec3,
+    near float = 1.0,
+    leave_out List[int] = [],
+    cut bool = false,
+) bool ! RenderError
+    requires near > 0.0 and near < gfx3d.LIVE_FAR
+    mut around := self.live_ones.get(handle) else return RenderError(why: "std.gfx3d.161: texture {handle} is not from add_live_environment")
+    if not self.surrounds(handle)
+        return RenderError(why: "std.gfx3d.161: texture {handle} was removed")
+    bright := scene.grade != none
+    software := self.backend() == "software"
+    held := if software then around.done.len() > 0 else around.shown
+    whole := cut or not held or around.bright != bright
+    first := if whole then 0 else around.turn
+    after := if whole then gfx3d.LIVE_SIDES else first + 1
+    reach := gfx3d.LIVE_FAR
+    mut seen := scene.live_side([], at, 0, near, reach)
+    seen.items = self.items_near(
+        scene,
+        at,
+        reach,
+        leave_out,
+        around.size,
+        side: if whole then none else first,
+    )
+    mut faces := List[image.Image]()
+    if software and not whole
+        faces = around.done
+    for side in first..after
+        seen.camera = gfx3d.live_camera(at, side, near, reach)
+        if software
+            drawn := self.draw_side(seen, around.size)
+            if whole
+                faces.push(drawn)
+            else
+                faces[side] = drawn
+            continue
+        # Half 0 holds the newest of every side, and what is shown is it.
+        much := if side == after - 1 then 1.0 else 0.0
+        to := gfx3d.LiveSide(handle: handle, side: side, half: 0, to: 0, much: much)
+        there := if self.changes(seen) then self.card_side(
+            self.live(seen),
+            around.size,
+            to,
+        )? else self.card_side(seen, around.size, to)?
+        if not there
+            return false
+    if software
+        self.put_live(handle, faces, bright)?
+    else
+        self.textures[handle].bright = bright
+        if found := self.vk
+            mut other := found
+            other.set_bright(handle, self.textures[handle])
+            self.vk = other
+        around.shown = true
+    self.live_ones[handle] = LiveAround(
+        size: around.size,
+        at: at,
+        near: near,
+        reach: reach,
+        done: faces,
+        bright: bright,
+        done_at: at,
+        shown_at: at,
+        shown: around.shown,
+        half: 0,
+        turn: if whole then 0 else (first + 1) % gfx3d.LIVE_SIDES,
+    )
+    true
+
 ## Tells the pictures `handle` which street they show (std.gfx3d.140).
 fn Stage.put_walls(mut self, handle int, walls (gfx3d.Vec3, gfx3d.Vec3)?)
     around := self.live_ones.get(handle) else return
@@ -1587,7 +1664,10 @@ fn Stage.live(self, scene gfx3d.Scene) gfx3d.Scene
     # (`Scene.sky_run`), and the CPU paints it (std.gfx3d.56).
     if shown.sky and self.gpu != none
         if square := self.sky_square
-            if item := shown.sky_item(square)
+            mut bright := false
+            if t := shown.environment
+                bright = self.textures[t].bright
+            if item := shown.sky_item(square, bright: bright)
                 shown.items.push(item)
     shown
 
@@ -1821,7 +1901,7 @@ fn Stage.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
         if block := streak
             px = soft.streaked(px, depth, block, w, h)
     if how := adapt
-        self.eye = gfx3d.eye_next(how, eye, gfx3d.metered(px, w, h))
+        self.eye = gfx3d.eye_next(how, eye, gfx3d.metered(px, w, h, tone: scene.final_tone()))
     if block := scene.look_block(w, h)
         px = soft.graded(px, block, w, h)
     px = soft.sharpened(px, w, h, scene.sharpen_now(false))
@@ -2553,6 +2633,32 @@ pub fn Renderer.refresh_mirror(
 ) bool ! RenderError
     with self.core as mut c
         return c.refresh_mirror(scene, leave_out: leave_out)?
+    unreachable("the block above returns")
+
+## Keeps the far land as a picture: `handle` of `add_live_environment`,
+## drawn from a `scene` that holds only what is far (hills, woods, its sky),
+## and shown behind the game's frame by `Scene.environment` and `Scene.sky`
+## (std.gfx3d.161). Each call draws one side, the next of the six, as seen
+## from `at`, and shows it at once; the first call draws all six. Call it
+## while the eye has moved far enough, the sun has moved or the weather has
+## changed, and not otherwise: the picture stays.
+##
+##     land := r.add_live_environment(size: 1024)
+##     scene.environment = land
+##     scene.sky = true
+##     # when the walker is far from where it was last drawn, six calls
+##     _ := r.refresh_backdrop(land, far_scene, eye)?
+pub fn Renderer.refresh_backdrop(
+    mut self,
+    handle int,
+    scene gfx3d.Scene,
+    at gfx3d.Vec3,
+    near float = 1.0,
+    leave_out List[int] = [],
+    cut bool = false,
+) bool ! RenderError
+    with self.core as mut c
+        return c.refresh_backdrop(handle, scene, at, near: near, leave_out: leave_out, cut: cut)?
     unreachable("the block above returns")
 
 ## Replaces the surroundings `handle` by six new pictures, on the GPU too
