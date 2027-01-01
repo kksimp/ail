@@ -18,7 +18,12 @@
 ## - `IQ1_TAB_QSHUF`: a 32-byte `vpshufb` control putting `qh` word `2 * lane + w / 4` of a lane's four in word `w`;
 ##   `IQ1_TAB_QMUL`: IQ1_S's sixteen words 256, 32, 4, 0, ... (`vpmullw`: group `l`'s bits to 8 to 10 for `l` < 3),
 ##   then sixteen 0, 0, 0, 32768 (`vpmulhuw`: `qh >> 1` for group 3), then IQ1_M's 256, 16, 1, 0 and 0, 0, 0, 4096;
-##   `IQ1_TAB_QMASK`: sixteen words 0x700. The 32 codebook indices of a super-block at once (`iq1_idx`).
+##   `IQ1_TAB_QMASK`: sixteen words 0x700. The 32 codebook indices of a super-block at once (`iq1_idx`);
+## - `IQ3_TAB_SSHUF`: `IQ2_TAB_SSHUF`'s eight controls again (one table in a register in `riq3s_one`);
+##   `IQ3_TAB_QMUL`: sixteen words `256 >> (k % 8)` (`vpmullw`: IQ3_S's bit `k` of `qh` to bit 8), `IQ3_TAB_Q256`: sixteen
+##   words 256; `IQ1_TAB_DSHUF`, `IQ1_TAB_DMASK`: a `vpshufb` control putting the byte of IQ1_M's group `j` (0 to 31) with its
+##   delta bit in byte `j`, and that bit; `IQ1_TAB_MSHUF`, `IQ1_TAB_MMUL`: IQ1_M's scale word of half block `j` in word
+##   `j`, and the `vpmullw` that puts its 3 bits on top; `IQ1_TAB_C65`: 32 bytes of 65.
 
 pub IQ3_TAB_XXS := 0
 pub IQ3_TAB_S := 1024
@@ -32,7 +37,15 @@ pub IQ1_TAB_DBIT := 19664
 pub IQ1_TAB_QSHUF := 19728
 pub IQ1_TAB_QMUL := 19760
 pub IQ1_TAB_QMASK := 19888
-pub IQ3_TAB_BYTES := 19920
+pub IQ3_TAB_SSHUF := 19920
+pub IQ3_TAB_QMUL := 20176
+pub IQ3_TAB_Q256 := 20208
+pub IQ1_TAB_DSHUF := 20240
+pub IQ1_TAB_DMASK := 20272
+pub IQ1_TAB_MSHUF := 20304
+pub IQ1_TAB_MMUL := 20336
+pub IQ1_TAB_C65 := 20368
+pub IQ3_TAB_BYTES := 20400
 
 ## The table's bytes, in order.
 pub fn iq3_table() List[int]
@@ -82,4 +95,28 @@ pub fn iq3_table() List[int]
         for k in 0..16
             t.push(m[k % 4] & 255)
             t.push(m[k % 4] >> 8)
+    for ib in 0..8
+        for w in 0..16
+            t.push(2 * ib + w / 8)
+            t.push(128)
+    for k in 0..16
+        m := 256 >> (k % 8)
+        t.push(m & 255)
+        t.push(m >> 8)
+    for _k in 0..16
+        t.push(0)
+        t.push(1)
+    for g in 0..32
+        t.push(g / 4 * 2 + g % 4 / 2)
+    for g in 0..32
+        t.push(if g % 2 == 0 then 8 else 128)
+    for h in 0..16
+        t.push(h / 4 * 2)
+        t.push(h / 4 * 2 + 1)
+    for h in 0..16
+        m := 1 << (13 - 3 * (h % 4))
+        t.push(m & 255)
+        t.push(m >> 8)
+    for _k in 0..32
+        t.push(65)
     t

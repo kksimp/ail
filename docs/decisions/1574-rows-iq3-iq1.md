@@ -52,3 +52,32 @@ activations is an exact integer and the rows are the same kernel as `rows_iq2_*`
 8,960 rows of 1,536 columns, one token, one cloud x86-64 core (Xeon 2.3 GHz): IQ3_XXS 1.46 ms, IQ3_S 2.26 ms, IQ1_S
 1.06 ms, IQ1_M 1.79 ms; the AIL definitions 123-164 ms. The ARM64 kernels give the same bits under qemu
 (`tests/native/run/bytes_rows_iq3.ail`); their speed is measured on the Mac.
+
+## Amendment 2026-12-22: one token of one plane on x86-64 with fewer instructions
+
+Decided by: AI (delegated, ADR 0076). `rt.vec_riq3_{xxs,s,sx,1s,1m}_1` run `riq3s_one` (compiler/x64/kernels_iq3s.ail), the
+shape of ADR 1573's `riq2s_one`: signs, scales and high index bits made for a super-block at once, not a block at a time.
+
+- IQ3: the weights' signs go on the activations, which is exact for all bytes but -128. A call that holds a -128 keeps the
+  old loop.
+- IQ1: 64 is added to every weight, which makes it unsigned, and 64 times the scales times the activations' sums is taken
+  away once a super-block. That is exact for every activation, so the old one-plane loop is gone. The sums are made once a
+  call, in 32 bytes a super-block of the call's scratch (`blk[80]`).
+
+The sums and the fold are the same, so the bits are. Three planes, several tokens and ARM64 are unchanged. The table grows
+by 480 bytes on every target.
+
+Measured on a cloud Intel server core (ail-llm 1.5B, `--act 8`, IQ3_S in place without the gather, decode, tokens a second,
+medians of 3 alternating runs):
+
+| format | 1 thread before | after | 4 threads before | after |
+|---|---|---|---|---|
+| IQ1_S | 8.00 | 8.36 | 27.4 | 27.1 |
+| IQ1_M | 7.23 | 7.90 | 24.8 | 25.7 |
+| IQ2_XXS | 7.78 | 8.71 | 25.3 | 27.8 |
+| IQ2_XS | 7.77 | 8.29 | 21.4 | 26.8 |
+| IQ3_XXS | 6.08 | 6.84 | 20.4 | 21.6 |
+| IQ3_S | 4.70 | 6.22 | 13.7 | 17.6 |
+
+Rejected: `pdep` for the 7-bit groups and `pext` for the scales (microcoded on Zen 2 and older); a second IQ1 codebook
+with the 64 added (16 KiB in every program for one `vpaddb` a block that the deltas need anyway).
