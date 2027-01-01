@@ -13,6 +13,26 @@ function Sha256([string]$path) {
     $in = [System.IO.File]::OpenRead($path)
     try { ([BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($in)) -replace '-', '').ToLower() } finally { $in.Dispose() }
 }
+# curl (part of Windows since 10) stops a download that gets no byte for 60 s and goes on from there; three tries in all.
+# Invoke-WebRequest, used without curl, can only limit the whole download.
+function Get-Url([string]$uri, [string]$out, [string[]]$options = @()) {
+    $curl = Get-Command -CommandType Application curl.exe, curl -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $curl) {
+        $h = @{}
+        for ($i = 1; $i -lt $options.Count; $i += 2) { $name, $value = $options[$i] -split ': ', 2; $h[$name] = $value }
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 900 -Headers $h -Uri $uri -OutFile $out
+        return
+    }
+    for ($i = 1; $i -le 3; $i++) {
+        & $curl.Source -fsSL --connect-timeout 20 --speed-limit 1 --speed-time 60 -C - @options -o $out $uri
+        $rc = $LASTEXITCODE
+        if ($rc -eq 0) { return }
+        if ($rc -eq 33) { Remove-Item -Force $out -ErrorAction SilentlyContinue }
+        # 22: the server answered with an error, and asking again gives the same.
+        if ($rc -eq 22 -or $i -eq 3) { throw "curl status $rc for $uri" }
+        Write-Host "fetch-seed: download stopped (curl status $rc, try $i of 3); trying again"
+    }
+}
 function Fail([string]$m) { [Console]::Error.WriteLine("fetch-seed: $m"); exit 2 }
 if ($onWindows -and $arch -eq 'X64') { $asset = 'ail-seed-x86_64-windows.exe' }
 elseif ($IsLinux -and $arch -eq 'X64') { $asset = 'ail-seed-x86_64-linux' }
@@ -29,6 +49,7 @@ New-Item -ItemType Directory -Path $tmp | Out-Null
 $file = Join-Path $tmp $asset
 try {
     $plain = $false
+    [Console]::Error.WriteLine("fetch-seed: downloading $asset ($Tag)")
     $mirror = if ($env:AIL_SEED_HOST -ne $null) { $env:AIL_SEED_HOST } else { 'https://seeds.voltare.us' }
     # Windows can't hold an empty variable, so `none` turns the mirror off on every host (ADR 1210).
     if ($mirror -eq 'none') { $mirror = '' }
@@ -36,11 +57,7 @@ try {
         try {
             $ProgressPreference = 'SilentlyContinue'
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-            # Three tries (a slow link may drop part way; the pinned hash still checks the result), 15 minutes each.
-            for ($try = 1; $try -le 3; $try++) {
-                try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 900 -Uri "$mirror/ail/$Tag/$asset" -OutFile $file; break }
-                catch { Remove-Item -Force $file -ErrorAction SilentlyContinue; if ($try -eq 3) { throw }; Write-Host "fetch-seed: mirror download stopped (try $try of 3); retrying" }
-            }
+            Get-Url "$mirror/ail/$Tag/$asset" $file
             # A mirror copy that fails the pinned hash is discarded and the release is tried.
             if ((Sha256 $file) -eq $want) { $plain = $true } else {
                 Remove-Item -Force $file
@@ -53,7 +70,7 @@ try {
         # TLS 1.2 for Windows PowerShell 5.1, whose default may be older; no progress bar, which slows 5.1 down.
         $ProgressPreference = 'SilentlyContinue'
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$repo/releases/download/$Tag/$asset" -OutFile $file
+        Get-Url "https://github.com/$repo/releases/download/$Tag/$asset" $file
         $plain = $true
     } catch { Remove-Item -Force $file -ErrorAction SilentlyContinue } }
     $gh = $null
@@ -74,8 +91,8 @@ try {
         $rel = Invoke-RestMethod -Headers $h -Uri "https://api.github.com/repos/$repo/releases/tags/$Tag"
         $id = ($rel.assets | Where-Object { $_.name -eq $asset } | Select-Object -First 1).id
         if (-not $id) { Fail "release $Tag has no asset $asset" }
-        $h['Accept'] = 'application/octet-stream'
-        Invoke-WebRequest -UseBasicParsing -Headers $h -Uri "https://api.github.com/repos/$repo/releases/assets/$id" -OutFile $file
+        Remove-Item -Force $file -ErrorAction SilentlyContinue
+        Get-Url "https://api.github.com/repos/$repo/releases/assets/$id" $file @('-H', "Authorization: Bearer $env:GITHUB_TOKEN", '-H', 'Accept: application/octet-stream')
     } else {
         Fail "can't download $asset from release $Tag (for a private copy, sign in with gh or set GITHUB_TOKEN)"
     }

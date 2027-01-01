@@ -61,7 +61,8 @@ pub struct Input
     codes List[int] = []
 
 ## One gamepad's state (std.gfx.11). `buttons` has a bit per held button (`pad_bit`),
-## `pressed` and `released` the buttons that changed since the previous frame.
+## `pressed` and `released` the buttons that went down or up since the previous
+## frame, also when a later state of the same frame changed them back.
 ## Sticks run -1.0 to 1.0 (right and up are positive), triggers 0.0 to 1.0.
 pub struct Pad
     pub buttons int
@@ -261,8 +262,9 @@ fn pad_from(old Pad, state str) Pad
     buttons := parts[0].to_int() else 0
     Pad(
         buttons: buttons,
-        pressed: buttons.bit_and(old.buttons.bit_not()),
-        released: old.buttons.bit_and(buttons.bit_not()),
+        # A host may send several states in one frame: their changes add up (std.gfx.11).
+        pressed: old.pressed | buttons.bit_and(old.buttons.bit_not()),
+        released: old.released | old.buttons.bit_and(buttons.bit_not()),
         lx: parts[1].to_float() else 0.0,
         ly: parts[2].to_float() else 0.0,
         rx: parts[3].to_float() else 0.0,

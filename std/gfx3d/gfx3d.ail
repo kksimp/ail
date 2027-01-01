@@ -2606,6 +2606,10 @@ pub struct Scene
     ## The direction the wind blows in and, as its length, how hard: it sways
     ## the items with a `sway`, in time with `time` (std.gfx3d.42).
     pub wind Vec3? = none
+    ## How far the wind has carried the air since `time` was 0, for a wind that
+    ## changes: the sum of `wind` times each step of `time`. Rain and snow drift
+    ## by it (std.gfx3d.155); `none` is a steady `wind` times `time`.
+    pub blown Vec3? = none
     ## Rain falling around the camera, 0 (none, at no cost) to 1
     ## (std.gfx3d.116): thin streaks that fall with the wind, lit by the sky,
     ## the sun and lamps, and with `rain_cover` kept from under roofs. It says
@@ -9147,6 +9151,9 @@ pub fn Scene.rain_block(
     dx := wind.x * taken * steady
     dz := wind.z * taken * steady
     speed := (dx * dx + RAIN_FALL * RAIN_FALL + dz * dz).sqrt()
+    # How far the wind has carried the air: by a changing wind, `time` times the
+    # wind of now would move every drop and flake at once (std.gfx3d.155).
+    gone := self.blown else wind.times(self.time)
     # How far the drops have fallen and drifted, less the eye, so that they
     # stay put in the world as the eye moves. Folded into a length that every
     # box divides, and worked out in 64 bits.
@@ -9159,9 +9166,9 @@ pub fn Scene.rain_block(
         RAIN_HEIGHT,
         w.to_float(),
         h.to_float(),
-        folded(dx * self.time - eye.x, RAIN_SPAN),
+        folded(gone.x * taken * steady - eye.x, RAIN_SPAN),
         folded(0.0 - RAIN_FALL * self.time - eye.y, RAIN_HEIGHT * 2.0),
-        folded(dz * self.time - eye.z, RAIN_SPAN),
+        folded(gone.z * taken * steady - eye.z, RAIN_SPAN),
         speed * RAIN_SHUTTER,
         dx / speed,
         0.0 - RAIN_FALL / speed,
@@ -9200,9 +9207,9 @@ pub fn Scene.rain_block(
     # and drifted (101), and the clock of their wandering (104).
     out[100] = self.snow.max(0.0).min(1.0) * SNOW_FLAKES.to_float()
     pace := SNOW_DRIFT * steady
-    out[101] = folded(wind.x * pace * self.time - eye.x, RAIN_SPAN * 0.5)
+    out[101] = folded(gone.x * pace - eye.x, RAIN_SPAN * 0.5)
     out[102] = folded(0.0 - SNOW_FALL * self.time - eye.y, RAIN_HEIGHT * 2.0)
-    out[103] = folded(wind.z * pace * self.time - eye.z, RAIN_SPAN * 0.5)
+    out[103] = folded(gone.z * pace - eye.z, RAIN_SPAN * 0.5)
     out[104] = folded(self.time * 1.3, 6.283185307179586)
     out[96] = self.splash_count().to_float()
     # The splashes' turn, folded to stay exact in a GPU's 32 bits, and how far

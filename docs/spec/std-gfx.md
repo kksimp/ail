@@ -88,7 +88,9 @@ gamepad `n`, or `no_pad()`). A `Pad` has `buttons`, `pressed` and `released`
 (bit sets of `pad_bit(button)` for a `PadButton`: `A` 1, `B` 2, `X` 4, `Y` 8,
 `Lb` 16, `Rb` 32, `Back` 64, `Start` 128, `L3` 256, `R3` 512, `Up` 1024,
 `Down` 2048, `Left` 4096, `Right` 8192; ADR 1068), sticks `lx`, `ly`, `rx`, `ry` from -1.0 to 1.0 (right and
-up are positive) and triggers `lt`, `rt` from 0.0 to 1.0. `pad_down`,
+up are positive) and triggers `lt`, `rt` from 0.0 to 1.0. `pressed` and
+`released` hold every button that went down or up since the previous frame,
+also over several events of one frame: a tap sets both. `pad_down`,
 `pad_pressed` and `pad_released` ask about one button. The host sends the
 event `pad` (`id` the gamepad's number, `text` the state `buttons,lx,ly,rx,ry,
 lt,rt`, empty when disconnected) when a gamepad's state changes, and
