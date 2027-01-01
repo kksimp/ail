@@ -60,3 +60,12 @@ On the same M2, a 1.5B Q4_K_M, prompt tokens a second (three runs each, the same
 A 1.5B in MLX 4-bit went from 761-762 to 822-823 at 442 tokens and from 769-771 to 789 at 2,350, with the same next tokens.
 A 4B hybrid in Q6_K whose own plan makes the same products went from 190 to 247 at 467 tokens; without `nopf`, 64 64 32 gave 212 to 223.
 Half fragments give the sums of float ones, since the tiles are half already (a product of two halves is exact in f32).
+
+## Amendment, 2027-01-01: short prompts in whole tiles and a smaller one
+
+A tile of 64 multiplies the places of a prompt's last tile that hold no token. Up to 256 tokens the whole tiles of 64 are now one
+job, and what is left another in tiles of 32 and 16 (`mx_runs`); more than 48 tokens left still take a tile of 64. On the same
+M2, a 1.5B, prompt tokens a second before and after: 75 tokens 408 and 500 (GGUF Q4_K_M), 452 and 581 (MLX 4-bit); 130 tokens 500
+and 580, 542 and 644; the same next tokens. Longer prompts keep one job: with the rule 300 tokens read 4 to 6% slower
+(741 and 694, 785 and 752), 442 and 800 the same. Rejected: whole batches in tiles of 32 where the last tile of 64 would be more
+than a quarter empty (478 and 536 at 75 tokens, 568 and 605 at 130).

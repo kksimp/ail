@@ -2519,6 +2519,10 @@ fn Prefiller.mx_ok(self, m QMat, ntok int) bool
 ## The tokens of the largest `gemm_mx` tile the Prefiller takes with no knob set.
 MX_TILE := 64
 
+## The most tokens of a batch whose last tile is made smaller (`mx_runs`): a 1.5B on an M2 read 75 tokens 23% and 130 tokens 16%
+## faster so, but 300 tokens 6% slower, where the jobs more cost what the empty places did.
+MX_RUNS_MAX := 256
+
 ## Tokens `at ..` +`n` of a batch, made with tiles of `bm` tokens (`mx_runs`).
 struct MxRun
     at int
@@ -2543,14 +2547,14 @@ fn Prefiller.mx_knob(self, m QMat) str
     own := if kind == "" then "" else env.get("AIL_GPU_MX_{kind}") else ""
     if own != "" then own else env.get("AIL_GPU_GEMM_MX") else ""
 
-## The runs a `gemm_mx` product of `m` by `ntok` tokens is made in (std.gpu.55), each a job. With no knob set (`mx_knob`) whole
+## The runs a `gemm_mx` product of `m` by `ntok` tokens is made in (std.gpu.55), each a job. With no knob set (`mx_knob`) and up to `MX_RUNS_MAX` tokens whole
 ## tiles of 64 tokens, then what is left: in tiles of 64 for more than 48 tokens, else one of 32 for more than 16 and one of 16 for
 ## the last 16, so a tile multiplies few tokens that are not there (a 1.5B Q4_K_M on an M2 read 75 tokens at 410 a second in two
 ## tiles of 64, at 481 in three of 32). `AIL_GPU_MX_SPLIT=32` never takes the tile of 16, `AIL_GPU_MX_SPLIT=0` one run alone,
 ## as a knob does: 32 tokens a tile up to 32, else 64.
 fn Prefiller.mx_runs(self, m QMat, ntok int) List[MxRun]
     split := env.get("AIL_GPU_MX_SPLIT") else ""
-    if split == "0" or self.mx_knob(m) != ""
+    if split == "0" or self.mx_knob(m) != "" or ntok > MX_RUNS_MAX
         return [MxRun(at: 0, n: ntok, bm: if ntok > 32 then MX_TILE else 32)]
     least := if split == "32" then 32 else 16
     mut runs := List[MxRun]()

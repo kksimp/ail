@@ -970,14 +970,14 @@ which gives the weights of a block (256 for 2 to 6, Q2_K to Q6_K; 32 for 8 Q8_0,
 with the epilogues below; with `g.glu` `w` holds the gate's `rows` rows and `up` the up product's, else `up` is not read. On Metal a
 `Prefiller` whose weights' tile is half precision runs its GGUF products of more than 16 tokens this way, the head's too
 (`AIL_GPU_GEMM_KQ=0` or `AIL_GPU_GEMM_KERNEL=u4f` keep `gemm_k_pipeline` and `KQuant.block_at`), in 64 64 32 hmma nopf (32 64 32
-hmma nopf up to 32 tokens) or the shape of a knob below (one with another `bn * bk` runs as 32 64 32) and with the epilogues of
+hmma nopf up to 32 tokens; a batch of up to 256 in whole tiles of 64 and what is left in tiles of 32 and 16, `AIL_GPU_MX_SPLIT=0` off) or the shape of a knob below (one with another `bn * bk` runs as 32 64 32) and with the epilogues of
 the MLX products, the SwiGLU where gate and up have
 one format; tools/gpu/layer/kxbench.ail times each format against the product it replaces. On Metal (unless
 `AIL_GPU_GEMM_KERNEL=u4f`) a `Prefiller` whose weights' tile is half precision runs its MLX products of more than 16 tokens
 this way, the shape from `AIL_GPU_GEMM_MX` ("BM BN BK" then any of hmma, xf, sgl, db, nopf; `quant.gemm_x_knob()`, named
 by `GemmX.name()`; also wm1, wm4, xh), or per product from `AIL_GPU_MX_QKV`, `AIL_GPU_MX_O`,
 `AIL_GPU_MX_GU` and `AIL_GPU_MX_DOWN` when set; with neither knob set 64 64 32 hmma nopf, the M2's fastest,
-and up to 32 tokens 32 64 32 (gate_up with wm1). A `Prefiller` makes the pipelines its passes take
+and the smaller tiles named above (16 64 32 with wm1). A `Prefiller` makes the pipelines its passes take
 when it opens (`AIL_GPU_MX_WARM=0`: at first use). `quant.gemm_x_job_ex(p, g, w, sc, bi, x, bias, out, res, rows, ...)` adds the
 epilogues: with `g.res` each output is `res` at the same place plus the product (`Ops32.add`'s bits); with `g.glu` the weights'
 rows are a gated product's gate then up rows, `rows` the output's, and each output is SwiGLU's `g / (1 + exp32(-g)) * u` of
