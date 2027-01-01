@@ -1,0 +1,122 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+
+## `os.memory_limit()` (std.os.11, ADR 1908): the bytes of memory the system lets this program have where it is held to
+## less than the machine's, 0 when nothing holds it: on Linux its control group's limit (the lowest of its own and those
+## above), on Windows its job's. macOS has no such limit.
+fn os_memory_limit() int
+    if target() == 2
+        return 0
+    buf := alloc_raw(4096, KIND_BYTES)
+    if target() == 3
+        return os_job_limit(buf)
+    path := alloc_raw(4096, KIND_BYTES)
+    n := os_read_small("/proc/self/cgroup", buf)
+    mut best := 0
+    mut from := 0
+    # Lines are `ID:CONTROLLERS:PATH`: `0::PATH` in version 2, `N:memory:PATH` (or with other controllers) in version 1.
+    for i in 0..n
+        if load8(buf + i) != 10
+            continue
+        mut a := from
+        while a < i and load8(buf + a) != 58
+            a += 1
+        mut b := a + 1
+        while b < i and load8(buf + b) != 58
+            b += 1
+        if b < i
+            v2 := b == a + 1
+            if v2 or os_has_memory(buf + a + 1, b - a - 1)
+                got := os_group_limit(path, buf + b + 1, i - b - 1, v2)
+                if got > 0 and (best == 0 or got < best)
+                    best = got
+        from = i + 1
+    best
+
+## The file `name` into `buf` (4096 bytes): how many were read, 0 when there is none.
+fn os_read_small(name str, buf int) int
+    # O_RDONLY | O_CLOEXEC.
+    fd := os_open(os_cstr(OS_PATH_A, name), 524288, 0)
+    if fd < 0
+        return 0
+    got := os_read(fd, buf, 4095)
+    os_close(fd)
+    got.max(0)
+
+## Whether the controller list of `n` bytes at `p` names `memory`.
+fn os_has_memory(p int, n int) bool
+    mut from := 0
+    for i in 0..n + 1
+        if i < n and load8(p + i) != 44
+            continue
+        if i - from == 6 and load8(p + from) == 109 and load8(p + from + 1) == 101 and load8(p + from + 5) == 121
+            return true
+        from = i + 1
+    false
+
+## Puts the bytes of `s` at `at`; the place after them.
+fn os_put_str(at int, s str) int
+    p := str_addr(s)
+    n := load64(p)
+    copy_bytes(at, p + 16, n)
+    at + n
+
+## The lowest limit of the control group whose path is the `n` bytes at `group` and of those above it, 0 for none.
+## In a container the path may name a directory that is not mounted there; the root above it still answers.
+fn os_group_limit(path int, group int, n int, v2 bool) int
+    base := os_put_str(path, if v2 then "/sys/fs/cgroup" else "/sys/fs/cgroup/memory")
+    mut len := if n > 3000 then 0 else n
+    # The root `/` adds nothing.
+    if len == 1
+        len = 0
+    copy_bytes(base, group, len)
+    value := alloc_raw(64, KIND_BYTES)
+    mut best := 0
+    while true
+        end := os_put_str(base + len, if v2 then "/memory.max" else "/memory.limit_in_bytes")
+        store8(end, 0)
+        got := os_limit_value(path, value)
+        if got > 0 and (best == 0 or got < best)
+            best = got
+        if len == 0
+            break
+        len -= 1
+        while len > 0 and load8(base + len) != 47
+            len -= 1
+    best
+
+## The number in the file at the C string `path`, 0 when it is absent, `max`, or so large that it stands for none.
+fn os_limit_value(path int, buf int) int
+    fd := os_open(path, 524288, 0)
+    if fd < 0
+        return 0
+    got := os_read(fd, buf, 32)
+    os_close(fd)
+    mut v := 0
+    for i in 0..got
+        d := load8(buf + i) - 48
+        if d < 0 or d > 9
+            break
+        # Version 1 says "no limit" with a number near 2^63.
+        if v > 100000000000000000
+            return 0
+        v = v * 10 + d
+    v
+
+## The memory limit of the Windows job the program is in: the process's or the whole job's, whichever is lower.
+fn os_job_limit(buf int) int
+    for i in 0..18
+        store64(buf + 8 * i, 0)
+    # JobObjectExtendedLimitInformation of the current process's job; it fails outside one.
+    if import_call("QueryInformationJobObject", 0, 9, buf, 144, 0) == 0
+        return 0
+    flags := load8(buf + 17)
+    mut best := 0
+    # JOB_OBJECT_LIMIT_PROCESS_MEMORY 0x100, JOB_OBJECT_LIMIT_JOB_MEMORY 0x200.
+    if flags.bit_and(1) != 0
+        best = load64(buf + 112)
+    if flags.bit_and(2) != 0
+        job := load64(buf + 120)
+        if best == 0 or job < best
+            best = job
+    best

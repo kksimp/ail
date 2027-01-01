@@ -2198,7 +2198,7 @@ fn main()
 **std.os.8** — `memory() int` is the machine's physical memory in bytes as the
 system reports it (`sysinfo` on Linux, `hw.memsize` on macOS,
 `GlobalMemoryStatusEx` on Windows), or 0 when it gives none. It is the
-machine's, not a limit set on the process (a container's or a job object's).
+machine's, not a limit set on the process (`memory_limit`, std.os.11).
 Needs the `env` capability. *(ADR 1576)*
 
 ```ail rules=std.os.8
@@ -2232,6 +2232,22 @@ use std.os
 
 fn main()
     print(os.memory_available() <= os.memory())  # true
+```
+
+**std.os.11** — `memory_limit() int` is the memory in bytes the system holds this
+program to where that is less than the machine's: on Linux the limit of its
+control group (a container's or a systemd slice's), the lowest of its own and
+those above it; on Windows that of its job. It is 0 when nothing holds it, and
+always on macOS. A program that sizes a cache takes the smaller of `memory()`
+and this. Needs the `env` capability. *(ADR 1908)*
+
+```ail rules=std.os.11
+use std.os
+
+fn main()
+    limit := os.memory_limit()
+    room := if limit > 0 then limit.min(os.memory()) else os.memory()
+    print(room > 0)                        # true
 ```
 
 ## Counting: `Map[K, int]`
