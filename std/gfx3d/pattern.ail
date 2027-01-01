@@ -1,0 +1,736 @@
+## Pictures of materials from a description (spec std.gfx3d.165, ADR 1941): a
+## brick wall, a floor of boards, asphalt or flaking paint said in metres and
+## colors becomes the color, heights, normals, roughness and metal that belong
+## together, which repeat without a seam.
+##
+##     wall := pattern.make(pattern.Pattern.Brick(pattern.Bricks(bond: Flemish)))
+##     brick := wall.add(mut renderer)?
+##     scene.items.push(brick.item(wall.laid(house), at, seed: 7, age: 0.5))
+##
+## Every place is worked out alone, so the rows are made on all cores, and the
+## same description always gives the same bytes. `kept` keeps them in a file.
+use std.fs
+use std.gfx3d
+use std.gfx3d.material
+use std.gfx3d.render
+use std.hash
+use std.image
+
+## How bricks or tiles lie.
+pub enum Bond
+    ## Each row half a brick along.
+    Running
+    ## Each row a third of a brick along.
+    Third
+    ## A long side and an end by turns, each end over the middle of a long side.
+    Flemish
+    ## All joints in line, as tiles lie.
+    Stack
+
+fn Bond.number(self) int
+    match self
+        Running => 0
+        Third => 1
+        Flemish => 2
+        Stack => 3
+
+## A wall of bricks, or of tiles with `bond: Stack`. Lengths are in metres,
+## colors 0xRRGGBB.
+pub struct Bricks
+    pub color int = 0x9c5640
+    pub mortar int = 0xb4aca0
+    pub bond Bond = Bond.Running
+    pub long float = 0.215
+    pub high float = 0.065
+    ## The width of its end, which only `Flemish` shows.
+    pub end float = 0.1025
+    pub joint float = 0.01
+    ## How far the mortar lies behind the face.
+    pub recess float = 0.006
+    ## How round and chipped the edges are, and how grainy the face, 0 to 1.
+    pub worn float = 0.4
+    pub grain float = 0.5
+    pub rough float = 0.88
+    ## Bricks along and rows up in one picture. Rows become a number the bond
+    ## closes on.
+    pub across int = 5
+    pub rows int = 16
+
+## Boards side by side, which run along the picture's u.
+pub struct Boards
+    pub color int = 0xa87c50
+    pub dark int = 0x6a4426
+    pub long float = 1.2
+    pub wide float = 0.12
+    pub gap float = 0.003
+    ## How clear the grain is, and how many knots there are, 0 to 1.
+    pub grain float = 0.6
+    pub knots float = 0.3
+    pub rough float = 0.6
+    pub across int = 1
+    pub rows int = 10
+
+## Stones in a binder: asphalt, concrete or gravel, by how large they are and
+## how many show.
+pub struct Ground
+    pub color int = 0x3c3c3e
+    pub stone int = 0x77746e
+    ## The width of a stone, and the share of them that shows, 0 to 1.
+    pub size float = 0.009
+    pub shown float = 0.7
+    ## How far a stone stands out of the binder.
+    pub stands float = 0.002
+    pub rough float = 0.92
+    ## The width of one picture.
+    pub wide float = 1.2
+
+## Paint on metal or wood that flakes off.
+pub struct Paint
+    pub color int = 0x3f6f7a
+    ## What is under it, and its edge: rust on iron, grey on old wood.
+    pub bare int = 0x8a8a88
+    pub edge int = 0x7a4324
+    ## 1 for metal under it, 0 for wood or stone.
+    pub metal float = 1.0
+    ## The share that has come off, 0 to 1, and how wide a flake is.
+    pub flaked float = 0.15
+    pub size float = 0.12
+    pub rough float = 0.4
+    pub bare_rough float = 0.55
+    pub wide float = 1.5
+
+pub enum Pattern
+    Brick(given Bricks)
+    Board(given Boards)
+    Stones(given Ground)
+    Painted(given Paint)
+
+## Asphalt of a road.
+pub fn asphalt() Pattern
+    Stones(Ground())
+
+## Concrete with a smoothed face: few stones show, and pores.
+pub fn concrete() Pattern
+    Stones(Ground(
+        color: 0xa09c94,
+        stone: 0x8a857c,
+        size: 0.014,
+        shown: 0.12,
+        stands: 0.0004,
+        rough: 0.85,
+        wide: 2.0,
+    ))
+
+## What `make` makes: the pictures, how large one is, and the material's
+## numbers that go with it.
+pub struct Made
+    ## Color, normals with the heights in their alpha, and roughness with metal
+    ## in its blue (std.gfx3d.17, .125, .24).
+    pub color gfx3d.Texture
+    pub normals gfx3d.Texture
+    pub roughness gfx3d.Texture
+    ## One picture in metres.
+    pub wide float
+    pub tall float
+    ## Everything of the material but the handles. Change it before `add`.
+    pub look material.Material
+
+## Adds the pictures and the material to the renderer, and returns the material
+## to put on items.
+pub fn Made.add(self, mut r render.Renderer) material.Material ! render.RenderError
+    mut look := self.look
+    look.texture = r.add_prepared(self.color)?
+    look.normals = r.add_prepared(self.normals)?
+    look.roughness = r.add_prepared(self.roughness)?
+    r.add_material(look)?
+
+## `mesh` with uvs that lay the pictures at their true size: by the two axes
+## each vertex's normal faces least, in the mesh's own units times `scale`, and
+## v down. With `turned` the pictures lie on their side, as boards that stand.
+## Vertices at hard edges must be apart, as `gfx3d.box` has them.
+pub fn Made.laid(self, mesh gfx3d.Mesh, scale gfx3d.Vec3? = none, turned bool = false) gfx3d.Mesh
+    mut out := mesh
+    out.ready = none
+    size := scale else gfx3d.v3(1.0, 1.0, 1.0)
+    mut uvs := List[float]()
+    for n in 0..mesh.positions.len() / 3
+        x := mesh.positions[n * 3] * size.x
+        y := mesh.positions[n * 3 + 1] * size.y
+        z := mesh.positions[n * 3 + 2] * size.z
+        nx := mesh.normals[n * 3]
+        ny := mesh.normals[n * 3 + 1]
+        nz := mesh.normals[n * 3 + 2]
+        mut across := x * (if nz < 0.0 then -1.0 else 1.0)
+        mut down := 0.0 - y
+        if ny.abs() > 0.7
+            across = x
+            down = z * (if ny < 0.0 then -1.0 else 1.0)
+        elif nx.abs() > nz.abs()
+            across = z * (if nx > 0.0 then -1.0 else 1.0)
+        if turned
+            uvs.push(down / self.wide)
+            uvs.push((0.0 - across) / self.tall)
+        else
+            uvs.push(across / self.wide)
+            uvs.push(down / self.tall)
+    out.uvs = uvs
+    out
+
+# ---- Chance that repeats with the picture ----
+
+fn stirred(v int) int
+    a := ((v ^ (v >> 15)) * 0x2c1b3c6d) & 0xffffffff
+    b := ((a ^ (a >> 12)) * 0x297a2d39) & 0xffffffff
+    b ^ (b >> 15)
+
+## 0 to 1, always the same for the same three numbers.
+fn chance(x int, y int, seed int) float
+    n := (x * 73856093 + y * 19349663 + seed * 83492791) & 0xffffffff
+    stirred(n).to_float() / 4294967296.0
+
+## `n` counted on in a ring of `turn`.
+fn within(n int, turn int) int
+    m := n % turn
+    if m < 0 then m + turn else m
+
+fn smooth(t float) float
+    t * t * (3.0 - 2.0 * t)
+
+fn rise(low float, high float, v float) float
+    smooth(((v - low) / (high - low)).max(0.0).min(1.0))
+
+fn between(a float, b float, k float) float
+    a + (b - a) * k
+
+## Soft lumps, 0 to 1, one a unit, that repeat after `px` and `py` units.
+fn lumps(x float, y float, px int, py int, seed int) float
+    fx := x.floor()
+    fy := y.floor()
+    x0 := within(fx.to_int(), px)
+    y0 := within(fy.to_int(), py)
+    x1 := within(x0 + 1, px)
+    y1 := within(y0 + 1, py)
+    sx := smooth(x - fx)
+    sy := smooth(y - fy)
+    between(
+        between(chance(x0, y0, seed), chance(x1, y0, seed), sx),
+        between(chance(x0, y1, seed), chance(x1, y1, seed), sx),
+        sy,
+    )
+
+## `lumps` of `turns` sizes, each half the one before, added up: 0 to 1.
+fn rugged(x float, y float, px int, py int, seed int, turns int) float
+    mut sum := 0.0
+    mut weight := 0.5
+    mut whole := 0.0
+    mut k := 1
+    for n in 0..turns
+        sum += lumps(x * k.to_float(), y * k.to_float(), px * k, py * k, seed + n * 31) * weight
+        whole += weight
+        weight = weight * 0.5
+        k = k * 2
+    sum / whole
+
+## The nearest two of points strewn one in each unit, which repeat after `px`
+## and `py`: how far they are, and the nearest one's own chance.
+struct Strewn
+    first float
+    second float
+    lot float
+
+fn strewn(x float, y float, px int, py int, seed int) Strewn
+    fx := x.floor().to_int()
+    fy := y.floor().to_int()
+    mut first := 9.0
+    mut second := 9.0
+    mut lot := 0.0
+    for dy in -1..2
+        for dx in -1..2
+            cx := within(fx + dx, px)
+            cy := within(fy + dy, py)
+            ox := (fx + dx).to_float() + 0.1 + 0.8 * chance(cx, cy, seed) - x
+            oy := (fy + dy).to_float() + 0.1 + 0.8 * chance(cx, cy, seed + 1) - y
+            away := ox * ox + oy * oy
+            if away < first
+                second = first
+                first = away
+                lot = chance(cx, cy, seed + 2)
+            elif away < second
+                second = away
+    Strewn(first: first.sqrt(), second: second.sqrt(), lot: lot)
+
+# ---- The patterns, place by place ----
+
+## One place of a pattern: its color as 0 to 1, its height in metres with 0 for
+## the lowest, its roughness and metal.
+struct Spot
+    r float
+    g float
+    b float
+    high float
+    rough float
+    metal float = 0.0
+
+fn part(color int, shift int) float
+    ((color >> shift) & 255).to_float() / 255.0
+
+## `a` going over into `b` by `k`, times `light`.
+fn tinted(a int, b int, k float, light float)(float, float, float)
+    (between(part(a, 16), part(b, 16), k) * light, between(part(a, 8), part(b, 8), k) * light, between(part(a, 0), part(b, 0), k) * light)
+
+fn Bricks.cells(self) material.Cells
+    step := self.long + self.joint
+    pair := step + self.end + self.joint
+    flemish := self.bond == Flemish
+    wide := if flemish then pair else step
+    material.Cells(
+        across: self.across.max(1).to_float(),
+        down: self.closed().to_float(),
+        slide: [0.5, 1.0 / 3.0, 0.5, 0.0][self.bond.number()],
+        cut: if flemish then step / pair else 1.0,
+        joint_across: self.joint / wide,
+        joint_down: self.joint / (self.high + self.joint),
+        size: self.high,
+    )
+
+## The rows of one picture, a number the bond closes on.
+fn Bricks.closed(self) int
+    beat := [2, 3, 2, 1][self.bond.number()]
+    ((self.rows + beat - 1) / beat).max(1) * beat
+
+fn Boards.cells(self) material.Cells
+    material.Cells(
+        across: self.across.max(1).to_float(),
+        down: self.rows.max(1).to_float(),
+        slide: 0.38,
+        joint_across: self.gap / (self.long + self.gap),
+        joint_down: self.gap / (self.wide + self.gap),
+        size: self.wide,
+    )
+
+## Which piece of `cells` the place is on, as `material.settle` finds it.
+struct Piece
+    column int
+    row int
+    ## From the piece's corner and to its nearest edges, in parts of a pair's
+    ## width and of a row's height.
+    into float
+    off_side float
+    down float
+    off_row float
+
+fn piece(cells material.Cells, u float, v float) Piece
+    along := v * cells.down
+    row := along.floor()
+    moved := row * cells.slide
+    slid := u * cells.across + moved - (moved + 1.0e-4).floor()
+    pair := slid.floor()
+    share := slid - pair
+    second := share >= cells.cut
+    wide := if second then 1.0 - cells.cut else cells.cut
+    into := if second then share - cells.cut else share
+    Piece(
+        column: within(pair.to_int(), cells.across.to_int()) * 2 + (if second then 1 else 0),
+        row: row.to_int(),
+        into: into,
+        off_side: into.min(wide - into),
+        down: along - row,
+        off_row: (along - row).min(1.0 - along + row),
+    )
+
+fn Bricks.spot(self, u float, v float, wide float, tall float) Spot
+    cells := self.cells()
+    at := piece(cells, u, v)
+    lot := chance(at.column, at.row, 11)
+    # Lengths of a hundredth of a metre, so that the grain is as fine on
+    # every brick, and repeats.
+    nx := (wide * 100.0).round().max(1.0)
+    ny := (tall * 100.0).round().max(1.0)
+    fine := rugged(u * nx * 4.0, v * ny * 4.0, nx.to_int() * 4, ny.to_int() * 4, 21, 3)
+    soft := rugged(
+        u * nx * 0.5,
+        v * ny * 0.5,
+        (nx * 0.5).to_int().max(1),
+        (ny * 0.5).to_int().max(1),
+        22,
+        3,
+    )
+    chips := rugged(u * nx, v * ny, nx.to_int(), ny.to_int(), 23, 2)
+    # How far inside the brick's own edge, rounded at its corners.
+    side := at.off_side / cells.across * wide - self.joint * 0.5
+    up := at.off_row / cells.down * tall - self.joint * 0.5
+    round := self.joint * (0.2 + 0.5 * self.worn)
+    dx := (round - side).max(0.0)
+    dy := (round - up).max(0.0)
+    edge := if dx > 0.0 and dy > 0.0 then round - (dx * dx + dy * dy).sqrt() else side.min(up)
+    inside := edge - self.worn * 0.006 * rise(0.5, 0.95, chips)
+    on := rise(-0.0006, 0.0012, inside)
+    face := rise(0.0, round + 0.001, inside)
+    pits := rise(0.68, 0.8, fine) * self.grain
+    lean := (lot - 0.5) * 0.0012
+    stone := self.recess
+        + 0.001
+        + lean -
+        (1.0 - face) * self.recess * 0.35 -
+        pits * 0.0009
+        + (soft - 0.5) * 0.0008
+    bed := 0.0006 * fine + 0.0008 * chips
+    spots := rise(0.62, 0.8, soft) * 0.25 * self.grain
+    r, g, b := tinted(
+        self.color,
+        0x3a2a26,
+        spots,
+        0.9 + 0.14 * fine + (lot - 0.5) * 0.08 - pits * 0.12,
+    )
+    mr, mg, mb := tinted(self.mortar, 0x6a625a, fine * 0.35, 0.84 + 0.26 * chips)
+    Spot(
+        r: between(mr, r, on),
+        g: between(mg, g, on),
+        b: between(mb, b, on),
+        high: between(bed, stone, on),
+        rough: between(0.96, self.rough + (fine - 0.5) * 0.12, on),
+    )
+
+fn Boards.spot(self, u float, v float, wide float, tall float) Spot
+    cells := self.cells()
+    at := piece(cells, u, v)
+    lot := chance(at.column, at.row, 31)
+    seed := (lot * 9973.0).to_int()
+    # Places on the board itself, in metres: a board ends, so its grain need
+    # not repeat.
+    x := at.into / cells.across * wide
+    y := at.down / cells.down * tall
+    big := 1000000
+    wave := rugged(x * 2.5 + lot * 50.0, y * 9.0, big, big, seed, 3)
+    # The rings of the tree, cut along: lines that bow and part around knots.
+    mut ring := y * 75.0 + wave * 9.0
+    mut knot := 0.0
+    if chance(at.column, at.row, 33) < self.knots
+        kx := (0.15 + 0.7 * chance(at.column, at.row, 34)) * self.long
+        ky := (0.25 + 0.5 * chance(at.column, at.row, 35)) * self.wide
+        ox := (x - kx) * 0.45
+        oy := y - ky
+        away := (ox * ox + oy * oy).sqrt()
+        knot = 1.0 - rise(0.006, 0.011, away)
+        near := 1.0 - rise(0.0, 0.05, away)
+        ring = between(ring, away * 420.0 + wave * 3.0, near * near)
+    line := ring - ring.floor()
+    late := rise(0.35, 0.9, line) * (1.0 - rise(0.92, 1.0, line))
+    pores := lumps(x * 60.0, y * 1100.0, big, big, seed + 5)
+    dark := ((late * 0.55 + rise(0.6, 0.95, pores) * 0.3) * self.grain + knot * 0.7).min(1.0)
+    side := (at.off_side / cells.across * wide - self.gap * 0.5).min(at.off_row / cells.down * tall - self.gap * 0.5)
+    on := rise(-0.0003, 0.0006, side)
+    bow := rise(0.0, 0.004, side)
+    r, g, b := tinted(self.color, self.dark, dark, 0.92 + 0.16 * lot + 0.08 * (wave - 0.5))
+    shade := between(0.16, 1.0, on)
+    Spot(
+        r: r * shade,
+        g: g * shade,
+        b: b * shade,
+        high: on * (0.0022 + 0.0006 * bow - 0.0003 * dark * self.grain + 0.0002 * (lot - 0.5)),
+        rough: between(0.95, self.rough + 0.14 * dark - 0.05 * (wave - 0.5), on),
+    )
+
+fn Ground.spot(self, u float, v float) Spot
+    n := (self.wide / self.size).round().max(2.0)
+    c := n.to_int()
+    near := strewn(u * n, v * n, c, c, 41)
+    small := strewn(u * n * 2.0, v * n * 2.0, c * 2, c * 2, 45)
+    fine := rugged(u * n * 3.0, v * n * 3.0, c * 3, c * 3, 51, 3)
+    wide := rugged(u * 4.0, v * 4.0, 4, 4, 52, 4)
+    here := if near.lot < self.shown then 1.0 - rise(0.28, 0.5, near.first) else 0.0
+    less := if small.lot < self.shown
+        * 0.8 then (1.0 - rise(0.25, 0.48, small.first))
+        * 0.5 else 0.0
+    stands := here.max(less)
+    pores := rise(0.72, 0.84, fine) * (1.0 - here)
+    own := if here
+        >= less then near.lot / self.shown.max(0.01) else small.lot / self.shown.max(0.01)
+    bare := rise(0.35, 0.75, stands)
+    r, g, b := tinted(
+        self.color,
+        self.stone,
+        bare * (0.35 + 0.65 * own.min(1.0)),
+        0.8 + 0.26 * fine + 0.14 * (wide - 0.5) - pores * 0.25,
+    )
+    Spot(
+        r: r,
+        g: g,
+        b: b,
+        high: (0.0012 + self.stands * stands * (0.7 + 0.3 * own.min(1.0)) + 0.0005 * (fine - 0.5) - 0.0006 * pores).max(0.0),
+        rough: (self.rough - 0.16 * bare * own.min(1.0) + 0.08 * (fine - 0.5)).min(1.0),
+    )
+
+fn Paint.spot(self, u float, v float) Spot
+    n := (self.wide / self.size).round().max(2.0)
+    c := n.to_int()
+    shape := rugged(u * n, v * n, c, c, 61, 6)
+    fine := rugged(u * n * 20.0, v * n * 20.0, c * 20, c * 20, 62, 3)
+    # Where paint is off: over the height that the asked share of lumps passes,
+    # which lie about a half as the normal curve does.
+    share := self.flaked.max(0.001).min(0.999)
+    at := 0.5 + 0.073 * ((1.0 - share) / share).ln()
+    gone := if self.flaked <= 0.0 then 0.0 else rise(at, at + 0.006, shape)
+    lifted := if self.flaked <= 0.0 then 0.0 else rise(at - 0.02, at, shape) * (1.0 - gone)
+    rust := gone * (1.0 - rise(at + 0.01, at + 0.09, shape + (fine - 0.5) * 0.05)).max(
+        rise(0.6, 0.75, fine) * 0.7,
+    )
+    br, bg, bb := tinted(self.bare, self.edge, rust, 0.85 + 0.3 * fine)
+    pr, pg, pb := tinted(self.color, self.color, 0.0, 0.97 + 0.06 * fine - 0.1 * lifted)
+    Spot(
+        r: between(pr, br, gone),
+        g: between(pg, bg, gone),
+        b: between(pb, bb, gone),
+        high: between(
+            0.0008 + 0.00005 * fine + 0.0003 * lifted,
+            0.0002 * fine + 0.0002 * rust,
+            gone,
+        ),
+        rough: between(self.rough + 0.06 * (fine - 0.5), between(self.bare_rough, 0.9, rust), gone),
+        metal: gone * self.metal * (1.0 - rust),
+    )
+
+fn Pattern.spot(self, u float, v float, wide float, tall float) Spot
+    match self
+        Brick(given) => given.spot(u, v, wide, tall)
+        Board(given) => given.spot(u, v, wide, tall)
+        Stones(given) => given.spot(u, v)
+        Painted(given) => given.spot(u, v)
+
+## One picture's width and height in metres.
+pub fn Pattern.size(self)(float, float)
+    match self
+        Brick(given) =>
+            step := given.long + given.joint
+            wide := if given.bond == Flemish then step + given.end + given.joint else step
+            (wide * given.across.max(1).to_float(), (given.high + given.joint) * given.closed().to_float())
+        Board(given) =>
+            ((given.long + given.gap) * given.across.max(1).to_float(), (given.wide + given.gap) * given.rows.max(1).to_float())
+        Stones(given) => (given.wide, given.wide)
+        Painted(given) => (given.wide, given.wide)
+
+## What a wall, floor or sheet of it is like beside its pictures: how its
+## pieces differ and how it takes rain. Age does nothing until `grime`, `foot`
+## or `wear` are set, except that paint wears.
+fn Pattern.look(self) material.Material
+    match self
+        Brick(given) =>
+            # Glazed, they are all alike and drink nothing.
+            burnt := rise(0.4, 0.7, given.rough)
+            material.Material(
+                cells: given.cells(),
+                light: 0.03 + 0.13 * burnt,
+                uneven: 0.02 + 0.04 * burnt,
+                odd: 0.08 * burnt,
+                odd_color: 0x8a7078,
+                drift: 0.05,
+                patch: 0.1 * burnt,
+                grime: 0.6,
+                foot: 0.6,
+                soak: 0.7 * burnt,
+                darkens: 0.15 * burnt,
+                drains: 0.5,
+            )
+        Board(given) => material.Material(
+            cells: given.cells(),
+            light: 0.14,
+            uneven: 0.05,
+            drift: 0.04,
+            grime: 0.4,
+            soak: 0.5,
+            darkens: 0.15,
+            drains: 0.2,
+        )
+        Stones(_) => material.Material(
+            patch: 0.12,
+            patch_size: 2.5,
+            drift: 0.03,
+            grime: 0.4,
+            soak: 0.4,
+            darkens: 0.2,
+            drains: 0.6,
+        )
+        Painted(_) => material.Material(patch: 0.05, drift: 0.02, grime: 0.5, grime_color: 0x4a3526)
+
+fn level(v float) u8
+    (v.max(0.0).min(1.0) * 255.0 + 0.5).to_int().to_u8()
+
+## One row of `what`, `width` places: `Spot`'s six numbers for each.
+fn row_of(what Pattern, y int, width int, height int, wide float, tall float) List[f32]
+    mut out := List[f32]()
+    v := (y.to_float() + 0.5) / height.to_float()
+    for x in 0..width
+        s := what.spot((x.to_float() + 0.5) / width.to_float(), v, wide, tall)
+        out.extend([
+            s.r.to_f32(),
+            s.g.to_f32(),
+            s.b.to_f32(),
+            s.high.to_f32(),
+            s.rough.to_f32(),
+            s.metal.to_f32(),
+        ])
+    out
+
+## The pixels of row `y` in the three pictures.
+fn painted_row(
+    rows List[List[f32]],
+    y int,
+    wide float,
+    tall float,
+    deep float,
+)(List[u8], List[u8], List[u8])
+    here := rows[y]
+    above := rows[within(y - 1, rows.len())]
+    below := rows[within(y + 1, rows.len())]
+    width := here.len() / 6
+    along := 2.0 * wide / width.to_float()
+    down := 2.0 * tall / rows.len().to_float()
+    mut color := List[u8]()
+    mut normals := List[u8]()
+    mut rough := List[u8]()
+    for x in 0..width
+        n := x * 6
+        color.extend([
+            level(here[n].to_float()),
+            level(here[n + 1].to_float()),
+            level(here[n + 2].to_float()),
+            255.to_u8(),
+        ])
+        left := here[within(x - 1, width) * 6 + 3].to_float()
+        right := here[within(x + 1, width) * 6 + 3].to_float()
+        nx := (left - right) / along
+        ny := (below[n + 3].to_float() - above[n + 3].to_float()) / down
+        long := (nx * nx + ny * ny + 1.0).sqrt()
+        normals.extend([
+            level(nx / long * 0.5 + 0.5),
+            level(ny / long * 0.5 + 0.5),
+            level(0.5 / long + 0.5),
+            level(here[n + 3].to_float() / deep),
+        ])
+        # Red a half: no finish is asked for (std.gfx3d.89).
+        rough.extend([
+            128.to_u8(),
+            level(here[n + 4].to_float()),
+            level(here[n + 5].to_float()),
+            255.to_u8(),
+        ])
+    (color, normals, rough)
+
+## The nearest power of two to `v`, from 16 to `most`.
+fn even(v float, most int) int
+    mut n := 16
+    while n < most and n.to_float() * 1.42 < v
+        n = n * 2
+    n
+
+## The pictures of `what`, `side` pixels on the longer side, a power of two up
+## to `gfx3d.TEXTURE_SIZE`, and the shorter one the power of two nearest to
+## as fine. With `blocks` color and roughness are packed in BC7
+## (std.gfx3d.110), a quarter of the memory. Loading work: a second or so of
+## all cores for 1024, so give it a task or use `kept`.
+pub fn make(what Pattern, side int = 1024, blocks bool = false) Made
+    requires side >= 16 and side <= gfx3d.TEXTURE_SIZE and (side & (side - 1)) == 0
+    wide, tall := what.size()
+    longer := wide.max(tall)
+    width := even(wide / longer * side.to_float(), side)
+    height := even(tall / longer * side.to_float(), side)
+    rows := [row_of(what, y, width, height, wide, tall) par for y in 0..height]
+    mut deep := 1.0e-5
+    for row in rows
+        for x in 0..width
+            deep = deep.max(row[x * 6 + 3].to_float())
+    done := [painted_row(rows, y, wide, tall, deep) par for y in 0..height]
+    mut px := [List[u8](), List[u8](), List[u8]()]
+    for a, b, c in done
+        px[0].extend(a)
+        px[1].extend(b)
+        px[2].extend(c)
+    made := [
+        gfx3d.texture(
+            image.Image(width: width, height: height, pixels: bytes.from_list(p)),
+            anisotropy: 8,
+        )
+        for p in px
+    ]
+    # Far away the bumps turn into roughness (std.gfx3d.166).
+    rough := gfx3d.steadied(made[2], made[1])
+    what.made(
+        if blocks then gfx3d.packed(made[0], gfx3d.BC7, quick: true) else made[0],
+        made[1],
+        if blocks then gfx3d.packed(rough, gfx3d.BC7, quick: true) else rough,
+        deep,
+    )
+
+fn Pattern.made(
+    self,
+    color gfx3d.Texture,
+    normals gfx3d.Texture,
+    roughness gfx3d.Texture,
+    deep float,
+) Made
+    wide, tall := self.size()
+    mut look := self.look()
+    look.rough = 1.0
+    look.metal = match self
+        Painted(given) => if given.metal > 0.0 then 1.0 else 0.0
+        Brick | Board | Stones => 0.0
+    look.relief = deep
+    Made(color: color, normals: normals, roughness: roughness, wide: wide, tall: tall, look: look)
+
+# ---- Kept in a file ----
+
+# "AILM" read as a number, the lowest byte first, and the form of the file: a
+# new one whenever `make` gives other bytes for the same description.
+KEPT_MARK := 0x4d4c4941
+KEPT_FORM := 1
+
+## Every number of a description, for the name of its file.
+fn Pattern.said(self) str
+    match self
+        Brick(g) => "brick {g.color} {g.mortar} {g.bond.number()} {g.long} {g.high} {g.end} {g.joint} {g.recess} {g.worn} {g.grain} {g.rough} {g.across} {g.rows}"
+        Board(g) => "board {g.color} {g.dark} {g.long} {g.wide} {g.gap} {g.grain} {g.knots} {g.rough} {g.across} {g.rows}"
+        Stones(g) => "stones {g.color} {g.stone} {g.size} {g.shown} {g.stands} {g.rough} {g.wide}"
+        Painted(g) => "painted {g.color} {g.bare} {g.edge} {g.metal} {g.flaked} {g.size} {g.rough} {g.bare_rough} {g.wide}"
+
+## `make`, from the file it was kept in under `folder` if there is one, else
+## made and kept there. The file's name follows from the description, so a
+## changed description is made anew. A file that is broken is made again, and
+## a folder that can't be written costs time at the next start only.
+pub fn kept(what Pattern, folder str, side int = 1024, blocks bool = false) Made
+    name := hash.sha256("{KEPT_FORM} {side} {blocks} {what.said()}".to_bytes())
+    at := "{folder}/{name}.ailm"
+    if found := what.reopened(at)
+        return found
+    made := make(what, side: side, blocks: blocks)
+    mut head := List[u8]()
+    parts := [gfx3d.texture_bytes(t) for t in [made.color, made.normals, made.roughness]]
+    head.push_u32_le(KEPT_MARK)
+    head.push_f32_le(made.look.relief)
+    for part in parts
+        head.push_u32_le(part.len())
+    mut all := [bytes.from_list(head)]
+    all.extend(parts)
+    if not fs.exists(folder)
+        fs.make_dir(folder) else return made
+    # Under another name first: a game that ends here leaves no part of a file.
+    fs.write_bytes("{at}.part", bytes.concat(all)) else return made
+    fs.rename("{at}.part", at) else return made
+    made
+
+fn Pattern.reopened(self, at str) Made?
+    data := fs.read_bytes(at) else return none
+    self.opened(data)
+
+## What `kept` wrote as `data`, or none when it is no such file.
+fn Pattern.opened(self, data bytes) Made?
+    if data.len() < 20 or data.u32_le(0) != KEPT_MARK
+        return none
+    mut from := 20
+    mut read := List[gfx3d.Texture]()
+    for k in 0..3
+        size := data.u32_le(8 + k * 4)
+        if from + size > data.len()
+            return none
+        read.push(gfx3d.texture_from(data[from..from + size]) else return none)
+        from += size
+    self.made(read[0], read[1], read[2], data.f32_le(4))

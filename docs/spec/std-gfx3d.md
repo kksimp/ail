@@ -5143,3 +5143,66 @@ fn main()
     )
     print("{brick.varies()} {material.Material(rough: 0.4).varies()}")   # true false
 ```
+
+**std.gfx3d.165** — `use std.gfx3d.pattern`: `make(what, side: 1024, blocks:
+false)` makes the pictures of a material from a description `what`, a `Pattern`:
+`Brick(Bricks(...))`, bricks or tiles in a `Bond` (`Running`, `Third`,
+`Flemish`, `Stack`); `Board(Boards(...))`, boards with grain and knots along the
+picture's u; `Stones(Ground(...))`, stones in a binder, with `asphalt()` and
+`concrete()` ready made; `Painted(Paint(...))`, paint that flakes off metal or
+wood. Lengths are in metres, colors `0xRRGGBB`, and each has a default.
+
+- The `Made` holds three textures with all their sizes, `color`, `normals` with
+  the heights in their alpha (std.gfx3d.125) and `roughness` with the metal in
+  its blue, one picture's size in metres, `wide` and `tall`, and `look`, a
+  `material.Material` with the numbers that go with them: its `relief` is the
+  height between the lowest and the highest place, its `cells` are the pattern's
+  own pieces, and the rest suits the kind and may be changed.
+- `made.add(mut r)` adds the three textures and the material to a renderer and
+  returns the material. `made.laid(mesh)` is the mesh with uvs that lay the
+  pictures at their true size by the way each vertex faces, `scale` the item's
+  and `turned` with the pictures on their side.
+- The pictures repeat without a seam. `side`, a power of two from 16 to
+  `TEXTURE_SIZE`, is the longer side; the shorter is the power of two nearest to
+  as fine. With `blocks` color and roughness are in BC7 (std.gfx3d.110). The same
+  description gives the same bytes.
+- `kept(what, folder, side: 1024, blocks: false)` is `make` that keeps its result
+  in a file under `folder`, named by the description, and reads it from there
+  the next time. A broken file is made again; a folder that can't be written is
+  no error.
+
+*(ADR 1941)*
+
+```ail rules=std.gfx3d.165
+use std.gfx3d
+use std.gfx3d.pattern
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut r := render.software()
+    made := pattern.make(pattern.Pattern.Brick(pattern.Bricks(bond: Flemish, color: 0xa86a48)), side: 64)
+    brick := made.add(mut r)?
+    wall := r.add_mesh(made.laid(gfx3d.box(4.0, 3.0, 0.2)))
+    item := brick.item(wall, gfx3d.v3(0.0, 1.5, 0.0), seed: 3, age: 0.5)
+    print("{made.wide:.3} {made.tall:.3} {item.settled()}")   # 1.688 1.200 true
+```
+
+**std.gfx3d.166** — `gfx3d.steadied(roughness, normals, rough: 1.0)` is the
+roughness picture with smaller sizes that are rougher by how far the normals
+under each of their pixels point apart: with `m` the length of the mean of those
+directions, `r^4 + 2 - 2 m` is the fourth power of the new roughness, `r` being
+the old one times `rough`, the item's. The largest size, red, blue and alpha
+stay, and so does what lies under normals that are alike. Both are plain
+textures of one size. *(ADR 1942)*
+
+```ail rules=std.gfx3d.166
+use std.gfx3d
+use std.image
+
+fn plain(r int, g int, b int) gfx3d.Texture
+    gfx3d.texture(image.Image(width: 2, height: 2, pixels: bytes.from_list([[r, g, b, 255][n % 4].to_u8() for n in 0..16])))
+
+fn main()
+    out := gfx3d.steadied(plain(128, 100, 255), plain(128, 128, 255))
+    print("{out.levels.len()} {out.levels[1].pixels[1]}")   # 2 100
+```

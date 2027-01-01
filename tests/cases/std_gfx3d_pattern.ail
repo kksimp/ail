@@ -1,0 +1,126 @@
+# std.gfx3d.165: pictures of materials from a description.
+use std.fs
+use std.gfx3d
+use std.gfx3d.material
+use std.gfx3d.pattern
+use std.gfx3d.render
+
+## How much the pixels `line` of each row, or with `down` of each column,
+## differ from those next to them, the first following the last.
+fn step(tex gfx3d.Texture, line int, down bool) int
+    img := tex.levels[0]
+    size := img.width
+    next := (line + 1) % size
+    mut sum := 0
+    for n in 0..size
+        a := if down then line * size + n else n * size + line
+        b := if down then next * size + n else n * size + next
+        for k in 0..4
+            sum += (img.pixels[a * 4 + k].to_int() - img.pixels[b * 4 + k].to_int()).abs()
+    sum
+
+## Whether the square picture goes on over its edges: some line inside
+## differs as much from the next as the last from the first.
+fn seamless(tex gfx3d.Texture) bool
+    size := tex.levels[0].width
+    [false, true].all(
+        |down| step(tex, size - 1, down) <= ([step(tex, n, down) for n in 0..size - 1].max() else 0),
+    )
+
+## The share of the picture's pixels of which `low` is on a joint by its
+## heights exactly where the material's pieces have one.
+fn joints_agree(made pattern.Made) float
+    img := made.normals.levels[0]
+    plain := material.Material(cells: made.look.cells, light: 1.0).row()
+    mut alike := 0
+    for y in 0..img.height
+        for x in 0..img.width
+            u := (x.to_float() + 0.5) / img.width.to_float()
+            v := (y.to_float() + 0.5) / img.height.to_float()
+            # A piece is lighter or darker with `light`, a joint is not.
+            s := material.settle(material.Place(
+                u: u,
+                v: v,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                nx: 0.0,
+                ny: 0.0,
+                nz: 1.0,
+                high: 1.0,
+                rough: 1.0,
+                metal: 0.0,
+                wet: 0.0,
+                pixels: 1000.0,
+                seed: 0.0,
+                age: 0.0,
+                base: 0.0,
+                row: plain,
+            ))
+            joint := s.mul_r == 1.0
+            low := img.pixels[(y * img.width + x) * 4 + 3] < 120
+            if joint == low
+                alike += 1
+    alike.to_float() / (img.width * img.height).to_float()
+
+fn main() ! render.RenderError | fs.IoError
+    kinds := [
+        ("brick", pattern.Pattern.Brick(pattern.Bricks())),
+        ("flemish", pattern.Pattern.Brick(pattern.Bricks(bond: Flemish, across: 3))),
+        ("third", pattern.Pattern.Brick(pattern.Bricks(bond: Third))),
+        ("tiles", pattern.Pattern.Brick(pattern.Bricks(bond: Stack, long: 0.15, high: 0.15, rough: 0.1, across: 4, rows: 4))),
+        ("boards", pattern.Pattern.Board(pattern.Boards())),
+        ("asphalt", pattern.asphalt()),
+        ("concrete", pattern.concrete()),
+        ("paint", pattern.Pattern.Painted(pattern.Paint(flaked: 0.3))),
+    ]
+    for name, what in kinds
+        made := pattern.make(what, side: 256)
+        level := made.color.levels[0]
+        print("{name}: {level.width} by {level.height}, {made.wide:.3} by {made.tall:.3} m, {made.look.relief * 1000.0:.1} mm deep, no seam {seamless(made.color)} {seamless(made.normals)}")
+    # The joints of the pictures lie where the material's pieces end.
+    for name, what in kinds[0..4]
+        made := pattern.make(what, side: 256)
+        print("{name} joints agree: {joints_agree(made) > 0.9}")
+    # The share of the paint that came off is the one asked for.
+    for flaked in [0.0, 0.1, 0.3, 0.6]
+        made := pattern.make(pattern.Pattern.Painted(pattern.Paint(flaked: flaked)), side: 256)
+        img := made.normals.levels[0]
+        mut off := 0
+        for n in 0..img.width * img.height
+            if img.pixels[n * 4 + 3] < 128
+                off += 1
+        share := off.to_float() / (img.width * img.height).to_float()
+        print("flaked {flaked}: {(share - flaked).abs() < 0.08}")
+    # Metal only where it is bare.
+    bare := pattern.make(pattern.Pattern.Painted(pattern.Paint(flaked: 0.3)), side: 256)
+    mut metal := 0
+    for n in 0..256 * 256
+        if bare.roughness.levels[0].pixels[n * 4 + 2] > 128
+            metal += 1
+    print("bare metal: {metal > 2000} {metal < 20000}, {bare.look.metal}")
+    # Kept in a file, the same bytes come back; another description is another file.
+    dir := fs.make_temp_dir("ail-pattern")?
+    first := pattern.kept(kinds[0].1, dir, side: 64)
+    again := pattern.kept(kinds[0].1, dir, side: 64)
+    print("kept: {first.color.levels[0].pixels == again.color.levels[0].pixels and first.normals.levels[2].pixels == again.normals.levels[2].pixels} {first.look.relief} {again.look.relief}")
+    _ := pattern.kept(pattern.Pattern.Brick(pattern.Bricks(color: 0xffffff)), dir, side: 64)
+    files := fs.list_dir(dir)?
+    print("files: {files.len()}")
+    # A broken file is made again.
+    for f in files
+        fs.write_bytes("{dir}/{f}", bytes.from_list([1, 2, 3]))?
+    mended := pattern.kept(kinds[0].1, dir, side: 64)
+    print("mended: {mended.color.levels[0].pixels == first.color.levels[0].pixels}")
+    for f in fs.list_dir(dir)?
+        fs.remove("{dir}/{f}")?
+    fs.remove(dir)?
+    # On a wall at true size, and put on an item.
+    mut r := render.software()
+    brick := bare.add(mut r)?
+    wall := bare.laid(gfx3d.box(3.0, 1.5, 0.3))
+    print("laid: {wall.uvs[0]} {wall.uvs[1]} {wall.uvs[2]} {wall.uvs[5]}")
+    turned := bare.laid(gfx3d.box(3.0, 1.5, 0.3), turned: true)
+    print("turned: {turned.uvs[0]} {turned.uvs[1]}")
+    item := brick.item(r.add_mesh(wall), gfx3d.v3(0.0, 0.0, 0.0))
+    print("{brick.number} {item.texture} {item.normals} {item.roughness} {item.settled()}")
