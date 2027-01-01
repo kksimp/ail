@@ -812,7 +812,13 @@ memory, a matrix of up to 4,096 rows takes one row a SIMD group, and the head ei
 (3,584 columns) only rows over 4,096 columns are split; a Q4_K matrix of more rows than twice its columns (gate and up) takes eight
 rows a SIMD group, and the others four (`gemv_q4kq32`). Cold on the M2:
 the Q6_K head 77.2 to 83.0 GB/s, gate and up 68.4 to 74.6, the Q4_K down product 67.9 to 75.9, the Q6_K one 75.4 to 79.8, q, k and
-v 44.4 to 54.3. *(ADR 1455, ADR 1461)*
+v 44.4 to 54.3.
+On Metal one vector's product of a matrix in Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q5_K or MXFP4 takes the same shape
+(`tools/gpu/msl/gemvb.h`: a SIMD group for 1, 2 or 4 rows, a lane for a part of each block, `simd_sum` for a row, a long row
+over several SIMD groups), and `q4_k_at` and `q6_k_at` take it with `f32` inputs too. The bound on the sums is the one above. F16,
+BF16 and F32, more than one vector, Vulkan and CUDA keep the one-thread kernels. `AIL_GPU_KQ_LANES=0` turns it off;
+`AIL_GPU_KQ_LANES="RPS Q KS NSG/RPS Q KS NSG"` sets rows a SIMD group, weights a step, SIMD groups a row and SIMD groups a
+threadgroup, for rows of up to 2,048 weights and for longer ones (tools/gpu/kbench/blanes.ail times them). *(ADR 1455, ADR 1461)*
 
 ```ail rules=std.gpu.53 norun
 use std.gpu

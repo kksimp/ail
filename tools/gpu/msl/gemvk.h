@@ -436,6 +436,8 @@ kernel void NAME(                                                               
         if (lane == 0u && row0 + r < rows) out[o] = has_res != 0 ? res[o] + t : t;                                      \
     }                                                                                                                   \
 }
+// With GK_LANES_ONLY the library makes its own lanes and kernels from the macros (std/gpu/kquant.ail).
+#ifndef GK_LANES_ONLY
 GK4_LANE(1)
 GK4_LANE(2)
 GK4_LANE(4)
@@ -469,6 +471,7 @@ GEMVK(gemv_q6k_r2_x0, gk6_lane_2, 2, 0)
 GEMVK(gemv_q6k_r4_x0, gk6_lane_4, 4, 0)
 GEMVK(gemv_q6k_r2_x1, gk6_lane_2, 2, 1)
 GEMVK(gemv_q6k_r4_x1, gk6_lane_4, 4, 1)
+#endif
 // Two formats in one dispatch: rows below `rows_a` from buffer 0 by LANEA, the rest from buffer 4 by LANEB (a stacked matrix
 // whose last part is in another format, as a Q4_K_M q, k and v). Buffers 0-4, then constants 5 rows, 6 nb, 7 has_res, 8 obase,
 // 9 rows_a (a multiple of RPS, so a SIMD group's rows are all of one part).
@@ -539,6 +542,7 @@ kernel void NAME(                                                               
         if (row0 + r < rows) out[o] = has_res != 0 ? res[o] + part[r] : part[r];                                        \
     }                                                                                                                   \
 }
+#ifndef GK_LANES_ONLY
 // The stream shapes of std.gpu.kquant (ADR 1461, the best of tools/gpu/kbench/kstream.ail on the M2, half activations).
 GK4QS_LANE(8, 32)
 GK4QS_LANE(1, 32)
@@ -571,5 +575,6 @@ GEMVK(gemv_q4kq32_r4_x1, gk4q32_lane_4, 4, 1)
 GEMVK(gemv_q4kq32_r4_x0, gk4q32_lane_4, 4, 0)
 GEMVK2(gemv_q4kq6kb_r4_x1, gk4q32_lane_4, gk6b_lane_4, 4, 1)
 GEMVK2(gemv_q4kq6kb_r4_x0, gk4q32_lane_4, gk6b_lane_4, 4, 0)
+#endif
 #endif
 #endif
