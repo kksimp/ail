@@ -1665,3 +1665,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1941](1941-gfx3d-patterns.md) | `std.gfx3d.pattern`: color, heights and roughness of brick, boards, asphalt and flaking paint from one description, with no seam (std.gfx3d.165) *(delegated)* | Accepted | 2027-01-01 |
 | [1942](1942-gfx3d-steadied.md) | `gfx3d.steadied`: the smaller sizes of a roughness picture hold what the bumps would do (std.gfx3d.166) *(delegated)* | Accepted | 2027-01-01 |
 | [1943](1943-gfx3d-clear-layer-lines.md) | `Material.clear` and `Material.brush`: lacquer over a surface and highlights drawn out across brushed lines, by rules every renderer shares (std.gfx3d.167, .168) *(delegated)* | Accepted | 2027-01-01 |
+| [1945](1945-driver-calls-count-as-parked.md) | A thread in a long call of the Vulkan driver counts as parked for the collector (mem.gc.2) *(delegated)* | Accepted | 2027-01-01 |

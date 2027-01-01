@@ -411,8 +411,8 @@ pub fn Buffer.release(self)
                 cuMemFreeHost(self.base - self.at)
             return
         if self.dev != 0
-            vkDestroyBuffer(self.dev, self.obj, 0)
-            vkFreeMemory(self.dev, self.vmem, 0)
+            vkDestroyBuffer_parked(self.dev, self.obj, 0)
+            vkFreeMemory_parked(self.dev, self.vmem, 0)
             return
         msg0(self.obj, "release")
 
@@ -614,7 +614,7 @@ pub fn Pipeline.release(self)
             cuModuleUnload(self.lib)
             return
         if self.dev != 0
-            vkDestroyPipeline(self.dev, self.pso, 0)
+            vkDestroyPipeline_parked(self.dev, self.pso, 0)
             vkDestroyPipelineLayout(self.dev, self.layout, 0)
             vkDestroyDescriptorSetLayout(self.dev, self.func, 0)
             vkDestroyShaderModule(self.dev, self.lib, 0)
@@ -3654,27 +3654,38 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkFreeCommandBuffers(
     bufs int,
 )
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateBuffer(dev int, info int, alloc int, out int) i32
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyBuffer(dev int, buf int, alloc int)
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetBufferMemoryRequirements(dev int, buf int, out int)
-
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateMemory(
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkCreateBuffer_parked(
     dev int,
     info int,
     alloc int,
     out int,
 ) i32
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkFreeMemory(dev int, mem int, alloc int)
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkDestroyBuffer_parked(
+    dev int,
+    buf int,
+    alloc int,
+)
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkBindBufferMemory(
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetBufferMemoryRequirements(dev int, buf int, out int)
+
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkAllocateMemory_parked(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkFreeMemory_parked(dev int, mem int, alloc int)
+
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkBindBufferMemory_parked(
     dev int,
     buf int,
     mem int,
     offset int,
 ) i32
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkMapMemory(
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkMapMemory_parked(
     dev int,
     mem int,
     offset int,
@@ -3683,7 +3694,7 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkMapMemory(
     out int,
 ) i32
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateShaderModule(
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkCreateShaderModule_parked(
     dev int,
     info int,
     alloc int,
@@ -3710,7 +3721,7 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreatePipelineLayout(
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipelineLayout(dev int, l int, alloc int)
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateComputePipelines(
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkCreateComputePipelines_parked(
     dev int,
     cache int,
     count int,
@@ -3719,7 +3730,11 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateComputePipelines(
     out int,
 ) i32
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipeline(dev int, p int, alloc int)
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipeline_parked(
+    dev int,
+    p int,
+    alloc int,
+)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateDescriptorPool(
     dev int,
@@ -3739,8 +3754,8 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkUpdateDescriptorSets(
     copies int,
 )
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkBeginCommandBuffer(cb int, info int) i32
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkEndCommandBuffer(cb int) i32
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkBeginCommandBuffer_parked(cb int, info int) i32
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkEndCommandBuffer_parked(cb int) i32
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBindPipeline(cb int, point int, pipe int)
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBindDescriptorSets(
@@ -3778,7 +3793,7 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdPipelineBarrier(
     imgs int,
 )
 
-extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueSubmit(
+extern c "ail:wait libvulkan.so.1|vulkan-1.dll" fn vkQueueSubmit_parked(
     queue int,
     count int,
     infos int,
@@ -4281,7 +4296,10 @@ fn Device.vk_alloc(self, size int, mode int) Buffer ! GpuError
         addr := vk_st(self.vk, VK_ST_MSL).bit_and(VK_MSL_ADDR) != 0
         bci.offset(4).write(if addr then 35 + 131072 else 35)
         cell := vk_rec(1)
-        vk_check(vkCreateBuffer(self.dev, addr_int(bci), 0, addr_int(cell)), "vkCreateBuffer")?
+        vk_check(
+            vkCreateBuffer_parked(self.dev, addr_int(bci), 0, addr_int(cell)),
+            "vkCreateBuffer",
+        )?
         buf := cell.read()
         req := vk_rec(3)
         vkGetBufferMemoryRequirements(self.dev, buf, addr_int(req))
@@ -4299,16 +4317,16 @@ fn Device.vk_alloc(self, size int, mode int) Buffer ! GpuError
                     fl.write(1000060000)
                     fl.offset(2).write(2)
                     ai.offset(1).write(addr_int(fl))
-                r := vkAllocateMemory(self.dev, addr_int(ai), 0, addr_int(cell)).to_int()
+                r := vkAllocateMemory_parked(self.dev, addr_int(ai), 0, addr_int(cell)).to_int()
                 if r == 0
                     memory = cell.read()
                     flags = vk_st(self.vk, 8 + t)
                 else
                     why = "vkAllocateMemory failed (VkResult {r})"
         if memory == 0
-            vkDestroyBuffer(self.dev, buf, 0)
+            vkDestroyBuffer_parked(self.dev, buf, 0)
             return GpuError(why: "std.gpu.3: {why} for a buffer of {size} bytes")
-        vk_check(vkBindBufferMemory(self.dev, buf, memory, 0), "vkBindBufferMemory")?
+        vk_check(vkBindBufferMemory_parked(self.dev, buf, memory, 0), "vkBindBufferMemory")?
         va := if addr then vk_buffer_address(self.dev, buf) else 0
         if local
             b := Buffer(
@@ -4322,7 +4340,7 @@ fn Device.vk_alloc(self, size int, mode int) Buffer ! GpuError
             )
             vk_transfer(self.vk, 0, buf, 0, 0, 0, true)?
             return b
-        vk_check(vkMapMemory(self.dev, memory, 0, -1, 0, addr_int(cell)), "vkMapMemory")?
+        vk_check(vkMapMemory_parked(self.dev, memory, 0, -1, 0, addr_int(cell)), "vkMapMemory")?
         base := cell.read()
         memset(base, 0, words * 8)
         # device memory the CPU reads uncached (a discrete GPU's window: about 30 MB/s on an RTX 3070, issue 2319)
@@ -4415,8 +4433,8 @@ fn vk_read_back(vk int, obj int, n int) bytes
             return bytes.from_list(List[u8]())
         unsafe
             if vk_st(vk, VK_ST_RB) != 0
-                vkDestroyBuffer(vk_st(vk, 2), vk_st(vk, VK_ST_RB), 0)
-                vkFreeMemory(vk_st(vk, 2), vk_st(vk, VK_ST_RB + 1), 0)
+                vkDestroyBuffer_parked(vk_st(vk, 2), vk_st(vk, VK_ST_RB), 0)
+                vkFreeMemory_parked(vk_st(vk, 2), vk_st(vk, VK_ST_RB + 1), 0)
             w := vk_words(vk + 8 * VK_ST_RB)
             w.write(stage.obj)
             w.offset(1).write(stage.vmem)
@@ -4447,7 +4465,7 @@ fn vk_transfer(vk int, src int, dst int, soff int, doff int, n int, to_dev bool)
         begin := vk_rec(4)
         begin.write(42)
         begin.offset(2).write(1)
-        vk_check(vkBeginCommandBuffer(cb.read(), addr_int(begin)), "vkBeginCommandBuffer")?
+        vk_check(vkBeginCommandBuffer_parked(cb.read(), addr_int(begin)), "vkBeginCommandBuffer")?
         bar := vk_rec(3)
         bar.write(46)
         if n == 0
@@ -4469,13 +4487,13 @@ fn vk_transfer(vk int, src int, dst int, soff int, doff int, n int, to_dev bool)
             else
                 bar.offset(2).write(w32(4096, 8192))
                 vkCmdPipelineBarrier(cb.read(), 4096, 16384, 0, 1, addr_int(bar), 0, 0, 0, 0)
-        vk_check(vkEndCommandBuffer(cb.read()), "vkEndCommandBuffer")?
+        vk_check(vkEndCommandBuffer_parked(cb.read()), "vkEndCommandBuffer")?
         si := vk_rec(9)
         si.write(4)
         si.offset(5).write(1)
         si.offset(6).write(addr_int(cb))
         queue := vk_st(vk, 3)
-        vk_check(vkQueueSubmit(queue, 1, addr_int(si), 0), "vkQueueSubmit")?
+        vk_check(vkQueueSubmit_parked(queue, 1, addr_int(si), 0), "vkQueueSubmit")?
         vk_check(vkQueueWaitIdle_parked(queue), "vkQueueWaitIdle")?
         vkFreeCommandBuffers(dev, vk_st(vk, 5), 1, addr_int(cb))
 
@@ -4503,7 +4521,7 @@ fn Device.vk_pipeline_local(
         smci.offset(4).write(addr_int(arr))
         cell := vk_rec(1)
         vk_check(
-            vkCreateShaderModule(self.dev, addr_int(smci), 0, addr_int(cell)),
+            vkCreateShaderModule_parked(self.dev, addr_int(smci), 0, addr_int(cell)),
             "vkCreateShaderModule",
         )?
         module := cell.read()
@@ -4542,7 +4560,7 @@ fn Device.vk_pipeline_local(
         cpci.offset(7).write(addr_of(mem.cstr("main")))
         cpci.offset(9).write(layout)
         vk_check(
-            vkCreateComputePipelines(self.dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
+            vkCreateComputePipelines_parked(self.dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
             "vkCreateComputePipelines",
         )?
         Pipeline(
@@ -4598,7 +4616,7 @@ fn Device.vk_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
         smci.offset(4).write(addr_int(arr))
         cell := vk_rec(1)
         vk_check(
-            vkCreateShaderModule(self.dev, addr_int(smci), 0, addr_int(cell)),
+            vkCreateShaderModule_parked(self.dev, addr_int(smci), 0, addr_int(cell)),
             "vkCreateShaderModule",
         )?
         module := cell.read()
@@ -4709,7 +4727,7 @@ fn vk_make_pso(dev int, vk int, msl int, width int) int ! GpuError
         cpci.offset(9).write(blk.offset(1).read())
         cell := vk_rec(1)
         vk_check(
-            vkCreateComputePipelines(dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
+            vkCreateComputePipelines_parked(dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
             "vkCreateComputePipelines",
         )?
         cell.read()
@@ -4919,7 +4937,7 @@ fn Device.vk_submit(
         begin := vk_rec(4)
         begin.write(42)
         begin.offset(2).write(1)
-        vk_check(vkBeginCommandBuffer(cb.read(), addr_int(begin)), "vkBeginCommandBuffer")?
+        vk_check(vkBeginCommandBuffer_parked(cb.read(), addr_int(begin)), "vkBeginCommandBuffer")?
         mem.free(begin)
         bar := vk_rec(3)
         bar.write(46)
@@ -5000,7 +5018,7 @@ fn Device.vk_submit(
         hbar.write(46)
         hbar.offset(2).write(w32(64, 8192))
         vkCmdPipelineBarrier(cb.read(), 2048, 16384, 0, 1, addr_int(hbar), 0, 0, 0, 0)
-        vk_check(vkEndCommandBuffer(cb.read()), "vkEndCommandBuffer")?
+        vk_check(vkEndCommandBuffer_parked(cb.read()), "vkEndCommandBuffer")?
         mem.free(bar)
         mem.free(hbar)
         mem.free(word)
@@ -5012,7 +5030,7 @@ fn Device.vk_submit(
             vk_copy(vk_st(self.vk, VK_ST_ARENA + 2) + from, arena_base + from, at - from)
         end = at
         t1 := time.mono_ns()
-        vk_check(vkQueueSubmit(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
+        vk_check(vkQueueSubmit_parked(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
         mem.free(si)
         t2 := time.mono_ns()
         vk_check(vkQueueWaitIdle_parked(self.queue), "vkQueueWaitIdle")?
@@ -5074,8 +5092,8 @@ fn Device.vk_arena(self, size int) ! GpuError
     self.vk_drop_cbs()
     unsafe
         if vk_st(self.vk, VK_ST_ARENA) != 0
-            vkDestroyBuffer(self.dev, vk_st(self.vk, VK_ST_ARENA), 0)
-            vkFreeMemory(self.dev, vk_st(self.vk, VK_ST_ARENA + 1), 0)
+            vkDestroyBuffer_parked(self.dev, vk_st(self.vk, VK_ST_ARENA), 0)
+            vkFreeMemory_parked(self.dev, vk_st(self.vk, VK_ST_ARENA + 1), 0)
         w := vk_words(self.vk + 8 * VK_ST_ARENA)
         w.write(b.obj)
         w.offset(1).write(b.vmem)
@@ -5189,7 +5207,7 @@ fn Device.vk_replay(
             si.write(4)
             si.offset(5).write(1)
             si.offset(6).write(addr_int(cbs))
-            vk_check(vkQueueSubmit(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
+            vk_check(vkQueueSubmit_parked(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
             vk_check(vkQueueWaitIdle_parked(self.queue), "vkQueueWaitIdle")?
             mem.free(cbs)
             mem.free(si)
@@ -5219,7 +5237,7 @@ fn Device.vk_record_kept(self, live List[Job], base int, addr int, from int)(int
         # no ONE_TIME_SUBMIT: the buffer is submitted again
         begin := vk_rec(4)
         begin.write(42)
-        vk_check(vkBeginCommandBuffer(cb, addr_int(begin)), "vkBeginCommandBuffer")?
+        vk_check(vkBeginCommandBuffer_parked(cb, addr_int(begin)), "vkBeginCommandBuffer")?
         bar := vk_rec(3)
         bar.write(46)
         bar.offset(2).write(w32(64, 96))
@@ -5231,7 +5249,7 @@ fn Device.vk_record_kept(self, live List[Job], base int, addr int, from int)(int
             vkCmdPipelineBarrier(cb, 2048, 2048, 0, 1, bar_at, 0, 0, 0, 0)
         bar.offset(2).write(w32(64, 8192))
         vkCmdPipelineBarrier(cb, 2048, 16384, 0, 1, addr_int(bar), 0, 0, 0, 0)
-        vk_check(vkEndCommandBuffer(cb), "vkEndCommandBuffer")?
+        vk_check(vkEndCommandBuffer_parked(cb), "vkEndCommandBuffer")?
         mem.free(cell)
         mem.free(cbai)
         mem.free(begin)

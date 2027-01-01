@@ -39,7 +39,7 @@ that wakes from a lock does. It is for `std` and its tests: no new syntax, and n
 these get are made with `mem.alloc` or are handles of the driver, and lists and bytes are copied into the card's buffers before the
 work is handed over.
 
-**Not covered:** compiling shaders and pipelines, which runs for long but only while a program loads, and the predictions of
+**Not covered:** the driver's other long calls, such as compiling pipelines ([ADR 1945](1945-driver-calls-count-as-parked.md) adds Vulkan's), and the predictions of
 `std.neural` on Apple's own accelerator, whose call gets objects made from AIL data and needs its own check.
 
 ## Consequences
