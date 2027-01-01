@@ -858,6 +858,25 @@ fn main() !
         print("{p} {m.size}")
 ```
 
+**std.fs.62** — On Windows a file or directory whose full path is longer than
+the system's 260 characters works as a shorter one does in the calls of
+`std.fs`: the path is made absolute and given the `\\?\` prefix (up to about
+1,000 characters; a directory to be listed, about 400). Not yet covered:
+`fs.watch`, `fs.trash`, a running program's file and the directory a program
+starts in. *(ADR 1910)*
+
+```ail rules=std.fs.62
+use std.fs
+
+fn main() ! fs.IoError
+    mut dir := "long_paths"
+    for i in 0..8
+        dir = "{dir}/a_folder_with_a_rather_long_name_{i}"
+    fs.make_dir(dir)?
+    fs.write_text("{dir}/a.txt", "hello")?
+    print(fs.read_text("{dir}/a.txt")?)  # hello
+```
+
 ## Environment: `std.env`
 
 **std.env.1** — `args() List[str]` returns the program's arguments: the
@@ -1714,7 +1733,9 @@ On Windows the search also tries each extension of `PATHEXT`, so `"npm"`
 starts `npm.cmd` (ADR 0504), and it looks in the system directory, in the
 Windows directory and then in the directories of `PATH` in order, so a tool's
 own `tar` on `PATH` never replaces the system's. The current directory is not
-searched: an entry of `PATH` that is not a full path is skipped. A batch file (`.cmd`, `.bat`) runs through the
+searched: an entry of `PATH` that is not a full path is skipped. A `cmd` with a
+path and no extension is tried with those extensions, and then as it is written
+when that file is a program (it begins `MZ`). A batch file (`.cmd`, `.bat`) runs through the
 system's command interpreter, which reads its command line as a shell does:
 an argument with `&`, `|`, `<`, `>`, `^`, `(` or `)` is passed between quotes,
 and one with `"`, `%` or a line break, which no quoting keeps from being read
