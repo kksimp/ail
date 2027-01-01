@@ -691,7 +691,7 @@ least 4 blocks a part; an M2 wrote a 1.5B Q4_K_M's tokens 5% faster at position 
 rows a row group, for tuning, with a fifth word `mat` `attn_decm` and its parts, parts a threadgroup, 1 or 2 loads at a time and
 fewest blocks. tools/gpu/test_attndec.sh runs the kernels as C++ against a double-precision reference at 1 to 8000
 positions. *(ADR 1438, ADR 1456, ADR 1459, ADR 1460,
-ADR 1462, ADR 1491, ADR 1678)*
+ADR 1462, ADR 1491, ADR 1678, ADR 1938)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most
 `token.PREFILL_MAX`, 1024) tokens over a `Decoder`'s weights and caches. Its activations' buffers are made for `nmax` tokens; its
@@ -1007,7 +1007,7 @@ it off) and makes the SwiGLU of a gated SiLU feed-forward in the gate_up product
 separate passes, with three dispatches a layer fewer. tests/cases/std_gpu_gemmf.ail checks every shape and epilogue on Metal,
 tools/gpu/test_gemmx.sh runs the kernel as C++ against a double-precision product and the epilogues' bits against the plain
 kernel followed by the passes, and tools/gpu/layer/mxbench.ail times it against `gemm_u4f`.
-*(ADR 1468, ADR 1476, ADR 1477, ADR 1552)*
+*(ADR 1468, ADR 1476, ADR 1477, ADR 1552, ADR 1938)*
 
 ```ail rules=std.gpu.55 norun
 use std.gpu
@@ -1069,7 +1069,7 @@ with K-quant matrices only: `Decoder.step` then runs its own plan (the products 
 RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the options' scores, the post norms, GeGLU),
 and `Prefiller.run` the same options over a batch (no tree pass). `STEP_AHEAD` works on Metal for a model whose layers all have the plain attention below and one table of rotations. On Metal the attention is the plain model's, `attn_fmx` for a batch
 and `attn_two_h` or its split form for a step, where the options leave it plain scores: at most a scale of its own (`att_scale`),
-no cap and no window; else it is the generic one (`AIL_GPU_OPT_ATTN=0` keeps that for a step). Metal also joins small steps: the scaled add before a norm
+no cap and no window (`attn_decm` of std.gpu.50 from position 1,024 for a step); else it is the generic one (`AIL_GPU_OPT_ATTN=0` keeps that for a step). Metal also joins small steps: the scaled add before a norm
 and the RMSNorm (`add_norm_tok_f32`, the squares summed in its own order), and a batch's RoPE and cache write (`rope_kv_tok_f32`, the
 bits of std.gpu.30 and std.gpu.31); `AIL_GPU_OPT_JOIN=0` keeps them apart. `Prefiller.read_logits()` is the last token's logits after a run without `all`.
 The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR 1677)*
@@ -1110,8 +1110,11 @@ before the attention and the feed-forward and the final norm are LayerNorm (the 
 the attention's normed input) and the attention's and the feed-forward's outputs both join that input. A layer with
 `TokenLayer.gated` false has a plain feed-forward, `down(act(up))`: its `gu` holds the up rows only and `TokenCfg.act` is 0
 (SiLU), 1 (GELU in its tanh form), 2 (ReLU squared), 3 (GELU in its erf form) or 4 (ReLU) (`act_tok_f32`). A model with any of them is not `plain()` and runs
-as std.gpu.62's do. tests/cases/std_gpu_token_ln.ail checks the steps' logits against a double-precision reference and
-the batch's tokens against the steps'. *(ADR 1677)*
+as std.gpu.62's do. On Metal a step encodes a parallel block, or one whose o or down product has a bias, with
+`gpu.ENC_CONCURRENT`: the feed-forward's product beside q, k and v, its activation beside the RoPE and cache write, and the bias added
+to the residual beside a norm (`AIL_GPU_OPT_FLOW=0` for one job after another, 1 on the other devices too): the same numbers but for
+the order of those sums. tests/cases/std_gpu_token_ln.ail checks the steps' logits against a double-precision reference and
+the batch's tokens against the steps'. *(ADR 1677, ADR 1938)*
 
 **std.gpu.65** — *(experimental)* ALiBi. `TokenCfg.alibi` holds each query head's slope (empty for none): a head's score
 of the key at position `t` for the query at `p` gains `slope * (t - p)` after the scale and before the soft cap and the

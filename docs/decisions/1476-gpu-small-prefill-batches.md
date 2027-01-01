@@ -6,6 +6,7 @@
 - **Topic:** 13 — GPU
 - **Spec rules:** [std.gpu.55](../spec/std-gpu.md)
 - **Relates to:** [ADR 1468](1468-gpu-float-batched-product.md), [ADR 1456](1456-gpu-token-overhead.md)
+- **Amended by:** [ADR 1938](1938-gguf-on-metal-side-by-side.md)
 
 ## Context
 
