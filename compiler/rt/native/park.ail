@@ -317,6 +317,20 @@ fn park_futex(a int, v int)
         if ms < 0
             return
 
+## `park_futex` for a task that waits for the end of its own parallel loop (`par_wait`). The loop may be one that the
+## compiler split, where the program's text shows no wait, so the task keeps its thread: a task that took it
+## meanwhile could compute for long, or wait in a loop for this one, and a parked task goes on here only. The worker counts
+## as blocked, so queued tasks get another thread. It parks where others need the thread: tasks are parked on it, or the
+## pool can start no thread for a queued one.
+fn park_region(a int, v int)
+    w := park_here_as(true)
+    if w == 0 or park_has_parked(w) or park_starved(load64(global(TASKS)))
+        park_futex(a, v)
+        return
+    wait_enter()
+    park_keep_watching(a, v, -1)
+    wait_leave()
+
 ## Sleep while `*a == v` holding the thread, for `ms` milliseconds (negative: no limit);
 ## with `count` the worker counts as blocked meanwhile, so queued tasks get another.
 fn park_keep(a int, v int, ms int, count bool)
