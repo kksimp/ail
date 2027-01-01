@@ -41,5 +41,4 @@ its end.
 - The edge reaches 16 texels at most each way, small near the eye.
 - A penumbra pixel reads 25 texels to search and 100 for its edge; a lit one
   25 more than before. Not timed on a card yet.
-- The far square's casters are culled and recorded every frame though it is
-  drawn seldom.
+- Casters are culled out to the far square only in the frames that draw it.
