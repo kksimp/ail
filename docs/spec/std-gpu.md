@@ -1397,7 +1397,8 @@ through `subgroupSizeControl` where the device offers it; elsewhere its pipeline
 Vulkan on the CPU, runs at most 16 lanes whatever it reports, so it is one of those, unless `AIL_GPU_VK_SPLIT=1` (lavapipe
 only, for checks): SIMD-group operations then go through `threadgroup` memory and barriers, slowly. A kernel with
 barriers or SIMD-group operations runs whole threadgroups: a job's `n` must be a multiple of its `tg` (64 when `tg` is 0).
-`precise::divide` and `precise::sqrt` are correctly rounded in f32, as Metal promises. In a source with `#pragma METAL fp
+`precise::divide` and `precise::sqrt` are correctly rounded in f32, as Metal promises. A float converted to
+`half` is rounded to it, as on Metal. In a source with `#pragma METAL fp
 contract(off)` (the f32 profile) no multiply and add are fused, and on Vulkan f32 `/` and `sqrt` are also correctly
 rounded there (Metal promises that only for the `precise::` forms); elsewhere division and `sqrt` are within the ULPs
 Vulkan allows, and `fma` need not be fused (Vulkan does not promise it). `dev.msl()` is true where translated kernels run and `dev.msl_simd()` where those with SIMD-group
