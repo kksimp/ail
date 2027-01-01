@@ -45,6 +45,7 @@
 //     its own), 11 the activation of `ex_act` (experts.h), 12 hasb, 13 the rows from one expert to the next, 14 and 15 the
 //     first row of the gate and of the up matrix in an expert's. Pick `k`'s results go to `out[k * rows + r]`. Tiles go by row
 //     first (MF_ORDER 0). A tile of no picks ends at once.
+//   MX_CUT 1 (with MX_MOE): a tile that is not full multiplies only the rows of fragments that hold a pick
 //   MX_STORE 1 (with MX_SGL): the results go through threadgroup memory (`simdgroup_store`), for the SPIR-V translation
 //     (std.gpu.61), which has no `thread_elements`
 // The step's loops are unrolled in full: on the M2 at 64 64 32 hmma nopf the products of a Q8_0 layer take 18.5 ms instead of
@@ -107,6 +108,9 @@ using namespace metal;
 #ifndef MX_STORE
 #define MX_STORE 0
 #endif
+#ifndef MX_CUT
+#define MX_CUT 0
+#endif
 // `MX_G` 1: a GGUF format of 16 weights a thread a step; `MX_BLK` bytes a block of `MX_BLKN` weights
 #if MX_FMT == 0 || MX_FMT == 8
 #define MX_G 0
@@ -157,6 +161,9 @@ using namespace metal;
 #endif
 #if MX_MOE && (MX_FMT == 0 || MX_RES || MF_ORDER != 0)
 #error "MX_MOE takes a GGUF format, the plain or the gated epilogue, and tiles by row"
+#endif
+#if MX_CUT && !MX_MOE
+#error "MX_CUT is for the experts' tiles"
 #endif
 #define MX_WN (4 / MX_WM)
 #if MX_WM != 1 && MX_WM != 2 && MX_WM != 4
@@ -608,6 +615,13 @@ kernel void gemm_mx(
     // the SIMD group's first token and row in the tile; its fragments are 8 MX_WM and 8 MX_WN apart
     int tm = 8 * (int(sg) / MX_WN);
     int tn = 8 * (int(sg) % MX_WN);
+#if MX_CUT
+    // the rows of fragments that hold a pick: the SIMD groups' rows are interleaved, so each has about its share of them
+    int ni = (ntok - tm + 8 * MX_WM - 1) / (8 * MX_WM);
+#define MX_IN(i) if ((i) < ni)
+#else
+#define MX_IN(i)
+#endif
     simdgroup_float8x8 acc[MX_TM][MX_TN];
     for (int i = 0; i < MX_TM; i++)
         for (int j = 0; j < MX_TN; j++) acc[i][j] = simdgroup_float8x8(0.0f);
@@ -677,7 +691,7 @@ kernel void gemm_mx(
             MX_FM bm[MX_TN];
             simdgroup_barrier(mem_flags::mem_none);
             MX_UNROLL
-            for (int i = 0; i < MX_TM; i++) {
+            for (int i = 0; i < MX_TM; i++) MX_IN(i) {
 #if MX_CB
                 simdgroup_load(a[i], xb + MX_AT(tm + 8 * MX_WM * i, kk), 8);
 #elif MX_SGL
@@ -705,7 +719,7 @@ kernel void gemm_mx(
             simdgroup_barrier(mem_flags::mem_none);
             MX_UNROLL
             for (int i = 0; i < MX_TM; i++)
-                MX_UNROLL for (int j = 0; j < MX_TN; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+                MX_IN(i) MX_UNROLL for (int j = 0; j < MX_TN; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
         }
 #if MX_DB
         buf = 1 - buf;

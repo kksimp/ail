@@ -14,7 +14,7 @@ done
 # FMT FN BN BB LANE PB RPSN, then the tile: BM WM GLU OH XH
 run() {
     g++ -O1 -g -std=c++20 -pthread -Wno-attributes -fsanitize=address,undefined -fno-sanitize=alignment -DFMT=$1 -DFN=$2 -DBN=$3 -DBB=$4 -DLANE=$5 -DPB=$6 \
-        -DRPSN=$7 -DMX_FMT=$8 -DMX_MOE=$9 -DMX_BM=${10} -DMX_BN=64 -DMX_BK=32 -DMX_WM=${11} -DMX_GLU=${12} -DMX_OH=${13} -DMX_XH=${14} \
+        -DRPSN=$7 -DMX_FMT=$8 -DMX_MOE=$9 -DMX_CUT=$(($9 && ${11} == 2)) -DMX_BM=${10} -DMX_BN=64 -DMX_BK=32 -DMX_WM=${11} -DMX_GLU=${12} -DMX_OH=${13} -DMX_XH=${14} \
         -DMX_HMMA=${15} -I"$out" -Itools/gpu -o "$out/t$n" tools/gpu/test_experts.cpp
     "$out/t$n"
 }
@@ -38,13 +38,13 @@ done <<'LIST'
 f32 32 32 128 gkb_f32_lane_4 1 4
 f16 16 32 64 gkb_f16_lane_4 1 4
 bf16 17 32 64 gkb_bf16_lane_4 1 4
-q8_0 8 32 34 gk8_32_lane_8 1 8
+q8_0 8 32 34 gk8_32_lane_2 1 2
 q4_0 40 32 18 gkb_q4_0_lane_4 1 4
 q4_1 41 32 20 gkb_q4_1_lane_4 1 4
 q5_0 50 32 22 gkb_q5_0_lane_4 1 4
 q5_1 51 32 24 gkb_q5_1_lane_4 1 4
 mxfp4 48 32 17 gkb_mxfp4_lane_4 1 4
-q6_k 6 256 210 gk6bs_lane_8 8 8
+q6_k 6 256 210 gk6bs_lane_2 8 2
 q5_k 5 256 176 gkb_q5_k_lane_4 8 4
 q4_k 4 256 144 gk4qs32_lane_8 4 8
 q3_k 3 256 110 gkb_q3_k_lane_4 8 4

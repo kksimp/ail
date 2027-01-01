@@ -60,6 +60,13 @@ fn best_ms(dev gpu.Device, jobs List[gpu.Job]) float ! gpu.GpuError
         best = best.min((time.mono_ns() - t0).to_float() / 1000000.0)
     best
 
+## A layer's time among 24 in one command buffer: without the buffer's own cost, which a model pays once.
+fn layers_ms(dev gpu.Device, jobs List[gpu.Job]) float ! gpu.GpuError
+    mut all := List[gpu.Job]()
+    for _l in 0..24
+        all.extend(jobs)
+    best_ms(dev, all)? / 24.0
+
 fn main() ! gpu.GpuError
     a := [v.to_int() else 0 for v in env.args()]
     if a.len() != 6
@@ -96,7 +103,7 @@ fn main() ! gpu.GpuError
     mut line := "  plain:"
     for i in 0..3
         line = "{line} {names[i]} {best_ms(dev, [slow[i]])?:.3}"
-    print("{line}, all {best_ms(dev, slow)?:.3} ms")
+    print("{line}, all {best_ms(dev, slow)?:.3} ms, in a run of 24 {layers_ms(dev, slow)?:.3} ms each")
     first := ks.pick_job(e, lg, lg, false, ids, wt, ntok)
     fast := if bm
         == 0 then [
@@ -108,6 +115,6 @@ fn main() ! gpu.GpuError
     line = "  new:"
     for i in 0..fast.len()
         line = "{line} {fnames[i]} {best_ms(dev, [fast[i]])?:.3}"
-    print("{line}, all {best_ms(dev, fast)?:.3} ms")
+    print("{line}, all {best_ms(dev, fast)?:.3} ms, in a run of 24 {layers_ms(dev, fast)?:.3} ms each")
     d := worst(out.read_f32(ntok * dim), want.read_f32(ntok * dim))
     print("  largest difference {d:.5} of the root mean square{if d < 0.05 then "" else " DIFFERS"}")

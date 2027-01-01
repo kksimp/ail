@@ -188,11 +188,11 @@ static void feed(int n, int used, int ntok, int dim, int ffn, bool inter, int ac
     }
 #if MX_MOE
     // a batch: the picks by expert, then the products a tile of one expert's picks at a time
-    std::vector<int> cnt(n, -1), ord(npick, -1);
+    std::vector<int> cnt(n * 33, -1), ord(npick, -1);
     int ntile = (npick + n * (MX_BM - 1)) / MX_BM, bm = MX_BM;
     std::vector<int> tl(size_t(3) * ntile, -1);
-    for (int e = 0; e < n; e++) experts_count(ids.data(), cnt.data(), npick, uint(e));
-    for (int e = 0; e <= n; e++) experts_tiles(ids.data(), cnt.data(), ord.data(), tl.data(), n, npick, bm, ntile, uint(e));
+    run_groups(n, [&](uint tg, uint, uint, uint lane) { experts_count(ids.data(), cnt.data(), n, npick, tg, lane); }, 32);
+    run_groups(n + 1, [&](uint tg, uint, uint, uint lane) { experts_tiles(ids.data(), cnt.data(), ord.data(), tl.data(), n, npick, bm, ntile, tg, lane); }, 32);
     std::vector<int> seen(npick, 0);
     for (int k = 0; k < ntile; k++)
         for (int q = 0; q < tl[3 * k + 2]; q++) {

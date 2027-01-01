@@ -62,21 +62,26 @@ kernel void experts_pick_g(
     for (int s = int(lid); s < used; s += 64) wt[int(gid) * used + s] = w[s] * k;
 }
 
-// How many of the `npick` picks are each expert's: one thread an expert.
+// How many of the `npick` picks are each expert's (`cnt`, `n` numbers), and after them how many each lane found (32 an expert).
+// A SIMD group of 32 an expert, each lane a run of the picks.
 kernel void experts_count(
     device const int *ids [[buffer(0)]],
     device int *cnt [[buffer(1)]],
-    constant int &npick [[buffer(2)]],
-    uint e [[thread_position_in_grid]])
+    constant int &n [[buffer(2)]],
+    constant int &npick [[buffer(3)]],
+    uint e [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
 {
-    int c = 0;
-    for (int i = 0; i < npick; i++) c += ids[i] == int(e) ? 1 : 0;
-    cnt[e] = c;
+    int run = (npick + 31) / 32, c = 0;
+    for (int i = int(lane) * run; i < npick && i < (int(lane) + 1) * run; i++) c += ids[i] == int(e) ? 1 : 0;
+    cnt[n + int(e) * 32 + int(lane)] = c;
+    int all = simd_sum(c);
+    if (lane == 0u) cnt[e] = all;
 }
 
 // The picks in the order of their experts (`ord`) and the tiles of `gemm_mx` over them (`tl`, three numbers a tile: the expert,
 // its first place in `ord` and the picks, at most `bm`; a tile holds picks of one expert only). Of the `ntile` tiles those past
-// the last have no picks. One thread an expert and one for the empty tiles.
+// the last have no picks. A SIMD group of 32 an expert, its lanes the runs of `experts_count`, and one for the empty tiles.
 kernel void experts_tiles(
     device const int *ids [[buffer(0)]],
     device const int *cnt [[buffer(1)]],
@@ -86,31 +91,32 @@ kernel void experts_tiles(
     constant int &npick [[buffer(5)]],
     constant int &bm [[buffer(6)]],
     constant int &ntile [[buffer(7)]],
-    uint i [[thread_position_in_grid]])
+    uint g [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_simdgroup]])
 {
-    int e = int(i);
-    int at = 0, t = 0;
-    for (int j = 0; j < e; j++) {
+    int e = int(g), lane = int(lid), at = 0, t = 0;
+    for (int j = lane; j < e; j += 32) {
         at += cnt[j];
         t += (cnt[j] + bm - 1) / bm;
     }
+    at = simd_sum(at);
+    t = simd_sum(t);
     if (e == n) {
-        for (; t < ntile; t++) {
-            tl[3 * t] = 0;
-            tl[3 * t + 1] = 0;
-            tl[3 * t + 2] = 0;
+        for (int k = t + lane; k < ntile; k += 32) {
+            tl[3 * k] = 0;
+            tl[3 * k + 1] = 0;
+            tl[3 * k + 2] = 0;
         }
         return;
     }
-    int c = cnt[e], k = at;
-    if (c == 0) return;
-    for (int q = 0; q < npick; q++)
+    int c = cnt[e], run = (npick + 31) / 32, k = at;
+    for (int l = 0; l < lane; l++) k += cnt[n + e * 32 + l];
+    for (int q = lane * run; q < npick && q < (lane + 1) * run; q++)
         if (ids[q] == e) ord[k++] = q;
-    for (int q = 0; q < c; q += bm) {
-        tl[3 * t] = e;
-        tl[3 * t + 1] = at + q;
-        tl[3 * t + 2] = c - q < bm ? c - q : bm;
-        t++;
+    for (int q = lane; q * bm < c; q += 32) {
+        tl[3 * (t + q)] = e;
+        tl[3 * (t + q) + 1] = at + q * bm;
+        tl[3 * (t + q) + 2] = c - q * bm < bm ? c - q * bm : bm;
     }
 }
 

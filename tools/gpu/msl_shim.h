@@ -96,6 +96,7 @@ static float lanes[8][32];
     sgbar[my_sg]->arrive_and_wait();
     return s;
 }
+[[maybe_unused]] static int simd_sum(int v) { return int(simd_sum(float(v))); } // below 2^24
 [[maybe_unused]] static float dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 static int coord_m() { int l = my_lane, q = l / 4; return (q & 4) + (l / 2) % 4; }
 static int coord_n() { int l = my_lane, q = l / 4; return (q & 2) * 2 + (l % 2) * 2; }
