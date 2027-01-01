@@ -147,6 +147,7 @@ Seeds keep their dated tags (`seed-YYYY.MM.DD[a-z]`) and are not releases.
 - The 3D, audio, widget and media modules are young. VP9 profiles 1-3 are not included.
 - A window with a 3-D view that is resized quickly can lose its picture: for a moment on macOS and Linux, and on Windows until the program makes a new one. The repair is ready and comes with the next version.
 - On a busy Windows machine a windowed app may not open: its window host can end at the start when the first picture comes too early (3 of 80 starts under Wine, not seen on Windows itself). Start it again; the repair comes with the next version.
+- On Windows `ail check`, `ail run`, `ail test` and `ail build` with no argument print the usage text in place of using the package in the current folder. Write `ail test .`. The repair comes with the next version.
 - On Windows a `net.connect` to the same machine failed once, in over 350,000, with kind `Other` and no cause we could find ([#3696](https://github.com/kksimp/ail/issues/3696)).
 - No editor extension is on a marketplace yet.
 - Agent benchmark: no new run was made for 0.3. On unseen tasks agents needed more tries in AIL than in C in both 0.2.0 runs; see [docs/agent-benchmark.md](docs/agent-benchmark.md).
