@@ -1,0 +1,101 @@
+# An index is evaluated before the place it is in is reached (own.val.1): in `c.a.xs[reset(c)]` the element is one of the
+# list `reset` left. Expected output: a Python twin that evaluates the index, then reads the place.
+
+struct P
+    a int
+    l List[int]
+
+struct A
+    xs List[int]
+    rows List[List[int]]
+    m Map[str, List[int]]
+    ps List[P]
+    n int
+
+struct C
+    a A
+
+fn of(k int) A
+    A(
+        xs: [k, k + 1, k + 2],
+        rows: [[k, k], [k + 5, k + 6]],
+        m: {"a": [k]},
+        ps: [P(a: k, l: [k])],
+        n: k,
+    )
+
+fn A.fill(mut self) int
+    self.xs = [40, 41, 42]
+    self.rows = [[40, 40], [45, 46]]
+    self.m = {"a": [40]}
+    self.ps = [P(a: 40, l: [40])]
+    self.n += 1
+    0
+
+fn reset(c ref C) int
+    c.a = of(40)
+    0
+
+fn fill(c ref C) int
+    c.a.fill()
+
+fn key(c ref C) str
+    c.a = of(40)
+    "a"
+
+fn main()
+    print("a variable")
+    mut a := of(1)
+    print("{a.xs[a.fill()]} {a.n}")
+    a = of(1)
+    a.rows[1][a.fill()] = 9
+    print("{a.rows} {a.n}")
+    a = of(1)
+    a.rows[a.fill()][a.fill()] += 1
+    print("{a.rows} {a.n}")
+    a = of(1)
+    a.ps[a.fill()].l[a.fill()] = 9
+    a.m["a"][a.fill()] += 2
+    print("{a.ps} {a.m} {a.n}")
+    a = of(1)
+    a.rows[a.fill()].push(a.fill())
+    print("{a.rows} {a.n}")
+    print("a shared object")
+    c := ref C(a: of(1))
+    print(c.a.xs[reset(c)])
+    c.a = of(1)
+    print(c.a.xs[fill(c)])
+    c.a = of(1)
+    print("{c.a.xs[reset(c)..2]} {c.a.ps[0].a}")
+    c.a = of(1)
+    print("{c.a.ps[reset(c)].a} {c.a.m[key(c)]}")
+    c.a = of(1)
+    c.a.xs[reset(c)] = 9
+    print(c.a.xs)
+    c.a = of(1)
+    c.a.xs[reset(c)] += 9
+    print(c.a.xs)
+    c.a = of(1)
+    c.a.rows[1][fill(c)] = 9
+    c.a.rows[fill(c)][1] += 9
+    print("{c.a.rows} {c.a.n}")
+    c.a = of(1)
+    c.a.ps[fill(c)].l[reset(c)] = 9
+    print(c.a.ps)
+    c.a = of(1)
+    c.a.m[key(c)].push(3)
+    print(c.a.m)
+    c.a = of(1)
+    c.a.rows[reset(c)].push(3)
+    print(c.a.rows)
+    c.a = of(1)
+    print(c.a.rows[reset(c)].len() + c.a.rows[reset(c)].sum())
+    c.a = of(1)
+    for x in c.a.rows[reset(c)]
+        print(x)
+
+    print("the list before the index of `get`")
+    c.a = of(1)
+    print(c.a.xs.get(reset(c)) else 0)
+    a = of(1)
+    print(a.xs.get(a.fill()) else 0)

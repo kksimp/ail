@@ -152,6 +152,8 @@ pub struct Chains
     gi List[int] = []
     gf List[float] = []
     carry float = 0.0
+    ## The time since a call of `step` last took a step.
+    waited float = 0.0
 
 ## No garments.
 pub fn chains() Chains
@@ -324,17 +326,18 @@ pub fn Chains.set(mut self, id int, roots List[float], rest List[float], bodies 
     jump := self.gf[id * GF + F_JUMP]
     mut far := false
     for k in 0..(count * 3).min(roots.len())
-        self.roots_was[root + k] = self.roots[root + k]
-        self.roots[root + k] = roots[k]
-        if not ((roots[k] - self.roots_was[root + k]).abs() <= jump)
+        # `roots_was` stays where the last step left it: with more frames than steps, the
+        # next step takes the way of all the frames since.
+        if not ((roots[k] - self.roots[root + k]).abs() <= jump)
             far = true
+        self.roots[root + k] = roots[k]
     for k in 0..(count * points * 3).min(rest.len())
-        self.rest_was[at + k] = self.rest[at + k]
         self.rest[at + k] = rest[k]
     held := (bodies.len() / 8).min(self.gi[b + G_BODIES])
     same := held == self.gi[b + G_HELD]
     for k in 0..held * 8
-        self.bodies_was[body + k] = if same then self.bodies[body + k] else bodies[k]
+        if not same
+            self.bodies_was[body + k] = bodies[k]
         self.bodies[body + k] = bodies[k]
     self.gi[b + G_HELD] = held
     if far
@@ -383,6 +386,10 @@ pub fn Chains.step(mut self, dt float, air Air)
         self.carry = 0.0
     else
         self.carry -= steps.to_float() * STEP
+    self.waited += dt
+    way := self.waited
+    if steps > 0
+        self.waited = 0.0
     for id in 0..self.len()
         b := id * GI
         if self.gi[b + G_STATE] != LIVE or self.gi[b + G_EFFORT] == ASLEEP
@@ -402,7 +409,7 @@ pub fn Chains.step(mut self, dt float, air Air)
                     id,
                     (k + 1).to_float() / steps.to_float(),
                     1.0 / steps.to_float(),
-                    dt,
+                    way,
                     STEP,
                     self.gf[f + F_KEEP],
                     self.gf[f + F_HOLD],
@@ -412,21 +419,20 @@ pub fn Chains.step(mut self, dt float, air Air)
         if not self.sound(id)
             # A number that is no number: start again at rest (std.chains.9).
             self.settle(id)
-    # The frame is spent: the next `set` starts from here.
-    if steps > 0
-        for id in 0..self.len()
-            b := id * GI
-            if self.gi[b + G_STATE] != LIVE
-                continue
-            at := self.gi[b + G_FIRST] * 3
-            root := self.gi[b + G_ROOT] * 3
-            body := self.gi[b + G_BODY] * 8
-            for k in 0..self.gi[b + G_CHAINS] * self.gi[b + G_POINTS] * 3
-                self.rest_was[at + k] = self.rest[at + k]
-            for k in 0..self.gi[b + G_CHAINS] * 3
-                self.roots_was[root + k] = self.roots[root + k]
-            for k in 0..self.gi[b + G_HELD] * 8
-                self.bodies_was[body + k] = self.bodies[body + k]
+    # The frame is spent: the next step starts from here.
+    for id in 0..self.len()
+        b := id * GI
+        if self.gi[b + G_STATE] != LIVE or (steps == 0 and self.gi[b + G_EFFORT] == FULL)
+            continue
+        at := self.gi[b + G_FIRST] * 3
+        root := self.gi[b + G_ROOT] * 3
+        body := self.gi[b + G_BODY] * 8
+        for k in 0..self.gi[b + G_CHAINS] * self.gi[b + G_POINTS] * 3
+            self.rest_was[at + k] = self.rest[at + k]
+        for k in 0..self.gi[b + G_CHAINS] * 3
+            self.roots_was[root + k] = self.roots[root + k]
+        for k in 0..self.gi[b + G_HELD] * 8
+            self.bodies_was[body + k] = self.bodies[body + k]
 
 ## Whether every point of garment `id` is a number.
 fn Chains.sound(self, id int) bool

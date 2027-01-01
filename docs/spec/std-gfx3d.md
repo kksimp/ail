@@ -38,8 +38,9 @@ side per edge. *(ADR 1692)*
 
 **std.gfx3d.6** — `Renderer.pick(scene, x, y, w, h)` is the number in
 `scene.items` of the nearest instance under pixel position `x`, `y` of a `w` by
-`h` view, or `none`. Triangles reaching behind the camera are ignored.
-*(ADR 1692)*
+`h` view, or `none`. A triangle that reaches behind the camera, such as the
+floor the camera stands on, counts where it lies in front of the near plane,
+as it is drawn. *(ADR 1692)*
 
 **std.gfx3d.7** — `use std.gfx3d.render`: `open()` draws on the GPU where there
 is a backend and on the CPU elsewhere (`AIL_3D=software` forces the CPU),
@@ -138,10 +139,11 @@ light is: a light stronger than 1 counts as 1 here. *(ADR 1692)*
 the `Model` in a Wavefront OBJ file: one `Part` (`name`, `mesh`, `color`,
 `alpha`) per material used, with `Kd` and `d` of the MTL text, plain grey
 without one. Faces may have any number of corners (split as a fan, so they
-should be convex) and negative numbers; a face without normals is flat.
+should be convex) and negative numbers; a face without normals is flat, also
+where its first three corners lie on a line.
 `vt` places each corner on the texture, and
-`map_Kd` names the picture's file in `Part.texture_file`, which the program
-reads. Groups are ignored. A malformed line fails with
+`map_Kd` names the picture's file, after any options, in `Part.texture_file`,
+which the program reads. The names of materials and files may hold spaces. Groups are ignored. A malformed line fails with
 `ModelError` naming it. *(ADR 1692)*
 
 **std.gfx3d.16** — `model.glb(data)` is the `Model` in a binary glTF 2.0 file:
@@ -149,7 +151,8 @@ a part per primitive of the scene's meshes, with each node's transform applied,
 the material's base color (given in sRGB), and its alpha when `alphaMode` is
 `BLEND`. A primitive without normals is flat. A base color texture stored in
 the file as PNG or JPEG is decoded into `Model.pictures`, and `Part.picture` is
-its number there; one kept in another file is named in `Part.texture_file`.
+its number there; one kept in another file is named in `Part.texture_file`
+(`%20` in its address is a space).
 A stored `normalTexture` and `metallicRoughnessTexture` are read the same way
 into `Part.normals` and `Part.roughness`, when they use the texture coordinates
 of the material's first picture; their factors and scales are not applied.
@@ -411,8 +414,8 @@ its body and the functions it calls, which may use `float` and `bool`
 arithmetic and comparisons, structs, locals, `if`, `for` between constants,
 `return`, constants and the methods `abs`, `floor`, `ceil`, `sqrt`, `sin`,
 `cos`, `tan`, `atan2`, `exp`, `ln`, `log2`, `pow`, `min` and `max`. Anything
-else, a function that calls itself, or more than 4096 operations is a compile
-error at its line. `add_shader` asks the GPU's driver for nothing: the first
+else, such as a `mut` parameter or `mut self`, a function that calls itself, or
+more than 4096 operations is a compile error at its line. `add_shader` asks the GPU's driver for nothing: the first
 `prepare` (std.gfx3d.63) or frame after it compiles all shaders added so far
 at once, and says there if the driver refuses one. A handle no shader has, or an item with `layers`, is drawn
 without one. The GPUs' pictures agree with the CPU's closely but not to the

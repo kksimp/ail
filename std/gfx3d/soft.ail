@@ -3461,9 +3461,11 @@ fn clip_of(m List[float], p gfx3d.Vec3)(float, float, float, float)
     (m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12], m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13], m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14], m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15])
 
 ## The number in `scene.items` of the nearest instance under the pixel
-## position `x`, `y` of a `w` by `h` view, or `none` (std.gfx3d.6). Triangles
-## that reach behind the camera are ignored.
+## position `x`, `y` of a `w` by `h` view, or `none` (std.gfx3d.6). A triangle
+## that reaches behind the camera counts where it lies in front of it.
 pub fn pick(meshes List[gfx3d.Mesh], scene gfx3d.Scene, x float, y float, w int, h int) int?
+    px := x / w.to_float() * 2.0 - 1.0
+    py := 1.0 - y / h.to_float() * 2.0
     mut best := 1.0
     mut hit := -1
     for n in 0..scene.items.len()
@@ -3472,27 +3474,38 @@ pub fn pick(meshes List[gfx3d.Mesh], scene gfx3d.Scene, x float, y float, w int,
             continue
         mesh, model := blown(scene, item, meshes[item.mesh].posed(item.joints()))
         mvp := scene.camera.view_proj.mul(model)
-        nm := item.normal_matrix()
+        # How far each corner is right of and above the line of sight, in clip space: the line meets the triangle
+        # where a mix of the three has neither, with no division by a corner's `w` (it may be behind the camera).
+        mut at := List[float]()
+        for i in 0..mesh.vertex_count()
+            cx, cy, cz, cw := clip_of(mvp.m, gfx3d.v3(
+                mesh.positions[i * 3],
+                mesh.positions[i * 3 + 1],
+                mesh.positions[i * 3 + 2],
+            ))
+            at.push(cx - px * cw)
+            at.push(cy - py * cw)
+            at.push(cz)
+            at.push(cw)
         for t in 0..mesh.indices.len() / 3
-            ca := corner(mvp, nm, mvp, mvp, mesh, mesh.indices[t * 3])
-            cb := corner(mvp, nm, mvp, mvp, mesh, mesh.indices[t * 3 + 1])
-            cc := corner(mvp, nm, mvp, mvp, mesh, mesh.indices[t * 3 + 2])
-            if ca.z < 0.0 or cb.z < 0.0 or cc.z < 0.0
+            a := mesh.indices[t * 3] * 4
+            b := mesh.indices[t * 3 + 1] * 4
+            c := mesh.indices[t * 3 + 2] * 4
+            wa := at[b] * at[c + 1] - at[b + 1] * at[c]
+            wb := at[c] * at[a + 1] - at[c + 1] * at[a]
+            wc := at[a] * at[b + 1] - at[a + 1] * at[b]
+            one_way := wa >= 0.0 and wb >= 0.0 and wc >= 0.0
+            other_way := wa <= 0.0 and wb <= 0.0 and wc <= 0.0
+            sum := wa + wb + wc
+            if sum == 0.0 or not (one_way or other_way)
                 continue
-            a := on_screen(ca, w, h)
-            b := on_screen(cb, w, h)
-            c := on_screen(cc, w, h)
-            area := edge(a, b, c.x, c.y)
-            if area == 0.0
+            deep := (wa * at[a + 2] + wb * at[b + 2] + wc * at[c + 2]) / sum
+            away := (wa * at[a + 3] + wb * at[b + 3] + wc * at[c + 3]) / sum
+            # Nearer than the near plane, where nothing is drawn.
+            if deep < 0.0 or away <= 0.0
                 continue
-            wa := edge(b, c, x, y) / area
-            wb := edge(c, a, x, y) / area
-            wc := edge(a, b, x, y) / area
-            if wa < 0.0 or wb < 0.0 or wc < 0.0
-                continue
-            z := wa * a.z + wb * b.z + wc * c.z
-            if z < best
-                best = z
+            if deep / away < best
+                best = deep / away
                 hit = n
     if hit < 0
         return none

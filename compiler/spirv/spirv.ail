@@ -44,7 +44,7 @@ struct Em
     locals Map[str, int]
     ## buffer name -> (variable id, binding)
     bufs Map[str, int]
-    ## scalar or `NAME_len` name -> its loaded value
+    ## scalar or `NAME.len()` name -> its loaded value
     scalars Map[str, int]
     ## the loop merge and continue labels of the enclosing loops
     merges List[int]
@@ -52,6 +52,8 @@ struct Em
     glsl int
     gid int
     idx int
+    ## What the constants of the arguments are called (`msl.constants`).
+    syms Map[str, str]
 
 fn Em.reject(mut self, why str) Val
     if self.why.is_empty()
@@ -233,7 +235,7 @@ fn Em.expr(mut self, e ast.Expr) Val
         Method(recv, name, _, args) => self.method_expr(recv, name, args)
         Member(recv, field, _) =>
             match recv
-                Name(p, _) => self.name_expr("{p}_{field}")
+                Name(p, _) => self.name_expr(self.syms.get("{p}.{field}") else "{p}_{field}")
                 _ => self.reject("a field of something that is not a struct argument")
         _ => self.reject("an expression the SPIR-V subset does not have")
 
@@ -409,7 +411,7 @@ fn Em.bytes_method(mut self, bn str, name str, args List[ast.Arg]) Val
 fn Em.method_expr(mut self, recv ast.Expr, name str, args List[ast.Arg]) Val
     rn := name_of(recv)
     if name == "len" and args.is_empty()
-        if s := self.scalars.get("{rn}_len")
+        if s := self.scalars.get("{rn}.len()")
             return Val(id: s, ty: "int")
         return self.reject("`len` of something that is not a list argument")
     if rn != "" and (self.env.get(rn) else "") == "bytes" and not self.locals.contains(rn)
@@ -513,7 +515,7 @@ fn Em.stmt(mut self, s ast.Stmt)
             self.env[name] = v.ty
             self.locals[name] = p
         Assign(target, op, value, _) => self.assign(target, op, value)
-        While(cond, body, _) => self.loop_stmt(cond, body, "", none, none)
+        While(cond, body, _) => self.loop_stmt(cond, body, none, 0, false)
         For(is_par, var, _, _, iter, body, _) =>
             if is_par
                 self.reject("a `par for` inside the kernel")
@@ -586,8 +588,9 @@ fn Em.assign(mut self, target ast.Expr, op ast.BinOp?, value ast.Expr)
 fn Em.combine(mut self, op ast.BinOp, target ast.Expr, value ast.Expr) Val
     self.binary_expr(op, target, value)
 
-## A loop: `cond` tested before each pass, `body`, and for a counted loop the step of `var`.
-fn Em.loop_stmt(mut self, cond ast.Expr, body List[ast.Stmt], var str, cell int?, step bool?)
+## A loop: `cond` tested before each pass, and `body`; or a counted loop, whose variable `cell` holds and goes up to
+## the value `end`, or through it if `inclusive`.
+fn Em.loop_stmt(mut self, cond ast.Expr, body List[ast.Stmt], cell int?, end int, inclusive bool)
     header := self.id()
     test := self.id()
     inner := self.id()
@@ -598,7 +601,11 @@ fn Em.loop_stmt(mut self, cond ast.Expr, body List[ast.Stmt], var str, cell int?
     put(mut self.code, 246, [merge, cont, 0])
     self.branch(test)
     self.label(test)
-    c := self.expr(cond)
+    c := if p := cell
+        here := self.load(self.ty("i64"), p)
+        Val(id: self.r(if inclusive then 179 else 177, self.ty("bool"), [here, end]), ty: "bool")
+    else
+        self.expr(cond)
     if c.ty != "bool"
         self.reject("a loop condition that is not a `bool`")
         return
@@ -617,10 +624,11 @@ fn Em.loop_stmt(mut self, cond ast.Expr, body List[ast.Stmt], var str, cell int?
     self.branch(header)
     self.label(merge)
 
-## `for var in lo..hi` (or `..=`): `hi` is read before each pass, as the MSL `for` does.
+## `for var in lo..hi` (or `..=`): `hi` is read once, before the first pass.
 fn Em.for_range(mut self, var str, lo ast.Expr, hi ast.Expr, inclusive bool, body List[ast.Stmt])
     l := self.expr(lo)
-    if l.ty != "int"
+    h := self.expr(hi)
+    if l.ty != "int" or h.ty != "int"
         self.reject("a range that is not of integers")
         return
     ti := self.ty("i64")
@@ -630,14 +638,7 @@ fn Em.for_range(mut self, var str, lo ast.Expr, hi ast.Expr, inclusive bool, bod
     saved_env := self.env
     self.locals[var] = p
     self.env[var] = "int"
-    pos := ast.expr_start(hi)
-    cond := ast.Expr.Binary(
-        op: if inclusive then ast.BinOp.Le else ast.BinOp.Lt,
-        lhs: ast.Expr.Name(name: var, pos: pos),
-        rhs: hi,
-        pos: pos,
-    )
-    self.loop_stmt(cond, body, var, p, true)
+    self.loop_stmt(hi, body, p, h.id, inclusive)
     self.locals = saved
     self.env = saved_env
 
@@ -690,6 +691,7 @@ fn new_em(var str, env Map[str, str], params List[msl.KParam]) Em
         glsl: 0,
         gid: 0,
         idx: 0,
+        syms: Map[str, str](),
     )
 
 ## The storage buffer `name` at `binding`, of elements of type `elem` (`stride` bytes), read-only unless `writes`.
@@ -712,7 +714,12 @@ fn Em.buffer(mut self, name str, binding int, elem int, stride int, writes bool)
 
 ## The kernel's environment as `msl.kernel_decls` builds it: each parameter's type, a struct's scalar fields as
 ## `p_field`, and `_out` the result list.
-fn kernel_env(f ast.FnDecl, var str, decls Map[str, Map[str, str]]) Map[str, str]
+fn kernel_env(
+    f ast.FnDecl,
+    var str,
+    decls Map[str, Map[str, str]],
+    syms Map[str, str],
+) Map[str, str]
     mut env := Map[str, str]()
     for p in f.params
         t := msl.type_name(p.ty)
@@ -721,7 +728,7 @@ fn kernel_env(f ast.FnDecl, var str, decls Map[str, Map[str, str]]) Map[str, str
         if fields := decls.get(t)
             env[p.name] = "struct:{t}"
             for k in fields.keys()
-                env["{p.name}_{k}"] = fields[k]
+                env[syms["{p.name}.{k}"]] = fields[k]
         else
             env[p.name] = t
     if ret := f.ret
@@ -741,7 +748,9 @@ pub fn kernel_words(
     body := f.body else return (List[int](), "the function has no body")
     if body.is_empty()
         return (List[int](), "the function has no body")
-    mut em := new_em(var, kernel_env(f, var, decls), k.params)
+    syms := msl.constants(f, decls)
+    mut em := new_em(var, kernel_env(f, var, decls, syms), k.params)
+    em.syms = syms
     em.glsl = em.id()
     tv3 := em.ty("v3u32")
     em.gid = em.id()
@@ -786,7 +795,7 @@ pub fn kernel_words(
     for i in 0..words.len()
         p := words[i]
         w := em.load(ti, em.elem_ptr("#args", ti, em.ci64(i)))
-        name := if p.kind == "len" then "{p.name}_len" else p.name
+        name := if p.kind == "len" then "{p.name}.len()" else p.name
         if kind_of(p.ty) == "float"
             em.scalars[name] = em.r(124, em.ty("f32"), [em.r(113, tu, [w])])
         else

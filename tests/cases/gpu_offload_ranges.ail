@@ -1,0 +1,67 @@
+## `--accel` (std.gpu.6): the ends of a range are read once, a constant of the kernel (a field, a length) never takes
+## the name of a parameter or a local, and a counter keeps its value past a `continue`. The expected sums are a
+## Python twin's; the same with or without a GPU.
+struct M
+    rows int
+    k int
+
+fn shrinking(ks List[int], r int) int
+    mut n := 60
+    mut s := 0
+    for i in 0..n
+        n -= 1
+        s += ks[i] + r % 7
+    s * 10 + n
+
+fn fields(m M, m_rows int, r int) int
+    mut s := 0
+    for i in 0..40
+        m_k := i + r % 3
+        s += m.rows * 1000 + m_rows + m_k * m.k
+    s
+
+fn lengths(ks List[int], ks_len int, r int) int
+    mut s := 0
+    for i in 0..40
+        if i % 2 == r % 2
+            s += ks_len * 1000 + ks.len()
+    s
+
+fn skipping(ks List[int], r int) int
+    mut p := 0
+    mut s := 0
+    for i in 0..48
+        if (i + r) % 3 == 0
+            continue
+        s += ks[p] * (i + 1)
+        p += 1
+    s
+
+fn inner(ks List[int], r int) int
+    mut p := 0
+    mut s := 0
+    for i in 0..48
+        for j in 0..3
+            if j > (i + r) % 3
+                break
+            p += 1
+        s += ks[p % 64] * (i + 1)
+    s
+
+fn mixed(xs List[int]) int
+    mut h := 7
+    for x in xs
+        h = (h * 31 + x) % 1000003
+    h
+
+fn main()
+    ks := [(i * 7) % 41 for i in 0..64]
+    m := M(rows: 3, k: 2)
+    n := 20000
+    a := [shrinking(ks, r) par for r in 0..n]
+    b := [fields(m, 5, r) par for r in 0..n]
+    c := [lengths(ks, 9, r) par for r in 0..n]
+    d := [skipping(ks, r) par for r in 0..n]
+    e := [inner(ks, r) par for r in 0..n]
+    for xs in [a, b, c, d, e]
+        print("{xs[0]} {xs[1]} {xs[2]} {mixed(xs)}")

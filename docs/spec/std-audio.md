@@ -129,8 +129,9 @@ intensity stereo, noise substitution (a fixed generator, so the noise is not
 FFmpeg's but has its band energy), pulse data and TNS. HE-AAC (SBR, PS), LTP,
 main and SSR profiles and more than two channels are an `AudioError`. In an
 M4A the first edit of the edit list skips its start (the encoder's priming)
-and keeps its duration; without an edit list an `iTunSMPB` tag does; ADTS
-keeps every sample. `use std.media.mp4`: `read(b bytes) Movie ! ReadError`
+and keeps its duration, to the sample where that is the end of the track (the
+edit list often counts whole milliseconds); without an edit list an `iTunSMPB`
+tag does; ADTS keeps every sample. `use std.media.mp4`: `read(b bytes) Movie ! ReadError`
 lists a file's tracks: handler, sample entry, timescales, audio rate and
 channels, the esds object type and decoder configuration (or the avcC box),
 every sample's offset and size, and the first edit; fragmented files are a
