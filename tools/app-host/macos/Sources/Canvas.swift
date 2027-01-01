@@ -369,6 +369,7 @@ final class CanvasView: NSView {
         if !marked.isEmpty { inputContext?.discardMarkedText(); setComposing("", at: 0) }
         typed = ""
         Edge.lastEvent = e
+        Hold.take() // std.app.58: a press takes the pointer again
         // A drag moves the window only once the app asks (std.app.25).
         if Edge.applied { window?.isMovable = false }
         press(e, "left")
@@ -389,7 +390,30 @@ final class CanvasView: NSView {
     override func rightMouseDragged(with e: NSEvent) { dragged(e) }
     override func otherMouseDragged(with e: NSEvent) { dragged(e) }
 
+    // std.app.58: movement of a held pointer, added up and sent at most once per 16 ms.
+    private var movedX: CGFloat = 0
+    private var movedY: CGFloat = 0
+    private var movedWaits = false
+
+    private func held(_ e: NSEvent) {
+        movedX += e.deltaX
+        movedY += e.deltaY
+        if movedWaits { return }
+        movedWaits = true
+        let wait = max(0, 0.016 - Date().timeIntervalSince(lastMove))
+        let p = convert(e.locationInWindow, from: nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self = self else { return }
+            self.movedWaits = false
+            self.lastMove = Date()
+            Outbox.shared.send("move", ["id": self.canvasId, "x": p.x, "y": p.y, "dx": self.movedX, "dy": self.movedY])
+            self.movedX = 0
+            self.movedY = 0
+        }
+    }
+
     private func dragged(_ e: NSEvent) {
+        if Hold.held { held(e); return }
         guard Date().timeIntervalSince(lastMove) >= 0.016 else { return }
         lastMove = Date()
         let p = convert(e.locationInWindow, from: nil)
@@ -421,6 +445,7 @@ final class CanvasView: NSView {
     }
 
     override func mouseMoved(with e: NSEvent) {
+        if Hold.held { held(e); return }
         if !cursors.isEmpty { cursorAt(convert(e.locationInWindow, from: nil)).set() }
         guard Hover.enabled, Date().timeIntervalSince(lastMove) >= 0.016 else { return }
         lastMove = Date()

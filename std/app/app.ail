@@ -915,6 +915,10 @@ pub trait App
     ## Whether the app wants `move` and `leave` events from canvases (std.app.16).
     fn hover(self) bool
         false
+    ## Whether the pointer is held and hidden over the window, for a camera
+    ## the mouse turns; `move` events then carry `dx` and `dy` (std.app.58).
+    fn hold_pointer(self) bool
+        false
     ## Whether the app draws up to the window's top edge, with no title bar
     ## (std.app.25); the host then reports its window controls' insets.
     fn edge(self) bool
@@ -1106,6 +1110,7 @@ struct Screen
     title str
     focus str
     hover bool
+    hold bool
     edge bool
     drops bool
     size WindowSize?
@@ -1119,6 +1124,7 @@ fn screen[T App](a T) Screen
         title: a.title(),
         focus: a.focus(),
         hover: a.hover(),
+        hold: a.hold_pointer(),
         edge: a.edge(),
         drops: a.drops(),
         size: a.size(),
@@ -1136,6 +1142,7 @@ fn frame_of(s Screen) str
     title := s.title.to_json().to_text()
     focus := s.focus.to_json().to_text()
     hov := if s.hover then ",\"hover\":true" else ""
+    held := if s.hold then ",\"hold\":true" else ""
     edge := if s.edge then ",\"edge\":true" else ""
     drops := if s.drops then ",\"drops\":true" else ""
     mut size := ""
@@ -1147,7 +1154,7 @@ fn frame_of(s Screen) str
         size = "{size},\"fullscreen\":true"
     if c := s.back
         size = "{size},\"background\":{c.bit_and(0xffffff)}"
-    "\{\"v\":1,\"t\":\"view\",\"title\":{title},\"focus\":{focus}{hov}{edge}{drops}{size},\"tree\":{s.tree.to_json().to_text()}}"
+    "\{\"v\":1,\"t\":\"view\",\"title\":{title},\"focus\":{focus}{hov}{held}{edge}{drops}{size},\"tree\":{s.tree.to_json().to_text()}}"
 
 ## The line that puts `text` on the system clipboard (std.app.26), for
 ## `lines()`: a host that cannot write the clipboard ignores it.
@@ -1392,7 +1399,7 @@ fn take_first(mut pending List[Event]) Event
     first
 
 ## Joins a run of waiting `move` or `scroll` events into `ev` (std.app.54): the
-## latest one stands for the run, and scroll distances add up.
+## latest one stands for the run, and `dx` and `dy` add up.
 fn join_motion(mut ev Event, mut pending List[Event], inbox Inbox, every_move bool)
     mut joined := 0
     while (ev.kind == EventKind.Scroll or ev.kind == EventKind.Move and not every_move)
@@ -1404,7 +1411,8 @@ fn join_motion(mut ev Event, mut pending List[Event], inbox Inbox, every_move bo
         if not same_motion(ev, next)
             break
         mut latest := take_first(mut pending)
-        if latest.kind == EventKind.Scroll
+        # Scroll distances and a held pointer's movement add up.
+        if latest.kind == EventKind.Scroll or latest.kind == EventKind.Move
             latest.dx += ev.dx
             latest.dy += ev.dy
         ev = latest

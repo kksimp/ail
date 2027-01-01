@@ -57,6 +57,9 @@ pub struct Input
     pub pads List[Pad]
     ## The mouse buttons pressed since the previous frame, held still or not.
     pub clicked int = 0
+    ## How far the held pointer moved since the previous frame (std.gfx.18).
+    pub dx float = 0.0
+    pub dy float = 0.0
     ## The platform's code for each key in `down`, 0 if the host gave none.
     codes List[int] = []
 
@@ -78,6 +81,9 @@ pub struct Pad
 pub trait Game
     ## Advances the state by `dt` seconds with this frame's input.
     fn update(mut self, input Input, dt float)
+    ## Whether the pointer is held and hidden over the window (std.gfx.18).
+    fn hold_pointer(self) bool
+        false
     ## Records this frame's draw commands.
     fn draw(self, mut f Frame)
 
@@ -319,6 +325,8 @@ pub fn next_input(prev Input, events List[app.Event]) Input
     mut buttons := prev.buttons
     mut clicked := 0
     mut wheel := 0.0
+    mut moved_x := 0.0
+    mut moved_y := 0.0
     # A gamepad's changes last one frame: keep the buttons held, clear the rest.
     mut pads := List[Pad]()
     for old in prev.pads
@@ -350,6 +358,9 @@ pub fn next_input(prev Input, events List[app.Event]) Input
         elif ev.kind == app.EventKind.Click or ev.kind == app.EventKind.Move
             x = ev.x
             y = ev.y
+            if ev.kind == app.EventKind.Move
+                moved_x += ev.dx
+                moved_y += ev.dy
             # A host that sends no `down` says a press by the click alone.
             if ev.kind == app.EventKind.Click
                 clicked = clicked | mouse_bit(ev.text)
@@ -382,6 +393,8 @@ pub fn next_input(prev Input, events List[app.Event]) Input
         pads: pads,
         clicked: clicked,
         codes: codes,
+        dx: moved_x,
+        dy: moved_y,
     )
 
 ## One command as a line of text (std.gfx.4).

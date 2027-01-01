@@ -361,6 +361,7 @@ static class Dpi
 {
     public static double Scale = 1;
     public static bool Hover; // std.app.16: the last `view` carried "hover":true
+    public static bool Hold; // std.app.58: the last `view` carried "hold":true
 
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
@@ -1319,6 +1320,7 @@ class CanvasView : Control
         Focus();
         Capture = true;
         Held = this;
+        TakePointer(); // std.app.58: a press takes the pointer again
         heldButton = e.Button;
         Outbox.Send("down", ModArgs("id", CanvasId, "x", e.X / Dpi.Scale, "y", e.Y / Dpi.Scale, "text", ButtonName(e.Button), "clicks", Math.Min(Math.Max(e.Clicks, 1), 3)));
         Outbox.Send("click", ModArgs("id", CanvasId, "x", e.X / Dpi.Scale, "y", e.Y / Dpi.Scale, "text", ButtonName(e.Button), "clicks", Math.Min(Math.Max(e.Clicks, 1), 3)));
@@ -1398,20 +1400,90 @@ class CanvasView : Control
         }
     }
 
+    // std.app.58: the held pointer is hidden, clipped to the canvas and put back in its middle after
+    // each movement, which `move` reports as `dx` and `dy`.
+    public static CanvasView Holder;
+    public static bool Due; // newly asked for and not yet taken
+
+    public static CanvasView First(Control under)
+    {
+        var found = under as CanvasView;
+        if (found != null && found.Visible) return found;
+        foreach (Control c in under.Controls)
+        {
+            found = First(c);
+            if (found != null) return found;
+        }
+        return null;
+    }
+    Point heldAt, middle;
+    int movedX, movedY;
+
+    public void TakePointer()
+    {
+        Form f = FindForm();
+        if (Holder != null || !Dpi.Hold || f == null || Form.ActiveForm != f || Width < 2 || Height < 2) return;
+        Holder = this;
+        Due = false;
+        heldAt = PointToClient(Control.MousePosition);
+        middle = new Point(Width / 2, Height / 2);
+        System.Windows.Forms.Cursor.Hide();
+        System.Windows.Forms.Cursor.Clip = RectangleToScreen(ClientRectangle);
+        System.Windows.Forms.Cursor.Position = PointToScreen(middle);
+    }
+
+    /// At a window's opening the pointer is taken once the window has the keyboard.
+    public static void TakeDue(Control form)
+    {
+        if (!Due) return;
+        CanvasView first = First(form);
+        if (first != null) first.TakePointer();
+    }
+
+    public static void LetPointerGo()
+    {
+        if (Holder == null) return;
+        Holder = null;
+        System.Windows.Forms.Cursor.Clip = Rectangle.Empty;
+        System.Windows.Forms.Cursor.Show();
+    }
+
+    void SendHeld()
+    {
+        lastMove = DateTime.Now;
+        Outbox.Send("move", "id", CanvasId, "x", heldAt.X / Dpi.Scale, "y", heldAt.Y / Dpi.Scale,
+            "dx", movedX / Dpi.Scale, "dy", movedY / Dpi.Scale);
+        movedX = movedY = 0;
+    }
+
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (Holder == this)
+        {
+            if (e.Location == middle) return; // the movement that put it back
+            movedX += e.X - middle.X;
+            movedY += e.Y - middle.Y;
+            System.Windows.Forms.Cursor.Position = PointToScreen(middle);
+            if ((DateTime.Now - lastMove).TotalMilliseconds >= 16) { SendHeld(); return; }
+            if (flush == null) flush = MakeFlush();
+            if (!flush.Enabled) flush.Start();
+            return;
+        }
         UpdatePointer(e.Location);
         if (e.Button == MouseButtons.None && !Dpi.Hover) return;
         if ((DateTime.Now - lastMove).TotalMilliseconds >= 16) { SendMove(e.Location); return; }
         pending = e.Location;
         hasPending = true;
-        if (flush == null)
-        {
-            flush = new System.Windows.Forms.Timer { Interval = 16 };
-            flush.Tick += delegate { flush.Stop(); if (hasPending) SendMove(pending); };
-        }
+        if (flush == null) flush = MakeFlush();
         if (!flush.Enabled) flush.Start();
+    }
+
+    System.Windows.Forms.Timer MakeFlush()
+    {
+        var t = new System.Windows.Forms.Timer { Interval = 16 };
+        t.Tick += delegate { t.Stop(); if (movedX != 0 || movedY != 0) SendHeld(); else if (hasPending) SendMove(pending); };
+        return t;
     }
 
     protected override void OnMouseLeave(EventArgs e)
@@ -2268,7 +2340,7 @@ static class Views
     public sealed class Job
     {
         public string Title, Focus;
-        public bool Hover, Edge, Drops;
+        public bool Hover, Edge, Drops, Hold;
         public List<object> Menus; // a `menus` line from before the first view
         public int W, H, LeastW, LeastH;
         public bool Full;
@@ -2360,7 +2432,13 @@ static class Views
         if (job.Menus != null) form.ShowMenus(job.Menus);
         Backdrop.Set(job.Back);
         form.ApplySize(job.W, job.H);
+        bool starts = job.Hold && !Dpi.Hold;
+        Dpi.Hold = job.Hold;
         form.ShowView(job.Title.Length > 0 ? job.Title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", job.Focus, job.Tree, job.Hover, job.Edge, job.Drops);
+        // std.app.58: taken when the app starts asking; a canvas that went away lets go.
+        if (!job.Hold || (CanvasView.Holder != null && CanvasView.Holder.IsDisposed)) CanvasView.LetPointerGo();
+        if (!job.Hold) CanvasView.Due = false;
+        else if (starts) { CanvasView.Due = true; CanvasView.TakeDue(form); }
         form.SetLeast(job.LeastW, job.LeastH); form.SetFullScreen(job.Full);
         // std.app.40: paint what changed now, then tell the app which view line is on screen.
         form.Update();
@@ -2425,6 +2503,8 @@ class HostForm : Form
 
     public HostForm()
     {
+        Deactivate += delegate { CanvasView.LetPointerGo(); }; // std.app.58
+        Activated += delegate { CanvasView.TakeDue(this); };
         Text = AppName.Length > 0 ? AppName : "AIL";
         string envSize = Environment.GetEnvironmentVariable("AIL_APP_SIZE");
         int ew, eh;
@@ -3441,6 +3521,7 @@ static class Program
                 viewSeq++;
                 var job = new Views.Job();
                 job.Title = title; job.Focus = focus; job.Hover = hover; job.Edge = edge; job.Drops = drops;
+                job.Hold = Json.Flag(Json.Get(obj, "hold"));
                 job.Menus = early; job.W = zw; job.H = zh; job.Tree = tree; job.Seq = viewSeq;
                 job.LeastW = lw; job.LeastH = lh; job.Full = full;
                 object back = Json.Get(obj, "background");

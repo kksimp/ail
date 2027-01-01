@@ -527,6 +527,20 @@ its fix (`expr.match.3`). *(ADR 1666)*
 are joined, so an app that draws along the pointer's path gets every one the host sends, however
 far behind it is. `script` and `step` join nothing. *([ADR 1700](../decisions/1700-std-app-event-backlog.md))*
 
+**std.app.58** — `trait App` has `hold_pointer(self) bool` (default `false`). While it is
+`true` the host holds and hides the pointer, for a camera the mouse turns.
+
+- A held pointer's movement comes as `move` events with `dx` and `dy` in points, with no limit;
+  `x` and `y` stay at the place it was taken, or the canvas's middle when it was elsewhere.
+- It is taken over the first canvas when the app starts asking (at a window's opening, once the
+  window has the keyboard). The window losing the keyboard lets it go, so a program cannot keep
+  it; the next press on a canvas takes it again.
+- A run of `move` events joined by std.app.54 has its `dx` and `dy` added up.
+- A host that cannot hold the pointer (the Linux host on Wayland) leaves it free, and its `move`
+  events have no `dx` or `dy`.
+
+*(ADR 1923)*
+
 ## Examples
 
 ```ail rules=std.app.52

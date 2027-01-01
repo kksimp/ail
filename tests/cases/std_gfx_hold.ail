@@ -1,0 +1,44 @@
+## std.gfx.18, std.app.58: a held pointer's movement, summed per frame.
+use std.app
+use std.gfx
+use std.gfx.host
+
+struct Look
+    turned float
+    risen float
+
+impl gfx.Game for Look
+    fn update(mut self, input gfx.Input, dt float)
+        turned += input.dx
+        risen += input.dy
+
+    fn hold_pointer(self) bool
+        true
+
+    fn draw(self, mut f gfx.Frame)
+        gfx.clear(mut f, 0)
+
+fn moved(dx float, dy float) app.Event
+    mut e := app.event(app.EventKind.Move)
+    e.id = "c"
+    e.x = 10.0
+    e.y = 10.0
+    e.dx = dx
+    e.dy = dy
+    e
+
+fn main()
+    i := gfx.next_input(gfx.idle(), [moved(3.0, -1.0), moved(2.0, 4.0)])
+    print("{i.dx} {i.dy} {i.x} {i.y}")
+    j := gfx.next_input(i, [])
+    print("{j.dx} {j.dy} {j.x}")
+
+    # The window loop asks the host to hold, and hands the game the movement.
+    mut g := Look(turned: 0.0, risen: 0.0)
+    mut l := host.new_loop(g, "look", 8, 8)
+    print(app.frame(l).contains("\"hold\":true"))
+    l.update(moved(5.0, 1.0))
+    _ := host.advance(mut l, 0.1)
+    host.finish(mut g, l) else err
+        print(err.why)
+    print("{g.turned} {g.risen}")

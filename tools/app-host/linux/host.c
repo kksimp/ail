@@ -1098,12 +1098,15 @@ static void pointer_ev(const char *kind, GtkWidget *w, GdkEventButton *e) {
 /* The last press, for the `drag` line (std.app.25): GTK moves a window from a press. */
 static struct { guint button, time; gdouble x_root, y_root; gboolean valid; } last_press;
 
+static void hold_press(GtkWidget *w);
+
 static gboolean canvas_press(GtkWidget *w, GdkEventButton *e, gpointer d) {
     (void)d;
     if (e->type != GDK_BUTTON_PRESS) return TRUE;
     last_press.button = e->button; last_press.time = e->time;
     last_press.x_root = e->x_root; last_press.y_root = e->y_root; last_press.valid = TRUE;
     gtk_widget_grab_focus(w);
+    hold_press(w); /* std.app.58 */
     pointer_ev("down", w, e);
     pointer_ev("click", w, e);
     return TRUE;
@@ -1122,6 +1125,7 @@ static gboolean canvas_release(GtkWidget *w, GdkEventButton *e, gpointer d) {
 static gboolean hover_on = FALSE;
 static char *mv_id = NULL;
 static double mv_x, mv_y;
+static double mv_dx = 0, mv_dy = 0; /* std.app.58: a held pointer's movement, not yet sent */
 static guint mv_timer = 0;
 static gint64 mv_last = 0; /* microseconds, monotonic */
 
@@ -1132,6 +1136,11 @@ static void mv_send(void) {
     ev_str(&ev, "id", mv_id);
     ev_num(&ev, "x", mv_x);
     ev_num(&ev, "y", mv_y);
+    if (mv_dx != 0 || mv_dy != 0) {
+        ev_num(&ev, "dx", mv_dx);
+        ev_num(&ev, "dy", mv_dy);
+        mv_dx = mv_dy = 0;
+    }
     ev_send(&ev);
     mv_last = g_get_monotonic_time();
     g_free(mv_id);
@@ -1140,8 +1149,105 @@ static void mv_send(void) {
 
 static gboolean mv_fire(gpointer d) { (void)d; mv_timer = 0; mv_send(); return G_SOURCE_REMOVE; }
 
+/* std.app.58: the held pointer is hidden and grabbed, and goes back to the canvas's middle after each
+ * movement, which is what `move` reports as `dx` and `dy`. Only X11 can put the pointer somewhere. */
+static gboolean hold_want = FALSE;
+static GtkWidget *hold_w = NULL; /* the canvas that holds it, or NULL */
+static gboolean hold_due = FALSE; /* newly asked for and not yet taken */
+static int hold_cx, hold_cy;     /* its middle, in root coordinates */
+static double hold_x, hold_y;    /* where the pointer was when taken, in the canvas */
+
+static void hold_warp(GdkDevice *dev) {
+    gdk_device_warp(dev, gtk_widget_get_screen(hold_w), hold_cx, hold_cy);
+}
+
+static GtkWidget *first_canvas(GtkWidget *w) {
+    if (GTK_IS_DRAWING_AREA(w) && g_object_get_data(G_OBJECT(w), "ail-node")) return w;
+    if (!GTK_IS_CONTAINER(w)) return NULL;
+    GtkWidget *found = NULL;
+    GList *kids = gtk_container_get_children(GTK_CONTAINER(w));
+    for (GList *k = kids; k && !found; k = k->next) found = first_canvas(k->data);
+    g_list_free(kids);
+    return found;
+}
+
+static void hold_end(void) {
+    if (!hold_w) return;
+    GdkSeat *seat = gdk_display_get_default_seat(gdk_display_get_default());
+    gdk_seat_ungrab(seat);
+    GdkWindow *win = gtk_widget_get_window(hold_w);
+    if (win) gdk_window_set_cursor(win, NULL);
+    g_object_remove_weak_pointer(G_OBJECT(hold_w), (gpointer *)&hold_w);
+    hold_w = NULL;
+}
+
+static void hold_begin(GtkWidget *w) {
+    GdkDisplay *display = gdk_display_get_default();
+    GdkWindow *win = w ? gtk_widget_get_window(w) : NULL;
+    if (hold_w || !hold_want || !win || !gtk_window_is_active(GTK_WINDOW(window))) return;
+    if (g_strcmp0(G_OBJECT_TYPE_NAME(display), "GdkX11Display")) return;
+    GdkSeat *seat = gdk_display_get_default_seat(display);
+    GdkDevice *dev = gdk_seat_get_pointer(seat);
+    int ox, oy, px, py;
+    gdk_window_get_origin(win, &ox, &oy);
+    gdk_window_get_device_position(win, dev, &px, &py, NULL);
+    GdkCursor *blank = gdk_cursor_new_for_display(display, GDK_BLANK_CURSOR);
+    GdkGrabStatus got = gdk_seat_grab(seat, win, GDK_SEAT_CAPABILITY_ALL_POINTING, TRUE, blank, NULL, NULL, NULL);
+    if (got == GDK_GRAB_SUCCESS) {
+        gdk_window_set_cursor(win, blank);
+        hold_w = w;
+        g_object_add_weak_pointer(G_OBJECT(w), (gpointer *)&hold_w);
+        hold_due = FALSE;
+        /* `x` and `y` stay where the pointer was, or at the middle when it was elsewhere. */
+        gboolean inside = px >= 0 && py >= 0 && px < gtk_widget_get_allocated_width(w) && py < gtk_widget_get_allocated_height(w);
+        hold_x = inside ? px : gtk_widget_get_allocated_width(w) / 2;
+        hold_y = inside ? py : gtk_widget_get_allocated_height(w) / 2;
+        hold_cx = ox + gtk_widget_get_allocated_width(w) / 2;
+        hold_cy = oy + gtk_widget_get_allocated_height(w) / 2;
+        hold_warp(dev);
+    }
+    g_object_unref(blank);
+}
+
+/* A press takes the pointer again. */
+static void hold_press(GtkWidget *w) { hold_begin(w); }
+
+static gboolean hold_late(gpointer d) {
+    (void)d;
+    if (hold_due) hold_begin(first_canvas(window));
+    return G_SOURCE_REMOVE;
+}
+
+/* After a view: lets go when the app stopped asking, and takes when it has just started (at a
+ * window's opening, once the window has the keyboard). */
+static void hold_asked(gboolean on) {
+    if (on && !hold_want) hold_due = TRUE;
+    hold_want = on;
+    if (!on) { hold_due = FALSE; hold_end(); }
+    else if (hold_due) g_idle_add_full(G_PRIORITY_LOW, hold_late, NULL, NULL); /* once the canvas has its size */
+}
+
+/* Losing the keyboard lets go; only a press takes it again. */
+static void hold_active(GObject *o, GParamSpec *p, gpointer d) {
+    (void)o; (void)p; (void)d;
+    if (!gtk_window_is_active(GTK_WINDOW(window))) hold_end();
+    else if (hold_due) hold_begin(first_canvas(window));
+}
+
 static gboolean canvas_drag(GtkWidget *w, GdkEventMotion *e, gpointer d) {
     (void)d;
+    if (hold_w) {
+        double dx = e->x_root - hold_cx, dy = e->y_root - hold_cy;
+        if (dx == 0 && dy == 0) return TRUE; /* the movement that put it back */
+        hold_warp(e->device);
+        if (g_strcmp0(mv_id, cid(hold_w))) { g_free(mv_id); mv_id = g_strdup(cid(hold_w)); mv_dx = mv_dy = 0; }
+        mv_x = hold_x; mv_y = hold_y;
+        mv_dx += dx; mv_dy += dy;
+        gint64 waited = (g_get_monotonic_time() - mv_last) / 1000;
+        if (waited >= 16) mv_send();
+        else if (!mv_timer) mv_timer = g_timeout_add((guint)(16 - waited), mv_fire, NULL);
+        return TRUE;
+    }
     cursor_at(w, e->x, e->y);
     gboolean held = (e->state & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK | GDK_BUTTON3_MASK)) != 0;
     if (!held && !hover_on) return FALSE;
@@ -3089,6 +3195,7 @@ static void handle_line(const char *line) {
         }
         JVal *title = jget(obj, "title");
         hover_on = jflag(obj, "hover");
+        gboolean hold_now = jflag(obj, "hold"); /* std.app.58 */
         set_drops(jflag(obj, "drops"));
         if (!size_seen) { /* the app's requested size, first view only; AIL_APP_SIZE wins */
             size_seen = TRUE;
@@ -3105,6 +3212,7 @@ static void handle_line(const char *line) {
         Node *tree = decode_node(jget(obj, "tree"));
         show_view(title && title->kind == J_STR && *title->str ? title->str : app_name ? app_name : "AIL", jstr(obj, "focus"), tree, jflag(obj, "edge"));
         arm_presented();
+        hold_asked(hold_now);
         if (!started) {
             started = TRUE;
             { Ev se = ev_new("start"); ev_screen(&se); ev_insets(&se); ev_menu_bar(&se); ev_num(&se, "sans_line", sans_line_height(gtk_widget_get_pango_context(window))); ev_bool(&se, "notify", can_notify()); ev_send(&se); }
@@ -3226,6 +3334,7 @@ int main(int argc, char **argv) {
     GdkGeometry g = { .min_width = 320, .min_height = 200 };
     gtk_window_set_geometry_hints(GTK_WINDOW(window), NULL, &g, GDK_HINT_MIN_SIZE);
     g_signal_connect(window, "delete-event", G_CALLBACK(on_delete), NULL);
+    g_signal_connect(window, "notify::is-active", G_CALLBACK(hold_active), NULL); /* std.app.58 */
     g_signal_connect(window, "notify::scale-factor", G_CALLBACK(scale_changed), NULL);
     g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     build_edge_chrome();

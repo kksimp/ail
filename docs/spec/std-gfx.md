@@ -100,6 +100,11 @@ frame, connected pads numbered from 0 in slot order); a host that can't sends no
 `pad` event, so `Input.pads` stays empty and every pad reads as `no_pad()`: a game
 must not need a gamepad. *(ADR 0985)*
 
+**std.gfx.18** — `gfx.Game` has `hold_pointer(self) bool` (default `false`); while
+it is `true` the window holds and hides the pointer as std.app.58 says. `Input.dx`
+and `Input.dy` are how far the held pointer moved since the previous frame, in
+points, and 0.0 when it is not held. *(ADR 1923)*
+
 **std.gfx.12** — `polygon(f, points, color)` fills the polygon through `points`
 (`x0, y0, x1, y1, ...`) by non-zero winding; fewer than 3 points draw nothing.
 `circle(f, x, y, r, color)` fills a disc. `sprite(f, img, x, y, w, h)` draws a

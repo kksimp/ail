@@ -319,6 +319,8 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
             }
             if kind != "view" { return true }
             Hover.enabled = flag(obj, "hover")
+            let hold = flag(obj, "hold") // std.app.58
+            DispatchQueue.main.async { Hold.want(hold) }
             Edge.wanted = flag(obj, "edge")
             if first {
                 first = false
@@ -415,6 +417,50 @@ final class WaitingViews {
         let job = newest
         newest = nil
         return job
+    }
+}
+
+/// std.app.58: the held pointer. It is hidden and cut loose from the mouse, whose movement
+/// arrives as `deltaX` and `deltaY`. Let go when the app stops asking or the window loses the
+/// keyboard; taken again by the next press. Main thread only.
+enum Hold {
+    static var wanted = false
+    static var held = false
+    static var observing = false
+    static var due = false // newly asked for and not yet taken
+
+    static func want(_ on: Bool) {
+        if !observing {
+            observing = true
+            NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { _ in release() }
+            NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { _ in
+                if due { take() }
+            }
+        }
+        let fresh = on && !wanted
+        wanted = on
+        if !on {
+            due = false
+            release()
+        } else if fresh {
+            due = true
+            take()
+        }
+    }
+
+    static func take() {
+        guard wanted, !held, NSApp.isActive, NSApp.keyWindow != nil else { return }
+        held = true
+        due = false
+        CGAssociateMouseAndMouseCursorPosition(0)
+        NSCursor.hide()
+    }
+
+    static func release() {
+        guard held else { return }
+        held = false
+        CGAssociateMouseAndMouseCursorPosition(1)
+        NSCursor.unhide()
     }
 }
 
