@@ -1746,6 +1746,30 @@ fn lamp_shadowed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rend
             if gpu.render(scene, 256, 256)?.pixels != a.pixels
                 steady = false
         say("lamp shadows ({count} cast, {steps} sun steps): the next 8 frames are the same {steady}")
+        # One thing more, first in the list, so that every other has another
+        # number: the squares that are kept still hold what stands there.
+        mut more := [gfx3d.Instance(
+            mesh: cube,
+            at: gfx3d.v3(2.6, 0.5, 1.8),
+            color: 0xc0c040,
+            turn: 0.3,
+        )]
+        more.extend(items)
+        stood := gpu.render(scene, 256, 256)?
+        fuller := gfx3d.Scene(camera: cam, items: more, light: light, background: 0x102030)
+        c := gpu.render(fuller, 256, 256)?
+        d := cpu.render(fuller, 256, 256)?
+        mut strays := 0
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(c.pixel(x, y), d.pixel(x, y))
+                    strays += 1
+                if c.pixel(x, y) != stood.pixel(x, y)
+                    changed += 1
+        say("lamp shadows ({count} cast, {steps} sun steps), one thing more: {strays} of 65536 pixels differ {strays < 1500 and changed > 1000}")
+        gone := gpu.render(scene, 256, 256)?.pixels == stood.pixels
+        say("lamp shadows ({count} cast, {steps} sun steps), and taken out again: as before {gone}")
         if count == 4
             # Made ahead (std.gfx3d.63), a set draws the same too.
             mut ahead := scene
