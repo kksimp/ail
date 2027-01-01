@@ -1,7 +1,7 @@
 # 0925. Windows: the full gate green before each release
 
 - **Status:** Accepted (amends [ADR 0842](0842-mac-first-gate.md); refines [ADR 0004](0004-macos-arm64-only.md) for Windows testing)
-- **Date:** 2026-10-27, amended 2026-11-11
+- **Date:** 2026-10-27, amended 2026-11-11 and 2027-01-01
 - **Decided by:** Designer (2026-10-27, "2B"; amended by the designer's parity rule of 2026-11-10)
 - **Topic:** 24 — Cross-platform ABI strategy
 - **Spec rules:** none
@@ -53,6 +53,10 @@ where it failed rather than ported (option A's cost did not have to be paid in
 full). The Mac gate still gates every change; Windows runs per change stay a
 subset.
 
+**Amendment (2027-01-01).** Results from Evas-PC (Windows x86-64, 24 processors) count for a release in place of
+ail-win's, from now on (Kaleb's decision). The list is the same and every suite must be green on one of the two, on the
+same commit. What runs on ail-win only stays there: the checks that open windows, sound, and the installer.
+
 ## Rationale
 
 It meets ADR 0004 where users meet Windows, and since the amendment one suite
@@ -60,7 +64,7 @@ list means a feature cannot be tested on two hosts and forgotten on the third.
 
 ## Consequences
 
-- A release is blocked while any suite is RED on ail-win, harness failures
+- A release is blocked while any suite is RED on the machine that runs it, harness failures
   included: they are fixed, not waived.
 - A new suite goes into `tools/gate/suites.txt` and so runs on the three hosts.
 - A feature one host cannot have is a line in

@@ -49,7 +49,7 @@ Per [ADR 0028](docs/decisions/0028-git-workflow.md):
   features; tagged releases and GitHub releases still need his OK.
 - **Windows release rule ([ADR 0925](docs/decisions/0925-windows-release-gate.md)):**
   before every release (published seed or tag) the full gate must be green on
-  ail-win: `tools\gate\win-gate.ps1` runs the suites of `tools/gate/suites.txt`,
+  ail-win or Evas-PC: `tools\gate\win-gate.ps1` runs the suites of `tools/gate/suites.txt`,
   the same list as the Mac and Linux gate, built with the tree's own stage-2
   compiler, and `tools\self-host\run.ps1` must reach the fixed point.
 - **Merging ([ADR 0109](docs/decisions/0109-merge-via-pull-requests.md)):** when
