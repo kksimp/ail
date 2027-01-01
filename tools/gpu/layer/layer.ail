@@ -2556,6 +2556,181 @@ fn big_kblocks(mut r Rng, fmt int, rows int, cols int) bytes
         out = out + out
     out[0..n]
 
+# A CPU reference in binary64 for `decoder-bench`'s K-quant model, to tell which of two device paths is nearer the truth.
+# `big_kblocks` repeats 64 blocks, so a part has only a few distinct rows, and the reference keeps those alone.
+struct CpuPart
+    rows int
+    distinct List[List[float]]
+
+struct CpuMat
+    parts List[CpuPart]
+    bias List[float]
+
+struct CpuLayer
+    qkv CpuMat
+    o CpuMat
+    gu CpuMat
+    down CpuMat
+    ln1 List[float]
+    ln2 List[float]
+
+fn half_bits(h int) float
+    mut v := 1.0 + (h & 1023).to_float() / 1024.0
+    e := (h >> 10) & 31
+    for _i in 0..(e - 15).abs()
+        v = if e > 15 then v * 2.0 else v / 2.0
+    if h >= 32768 then -v else v
+
+## Row `r` of a Q4_K (`fmt` 4) or Q6_K matrix of `nb` blocks a row, dequantised as the GGUF format defines it.
+fn dequantised_row(w bytes, fmt int, nb int, r int) List[float]
+    mut y := List[float]()
+    bs := if fmt == 4 then 144 else 210
+    for k in 0..nb
+        b := (r * nb + k) * bs
+        at := |i int| w[b + i].to_int()
+        if fmt == 4
+            d := half_bits(at(0) + at(1) * 256)
+            dm := half_bits(at(2) + at(3) * 256)
+            for j in 0..8
+                sc := if j < 4 then at(4 + j) & 63 else (at(4 + j + 4) & 15) | ((at(4 + j - 4) >> 6) << 4)
+                m := if j < 4 then at(4 + j + 4) & 63 else (at(4 + j + 4) >> 4) | ((at(4 + j) >> 6) << 4)
+                for l in 0..32
+                    q := at(16 + 32 * (j / 2) + l)
+                    nib := if j % 2 == 0 then q & 15 else q >> 4
+                    y.push(d * sc.to_float() * nib.to_float() - dm * m.to_float())
+        else
+            d := half_bits(at(208) + at(209) * 256)
+            mut out := [0.0 for _i in 0..256]
+            for n in 0..2
+                for l in 0..32
+                    for t in 0..4
+                        ql := at(64 * n + l + (t % 2) * 32)
+                        nib := if t < 2 then ql & 15 else ql >> 4
+                        q := (nib | (((at(128 + 32 * n + l) >> (2 * t)) & 3) << 4)) - 32
+                        sb := at(192 + 8 * n + l / 16 + 2 * t)
+                        sc := if sb >= 128 then sb - 256 else sb
+                        out[128 * n + l + 32 * t] = d * sc.to_float() * q.to_float()
+            for v in out
+                y.push(v)
+    y
+
+fn cpu_part(w bytes, fmt int, rows int, cols int) CpuPart
+    nb := cols / 256
+    mut a := 64
+    mut b := nb
+    while b != 0
+        t := a % b
+        a = b
+        b = t
+    n := rows.min(64 / a)
+    CpuPart(rows: rows, distinct: [dequantised_row(w, fmt, nb, r) for r in 0..n])
+
+## `m`'s distinct rows times `x`, the parts one after another.
+fn CpuMat.distinct_products(self, x List[float]) List[float]
+    mut out := List[float]()
+    for p in self.parts
+        for row in p.distinct
+            mut sum := 0.0
+            for i in 0..x.len()
+                sum += row[i] * x[i]
+            out.push(sum)
+    out
+
+fn CpuMat.times(self, x List[float]) List[float]
+    d := self.distinct_products(x)
+    mut out := List[float]()
+    mut first := 0
+    for p in self.parts
+        for r in 0..p.rows
+            bias := if self.bias.len() > 0 then self.bias[out.len()] else 0.0
+            out.push(d[first + r % p.distinct.len()] + bias)
+        first += p.distinct.len()
+    out
+
+## The logits of each of `ys`, one token after another from position 0 through the first `layers` layers: `head`'s distinct
+## rows (a logit `v` is number `v` modulo their count). `f32_out` rounds every product's output to f32.
+fn cpu_logits(
+    ls List[CpuLayer],
+    layers int,
+    lnf List[float],
+    head CpuMat,
+    c Cfg,
+    ys List[List[float]],
+    f32_out bool,
+) List[List[float]]
+    w := c.nkv * c.hd
+    rep := c.nh / c.nkv
+    scale := 1.0 / c.hd.to_float().sqrt()
+    inv := [1.0 / 10000.0.pow(2.0 * i.to_float() / c.hd.to_float()) for i in 0..c.hd / 2]
+    rounded := |v List[float]| if f32_out then [a.to_f32().to_float() for a in v] else v
+    mut keys := [List[List[float]]() for _l in 0..layers]
+    mut vals := [List[List[float]]() for _l in 0..layers]
+    mut out := List[List[float]]()
+    for pos in 0..ys.len()
+        cs := [(pos.to_float() * f).cos() for f in inv]
+        sn := [(pos.to_float() * f).sin() for f in inv]
+        mut x := [a.to_f32().to_float() for a in ys[pos]]
+        for li in 0..layers
+            mut qkv := rounded(ls[li].qkv.times(rms(x, ls[li].ln1, 0.000001)))
+            rope(mut qkv, c.nh + c.nkv, c.hd, cs, sn)
+            keys[li].push(qkv[c.dim..c.dim + w])
+            vals[li].push(qkv[c.dim + w..c.dim + 2 * w])
+            mut att := List[float]()
+            for h in 0..c.nh
+                at := h / rep * c.hd
+                mut sc := List[float]()
+                for t in 0..pos + 1
+                    mut dot := 0.0
+                    for j in 0..c.hd
+                        dot += qkv[h * c.hd + j] * keys[li][t][at + j]
+                    sc.push(dot * scale)
+                mut mx := sc[0]
+                for a in sc
+                    mx = mx.max(a)
+                mut total := 0.0
+                for t in 0..pos + 1
+                    sc[t] = (sc[t] - mx).exp()
+                    total += sc[t]
+                for j in 0..c.hd
+                    mut acc := 0.0
+                    for t in 0..pos + 1
+                        acc += sc[t] * vals[li][t][at + j]
+                    att.push(acc / total)
+            o := rounded(ls[li].o.times(att))
+            x2 := [x[i] + o[i] for i in 0..c.dim]
+            gu := rounded(ls[li].gu.times(rms(x2, ls[li].ln2, 0.000001)))
+            a := [gu[i] / (1.0 + (-gu[i]).exp()) * gu[c.ffn + i] for i in 0..c.ffn]
+            dn := rounded(ls[li].down.times(a))
+            x = [x2[i] + dn[i] for i in 0..c.dim]
+        out.push(rounded(head.distinct_products(rms(x, lnf, 0.000001))))
+    out
+
+## The largest difference of `a` from the reference logits `want`, as a part of the largest of those.
+fn off_by(a List[float], want List[float]) float
+    mut diff := 0.0
+    mut top := 0.0
+    for v in 0..a.len()
+        diff = diff.max((a[v] - want[v % want.len()]).abs())
+        top = top.max(want[v % want.len()].abs())
+    diff / top
+
+fn cpu_mat(mats List[CpuMat], i int) CpuMat
+    mats[i]
+
+## The layers of `decoder-bench`'s K-quant model from the matrices `big_kmat` kept: qkv, o, gu and down a layer.
+fn cpu_layers(mats List[CpuMat], norms List[List[float]]) List[CpuLayer]
+    [
+        CpuLayer(
+            qkv: cpu_mat(mats, 4 * l),
+            o: cpu_mat(mats, 4 * l + 1),
+            gu: cpu_mat(mats, 4 * l + 2),
+            down: cpu_mat(mats, 4 * l + 3),
+            ln1: norms[2 * l],
+            ln2: norms[2 * l + 1],
+        )
+        for l in 0..norms.len() / 2
+    ]
+
 ## A model-shaped matrix in GGUF K-quant parts as a Q4_K_M file has them: `fmts` the format of each part of `rows` (`split`
 ## the rows of the first part).
 fn big_kmat(
@@ -2566,6 +2741,7 @@ fn big_kmat(
     split int,
     fmts List[int],
     bias List[float],
+    mut kept List[CpuMat],
 ) token.QMat ! gpu.GpuError
     b0 := if bias.len() > 0 then bias[0..split] else []
     mut parts := [token.KPart(
@@ -2582,6 +2758,7 @@ fn big_kmat(
             w: big_kblocks(mut r, fmts[1], rows - split, cols),
             bias: b1,
         ))
+    kept.push(CpuMat(parts: [cpu_part(p.w, p.fmt, p.rows, cols) for p in parts], bias: bias))
     token.upload_kmat(dev, cols, parts)
 
 fn ms_f(ns int) float
@@ -2589,6 +2766,10 @@ fn ms_f(ns int) float
 
 ## The multi-token pass against the decode step on a model-sized `Decoder` (Qwen 1.5B shapes, random weights): the best of
 ## three of `Decoder.step`, then of `Prefiller.run` for each batch size, at position `pos`. `planes` is 1 or 3 digits.
+# The prompt length `decoder-bench` times: `AIL_BENCH_PROMPT=N`, else 512.
+fn bench_prompt() int
+    (env.get("AIL_BENCH_PROMPT") else "512").to_int() else 512
+
 fn decoder_bench(pos int, layers int, planes int) !
     dev := gpu.open() else
         print("decoder-bench: no Metal")
@@ -2606,15 +2787,28 @@ fn decoder_bench(pos int, layers int, planes int) !
     # `AIL_BENCH_KQ=1`: the matrices in GGUF K-quant parts as a Q4_K_M file has them (v, down and the head in Q6_K)
     kq := (env.get("AIL_BENCH_KQ") else "") == "1"
     mut tls := List[token.TokenLayer]()
+    mut kept := List[CpuMat]()
+    mut norms := List[List[float]]()
     for _li in 0..layers
-        ln1 := token.upload_f32(dev, [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])?
-        ln2 := token.upload_f32(dev, [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])?
+        norms.push([1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])
+        norms.push([1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])
+        ln1 := token.upload_f32(dev, norms[norms.len() - 2])?
+        ln2 := token.upload_f32(dev, norms[norms.len() - 1])?
         if kq
             tls.push(token.TokenLayer(
-                qkv: big_kmat(dev, mut r, c.dim + 2 * w, c.dim, c.dim + w, [4, 6], qkv.bias)?,
-                o: big_kmat(dev, mut r, c.dim, c.dim, c.dim, [4], [])?,
-                gu: big_kmat(dev, mut r, 2 * c.ffn, c.dim, 2 * c.ffn, [4], [])?,
-                down: big_kmat(dev, mut r, c.dim, c.ffn, c.dim, [6], [])?,
+                qkv: big_kmat(
+                    dev,
+                    mut r,
+                    c.dim + 2 * w,
+                    c.dim,
+                    c.dim + w,
+                    [4, 6],
+                    qkv.bias,
+                    mut kept,
+                )?,
+                o: big_kmat(dev, mut r, c.dim, c.dim, c.dim, [4], [], mut kept)?,
+                gu: big_kmat(dev, mut r, 2 * c.ffn, c.dim, 2 * c.ffn, [4], [], mut kept)?,
+                down: big_kmat(dev, mut r, c.dim, c.ffn, c.dim, [6], [], mut kept)?,
                 ln1: ln1,
                 ln2: ln2,
             ))
@@ -2636,7 +2830,7 @@ fn decoder_bench(pos int, layers int, planes int) !
         layers: layers,
         vocab: vocab,
         group: c.group,
-        maxn: (pos + 16) / 16 * 16 + 496,
+        maxn: ((pos + 16) / 16 * 16 + 496).max(bench_prompt()),
         planes: planes,
         sfmt: 0,
         eps: 0.000001,
@@ -2644,11 +2838,12 @@ fn decoder_bench(pos int, layers int, planes int) !
         mid: 7.5,
     )
     td := time.mono_ns()
+    lnf := [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)]
     dc := token.open_decoder(
         dev,
         cfg,
         tls,
-        token.upload_f32(dev, [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])?,
+        token.upload_f32(dev, lnf)?,
         if kq then big_kmat(
             dev,
             mut r,
@@ -2657,6 +2852,7 @@ fn decoder_bench(pos int, layers int, planes int) !
             vocab,
             [6],
             [],
+            mut kept,
         )? else token.upload_qmat(dev, head.cols, [qpart(head)])?,
     )?
     print("decoder-bench: open_decoder (pipelines) in {ms_f(time.mono_ns() - td):.0} ms")
@@ -2700,10 +2896,10 @@ fn decoder_bench(pos int, layers int, planes int) !
         print("  batch of {n} against {n} steps: {zsame} of {n} tokens the same")
     if small
         return
-    # std.gpu.51: a prompt of up to 512 tokens from position 0 in batches, the inputs made on the CPU before each batch
+    # std.gpu.51: a prompt of `bench_prompt()` tokens from position 0 in batches, the inputs made on the CPU before each batch
     # (as a runner embeds them): every batch run with its head and waited, against the batches before the last submitted with
     # no head and the last run with its head (the CPU makes the next batch while the device runs)
-    np := 512.min(cfg.maxn)
+    np := bench_prompt()
     # `AIL_BENCH_PROMPT_BATCH=N`: batches of N tokens (1 to `token.PREFILL_MAX`)
     bs := (env.get("AIL_BENCH_PROMPT_BATCH") else "64").to_int() else 64
     mut pfp := token.open_prefiller(dc, bs.max(1).min(token.PREFILL_MAX))?
@@ -2726,12 +2922,165 @@ fn decoder_bench(pos int, layers int, planes int) !
     # The tokens of one batch against a step a token over the same inputs (std.gpu.55: in the float modes both are float
     # products, in their own orders).
     ys := [r.floats(c.dim, 2.0) for _k in 0..32]
+    # `AIL_BENCH_GAP=1`: how far apart the logits are. A batch of `all` holds no logits, so the batch's logits of token `k` are
+    # those of a pass of the first `k + 1` tokens (whose head is the one-token product).
+    gap := (env.get("AIL_BENCH_GAP") else "") == "1"
     mut want := List[int]()
+    mut steps := List[List[float]]()
     for k in 0..32
         want.push(dc.step(ys[k], k)?)
+        if gap
+            steps.push(dc.read_logits()?)
     got := pf.run(ys, 0, true)?
     same := [k for k in 0..32 if got[k] == want[k]].len()
     print("  batch of 32 against 32 steps: {same} of 32 tokens the same")
+    if gap
+        mut worst := 0.0
+        # the K-quant model's logits on the CPU in binary64, which both paths are measured against
+        reference := if kq then cpu_logits(
+            cpu_layers(kept, norms),
+            layers,
+            lnf,
+            kept[kept.len() - 1],
+            c,
+            ys,
+            false,
+        ) else []
+        mut step_off := 0.0
+        mut pass_off := 0.0
+        mut first_off := -1
+        for k in 0..32
+            one := pf.run([ys[i] for i in 0..k + 1], 0, false)?[0]
+            a := steps[k]
+            b := pf.read_logits()?
+            mut diff := 0.0
+            mut top := 0.0
+            mut second := -1.0e30
+            for v in 0..a.len()
+                diff = diff.max((a[v] - b[v]).abs())
+                top = top.max(a[v].abs())
+                if v != want[k]
+                    second = second.max(a[v])
+            worst = worst.max(diff / top)
+            if k == 0
+                print("  token 0 (no history): the pass off the step by {diff / top}")
+            if first_off < 0 and diff / top > 0.01
+                first_off = k
+            if kq
+                sd := off_by(a, reference[k])
+                pd := off_by(b, reference[k])
+                step_off = step_off.max(sd)
+                pass_off = pass_off.max(pd)
+                n := reference[k].len()
+                if k == 0 or got[k] != want[k] or one != want[k]
+                    t := if got[k] != want[k] then got[k] else one
+                    print("  token {k} against the CPU: step off {sd}, pass off {pd}; the CPU scores {want[k]} over {t} by {reference[k][want[k] % n] - reference[k][t % n]}")
+            if got[k] != want[k] or one != want[k]
+                s := want[k]
+                t := if got[k] != s then got[k] else one
+                print("  token {k}: step {s}, batch {got[k]}, pass of {k + 1} {one}; step's top two {a[s] - second} apart, step scores {s} over {t} by {a[s] - a[t]}, the pass by {b[s] - b[t]}")
+        print("  largest difference of a logit, as a part of the step's largest: {worst}")
+        print("  first token off by more than 1%: {first_off}")
+        # the steps again with every input moved: how far this model on this device carries a difference of a known size, with
+        # no second kernel involved. A part in a million is mostly rounded away by half activations; a part in a thousand is not
+        for by in [0.000001, 0.0001, 0.001]
+            mut carried := 0.0
+            for k in 0..32
+                _ := dc.step(nudged(ys[k], by), k)?
+                n := dc.read_logits()?
+                mut diff := 0.0
+                mut top := 0.0
+                for v in 0..n.len()
+                    diff = diff.max((n[v] - steps[k][v]).abs())
+                    top = top.max(steps[k][v].abs())
+                carried = carried.max(diff / top)
+            print("  steps with inputs moved by {by} are off the steps by: {carried}")
+        if kq
+            print("  largest difference from the CPU: step {step_off}, pass {pass_off}")
+
+## `decoder-cpu [LAYERS [TOKENS]]`, no device: how far `decoder-bench`'s K-quant model carries a small error. The reference
+## runs as it is, with every product's output rounded to f32 (the size of another order of sums) and with the weights rounded to
+## half precision (the batch's tile).
+fn decoder_cpu(layers int, tokens int)
+    c := model_cfg(true, 64, 64, true)
+    w := c.nkv * c.hd
+    vocab := 151936
+    mut r := Rng(s: 20261201)
+    qkv := big_mat(mut r, c.dim + 2 * w, c.dim, c.group, true)
+    _ := big_mat(mut r, c.dim, c.dim, c.group, false)
+    _ := big_mat(mut r, 2 * c.ffn, c.dim, c.group, false)
+    _ := big_mat(mut r, c.dim, c.ffn, c.group, false)
+    _ := big_mat(mut r, vocab, c.dim, c.group, false)
+    mut mats := List[CpuMat]()
+    mut norms := List[List[float]]()
+    for _li in 0..layers
+        norms.push([1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])
+        norms.push([1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])
+        q := big_kblocks(mut r, 4, c.dim + w, c.dim)
+        v := big_kblocks(mut r, 6, w, c.dim)
+        mats.push(CpuMat(
+            parts: [cpu_part(q, 4, c.dim + w, c.dim), cpu_part(v, 6, w, c.dim)],
+            bias: qkv.bias,
+        ))
+        mats.push(CpuMat(
+            parts: [cpu_part(big_kblocks(mut r, 4, c.dim, c.dim), 4, c.dim, c.dim)],
+            bias: [],
+        ))
+        mats.push(CpuMat(
+            parts: [cpu_part(big_kblocks(mut r, 4, 2 * c.ffn, c.dim), 4, 2 * c.ffn, c.dim)],
+            bias: [],
+        ))
+        mats.push(CpuMat(
+            parts: [cpu_part(big_kblocks(mut r, 6, c.dim, c.ffn), 6, c.dim, c.ffn)],
+            bias: [],
+        ))
+    lnf := [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)]
+    head := CpuMat(
+        parts: [cpu_part(big_kblocks(mut r, 6, vocab, c.dim), 6, vocab, c.dim)],
+        bias: [],
+    )
+    ys := [r.floats(c.dim, 2.0) for _k in 0..tokens]
+    ls := cpu_layers(mats, norms)
+    halved := [halve_layer(l) for l in ls]
+    for n in [1, 2, 4, 8, 16, 28]
+        if n > layers
+            break
+        exact := cpu_logits(ls, n, lnf, head, c, ys, false)
+        order := cpu_logits(ls, n, lnf, head, c, ys, true)
+        half := cpu_logits(halved, n, lnf, halve_mat(head), c, ys, false)
+        mut a := 0.0
+        mut b := 0.0
+        for k in 0..tokens
+            a = a.max(off_by(order[k], exact[k]))
+            b = b.max(off_by(half[k], exact[k]))
+        print("{n} layers: outputs rounded to f32 move a logit by {a}, weights in half precision by {b}")
+
+fn halve_mat(m CpuMat) CpuMat
+    mut parts := List[CpuPart]()
+    for p in m.parts
+        mut rows := List[List[float]]()
+        for row in p.distinct
+            mut b := List[u8]()
+            for v in row
+                b.push_f16_le(v)
+            hb := bytes.from_list(b)
+            rows.push([hb.f16_le(2 * i) for i in 0..row.len()])
+        parts.push(CpuPart(rows: p.rows, distinct: rows))
+    CpuMat(parts: parts, bias: m.bias)
+
+fn halve_layer(l CpuLayer) CpuLayer
+    CpuLayer(
+        qkv: halve_mat(l.qkv),
+        o: halve_mat(l.o),
+        gu: halve_mat(l.gu),
+        down: halve_mat(l.down),
+        ln1: l.ln1,
+        ln2: l.ln2,
+    )
+
+## Each number moved by -1, 0 or 1 times `by` of itself in turn (a plain scale would be undone by the first norm).
+fn nudged(v List[float], by float) List[float]
+    [v[i] * (1.0 + by * (i % 3 - 1).to_float()) for i in 0..v.len()]
 
 fn main() !
     args := env.args()
@@ -2765,6 +3114,11 @@ fn main() !
     elif mode == "decoder"
         decoder_check(3, 6)?
         decoder_check(1, 6)?
+    elif mode == "decoder-cpu"
+        decoder_cpu(
+            (args.get(1) else "28").to_int() else 28,
+            (args.get(2) else "17").to_int() else 17,
+        )
     elif mode == "decoder-bench"
         decoder_bench(
             (args.get(1) else "255").to_int() else 255,

@@ -42,6 +42,18 @@ Cloud x86-64 and qemu ARM64, `tests/native/run/kvq_q8.ail`: 96 `mix_q8_0` cases 
 - **Rejected for the GPU:** one threadgroup a KV head so a key row is read once for all its query heads. On the M2 it ran 5.5 ms at 1,024 positions: too few threadgroups to fill the GPU, and 26 KB of threadgroup memory each. One position a thread with whole block sums (the first version) read rows with no coalescing and ran 2.3 to 52.7 ms.
 - **Rejected:** wiring it into `Decoder.step` here. `std/gpu/token.ail` belongs to the GPU lane; a module of jobs lets the decoder (or ail-llm) choose how to use it.
 
+## Amendment 2027-01-01 (Vulkan and CUDA, issue 2586)
+
+The kernels were Metal only. std.gpu.61 translates them unchanged for Vulkan and CUDA, so `kv8.pipelines` no longer
+refuses a SPIR-V device. The attention needs `msl_simd()` (subgroups of 32 or 64 lanes). On lavapipe with
+`AIL_GPU_VK_SPLIT=1`, `tests/cases/std_gpu_kv8.ail` passes; all four kernels also translate to PTX, not yet run on a CUDA
+card. Making it work found two wrong results in the translator (std.gpu.61), repaired on their own: `round` of a half
+followed the driver, and a `float` made a `half` and back could keep its full precision. The query is rounded to `i8` with
+`precise::divide`, since an exact half (-100.5) must divide exactly before `round` sees it. The Metal kernel changes in
+that one line and needs a Mac run. `Decoder` and `Prefiller` still keep half-precision caches.
+
+- Rejected: hand-written SPIR-V kernels for the cache. A second copy to keep in step, for what the translator already does.
+
 ## Rejected alternatives
 
 - **KIVI's per-channel key scales.** A channel's scale spans positions, so a block stays open until it fills, and the newest positions need a separate half-precision window. Q8_0 blocks are immutable and reuse the exact integer kernels that exist. ail-llm's quality check decides whether per-channel keys are worth that later.
