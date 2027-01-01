@@ -48,3 +48,7 @@ smooth sky.
 `Look.split` and `Look.fringe` were carried as a patch by a game and are
 offered by it for the std. Both are 0 by default, need no new pass, and cost a
 few instructions (`split`) or two reads (`fringe`) a pixel in the look's pass.
+
+`shadows_tint` and `highlights_tint` (kksimp/ail#3284) are two colors mixed by
+the pixel's brightness, for a game whose shade and sun need hues that `split`'s
+blue and amber do not give.

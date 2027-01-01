@@ -56,7 +56,12 @@ fn main() ! render.RenderError
     scene.items = [gfx3d.Instance(mesh: there, at: gfx3d.v3(0.0, 0.75, 0.0), color: 0xc04020)]
     scene.look = gfx3d.Look()
     bare := gpu.render(scene, 64, 64)?
-    scene.look = gfx3d.Look(split: 0.2, fringe: 0.1)
+    scene.look = gfx3d.Look(
+        split: 0.2,
+        fringe: 0.1,
+        shadows_tint: 0x8090ff,
+        highlights_tint: 0xffe0a0,
+    )
     theirs := gpu.render(scene, 64, 64)?
     parts := scene.look_block(64, 64) else return render.RenderError(why: "no block")
     wanted := soft.graded(bare.pixels.to_list(), parts, 64, 64)
@@ -65,3 +70,9 @@ fn main() ! render.RenderError
         if (theirs.pixels[i].to_int() - wanted[i].to_int()).abs() > 1
             off += 1
     print("the GPU parts and leans as the processor does {off == 0}")
+    # Split toning: one tint for the dark, another for the bright.
+    scene.look = gfx3d.Look(shadows_tint: 0x0000ff, highlights_tint: 0xff0000)
+    two := scene.look_block(64, 64) else return render.RenderError(why: "no block")
+    hr, _, hb := gfx3d.looked(two, 1.0, 1.0, 1.0, 32, 32)
+    kr, _, kb := gfx3d.looked(two, 0.1, 0.1, 0.1, 32, 32)
+    print("tints: white turns red {hr > 0.99 and hb < 0.01}, the dark mostly blue {kb > kr * 5.0}")

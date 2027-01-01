@@ -1374,7 +1374,10 @@ and blue by `1 - split * (2 * grey - 1)`, so a middle grey keeps its color.
 `Look.fringe` parts the colors towards the corners as a plain lens does: with
 `off = fringe * h * (dx * dx + dy * dy) / 2` pixels for a frame `h` high, blue
 is read from the place `(dx, dy) * off` nearer the middle and red from half
-as far (`look_place`). *(ADR 1751)*
+as far (`look_place`). `Look.shadows_tint` and `Look.highlights_tint`, both
+white by default, are split toning: after `split`, each channel is multiplied
+by `low + (high - low) * grey`, `low` and `high` that channel of the two tints
+from 0 to 1. *(ADR 1751)*
 
 **std.gfx3d.77** — `Grade.adapt`, `none` by default, lets the exposure follow
 how bright the frames come out. `Adapt` has `aim` (0.2), `least` (0.25),

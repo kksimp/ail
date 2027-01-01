@@ -12315,7 +12315,7 @@ fn float_bits32(v float) int
 
 ## The fragment shader of colour grading (std.gfx3d.76): the frame's texel
 ## under the pixel (set 0) through `gfx3d.looked`, with `Scene.look_block` as
-## the first twelve floats of the push block. Alpha is not changed.
+## the first twenty floats of the push block. Alpha is not changed.
 pub fn look_fragment_words() List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
@@ -12323,6 +12323,7 @@ pub fn look_fragment_words() List[int]
     half := crease_float(mut m, c, 0x3F000000)
     two := crease_float(mut m, c, 0x40000000)
     c2 := crease_int(mut m, c, 2)
+    c3 := crease_int(mut m, c, 3)
     wr := crease_float(mut m, c, float_bits32(0.2126))
     wg := crease_float(mut m, c, float_bits32(0.7152))
     wb := crease_float(mut m, c, float_bits32(0.0722))
@@ -12331,6 +12332,8 @@ pub fn look_fragment_words() List[int]
     first := crease_row(mut m, c, [c.c0, c.c1], 0)
     second := crease_row(mut m, c, [c.c0, c.c1], 1)
     third := crease_row(mut m, c, [c.c0, c.c1, c2], 2)
+    shade := crease_row(mut m, c, [c.c0, c.c1, c2, c3], 3)
+    light := crease_row(mut m, c, [c.c0, c.c1, c2, c3], 4)
     saturation := emit(mut m, 81, c.float_t, [first, 3])
     contrast := emit(mut m, 81, c.float_t, [second, 0])
     vignette := emit(mut m, 81, c.float_t, [second, 1])
@@ -12407,7 +12410,14 @@ pub fn look_fragment_words() List[int]
             emit(mut m, 131, c.float_t, [tinted[k], grey]),
             saturation,
         ])])
-        colored := emit(mut m, 133, c.float_t, [plain, ways[k]])
+        # The two tints, mixed by how bright the pixel is.
+        low := emit(mut m, 81, c.float_t, [shade, k])
+        span := emit(mut m, 131, c.float_t, [emit(mut m, 81, c.float_t, [light, k]), low])
+        toned := emit(mut m, 129, c.float_t, [low, emit(mut m, 133, c.float_t, [span, grey])])
+        colored := emit(mut m, 133, c.float_t, [
+            emit(mut m, 133, c.float_t, [plain, ways[k]]),
+            toned,
+        ])
         pushed := emit(mut m, 129, c.float_t, [
             emit(mut m, 133, c.float_t, [emit(mut m, 131, c.float_t, [colored, half]), contrast]),
             half,
