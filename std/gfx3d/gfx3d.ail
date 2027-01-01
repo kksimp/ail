@@ -7446,6 +7446,13 @@ pub struct MeshShape
     pub mapped bool
     pub tinted bool
     pub joints int
+    ## Whether the indices, and the triangles at `back`, are 16-bit numbers
+    ## (std.gfx3d.157): a mesh of at most `SHORT_MOST` vertices.
+    pub short bool = false
+
+## The most vertices of a mesh whose indices are 16-bit (std.gfx3d.157). The
+## number 65535 is left unused: some GPUs take it to end a strip.
+pub SHORT_MOST := 65535
 
 pub fn mesh_shape(mesh Mesh) MeshShape
     if held := mesh.made_ready()
@@ -7469,11 +7476,13 @@ fn shape_of(mesh Mesh, reversed bool) MeshShape
     if joints > 0
         at += limit * 32
     starts.push(at)
+    short := limit <= SHORT_MOST
+    indices := mesh.indices.len() * (if short then 2 else 4)
     # A stream that is empty still has four bytes behind its start.
-    at += mesh.indices.len() * 4 + 4
+    at += indices + 4
     back := if reversed then at else 0
     if reversed
-        at += mesh.indices.len() * 4
+        at += indices
     MeshShape(
         starts: starts,
         bytes: (at + 15) / 16 * 16,
@@ -7481,6 +7490,7 @@ fn shape_of(mesh Mesh, reversed bool) MeshShape
         mapped: mesh.uvs.len() == limit * 2,
         tinted: mesh.colors.len() == mesh.positions.len(),
         joints: joints,
+        short: short,
     )
 
 ## A mesh's buffer written whole (std.gfx3d.75): its bytes, their layout, what
@@ -7513,7 +7523,8 @@ fn Mesh.sizes(self) List[int]
 ## was when prepared. With `reversed` the bytes also hold the triangles last to
 ## first, which a renderer needs for a mesh drawn with a cut-off and otherwise
 ## makes in the frame that first draws it so (std.gfx3d.75). They cost 12
-## bytes a triangle on the GPU, and as much again in the program's memory for
+## bytes a triangle on the GPU, 6 for a mesh of at most 65,535 vertices
+## (std.gfx3d.157), and as much again in the program's memory for
 ## as long as it keeps the mesh this returns: a renderer drops its own copy of
 ## the bytes once the GPU has them, so hand the mesh over and let it go.
 pub fn prepared(mesh Mesh, reversed bool = false) Mesh
@@ -7626,7 +7637,10 @@ pub fn feed(mesh Mesh, form MeshShape, mut cur MeshFeed, mut out List[u8], room 
                 v := mesh.indices[i]
                 # A mesh with an index outside its vertices is not drawn
                 # (`MeshFeed.drawable`), so what is written for it does not matter.
-                out.push_u32_le(v & 4294967295)
+                if form.short
+                    out.push_u16_le(v & 65535)
+                else
+                    out.push_u32_le(v & 4294967295)
                 if v < least
                     least = v
                 if v > most
@@ -7643,9 +7657,9 @@ pub fn feed(mesh Mesh, form MeshShape, mut cur MeshFeed, mut out List[u8], room 
                 for t in 0..n / 3
                     first := (n / 3 - 1 - t) * 3
                     for k in first..first + 3
-                        out.push_u32_le(mesh.indices[k] & 4294967295)
+                        push_index(mesh.indices[k], form.short, mut out)
                 for k in n / 3 * 3..n
-                    out.push_u32_le(mesh.indices[k] & 4294967295)
+                    push_index(mesh.indices[k], form.short, mut out)
             # The next mesh starts on a multiple of 16 bytes.
             while (cur.wrote + out.len() - before) % 16 != 0
                 out.push(0)
@@ -7655,6 +7669,13 @@ pub fn feed(mesh Mesh, form MeshShape, mut cur MeshFeed, mut out List[u8], room 
             cur.at = 0
     cur.wrote += out.len() - before
     cur.stream >= 7
+
+## One index as `feed` writes it.
+fn push_index(v int, short bool, mut out List[u8])
+    if short
+        out.push_u16_le(v & 65535)
+    else
+        out.push_u32_le(v & 4294967295)
 
 ## Whether a mesh that `cur` has written whole can be drawn: its normals fit
 ## its positions, and no index is outside its vertices, which would read past

@@ -3293,10 +3293,25 @@ prepared mesh whose lists changed length afterwards is written again by the
 renderer; one changed without that is drawn as it was when prepared, so
 `prepared` is called last. The renderer drops the bytes once the GPU has them,
 and the CPU's renderer at once. `gfx3d.prepared(mesh, reversed: true)` also
-writes the triangles last to first behind the indices, 4 bytes an index more:
+writes the triangles last to first behind the indices, as many bytes again
+(std.gfx3d.157):
 a device that draws cut-outs' depth first (std.gfx3d.25) needs them for a mesh
 drawn with a cut-off, and for a mesh without them makes them in the frame that
 first draws it so. The picture is the same either way. *(ADR 1736, ADR 1791)*
+
+**std.gfx3d.157** — A mesh of at most 65,535 vertices has 16-bit indices in
+its GPU buffer, and a larger one 32-bit ones: also the triangles that
+`prepared` writes last to first (std.gfx3d.75) and those a renderer makes. A
+mesh that `update_mesh` takes past that size, or back under it, changes with
+it. `mesh_shape(mesh).short` says which. The picture is the same either way.
+*(ADR 1930)*
+
+```ail rules=std.gfx3d.157
+use std.gfx3d
+
+fn main()
+    print(gfx3d.mesh_shape(gfx3d.box(1.0, 1.0, 1.0)).short)
+```
 
 **std.gfx3d.94** — `std.gfx3d.probes` holds light that has bounced. `grid(origin,
 spacing, nx, ny, nz)` is a box of evenly spaced probes and `probes(grids)` the

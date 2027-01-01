@@ -368,6 +368,9 @@ struct Loaded
     back int = 0
     back_at int = 0
     back_chunk int = -1
+    ## The `VkIndexType` of the indices here and at `back` (std.gfx3d.157):
+    ## 0 for 16-bit numbers, 1 for 32-bit ones.
+    index_type int = 1
 
 ## What the program let go of and a frame under way may still read. `frame` and
 ## `side` say whether the window's frame or a live environment's side may.
@@ -4115,6 +4118,7 @@ fn loaded_of(mesh gfx3d.Mesh, form gfx3d.MeshShape, cur gfx3d.MeshFeed) Loaded
         home: Home(),
         # Prepared with its triangles last to first: `back` is set with the buffer.
         back_at: form.back,
+        index_type: if form.short then 0 else 1,
     )
 
 ## Most bytes of a mesh that pass from its lists to the staging buffer at once.
@@ -6028,7 +6032,10 @@ fn Vulkan.back_triangles(mut self, handle int) ! VulkanError
     if triangles == 0
         return
     self.slow_backs += 1
-    need := triangles * 12
+    width := if self.loaded[handle].index_type == 0 then 2 else 4
+    step := 3 * width
+    # The next mesh's triangles must start on a multiple of its index's size.
+    need := (triangles * step + 3) / 4 * 4
     mut chunk := -1
     for k in 0..self.backs.len()
         if self.backs[k].buffer != 0 and self.backs[k].bytes - self.backs[k].used >= need
@@ -6044,17 +6051,17 @@ fn Vulkan.back_triangles(mut self, handle int) ! VulkanError
             release(self.back_regions)
         self.back_regions_bytes = 24 * triangles * 2
         self.back_regions = rec(self.back_regions_bytes)
-    # VkBufferCopy: where from, where to, how many bytes. An index is 4 bytes.
+    # VkBufferCopy: where from, where to, how many bytes.
     regions := self.back_regions
     to := self.backs[chunk].used
-    last := self.loaded[handle].starts[4] + 12 * (triangles - 1)
+    last := self.loaded[handle].starts[4] + step * (triangles - 1)
     unsafe
         # Written through one pointer: a call for each number took 20 ns a triangle.
         cell := mem.cast(ptr_at(regions), 0)
         for t in 0..triangles
-            cell.offset(3 * t).write(last - 12 * t)
-            cell.offset(3 * t + 1).write(to + 12 * t)
-            cell.offset(3 * t + 2).write(12)
+            cell.offset(3 * t).write(last - step * t)
+            cell.offset(3 * t + 1).write(to + step * t)
+            cell.offset(3 * t + 2).write(step)
     unsafe
         vkCmdCopyBuffer(
             self.command,
@@ -6941,7 +6948,7 @@ fn Vulkan.record_map(mut self, squares List[gfx3d.ShadowStep], scene gfx3d.Scene
                         cb,
                         self.loaded[item_mesh].indices,
                         self.loaded[item_mesh].starts[4],
-                        1,
+                        self.loaded[item_mesh].index_type,
                     )
                 holes := scene.cast_holed(run.item)
                 mut chosen := if holes then made.map_cut_pipeline else made.map_pipeline
@@ -7200,7 +7207,7 @@ fn Vulkan.record(
                         cb,
                         self.loaded[other_mesh].indices,
                         self.loaded[other_mesh].starts[4],
-                        1,
+                        self.loaded[other_mesh].index_type,
                     )
                     mut wanted := 0
                     if t := scene.items[ahead.item].texture
@@ -7240,7 +7247,7 @@ fn Vulkan.record(
                         cb,
                         self.loaded[other_mesh].indices,
                         self.loaded[other_mesh].starts[4],
-                        1,
+                        self.loaded[other_mesh].index_type,
                     )
                     mut wanted := 0
                     if t := scene.items[ahead.item].texture
@@ -7372,12 +7379,11 @@ fn Vulkan.record(
                 i64_at(buffers, 40, self.loaded[item_mesh].skin)
                 self.stream_starts(offsets, item_mesh)
                 vkCmdBindVertexBuffers(cb, 0, streams, buffers, offsets)
-                # VK_INDEX_TYPE_UINT32 is 1.
                 vkCmdBindIndexBuffer(
                     cb,
                     self.loaded[item_mesh].indices,
                     self.loaded[item_mesh].starts[4],
-                    1,
+                    self.loaded[item_mesh].index_type,
                 )
             # With shadows and no point lights, only the items that shine or
             # have maps pay for the lamp pipelines.
@@ -7502,7 +7508,7 @@ fn Vulkan.record(
                     cb,
                     self.loaded[item_mesh].back,
                     self.loaded[item_mesh].back_at,
-                    1,
+                    self.loaded[item_mesh].index_type,
                 )
                 on_mesh = -1
                 vkCmdDrawIndexed(cb, self.loaded[item_mesh].count, run.count, 0, 0, rear)
@@ -7527,7 +7533,7 @@ fn Vulkan.record(
                     cb,
                     self.loaded[other_mesh].indices,
                     self.loaded[other_mesh].starts[4],
-                    1,
+                    self.loaded[other_mesh].index_type,
                 )
                 mut wanted := 0
                 if t := scene.items[ahead.item].texture
@@ -8576,7 +8582,12 @@ fn Vulkan.record_parts(
             i64_at(buffers, 40, self.loaded[mesh].skin)
             self.stream_starts(offsets, mesh)
             vkCmdBindVertexBuffers(cb, 0, (if part.bends then 6 else 5), buffers, offsets)
-            vkCmdBindIndexBuffer(cb, self.loaded[mesh].indices, self.loaded[mesh].starts[4], 1)
+            vkCmdBindIndexBuffer(
+                cb,
+                self.loaded[mesh].indices,
+                self.loaded[mesh].starts[4],
+                self.loaded[mesh].index_type,
+            )
             for slot in 0..5
                 at := if slot == 0 then 0 else slot + 1
                 if (at == 4 and not self.glows) or (at == 5 and not self.fines)
@@ -8644,7 +8655,12 @@ fn Vulkan.record_unshaded(
             i64_at(buffers, 40, self.loaded[mesh].skin)
             self.stream_starts(offsets, mesh)
             vkCmdBindVertexBuffers(cb, 0, if run.bends then 6 else 5, buffers, offsets)
-            vkCmdBindIndexBuffer(cb, self.loaded[mesh].indices, self.loaded[mesh].starts[4], 1)
+            vkCmdBindIndexBuffer(
+                cb,
+                self.loaded[mesh].indices,
+                self.loaded[mesh].starts[4],
+                self.loaded[mesh].index_type,
+            )
             ground := item.layers != none
             for slot in 0..5
                 at := if slot == 0 then 0 else slot + 1

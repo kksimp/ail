@@ -264,15 +264,21 @@ SHADERS := """
         out.n = normalize(turned.xyz);
         return out;
     }
+    // Corner `vid` of a mesh's triangles, whose indices are 16-bit numbers
+    // where `narrow` is set (std.gfx3d.157).
+    static uint corner(device const uint* idx, constant uint& narrow, uint vid) \{
+        return narrow != 0u ? uint(((device const ushort*)idx)[vid]) : idx[vid];
+    }
     vertex V mesh_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                     device const packed_float3* p [[buffer(0)]],
                     device const packed_float3* n [[buffer(1)]],
                     device const uint* idx [[buffer(2)]],
+                    constant uint& narrow [[buffer(10)]],
                     constant Frame& f [[buffer(3)]],
                     device const packed_float2* uv [[buffer(4)]],
                     device const Inst* inst [[buffer(5)]],
                     device const packed_float3* tints [[buffer(8)]]) \{
-        uint i = idx[vid];
+        uint i = corner(idx, narrow, vid);
         return placed(inst[iid], f, float4(float3(p[i]), 1.0), float3(n[i]), float2(uv[i]),
                       float3(tints[i]));
     }
@@ -280,13 +286,14 @@ SHADERS := """
                          device const packed_float3* p [[buffer(0)]],
                          device const packed_float3* n [[buffer(1)]],
                          device const uint* idx [[buffer(2)]],
+                         constant uint& narrow [[buffer(10)]],
                          constant Frame& f [[buffer(3)]],
                          device const packed_float2* uv [[buffer(4)]],
                          device const Inst* inst [[buffer(5)]],
                          device const Skin* skin [[buffer(6)]],
                          device const float4x4* bones [[buffer(7)]],
                          device const packed_float3* tints [[buffer(8)]]) \{
-        uint i = idx[vid];
+        uint i = corner(idx, narrow, vid);
         Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(n[i]));
         float3 tint = float3(tints[i]);
         if (tint.x > 8.0) tint = bend(inst[iid], skin[i], bones, float3(p[i]), tint - 16.0).n + 16.0;
@@ -295,21 +302,23 @@ SHADERS := """
     vertex float4 map_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                         device const packed_float3* p [[buffer(0)]],
                         device const uint* idx [[buffer(2)]],
+                        constant uint& narrow [[buffer(10)]],
                         constant Frame& f [[buffer(3)]],
                         device const Inst* inst [[buffer(5)]],
                         device const packed_float3* tints [[buffer(8)]]) \{
-        uint i = idx[vid];
+        uint i = corner(idx, narrow, vid);
         return f.lm * blown(inst[iid], float4(float3(p[i]), 1.0), float3(tints[i]));
     }
     vertex float4 map_bent_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                              device const packed_float3* p [[buffer(0)]],
                              device const uint* idx [[buffer(2)]],
+                             constant uint& narrow [[buffer(10)]],
                              constant Frame& f [[buffer(3)]],
                              device const Inst* inst [[buffer(5)]],
                              device const Skin* skin [[buffer(6)]],
                              device const float4x4* bones [[buffer(7)]],
                              device const packed_float3* tints [[buffer(8)]]) \{
-        uint i = idx[vid];
+        uint i = corner(idx, narrow, vid);
         Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(0.0, 0.0, 1.0));
         return f.lm * blown(inst[iid], b.at, float3(tints[i]));
     }
@@ -319,26 +328,28 @@ SHADERS := """
     vertex C map_cut_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                        device const packed_float3* p [[buffer(0)]],
                        device const uint* idx [[buffer(2)]],
+                       constant uint& narrow [[buffer(10)]],
                        constant Frame& f [[buffer(3)]],
                        device const packed_float2* uv [[buffer(4)]],
                        device const Inst* inst [[buffer(5)]],
                        device const packed_float3* tints [[buffer(8)]]) \{
         C o;
-        o.pos = f.lm * blown(inst[iid], float4(float3(p[idx[vid]]), 1.0), float3(tints[idx[vid]]));
-        o.uv = float2(uv[idx[vid]]);
+        o.pos = f.lm * blown(inst[iid], float4(float3(p[corner(idx, narrow, vid)]), 1.0), float3(tints[corner(idx, narrow, vid)]));
+        o.uv = float2(uv[corner(idx, narrow, vid)]);
         o.cut = inst[iid].mat.w - 4.0 * max(floor(inst[iid].mat.w * 0.25), 0.0);
         return o;
     }
     vertex C map_cut_bent_v(uint vid [[vertex_id]], uint iid [[instance_id]],
                             device const packed_float3* p [[buffer(0)]],
                             device const uint* idx [[buffer(2)]],
+                            constant uint& narrow [[buffer(10)]],
                             constant Frame& f [[buffer(3)]],
                             device const packed_float2* uv [[buffer(4)]],
                             device const Inst* inst [[buffer(5)]],
                             device const Skin* skin [[buffer(6)]],
                             device const float4x4* bones [[buffer(7)]],
                             device const packed_float3* tints [[buffer(8)]]) \{
-        uint i = idx[vid];
+        uint i = corner(idx, narrow, vid);
         Bent b = bend(inst[iid], skin[i], bones, float3(p[i]), float3(0.0, 0.0, 1.0));
         C o;
         o.pos = f.lm * blown(inst[iid], b.at, float3(tints[i]));
@@ -4161,6 +4172,8 @@ struct Loaded
     ## mesh every frame it was most of what placing a frame cost with thousands
     ## held.
     stemmed bool = false
+    ## Whether `indices` holds 16-bit numbers (std.gfx3d.157).
+    narrow bool = false
 
 ## A mesh on its way to the GPU under a load limit (std.gfx3d.73): its buffers,
 ## made at their full size, and how far they are written.
@@ -4603,6 +4616,9 @@ pub struct Metal
     lawn_blades int = 0
     ## A depth texture of one texel, for what may read a cover in a frame without.
     lawn_blank int = 0
+    ## Buffers of one word each, 0 and 1, for `Metal.width_of`.
+    wide_word int = 0
+    narrow_word int = 0
     ## Grass (ADR 1884): the passes that work out its blades, for fields without
     ## and with a growth picture and both again for weather that differs by
     ## place (Scene.grass_weathered); the pipeline that draws them, and those for
@@ -5957,6 +5973,8 @@ pub fn open() Metal ! MetalError
         enlarges: true,
         scales: metalfx(device),
         blocks_ok: reads_bc(device),
+        wide_word: word_buffer(device, 0),
+        narrow_word: word_buffer(device, 1),
     )
 
 ## Whether `device` is an Apple GPU, which shades a tile at a time in memory on
@@ -6417,10 +6435,13 @@ fn float_buffer(device int, values List[float]) int
         packed.push_u32_le(0)
     byte_buffer(device, packed)
 
-fn index_buffer(device int, values List[int]) int
+fn index_buffer(device int, values List[int], narrow bool) int
     mut packed := List[u8]()
     for v in values
-        packed.push_u32_le(v)
+        if narrow
+            packed.push_u16_le(v & 65535)
+        else
+            packed.push_u32_le(v)
     if packed.len() == 0
         packed.push_u32_le(0)
     byte_buffer(device, packed)
@@ -6454,8 +6475,9 @@ fn buffers_of(device int, mesh gfx3d.Mesh) Loaded
         positions: float_buffer(device, mesh.positions),
         normals: float_buffer(device, mesh.normals),
         uvs: float_buffer(device, uvs),
-        indices: index_buffer(device, mesh.indices),
+        indices: index_buffer(device, mesh.indices, limit <= gfx3d.SHORT_MOST),
         count: if ok then mesh.indices.len() else 0,
+        narrow: limit <= gfx3d.SHORT_MOST,
     )
 
 ## Copies `n` bytes of `data` from `from` on to the address `at`.
@@ -6465,10 +6487,20 @@ fn copy_part(at int, data bytes, from int, n int)
     unsafe
         _ := memcpy(at, gpu_vec_addr(data) + from, n)
 
+## A buffer that holds the one word `v`.
+fn word_buffer(device int, v int) int
+    mut packed := List[u8]()
+    packed.push_u32_le(v)
+    byte_buffer(device, packed)
+
 ## An empty buffer the CPU and the GPU share, of at least four bytes.
 fn room_buffer(device int, size int) int
     # MTLResourceStorageModeShared is 0.
     msg2(device, "newBufferWithLength:options:", size.max(4), 0)
+
+## The bytes of one index in a buffer written as `form` says.
+fn index_bytes(form gfx3d.MeshShape) int
+    if form.short then 2 else 4
 
 ## Buffers of their full size for the next mesh not yet on the GPU.
 fn Metal.begin_mesh(self, mesh gfx3d.Mesh) Coming
@@ -6482,7 +6514,7 @@ fn Metal.begin_mesh(self, mesh gfx3d.Mesh) Coming
         uvs: room_buffer(self.device, s[2] - s[1]),
         colors: room_buffer(self.device, s[3] - s[2]),
         skin: if form.joints > 0 then room_buffer(self.device, s[4] - s[3]) else 0,
-        indices: room_buffer(self.device, mesh.indices.len() * 4),
+        indices: room_buffer(self.device, mesh.indices.len() * index_bytes(form)),
     )
 
 ## The buffers of a mesh written ahead (std.gfx3d.75): each stream copied from
@@ -6490,7 +6522,7 @@ fn Metal.begin_mesh(self, mesh gfx3d.Mesh) Coming
 fn Metal.from_ready(self, mesh gfx3d.Mesh, held gfx3d.Prepared) Loaded
     c := self.begin_mesh(mesh)
     s := held.form.starts
-    ends := [s[0], s[1], s[2], s[3], s[4], s[4] + mesh.indices.len() * 4]
+    ends := [s[0], s[1], s[2], s[3], s[4], s[4] + mesh.indices.len() * index_bytes(held.form)]
     buffers := [c.positions, c.normals, c.uvs, c.colors, c.skin, c.indices]
     mut begins := 0
     for k in 0..6
@@ -6509,6 +6541,7 @@ fn Metal.from_ready(self, mesh gfx3d.Mesh, held gfx3d.Prepared) Loaded
         uvs: c.uvs,
         indices: c.indices,
         count: if held.cur.drawable(mesh) then mesh.indices.len() else 0,
+        narrow: held.form.short,
     )
 
 ## Frees the buffers of a mesh that will not arrive.
@@ -6542,7 +6575,14 @@ fn Metal.load_some(mut self, meshes List[gfx3d.Mesh])
             mut whole := false
             # Where each stream ends in the mesh's bytes, in the order written.
             s := c.form.starts
-            ends := [s[0], s[1], s[2], s[3], s[4], s[4] + meshes[handle].indices.len() * 4]
+            ends := [
+                s[0],
+                s[1],
+                s[2],
+                s[3],
+                s[4],
+                s[4] + meshes[handle].indices.len() * index_bytes(c.form),
+            ]
             buffers := [c.positions, c.normals, c.uvs, c.colors, c.skin, c.indices]
             while not whole and not over
                 from := c.cur.wrote
@@ -6577,6 +6617,7 @@ fn Metal.load_some(mut self, meshes List[gfx3d.Mesh])
                     uvs: c.uvs,
                     indices: c.indices,
                     count: if c.cur.drawable(meshes[handle]) then meshes[handle].indices.len() else 0,
+                    narrow: c.form.short,
                 ))
                 self.coming = none
             else
@@ -6855,6 +6896,11 @@ fn Metal.wear(self, enc int, mut bound Bound, at int)
     bound.dyes = at
     for k in 0..3
         send2(enc, self.hot.picture, held[k], 14 + k)
+
+## The buffer that tells the vertex shaders how wide the indices of mesh `on`
+## are (std.gfx3d.157): one word, 1 for 16 bits.
+fn Metal.width_of(self, on int) int
+    if self.loaded[on].narrow then self.narrow_word else self.wide_word
 
 ## Gives `enc` the frame's records, once. A draw says where its own start
 ## with its base instance, which the shaders' instance number includes.
@@ -7741,6 +7787,7 @@ fn Metal.encode_map(
                     bound.mesh = on
                     send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
                     send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
+                    send3(enc, self.hot.buffer, self.width_of(on), 0, 10)
                     send3(enc, self.hot.buffer, self.loaded[on].colors, 0, 8)
                 self.recorded(enc, mut bound)
                 send5(enc, self.hot.draw, 3, 0, self.loaded[on].count, many, run.first)
@@ -8813,6 +8860,7 @@ fn Metal.encode_parts(
                 send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
                 send3(enc, self.hot.buffer, self.loaded[on].normals, 0, 1)
                 send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
+                send3(enc, self.hot.buffer, self.width_of(on), 0, 10)
                 send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
                 send3(enc, self.hot.buffer, self.loaded[on].colors, 0, 8)
             self.recorded(enc, mut bound)
@@ -9651,6 +9699,7 @@ fn Metal.run(
                     send3(enc, self.hot.buffer, self.loaded[on].positions, 0, 0)
                     send3(enc, self.hot.buffer, self.loaded[on].normals, 0, 1)
                     send3(enc, self.hot.buffer, self.loaded[on].indices, 0, 2)
+                send3(enc, self.hot.buffer, self.width_of(on), 0, 10)
                 send3(enc, self.hot.buffer, self.loaded[on].uvs, 0, 4)
                 send3(enc, self.hot.buffer, self.loaded[on].colors, 0, 8)
             self.recorded(enc, mut bound)

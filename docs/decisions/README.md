@@ -1651,3 +1651,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1926](1926-gfx3d-soft-particles.md) | `Particles.soft` fades particles where they meet a surface (std.gfx3d.156) *(delegated)* | Accepted | 2027-01-01 |
 | [1927](1927-gfx3d-plan-reads-items-once.md) | A frame's plan reads each item once: `Places.marks` and `Places.uses`, looks written while items are grouped (std.gfx3d) *(delegated)* | 2027-01-01 |
 | [1928](1928-gfx3d-contrast-keeps-hue.md) | Contrast that keeps the hue: `Look.keep_hue` pushes the three colors by one factor (std.gfx3d.76) *(delegated)* | 2027-01-01 |
+| [1930](1930-gfx3d-short-indices.md) | A mesh of at most 65,535 vertices has 16-bit indices (std.gfx3d.157) *(delegated)* | Accepted | 2027-01-01 |
