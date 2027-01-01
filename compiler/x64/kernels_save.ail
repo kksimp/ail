@@ -123,20 +123,26 @@ pub fn kernel_keeps_xmm(name str) bool
         or name == "rt.vec_pack_i8n"
         or name == "rt.vec_blk_u4i8_p3_dp"
 
-## The entry: 104 bytes of stack (six registers; the body starts with the stack as a direct call leaves it, 8 past a
-## multiple of 16), the saves, a call of the body that is assembled next, the restores, `ret`. The argument registers
-## are not touched; the body's `vzeroupper` has run before the 128-bit restores.
+## The entry: the saves, a call of the body that is assembled next, the restores, `ret`. The body starts with the stack on a
+## cache line (a direct call leaves it 8 past a multiple of 16), so a frame of a multiple of 32 bytes keeps its 32-byte
+## spills and the buffers in it from crossing lines, which took 2 to 4% of the Q4_K and Q6_K prompt kernels' time. 104 bytes
+## are used: the caller's stack pointer (rax, which no kernel takes an argument in), then the six registers. The argument
+## registers are not touched; the body's `vzeroupper` has run before the 128-bit restores.
 pub fn kernel_save_xmm(mut a Asm)
     body := a.label()
-    a.alu_ri("sub", RSP, 104)
+    a.mov_rr(RAX, RSP)
+    a.alu_ri("sub", RSP, 120)
+    a.alu_ri("and", RSP, -64)
+    a.alu_ri("add", RSP, 8)
+    a.mov_mr(at(RSP, 0), RAX)
     for r in 0..6
-        a.vmovups_mr128(at(RSP, 16 * r), 8 + r)
+        a.vmovups_mr128(at(RSP, 8 + 16 * r), 8 + r)
     start := a.code.len()
     a.byte(232)
     a.rel_label(body)
     a.keep_in_window(start)
     for r in 0..6
-        a.vmovups_rm128(8 + r, at(RSP, 16 * r))
-    a.alu_ri("add", RSP, 104)
+        a.vmovups_rm128(8 + r, at(RSP, 8 + 16 * r))
+    a.mov_rm(RSP, at(RSP, 0))
     a.ret()
     a.bind(body)

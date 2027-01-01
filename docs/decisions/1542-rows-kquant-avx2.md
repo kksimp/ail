@@ -40,3 +40,23 @@ from memory (the VNNI kernel: 322). ail-llm on Qwen2.5-Coder-1.5B Q4_K_M (its K-
 - **Turning on `bytes.rows_fused()` for AVX2 hosts.** It also gates the `rows_u4i8` kernels and `block_i8_lanes`, which use
   `vpdpbusd` on full bytes and every vector register; their AVX2 forms are a separate, larger change.
 - **Replacing the VNNI kernels by the AVX2 ones everywhere.** One more instruction a product on hosts that have VNNI.
+
+## Amendment, 2027-01-01: the stack and the activations of the multi-token kernels start a cache line
+
+The 256-bit kernels of 2 to 16 tokens read their activations and their spilled vectors 32 bytes at a time, and neither
+started a cache line: an `xt` holds its bytes 16 past one, and the kernels' frames began 8 past a multiple of 16. Every
+other load crossed a line. The two hottest kernels, run alone on a cloud Xeon with their code, stack and data at chosen
+places (AVX2 forms, 16 tokens a call): activations on a line take 3.5% (Q4_K) and 8% (Q6_K) less time, the frame on a line
+2 to 4% less, and the place of the code in lines and pages changes nothing (under 0.3%).
+
+- `kernel_save_xmm` (compiler/x64/kernels_save.ail) starts the body of each kernel it wraps with the stack on a line.
+- A call of 64 rows or more reads its activations from a copy on a line in the thread's scratch, up to 256 KiB
+  (compiler/rt/native/rows_xline.ail); the copy costs about what it saves on ten to twenty rows. The AVX-512 forms of
+  Q4_K, Q5_K, Q6_K and Q3_K read theirs in place as before. ARM64 is unchanged.
+
+Same bits. Prompt of 571 tokens, 1.5B Q4_K_M with `--act 8`, `AIL_VNNI=0`, medians in turn: 2,769 to 2,656 ms at 4
+threads, 9,933 to 9,643 at 1.
+
+Rejected: starting every large string on a line in the heap, which would save the copy, since a block's first word and its
+data offset are fixed for every kind of object and the collector finds a large object from its page; and aligning the
+kernels' loops, since each is one straight run of over a thousand instructions.

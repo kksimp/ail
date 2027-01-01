@@ -1,0 +1,31 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+## Activations on a cache line for the multi-token rows kernels of x86-64 (type.bytes.33 and the rules like it). The bytes
+## of an `xt` start 16 past a cache line (the header and the string's words come first), so every other load of 32 bytes
+## crossed a line. The 256-bit kernels load them with every row pair, and crossing took 10% of the Q4_K and Q6_K kernels'
+## time. A call of enough rows reads a copy in the thread's scratch that starts a line. Same bytes, same bits.
+
+## The fewest rows a call makes the copy for: it costs about what it saves on 20.
+XLINE_ROWS := 64
+## The most bytes copied: a copy for each thread must not push the weights out of cache.
+XLINE_MAX := 262144
+
+## The scratch bytes `xline` needs for the `n` bytes at `xa` in a call of `rows` rows: 0 for none, `xa` read in place.
+fn xline_room(xa int, n int, rows int) int
+    t := target()
+    if (t != 0 and t != 3) or xa % 32 == 0 or rows < XLINE_ROWS or n > XLINE_MAX
+        return 0
+    n + 64
+
+## The `n` bytes at `xa`, copied to the first cache line from `to` when `room` (`xline_room`'s) is not 0.
+fn xline(xa int, n int, to int, room int) int
+    if room == 0
+        return xa
+    at := (to + 63) / 64 * 64
+    vec_xline(at, xa, n)
+    at
+
+## `n` bytes, a multiple of 64 above 0, from `src` to `dst`, 64 at a time: assembled on x86-64
+## (compiler/x64/kernels_xline.ail), called nowhere else. This body is its definition.
+fn vec_xline(dst int, src int, n int)
+    copy_big(dst, src, n)
