@@ -537,6 +537,18 @@ fn Stage.ready_for(
                 width, _ := held
                 sides.push(width)
                 named.push(scene.mirror_side(scene.items, scene.camera, 30.0))
+    # A sky that shows a live picture holds `LIVE_RANGE` in a graded scene
+    # from its first drawing on (std.gfx3d.161): the shaders for that too.
+    for i in 0..named.len()
+        scene := named[i]
+        if scene.sky and scene.grade != none
+            if t := scene.environment
+                if around := self.live_ones.get(t)
+                    self.undrawn_bright(t, around)
+                    if self.gpu != none and self.textures[t].bright
+                        if square := self.sky_square
+                            if item := scene.sky_item(square, bright: true)
+                                named[i].items.push(item)
     if found := self.vk
         mut other := found
         other.prepare(
@@ -736,6 +748,8 @@ LATE_NAMES := [
     "cards seen edge-on",
     "soft shadows",
     "a flat mirror",
+    "a material that varies",
+    "a sky picture with live light",
 ]
 
 ## What of `scene` needs pipelines of its own, in words.
@@ -989,6 +1003,17 @@ fn Stage.refresh_environment(
     self.live_ones[handle] = around
     self.put_walls(handle, walls)
     true
+
+## Says that the live picture `handle`, still black, will hold `LIVE_RANGE`:
+## what is drawn into it next says for itself.
+fn Stage.undrawn_bright(mut self, handle int, around LiveAround)
+    if around.shown or around.done.len() > 0
+        return
+    self.textures[handle].bright = true
+    if found := self.vk
+        mut other := found
+        other.set_bright(handle, self.textures[handle])
+        self.vk = other
 
 ## Draws one side of `handle` from `scene` and shows it whole, the other five
 ## as they are (std.gfx3d.161). All six where none is there yet.

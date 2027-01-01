@@ -23,6 +23,9 @@ Hills and woods beyond a few hundred units hardly change between frames, yet are
   called. The renderer cannot know how far an eye may move before the land shifts visibly.
 - **The sky shows a graded live picture at its full light** (before it was dark, as std.gfx3d.136 said).
 
+- **An effect bit** (`EXTRA_BRIGHT_SKY`, 2^35): the code that lifts a graded picture is only in the shaders of a
+  scene whose sky shows one.
+
 ## Alternatives
 
 - **`Instance.far`, sorted into the cube by the renderer.** One list for the game, but every frame looks through the

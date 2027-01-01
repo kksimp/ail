@@ -243,7 +243,8 @@ def effects_told():
     # An effect in the upper word is found there, and not in the lower.
     up = [text.replace("EXTRA_SNOW := 1073741824", f"EXTRA_SNOW := {1 << 62}") for text in files]
     up[1] = up[1].replace('    "snow",\n', '    "none",\n').replace(
-        '    "a flat mirror",\n', '    "a flat mirror",\n' + '    "none",\n' * 28 + '    "snow",\n'
+        '    "a sky picture with live light",\n',
+        '    "a sky picture with live light",\n' + '    "none",\n' * 26 + '    "snow",\n'
     )
     right = up[2].replace("fx_set & 1073741824", "fx_more & 1073741824")
     with contextlib.redirect_stdout(io.StringIO()):

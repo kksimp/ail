@@ -2563,12 +2563,13 @@ fn mesh_fragment(
     # What the sky's pictures are multiplied by: `LIVE_SCALE` where its record
     # says they hold `LIVE_RANGE`, a `mat.w` of -2 (std.gfx3d.136).
     mut sky_gain := b.one
-    if lit
+    if lit and (extras & gfx3d.EXTRA_BRIGHT_SKY) != 0
         sky_gain = emit(mut m, 169, b.float_t, [
             emit(mut m, 184, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), lamps.minus]),
             lamps.live_more,
             b.one,
         ])
+    if lit
         backdrop = emit(mut m, 169, b.float_t, [
             emit(mut m, 184, d.bool_t, [emit(mut m, 81, b.float_t, [mat, 3]), b.zero]),
             b.one,
@@ -5109,7 +5110,9 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
     m.op(28, [l.slots_t, b.v4, l.slots_n])
     m.op(43, [b.int_t, l.slots_at, 7])
     for k, id in l.nth.enumerate()
-        m.op(43, [b.int_t, id, k])
+        # The last two are a flat mirror's alone (std.gfx3d.160).
+        if k < 19 or l.paned
+            m.op(43, [b.int_t, id, k])
     # 8.0 and 7.0 as bits.
     m.op(43, [b.float_t, l.eight, 0x41000000])
     m.op(43, [b.float_t, l.seven, 0x40E00000])
@@ -8917,7 +8920,9 @@ fn lamp_light(
             2,
             b.zero,
         ])
-        lifted := emit(mut m, 142, b.v4, [sky_shown, sky_gain])
+        mut lifted := sky_shown
+        if (extras & gfx3d.EXTRA_BRIGHT_SKY) != 0
+            lifted = emit(mut m, 142, b.v4, [sky_shown, sky_gain])
         shown = emit(mut m, 12, b.v4, [glsl, 46, mirror_shown, lifted, emit(mut m, 80, b.v4, [
             backdrop,
             backdrop,

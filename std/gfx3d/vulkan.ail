@@ -6154,7 +6154,11 @@ fn Vulkan.choose_lit(mut self, scene gfx3d.Scene) ! VulkanError
                     self.dye_layout != 0,
                 )
         self.paint_ready(kinds)?
-    used := scene.lit_extras(uses: self.uses_now)
+    mut used := scene.lit_extras(uses: self.uses_now)
+    # The sky is a draw of its own here, not an item (std.gfx3d.161).
+    if sky := self.sky
+        if scene.sky and sky.tile < 0.0
+            used = used | gfx3d.EXTRA_BRIGHT_SKY
     # Only the veils' shaders hold water's code (std.gfx3d.120).
     worn_mask := used - (used & gfx3d.EXTRA_WATER)
     # What wears no finish draws without the finishes' code.
@@ -6548,7 +6552,10 @@ fn Vulkan.scene_ready(mut self, mut lacks Lacks, scene gfx3d.Scene, target Targe
         self.shower = self.make_shower()?
     if scene.grass.len() > 0
         self.lawn = self.lawn_ready(scene)?
-    used := scene.lit_extras()
+    mut used := scene.lit_extras()
+    if t := scene.environment
+        if scene.sky and t >= 0 and t + 1 < self.held.len() and (self.held[t + 1][10] & 2) != 0
+            used = used | gfx3d.EXTRA_BRIGHT_SKY
     mask := used - (used & gfx3d.EXTRA_WATER)
     self.tell(scene, used)
     if mask != 0
@@ -9760,6 +9767,9 @@ pub fn Vulkan.turn_hiding(mut self, on bool)
 
 ## Says whether the live environment `handle` holds light past white.
 pub fn Vulkan.set_bright(mut self, handle int, tex gfx3d.Texture)
+    # Loading takes it from the texture itself.
+    if handle + 1 >= self.held.len()
+        return
     self.held[handle + 1][10] = (tex.last_copy() * 4.0).to_int()
 
 ## One view of one picture of `image`, a side of a cube or one of a list.

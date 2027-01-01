@@ -3372,6 +3372,9 @@ pub EXTRA_RELIEF := 134217728
 ## Every effect: the sum of the bits above, the lowest first.
 ## A flat mirror's picture on its pane (std.gfx3d.160).
 pub EXTRA_PANE := 8589934592
+## A drawn sky whose pictures hold `LIVE_RANGE` (std.gfx3d.161): the shaders
+## lift it only with this bit, so other scenes pay nothing.
+pub EXTRA_BRIGHT_SKY := 34359738368
 
 pub EXTRA_ALL := EXTRA_LAMP_SHADOWS
     + EXTRA_PATCHES
@@ -3407,6 +3410,7 @@ pub EXTRA_ALL := EXTRA_LAMP_SHADOWS
     + EXTRA_EDGE
     + EXTRA_SOFT
     + EXTRA_PANE
+    + EXTRA_BRIGHT_SKY
 
 ## What `Scene.item_uses` finds: some item needs the lamps' shaders, some
 ## item's texture is also in patches (std.gfx3d.66), some item is a cut-out.
@@ -3462,6 +3466,11 @@ pub fn Scene.lit_extras(self, uses int? = none) int
         out += EXTRA_LAMP_SHADOWS
     if self.sky and self.environment != none
         out += EXTRA_SKY
+        # The sky's item is the last, where a renderer draws it as an item.
+        if self.items.len() > 0
+            sky := self.items[self.items.len() - 1]
+            if sky.backdrop and sky.tile < 0.0
+                out += EXTRA_BRIGHT_SKY
     if self.light.bounce > 0.0
         out += EXTRA_BOUNCE
     if (found & ITEMS_PATCHED) != 0
