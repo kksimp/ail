@@ -307,11 +307,18 @@ pub fn Database.indexes(self) List[str]
             out.push(e.name)
     out
 
+## `name` with its letters A to Z lowered, which is all that SQLite ignores the case of: `É` and
+## `é` are two names.
+fn folded(name str) str
+    if name.len() == name.byte_len()
+        return name.to_lower()
+    [if c >= 'A' and c <= 'Z' then c.to_lower() else c for c in name.chars()].join("")
+
 ## The schema entry of the `kind` named `name`; names match without regard to case.
 fn Database.find_entry(self, kind str, name str) SchemaEntry ! SqliteError
-    want := name.to_lower()
+    want := folded(name)
     for e in self.entries
-        if e.kind == kind and e.name.to_lower() == want
+        if e.kind == kind and folded(e.name) == want
             return e
     return SqliteError(kind: SqliteKind.NoSuch, why: "no {kind} named {name}")
 
@@ -651,9 +658,9 @@ struct Shape
     ok bool
 
 fn col_named(cols List[Col], name str) int
-    want := name.to_lower()
+    want := folded(name)
     for i in 0..cols.len()
-        if cols[i].name.to_lower() == want
+        if folded(cols[i].name) == want
             return i
     -1
 
@@ -1487,9 +1494,9 @@ fn zeros_page() bytes
     bytes.from_list(xs)
 
 fn Writer.tab_idx(self, name str) int
-    want := name.to_lower()
+    want := folded(name)
     for i in 0..self.tabs.len()
-        if self.tabs[i].name.to_lower() == want
+        if folded(self.tabs[i].name) == want
             return i
     -1
 
@@ -1500,16 +1507,16 @@ fn Writer.need_tab(self, name str) int ! SqliteError
     i
 
 fn Writer.col_idx(self, ti int, name str) int
-    want := name.to_lower()
+    want := folded(name)
     for i in 0..self.tabs[ti].cols.len()
-        if self.tabs[ti].cols[i].name.to_lower() == want
+        if folded(self.tabs[ti].cols[i].name) == want
             return i
     -1
 
 fn Writer.idx_named(self, name str) int
-    want := name.to_lower()
+    want := folded(name)
     for i in 0..self.idxs.len()
-        if self.idxs[i].name.to_lower() == want
+        if folded(self.idxs[i].name) == want
             return i
     -1
 

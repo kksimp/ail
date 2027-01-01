@@ -138,10 +138,11 @@ light is: a light stronger than 1 counts as 1 here. *(ADR 1692)*
 the `Model` in a Wavefront OBJ file: one `Part` (`name`, `mesh`, `color`,
 `alpha`) per material used, with `Kd` and `d` of the MTL text, plain grey
 without one. Faces may have any number of corners (split as a fan, so they
-should be convex) and negative numbers; a face without normals is flat.
+should be convex) and negative numbers; a face without normals is flat, also
+where its first three corners lie on a line.
 `vt` places each corner on the texture, and
-`map_Kd` names the picture's file in `Part.texture_file`, which the program
-reads. Groups are ignored. A malformed line fails with
+`map_Kd` names the picture's file, after any options, in `Part.texture_file`,
+which the program reads. The names of materials and files may hold spaces. Groups are ignored. A malformed line fails with
 `ModelError` naming it. *(ADR 1692)*
 
 **std.gfx3d.16** — `model.glb(data)` is the `Model` in a binary glTF 2.0 file:
@@ -149,7 +150,8 @@ a part per primitive of the scene's meshes, with each node's transform applied,
 the material's base color (given in sRGB), and its alpha when `alphaMode` is
 `BLEND`. A primitive without normals is flat. A base color texture stored in
 the file as PNG or JPEG is decoded into `Model.pictures`, and `Part.picture` is
-its number there; one kept in another file is named in `Part.texture_file`.
+its number there; one kept in another file is named in `Part.texture_file`
+(`%20` in its address is a space).
 A stored `normalTexture` and `metallicRoughnessTexture` are read the same way
 into `Part.normals` and `Part.roughness`, when they use the texture coordinates
 of the material's first picture; their factors and scales are not applied.
