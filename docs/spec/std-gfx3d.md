@@ -398,7 +398,8 @@ the camera, in its `color` and `alpha` times its group's `texture` (color and
 alpha), unlit, hidden by nearer surfaces and hiding none. A group's particles
 are drawn farthest first, laid over what is behind by their alpha, or with `add`
 added to it times their alpha. Fog applies by the particle's center (an adding
-particle fades with it); a `grade` and shadows do not. A particle without size
+particle fades with it); a `grade` and shadows do not. A group's `soft` fades its
+particles where they meet a surface (std.gfx3d.156). A particle without size
 or alpha, or one whose center is outside the camera's near and far, is not
 drawn. *(ADR 1692)*
 
@@ -1234,10 +1235,21 @@ nine pixels about it showed in the frame before the same surface
 (`smooth_same`): none when `qz` is 1, otherwise one whose distance from that
 camera differs from the expected one, of `qz`, by no more than a twentieth of
 it and 0.02. Then each of red, green and blue becomes `now + (held - now) *
-keep` (`smooth_mix`), where `held` is the frame before read between the four
-pixels around the place, kept between the least and the most of the nine
-pixels around the pixel in this frame, and `keep` is `Smoothing.keep`, at
-most 0.98. Every other pixel, the first frame, a frame of another size and a
+keep` (`smooth_mix`), where `held` is the frame before read at the place,
+kept between the least and the most of the nine pixels around the pixel in
+this frame. It is read by Catmull and Rom's curve, so that what is sharp stays
+so: of the sixteen pixels around the place, two to each side, the twelve that
+are no corner count, each by its column's share times its row's
+(`smooth_shares`, of how far the place lies from the second's middle to the
+third's), over what the twelve weigh (`smooth_whole`). `keep` is
+`Smoothing.keep`, at most 0.98. `Smoothing.still_within`, 0 by default, when
+above 0 takes it times `1 - moved / (still_within * h)`, at least 0, where
+`moved` is how many pixels the place lies from the pixel's middle and `h` the
+frame's height (`smooth_keep`). `Smoothing.beyond`, 0 by default, when above 0
+takes it times `d / beyond - 1`, held between 0 and 1, where `d` is the
+distance of `qz` from the camera before, and times 1 for the sky
+(`smooth_far`). So what sweeps past, and what is near, is left as drawn, while
+what is far or still is calmed. Every other pixel, the first frame, a frame of another size and a
 frame with `cut` set are left as drawn. So a view that stands still comes,
 with the shake, to what many samples a pixel would show, an edge or a line
 thinner than a pixel included, and without it is not changed. Nothing follows
@@ -1246,7 +1258,7 @@ frame's, so a moving item leaves no trail, and a surface that moves within
 itself (a patterned item sliding along its own plane) loses contrast at its
 edges of color while it moves, the more the larger `keep`. Alpha is not
 changed. A renderer drawing without smoothing leaves what it kept, and the
-count of frames, alone. *(ADR 1745)*
+count of frames, alone. *(ADRs 1745, 1919)*
 
 **std.gfx3d.71** — With `Occlusion.half` the shade of std.gfx3d.45 and .61 is
 worked out for every second pixel each way and spread over the others. For a
@@ -4790,6 +4802,29 @@ fn main()
         carried = carried.plus(wind.times(0.1))
         scene.blown = carried
     print(scene.blown != none)  # true
+```
+
+**std.gfx3d.156** — `Particles.soft`, 0 as at first, is a length in the world's
+units. With more than 0, at each pixel a particle of the group shows, of its
+alpha, the share that its distance to the solid surface behind is of `soft`: none
+where it meets the surface, all of it from `soft` before it, so a sheet of smoke,
+dust or mist leaves no straight edge where it enters a floor or a wall. Distances
+are along the camera's view. Where no solid surface is behind, the far plane
+counts as one. Surfaces that are see-through do not fade a particle. A negative
+`soft` counts as 0, and with a camera that has no `depth_curve` the particles stay
+hard. `Scene.soft_particles()` says whether a scene draws any; a GPU then keeps
+the frame's depths to read them, which a scene without does not pay for.
+*(ADR 1926)*
+
+```ail rules=std.gfx3d.156
+use std.gfx3d
+
+fn main()
+    cam := gfx3d.camera(gfx3d.v3(0.0, 2.0, 6.0), gfx3d.v3(0.0, 1.0, 0.0), 50.0, 1.0)
+    mut scene := gfx3d.scene(cam, [], 0x101820)
+    dust := gfx3d.Particle(at: gfx3d.v3(0.0, 0.1, 0.0), size: 0.8, color: 0xb0a080, alpha: 0.5)
+    scene.particles = [gfx3d.Particles(points: [dust], soft: 0.3)]
+    print(scene.soft_particles())  # true
 ```
 
 **std.gfx3d.144** — A `render.Renderer` is a handle to one state: a copy of it, held in another variable, a struct or a

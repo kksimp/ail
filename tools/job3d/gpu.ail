@@ -1182,6 +1182,35 @@ fn settled(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
         else
             say("smoothing, shaken and moved {step - 9}: {off} of 65536 pixels differ {off < 2500}")
     _ := plain_cpu
+    # What sweeps past and what is near keeps its own pixels, and a graded
+    # frame comes to the same, in one pass of Metal's or two.
+    held := gfx3d.Smoothing(keep: 0.9, shake: false, still_within: 0.05, beyond: 5.0)
+    looks := [
+        gfx3d.Look(),
+        gfx3d.Look(saturation: 0.7, contrast: 1.1, vignette: 0.3),
+        gfx3d.Look(contrast: 1.1, fringe: 0.006),
+    ]
+    for how, name in [
+        (held, "near and fast left out"),
+        (gfx3d.Smoothing(keep: 0.9, shake: false), "all of it"),
+    ]
+        for look, n in [(looks[0], 0), (looks[1], 1), (looks[2], 2)]
+            scene.look = look
+            scene.camera = gfx3d.orbit(origin, 9.0, 0.3, 0.4, 50.0, 1.0)
+            scene.smoothing = gfx3d.Smoothing(cut: true)
+            _ := gpu.render(scene, 256, 256)?
+            _ := cpu.render(scene, 256, 256)?
+            scene.smoothing = how
+            scene.camera = gfx3d.orbit(origin, 9.0, 0.31, 0.4, 50.0, 1.0)
+            a := gpu.render(scene, 256, 256)?
+            b := cpu.render(scene, 256, 256)?
+            mut off := 0
+            for y in 0..256
+                for x in 0..256
+                    if not alike(a.pixel(x, y), b.pixel(x, y))
+                        off += 1
+            say("smoothing, {name}, look {n}: {off} of 65536 pixels differ {off < 2500}")
+    scene.look = none
 
 ## Enlarging and sharpening (std.gfx3d.99): the GPU's enlarged picture
 ## against std.gfx3d.soft's of the GPU's own small frame, and the same for a

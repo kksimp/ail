@@ -2856,7 +2856,6 @@ pub fn settled(
 ) List[u8]
     requires before.len() == px.len() and before_depth.len() == depth.len()
     mut out := px
-    keep := block[16]
     for y in 0..h
         for x in 0..w
             at := y * w + x
@@ -2869,16 +2868,20 @@ pub fn settled(
             qx, qy, qz := spot
             if qx < 0.0 or qy < 0.0 or qx > w.to_float() or qy > h.to_float()
                 continue
-            # The four pixels of the frame before around the place, by how
-            # near each is; past the edge the edge's own.
+            still := gfx3d.smooth_keep(block, qx - x.to_float() - 0.5, qy - y.to_float() - 0.5)
+            keep := still * gfx3d.smooth_far(block, qz)
+            if keep <= 0.0
+                continue
+            # The pixels of the frame before around the place, by Catmull and
+            # Rom's curve without the four corners, which weigh next to
+            # nothing; past the edge the edge's own.
             fx := (qx - 0.5).max(0.0).min((w - 1).to_float())
             fy := (qy - 0.5).max(0.0).min((h - 1).to_float())
             x0 := fx.to_int().min(w - 1)
             y0 := fy.to_int().min(h - 1)
-            x1 := (x0 + 1).min(w - 1)
-            y1 := (y0 + 1).min(h - 1)
-            tx := fx - x0.to_float()
-            ty := fy - y0.to_float()
+            across := gfx3d.smooth_shares(fx - x0.to_float())
+            down := gfx3d.smooth_shares(fy - y0.to_float())
+            whole := gfx3d.smooth_whole(across, down)
             # Only where the frame before showed this surface there, in one
             # of the nine pixels about the place: not what has moved away or
             # come into view since.
@@ -2899,11 +2902,16 @@ pub fn settled(
                         v := px[(j * w + i) * 4 + c].to_int()
                         low = low.min(v)
                         high = high.max(v)
-                top := before[(y0 * w + x0) * 4 + c].to_int().to_float() * (1.0 - tx)
-                    + before[(y0 * w + x1) * 4 + c].to_int().to_float() * tx
-                bottom := before[(y1 * w + x0) * 4 + c].to_int().to_float() * (1.0 - tx)
-                    + before[(y1 * w + x1) * 4 + c].to_int().to_float() * tx
-                was := (top * (1.0 - ty) + bottom * ty) / 255.0
+                mut was := 0.0
+                for j in 0..4
+                    row := (y0 + j - 1).max(0).min(h - 1) * w
+                    mut line := 0.0
+                    for i in 0..4
+                        if (i == 0 or i == 3) and (j == 0 or j == 3)
+                            continue
+                        spot_x := (x0 + i - 1).max(0).min(w - 1)
+                        line += before[(row + spot_x) * 4 + c].to_int().to_float() * across[i]
+                    was += line * down[j] / 255.0 / whole
                 out[at * 4 + c] = byte_of(gfx3d.smooth_mix(
                     px[at * 4 + c].to_int().to_float() / 255.0,
                     was,
@@ -3335,6 +3343,9 @@ fn sparkle(
     m := seen.m
     group := swarm.groups[part.group]
     tex := picture_of(textures, group.texture)
+    # std.gfx3d.156; a camera with no curve leaves them hard.
+    curve := scene.camera.depth_curve()
+    soft := if curve.0 != 0.0 then group.soft else 0.0
     for n in part.first..part.first + part.count
         values := [swarm.records.f32_le(n * gfx3d.PARTICLE_BYTES + k * 4) for k in 0..12]
         half := values[3] * 0.5
@@ -3371,6 +3382,8 @@ fn sparkle(
                 if picture := tex
                     texel = sample(picture, u, v, level)
                     alpha *= sample_alpha(picture, u, v, level)
+                if soft > 0.0
+                    alpha *= gfx3d.soft_share(curve, depth[at], z, soft)
                 keep := values[11]
                 shown := [
                     byte_of(texel.x * values[4] * keep + values[8]),
