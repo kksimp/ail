@@ -1,0 +1,118 @@
+# std.gfx3d.167, std.gfx3d.168: a clear layer over a material and lines brushed into it, drawn by the
+# software renderer.
+use std.gfx3d
+use std.gfx3d.material
+use std.gfx3d.render
+use std.image
+
+fn red(img image.Image, x int, y int) int
+    (img.pixel(x, y) >> 24) & 255
+
+## The light a material gets head on, or from a light turned by `way` from the eye, which looks down z.
+fn lit(rough float, clear float, brush float, way gfx3d.Vec3) material.Shares
+    eye := gfx3d.v3(0.0, 0.0, 1.0)
+    l := way.unit()
+    h := l.plus(eye).unit()
+    material.glint(material.Glint(
+        nl: l.z,
+        nv: 1.0,
+        nh: h.z,
+        lh: l.dot(h),
+        th: h.x,
+        tl: l.x,
+        tv: 0.0,
+        cl: l.z,
+        cv: 1.0,
+        ch: h.z,
+        rough: rough,
+        clear: clear,
+        clear_rough: 0.1,
+        brush: brush,
+    ))
+
+## How many pixels from the brightest one a row or a column stays over half as bright.
+fn spread(img image.Image, down bool) int
+    mut x := 0
+    mut y := 0
+    for j in 0..img.height
+        for i in 0..img.width
+            if red(img, i, j) > red(img, x, y)
+                x = i
+                y = j
+    most := red(img, x, y)
+    mut count := 0
+    for k in 0..img.width
+        if red(img, if down then x else k, if down then k else y) * 2 > most
+            count += 1
+    count
+
+fn main() ! render.RenderError
+    # With neither it is the light of std.gfx3d.81.
+    mut worst := 0.0
+    for k in 0..60
+        way := gfx3d.v3((k % 6).to_float() * 0.2, (k % 5).to_float() * 0.2, 1.0)
+        rough := 0.1 + (k % 10).to_float() * 0.1
+        here := lit(rough, 0.0, 0.0, way)
+        h := way.unit().plus(gfx3d.v3(0.0, 0.0, 1.0)).unit()
+        own, plain := gfx3d.material_light(rough, way.unit().z, 1.0, h.z, way.unit().dot(h))
+        worst = worst.max((here.own - own).abs() / (1.0 + own)).max((here.plain - plain).abs())
+    print("with neither as before: {worst < 1.0e-6}")
+    # Lines along x draw the highlight out along y.
+    along := lit(0.4, 0.0, 0.8, gfx3d.v3(0.5, 0.0, 1.0))
+    across := lit(0.4, 0.0, 0.8, gfx3d.v3(0.0, 0.5, 1.0))
+    turned := lit(0.4, 0.0, -0.8, gfx3d.v3(0.5, 0.0, 1.0))
+    print("across the lines {across.own > along.own * 5.0}, turned {(turned.own - across.own).abs() < 1.0e-9}")
+    # The layer mirrors a twenty-fifth head on, all at the edge, and takes it from below.
+    head := material.cover(material.Layer(cv: 1.0, clear: 1.0, clear_rough: 0.0))
+    edge := material.cover(material.Layer(cv: 0.02, clear: 1.0, clear_rough: 0.0))
+    print("head on {(head.share - 0.04).abs() < 0.01}, at the edge {edge.share > 0.7}, none {material.cover(material.Layer(cv: 0.3, clear: 0.0, clear_rough: 0.0)).share}")
+    print("under it darker {lit(0.9, 1.0, 0.0, gfx3d.v3(0.9, 0.0, 1.0)).own < lit(0.9, 0.0, 0.0, gfx3d.v3(0.9, 0.0, 1.0)).own}")
+    # Drawn: a plate under a lamp.
+    mut r := render.software()
+    plate := r.add_mesh(gfx3d.box(4.0, 4.0, 0.2))
+    here := gfx3d.v3(0.0, 0.0, 0.0)
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 4.0), here, 40.0, 1.0), [], 0x000000)
+    scene.light = gfx3d.Light(dir: gfx3d.v3(0.0, -1.0, 0.0), ambient: 0.0, diffuse: 0.0)
+    scene.light.points = [gfx3d.PointLight(
+        at: gfx3d.v3(0.0, 0.0, 2.0),
+        strength: 0.06,
+        reach: 20.0,
+    )]
+    mut steel := r.add_material(material.Material(rough: 0.35, metal: 1.0))?
+    scene.items = [steel.item(plate, here, color: 0xc0c0c0)]
+    round := r.render(scene, 96, 96)?
+    print("round {(spread(round, true) - spread(round, false)).abs() <= 1}")
+    steel.brush = 0.85
+    r.set_material(steel)?
+    steel.dress(mut scene.items[0])
+    lined := r.render(scene, 96, 96)?
+    print("drawn out up and down {spread(lined, true) > spread(lined, false) * 3}")
+    steel.brush = -0.85
+    r.set_material(steel)?
+    print("and across {spread(r.render(scene, 96, 96)?, false) > spread(lined, false) * 3}")
+    # Lacquer on something dull: a small bright highlight over it.
+    mut wood := r.add_material(material.Material(rough: 0.9))?
+    scene.items = [wood.item(plate, here, color: 0x402010)]
+    dull := r.render(scene, 96, 96)?
+    wood.clear = 1.0
+    r.set_material(wood)?
+    wood.dress(mut scene.items[0])
+    glossy := r.render(scene, 96, 96)?
+    print("lacquer shines {red(glossy, 48, 48) > red(dull, 48, 48) + 40}, beside that {(red(glossy, 20, 20) - red(dull, 20, 20)).abs() < 8}")
+    # Snow lies over it.
+    wood.brush = 0.5
+    r.set_material(wood)?
+    scene.items[0].pitch = -1.5708
+    scene.camera = gfx3d.camera(gfx3d.v3(0.0, 4.0, 0.1), here, 40.0, 1.0)
+    scene.light.points[0].at = gfx3d.v3(0.0, 2.0, 0.0)
+    scene.snow_cover = 1.0
+    under := r.render(scene, 96, 96)?
+    wood.brush = 0.0
+    wood.clear = 0.0
+    r.set_material(wood)?
+    bare := r.render(scene, 96, 96)?
+    mut most := 0
+    for y in 0..96
+        for x in 0..96
+            most = most.max((red(under, x, y) - red(bare, x, y)).abs())
+    print("under snow nothing of it {most <= 2}")

@@ -5206,3 +5206,30 @@ fn main()
     out := gfx3d.steadied(plain(128, 100, 255), plain(128, 128, 255))
     print("{out.levels.len()} {out.levels[1].pixels[1]}")   # 2 100
 ```
+
+**std.gfx3d.167** — `Material.clear`, 0 to 1, is how much of a clear layer lies
+over the surface, and `clear_rough`, 0.05 by default, how rough the layer is.
+It mirrors lamps, the sun and the surroundings in white: 0.04 head on, all at
+the edge, times `clear`, by the mesh's normal without the picture's bumps.
+What it mirrors is taken from everything under it. Wear takes it off and lying
+snow covers it. Screen reflections (std.gfx3d.84) stay those of the surface
+under it. `material.glint`, `material.cover` and `material.bent` are the rules
+every renderer runs. *(ADR 1943)*
+
+**std.gfx3d.168** — `Material.brush`, -0.95 to 0.95, is how strongly the surface
+is brushed in fine lines: along its picture's u above 0, along its v below 0.
+With `a` the square of the roughness, the highlight has `a * (1 - |brush|)`
+along the lines and `a * (1 + |brush|)` across them, so it is drawn out across
+them, and so are the surroundings. A mesh whose picture does not spread has no
+lines. Grime, damp and lying snow take the lines away. With `brush` and `clear`
+0 a material is lit as std.gfx3d.81 says. *(ADR 1943)*
+
+```ail rules=std.gfx3d.167,std.gfx3d.168
+use std.gfx3d.material
+
+fn main()
+    lacquer := material.cover(material.Layer(cv: 1.0, clear: 1.0, clear_rough: 0.05))
+    print("{lacquer.share:.2}")   # 0.04
+    steel := material.Material(metal: 1.0, rough: 0.35, brush: 0.8)
+    print("{steel.varies()} {material.Material(metal: 1.0).varies()}")   # true false
+```

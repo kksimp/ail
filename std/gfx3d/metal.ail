@@ -1051,9 +1051,15 @@ SHADERS := """
     // the metal and how wet it is, `more` the pixels a metre covers, the item's
     // seed, its age and how high it stands. The body is the compiler's.
     struct Made \{
-        float v[10];
+        float v[13];
     };
     static Made settle(float2 uv, float3 at, float3 n, float4 held, float4 more, constant float* row);
+    // `material.glint`, `cover` and `bent` (std.gfx3d.167, .168): `h` is
+    // halfway between the light `l` and the eye `v`, `t` the brushed lines, `c`
+    // the clear layer's normal, `coat` its amount, its roughness and the lines'.
+    static float2 glint(float3 n, float3 l, float3 v, float3 h, float3 t, float3 c, float coarse, float3 coat);
+    static float2 laid_over(float seen, float3 coat);
+    static float3 bent(float3 n, float3 v, float3 t, float much, float coarse);
     /*SETTLE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
@@ -1522,6 +1528,7 @@ SHADERS := """
         // Under -3.75 it is the gloss of an item with kept normals.
         bool material = (fx_set & 1024) != 0 && in.mat.y < 0.0 && in.mat.y >= -3.75;
         float metal = 0.0;
+        float2 laid_k = float2(0.0);
         float coarse = 0.0;
         float3 tinted = float3(0.0);
         float wet = 0.0;
@@ -1814,6 +1821,10 @@ SHADERS := """
             metal = look.v[7];
             coarse = look.v[6];
         }
+        // Its clear layer and its brushed lines (std.gfx3d.167, .168).
+        float3 coat = made ? float3(look.v[10] * (1.0 - snow), look.v[11], look.v[12] * (1.0 - snow)) : float3(0.0);
+        bool coated = made && (coat.x > 0.0 || coat.z != 0.0);
+        float3 lines = float3(0.0);
         shine *= 1.0 - foam;
         metal *= 1.0 - foam;
         // Snow is matte (std.gfx3d.130).
@@ -1860,6 +1871,14 @@ SHADERS := """
         if (count > 0 || shine > 0.0 || material || sheened || haired) \{
             float3 sight = f.eye.w > 0.0 ? normalize(f.eye.xyz - in.world) : f.eye.xyz;
             float seen_at = max(abs(dot(n, sight)), 0.0001);
+            if (coated) \{
+                lines = (px * ty.y - py * tx.y) * sign(tx.x * ty.y - ty.x * tx.y);
+                lines -= n * dot(n, lines);
+                float long_by = length(lines);
+                if (long_by > 1.0e-20) lines /= long_by;
+                else coat.z = 0.0;
+                laid_k = laid_over(dot(flat_n, sight), coat);
+            }
             // With many lamps, only those of the place's cell
             // (std.gfx3d.87, gfx3d.many_block and many_cell).
             bool cells = (fx_set & 65536) != 0 && f.lots.x > 0.5;
@@ -1969,7 +1988,9 @@ SHADERS := """
                     added += c * (both.y * strand_kept);
                 }
                 if (material) \{
-                    float2 both = material_light(rough_a, facing, seen_at, n, l, sight);
+                    float2 both = coated
+                        ? glint(n, l, sight, normalize(l + sight), lines, flat_n, coarse, coat)
+                        : material_light(rough_a, facing, seen_at, n, l, sight);
                     tinted += c * both.x;
                     mirrored += c * both.y;
                 } else if (shine > 0.0) \{
@@ -1993,7 +2014,10 @@ SHADERS := """
             if (material && sun_facing > 0.0) \{
                 // The sun's highlight on a material, as shadowed as its light.
                 float strength = length(in.dir);
-                float2 both = material_light(rough_a, sun_facing, seen_at, n, -in.dir / strength, sight)
+                float3 sunward = -in.dir / strength;
+                // `glint` takes the cosine to the sun, `sun_facing` is that times its strength.
+                float2 both = (coated ? glint(n, sunward, sight, normalize(sunward + sight), lines, flat_n, coarse, coat)
+                                      : material_light(rough_a, sun_facing, seen_at, n, sunward, sight))
                               * (share * strength);
                 tinted += in.sun * both.x;
                 mirrored += in.sun * both.y;
@@ -2017,6 +2041,10 @@ SHADERS := """
                     // A live environment (std.gfx3d.136) has a quarter or more over it.
                     float dull = 1.0 - min(max(f.sky.z > floor(f.sky.z) ? dry : gloss, 0.0), 64.0) / 64.0;
                     float3 toward = n * (2.0 * facing_eye) - sight;
+                    if (coated && coat.z != 0.0) \{
+                        float3 by = normalize(bent(n, sight, lines, coat.z, coarse));
+                        toward = by * (2.0 * dot(by, sight)) - sight;
+                    }
                     if (f.street[0].w > 0.0) toward = walled(f, in.world, toward);
                     seen_sky = around.sample(smooth, toward, level(dull * dull * floor(f.sky.z))).rgb;
                     if (f.sky.z - floor(f.sky.z) > 0.4) seen_sky *= 2.5733295;
@@ -2070,7 +2098,23 @@ SHADERS := """
                 }
                 if (material) \{
                     // What it mirrors of its surroundings waits for its color.
-                    around_light = seen_sky * (f.sky.x > 0.0 ? f.sky.x : 1.0);
+                    float much = f.sky.x > 0.0 ? f.sky.x : 1.0;
+                    around_light = seen_sky * (much * (1.0 - laid_k.x));
+                    if (laid_k.x > 0.0) \{
+                        // What the clear layer mirrors, by its own normal and gloss.
+                        float above = dot(flat_n, sight);
+                        float high_over = saturate(0.5 + (2.0 * above * flat_n.y - sight.y) * (0.5 + 0.125 * laid_k.y));
+                        float3 shown = in.ambient - in.glow - f.more.yzw * (1.0 - high_over);
+                        if (f.sky.z >= 0.0) \{
+                            float dull = 1.0 - laid_k.y / 64.0;
+                            float3 toward = flat_n * (2.0 * above) - sight;
+                            if (f.street[0].w > 0.0) toward = walled(f, in.world, toward);
+                            shown = around.sample(smooth, toward, level(dull * dull * floor(f.sky.z))).rgb;
+                            if (f.sky.z - floor(f.sky.z) > 0.4) shown *= 2.5733295;
+                            if (f.haze.w > 0.5) shown = pow(shown, float3(2.2));
+                        }
+                        mirrored += shown * (much * laid_k.x);
+                    }
                     around_at = abs(facing_eye);
                 } else \{
                     mirrored += seen_sky
@@ -2097,7 +2141,7 @@ SHADERS := """
             // metal, which has no color of its own under the light.
             lead = mix(float3(0.04), base, metal);
             mirrored += lead * tinted + around_light * material_around(coarse, around_at, lead);
-            left *= 1.0 - metal;
+            left *= (1.0 - metal) * (1.0 - laid_k.x);
         }
         // Cloth (std.gfx3d.102): what its fibres send to the eye of the
         // lamps' light is taken from what the surface's own color gets.
@@ -5264,7 +5308,51 @@ fn settle_source() str
         lines.push("out.v[{k}] = v{code[1 + code[0] * 4 + k]};")
     lines.push("return out;")
     head := "static Made settle(float2 uv, float3 at, float3 n, float4 held, float4 more, constant float* row)"
-    "{head} \{ {lines.join(" ")} }"
+    parts := [
+        "{head} \{ {lines.join(" ")} }",
+        function_source(
+            "float2 glint(float3 n, float3 l, float3 v, float3 h, float3 t, float3 c, float coarse, float3 coat)",
+            material.glint_code(),
+            [
+                "dot(n, l)",
+                "dot(n, v)",
+                "dot(n, h)",
+                "dot(l, h)",
+                "dot(t, h)",
+                "dot(t, l)",
+                "dot(t, v)",
+                "dot(c, l)",
+                "dot(c, v)",
+                "dot(c, h)",
+                "coarse",
+                "coat.x",
+                "coat.y",
+                "coat.z",
+            ],
+        ),
+        function_source(
+            "float2 laid_over(float seen, float3 coat)",
+            material.cover_code(),
+            ["seen", "coat.x", "coat.y"],
+        ),
+        function_source(
+            "float3 bent(float3 n, float3 v, float3 t, float much, float coarse)",
+            material.bent_code(),
+            ["n.x", "n.y", "n.z", "v.x", "v.y", "v.z", "t.x", "t.y", "t.z", "much", "coarse"],
+        ),
+    ]
+    parts.join("\n")
+
+## A function of the shaders that runs `code` on `inputs` and gives its floats.
+fn function_source(head str, code List[int], inputs List[str]) str
+    at := 1 + code[0] * 4
+    mut lines := operations(code, inputs)
+    gives := [for_float(code[n]) for n in at..code.len()]
+    lines.push("return float{gives.len()}({gives.join(", ")});")
+    "static {head} \{ {lines.join(" ")} }"
+
+fn for_float(n int) str
+    "v{n}"
 
 ## The same part with a mesh shader that throws no pixel away, for the solid
 ## items with no cut-off (std.gfx3d.25): one that may do so makes a GPU shade a

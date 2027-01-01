@@ -1192,6 +1192,13 @@ fn mesh_fragment(
     painter := declare_paint(mut m, b, d, code)
     rule := if lamps.made then material.settle_code() else []
     rule_fixed := declare_fixed(mut m, b, d, rule)
+    if lamps.made
+        # 1e-20, the shortest the way of u may be.
+        lamps.coat_least = m.id()
+        m.op(43, [b.float_t, lamps.coat_least, 0x1E3CE508])
+        lamps.glint_fixed = declare_fixed(mut m, b, d, material.glint_code())
+        lamps.cover_fixed = declare_fixed(mut m, b, d, material.cover_code())
+        lamps.bent_fixed = declare_fixed(mut m, b, d, material.bent_code())
     m.op(32, [out_v4_t, 3, b.v4])
     # OpTypeImage 25 (2D, sampled), OpTypeSampledImage 27. Storage class
     # UniformConstant is 0.
@@ -1777,6 +1784,15 @@ fn mesh_fragment(
             )
             lamps.mat_rough = settled[6]
             lamps.mat_metal = settled[7]
+            # Its clear layer and its brushed lines (std.gfx3d.167, .168).
+            # OpFUnordNotEqual is 183, OpLogicalOr 166.
+            lamps.coat = [settled[10], settled[11], settled[12]]
+            lamps.coat_on = emit(mut m, 166, d.bool_t, [
+                emit(mut m, 186, d.bool_t, [settled[10], b.zero]),
+                emit(mut m, 183, d.bool_t, [settled[12], b.zero]),
+            ])
+            lamps.coat_flat = flat_unit
+            lamps.coat_across = across_of(mut m, b, lamps, glsl, uv, v2)
             if takes
                 soak = settled[8]
         if lamps.snowy
@@ -3022,6 +3038,15 @@ fn mesh_fragment(
                 b.float_t,
                 [b.one, lamps.mat_metal],
             )])
+            if lamps.made
+                # What a clear layer mirrors does not reach what is under it.
+                coat_open(mut m, b, d, mut lamps, glsl, unit)
+                albedo = emit(mut m, 142, b.v3, [albedo, emit(
+                    mut m,
+                    131,
+                    b.float_t,
+                    [b.one, lamps.coat_share],
+                )])
 
         if mirrors
             left := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [
@@ -4476,6 +4501,22 @@ struct Lamps
     made bool = false
     fined bool = false
     made_rows int = 0
+    ## A material's clear layer and brushed lines: whether it has either, the
+    ## layer's amount and roughness and the lines' amount, the mesh's normal and
+    ## the way u grows, then the constants of `material.glint`, `cover` and `bent`.
+    coat_on int = 0
+    coat List[int] = []
+    coat_flat int = 0
+    coat_across int = 0
+    coat_lines int = 0
+    coat_clear int = 0
+    coat_brush int = 0
+    coat_share int = 0
+    coat_gloss int = 0
+    coat_least int = 0
+    glint_fixed List[int] = []
+    cover_fixed List[int] = []
+    bent_fixed List[int] = []
     madec List[int] = []
     madei List[int] = []
     finish_t int = 0
@@ -8801,7 +8842,18 @@ fn lamp_light(
                 [color, much],
             )])])
     if l.material
-        tint_k, plain_k := material_shares(mut m, b, l, glsl, unit, toward, sight)
+        bare := material_shares(mut m, b, l, glsl, unit, toward, sight)
+        tint_k, plain_k := if l.made then coated_shares(
+            mut m,
+            b,
+            d,
+            l,
+            glsl,
+            unit,
+            toward,
+            sight,
+            bare,
+        ) else bare
         plain_was := emit(mut m, 61, b.v3, [l.mirrored])
         m.op(62, [l.mirrored, emit(mut m, 129, b.v3, [plain_was, emit(
             mut m,
@@ -8870,15 +8922,19 @@ fn lamp_light(
         )])])
     if l.material
         # The sun's highlight on a material, as shadowed as its light.
-        tint_k, plain_k := material_shares(
+        sunward := emit(mut m, 127, b.v3, [sun])
+        bare := material_shares(mut m, b, l, glsl, unit, sunward, sight)
+        tint_k, plain_k := if l.made then coated_shares(
             mut m,
             b,
+            d,
             l,
             glsl,
             unit,
-            emit(mut m, 127, b.v3, [sun]),
+            sunward,
             sight,
-        )
+            bare,
+        ) else bare
         lit_by := emit(mut m, 133, b.float_t, [strength, share])
         tints := emit(mut m, 129, b.v3, [emit(mut m, 61, b.v3, [l.tinted]), emit(mut m, 142, b.v3, [
             sun_color,
@@ -8952,6 +9008,16 @@ fn lamp_light(
         emit(mut m, 142, b.v3, [unit, emit(mut m, 133, b.float_t, [l.sky[5], facing_eye])]),
         sight,
     ])
+    if l.made
+        # Brushed lines draw it out across them (std.gfx3d.168).
+        by := lined(mut m, b, d, l, glsl, unit, sight)
+        twice_by := emit(mut m, 133, b.float_t, [l.sky[5], emit(
+            mut m,
+            148,
+            b.float_t,
+            [by, sight],
+        )])
+        back_way = emit(mut m, 131, b.v3, [emit(mut m, 142, b.v3, [by, twice_by]), sight])
     if l.walled
         back_way = walled(mut m, b, d, l, glsl, back_way)
     # The sky itself is seen straight along the line of sight, at its
@@ -9047,7 +9113,16 @@ fn lamp_light(
             b.one,
         ])
         on_k := emit(mut m, 169, b.float_t, [l.mat_on, much, b.zero])
-        part := material_around(mut m, b, l, glsl, facing_eye)
+        mut part := material_around(mut m, b, l, glsl, facing_eye)
+        if l.made
+            part = emit(mut m, 142, b.v3, [part, emit(
+                mut m,
+                131,
+                b.float_t,
+                [b.one, l.coat_share],
+            )])
+            shown_over := over_shown(mut m, b, d, l, glsl, sight, sky, under, last, brighter)
+            whole = emit(mut m, 129, b.v3, [whole, emit(mut m, 142, b.v3, [shown_over, on_k])])
         whole = emit(mut m, 129, b.v3, [whole, emit(mut m, 133, b.v3, [seen_sky, emit(
             mut m,
             142,
@@ -10357,9 +10432,210 @@ fn settled_by(
     made := run_code(mut m, b, d, fixed, rule, glsl, inputs)
     m.op(249, [done])
     m.op(248, [done])
-    same := [b.one, b.one, b.one, b.zero, b.zero, b.zero, l.mat_rough, l.mat_metal, soak, b.one]
+    same := [
+        b.one,
+        b.one,
+        b.one,
+        b.zero,
+        b.zero,
+        b.zero,
+        l.mat_rough,
+        l.mat_metal,
+        soak,
+        b.one,
+        b.zero,
+        b.zero,
+        b.zero,
+    ]
     # OpPhi is 245, and the phis stand first in their block.
     [emit(mut m, 245, b.float_t, [made[k], work, same[k], before]) for k in 0..made.len()]
+
+## The way u grows in the world from this pixel to the next, as `bumped` has
+## it: not of length 1. OpDPdx 207, OpDPdy 208; GLSL.std.450 FSign 6.
+fn across_of(mut m Module, b Base, l Lamps, glsl int, uv int, v2 int) int
+    world := emit(mut m, 61, b.v3, [l.in_world])
+    px := emit(mut m, 207, b.v3, [world])
+    py := emit(mut m, 208, b.v3, [world])
+    tx := emit(mut m, 207, v2, [uv])
+    ty := emit(mut m, 208, v2, [uv])
+    txv := emit(mut m, 81, b.float_t, [tx, 1])
+    tyv := emit(mut m, 81, b.float_t, [ty, 1])
+    side := emit(mut m, 131, b.float_t, [
+        emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [tx, 0]), tyv]),
+        emit(mut m, 133, b.float_t, [emit(mut m, 81, b.float_t, [ty, 0]), txv]),
+    ])
+    emit(mut m, 142, b.v3, [
+        emit(mut m, 131, b.v3, [
+            emit(mut m, 142, b.v3, [px, tyv]),
+            emit(mut m, 142, b.v3, [py, txv]),
+        ]),
+        emit(mut m, 12, b.float_t, [glsl, 6, side]),
+    ])
+
+## A material's coat at the fragment, for `lamp_light`: the lines at right
+## angles to the surface's normal, the amounts with lying snow taken off, and
+## what the clear layer mirrors of its surroundings, `material.cover`.
+fn coat_open(mut m Module, b Base, d Depth, mut l Lamps, glsl int, unit int)
+    world := emit(mut m, 61, b.v3, [l.in_world])
+    eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
+    at := emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2])
+    from := emit(mut m, 142, b.v3, [world, emit(mut m, 81, b.float_t, [eye, 3])])
+    sight := emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 131, b.v3, [at, from])])
+    # GLSL.std.450 Length 66, FMax 40.
+    along := emit(mut m, 148, b.float_t, [unit, l.coat_across])
+    t := emit(mut m, 131, b.v3, [l.coat_across, emit(mut m, 142, b.v3, [unit, along])])
+    long := emit(mut m, 12, b.float_t, [glsl, 66, t])
+    lines := emit(mut m, 142, b.v3, [t, emit(mut m, 136, b.float_t, [b.one, emit(
+        mut m,
+        12,
+        b.float_t,
+        [glsl, 40, long, l.coat_least],
+    )])])
+    mut clear := l.coat[0]
+    mut brush := emit(mut m, 169, b.float_t, [
+        emit(mut m, 186, d.bool_t, [long, l.coat_least]),
+        l.coat[2],
+        b.zero,
+    ])
+    if l.snowy
+        bare := emit(mut m, 131, b.float_t, [b.one, l.snow])
+        clear = emit(mut m, 133, b.float_t, [clear, bare])
+        brush = emit(mut m, 133, b.float_t, [brush, bare])
+    seen := emit(mut m, 148, b.float_t, [l.coat_flat, sight])
+    before, work, done := begin_if(mut m, l.coat_on)
+    made := run_code(
+        mut m,
+        b,
+        d,
+        l.cover_fixed,
+        material.cover_code(),
+        glsl,
+        [seen, clear, l.coat[1]],
+    )
+    m.op(249, [done])
+    m.op(248, [done])
+    l.coat_lines = lines
+    l.coat_clear = clear
+    l.coat_brush = brush
+    l.coat_share = emit(mut m, 245, b.float_t, [made[0], work, b.zero, before])
+    l.coat_gloss = emit(mut m, 245, b.float_t, [made[1], work, b.zero, before])
+
+## `material_shares` for an item with a coat, `material.glint`, and `plain`, the
+## two it gave, for one without.
+fn coated_shares(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    unit int,
+    toward int,
+    sight int,
+    plain (int, int),
+)(int, int)
+    before, work, done := begin_if(mut m, l.coat_on)
+    halfway := emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 129, b.v3, [toward, sight])])
+    mut inputs := List[int]()
+    for one, two in [
+        (unit, toward),
+        (unit, sight),
+        (unit, halfway),
+        (toward, halfway),
+        (l.coat_lines, halfway),
+        (l.coat_lines, toward),
+        (l.coat_lines, sight),
+        (l.coat_flat, toward),
+        (l.coat_flat, sight),
+        (l.coat_flat, halfway),
+    ]
+        inputs.push(emit(mut m, 148, b.float_t, [one, two]))
+    inputs.extend([l.mat_rough, l.coat_clear, l.coat[1], l.coat_brush])
+    made := run_code(mut m, b, d, l.glint_fixed, material.glint_code(), glsl, inputs)
+    m.op(249, [done])
+    m.op(248, [done])
+    own := emit(mut m, 245, b.float_t, [made[0], work, plain.0, before])
+    (own, emit(mut m, 245, b.float_t, [made[1], work, plain.1, before]))
+
+## The normal the surroundings are mirrored by: `unit`, or `material.bent`
+## of an item with a coat.
+fn lined(mut m Module, b Base, d Depth, l Lamps, glsl int, unit int, sight int) int
+    before, work, done := begin_if(mut m, l.coat_on)
+    mut inputs := List[int]()
+    for from in [unit, sight, l.coat_lines]
+        for k in 0..3
+            inputs.push(emit(mut m, 81, b.float_t, [from, k]))
+    inputs.extend([l.coat_brush, l.mat_rough])
+    made := run_code(mut m, b, d, l.bent_fixed, material.bent_code(), glsl, inputs)
+    way := emit(mut m, 12, b.v3, [glsl, 69, emit(mut m, 80, b.v3, made)])
+    end_if(mut m, b.v3, before, work, done, way, unit)
+
+## What a clear layer mirrors of its surroundings, by the mesh's normal and its
+## own gloss: the cube at the copy `last` is the blurriest of, or the sky's two
+## colors where there is none. 0 without a layer.
+fn over_shown(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    sight int,
+    sky int,
+    under int,
+    last int,
+    brighter int,
+) int
+    # OpFOrdGreaterThan 186, OpFOrdGreaterThanEqual 190; FMax 40, FClamp 43.
+    nothing := emit(mut m, 80, b.v3, [b.zero, b.zero, b.zero])
+    before, _, done := begin_if(mut m, emit(mut m, 186, d.bool_t, [l.coat_share, b.zero]))
+    n := l.coat_flat
+    above := emit(mut m, 133, b.float_t, [l.sky[5], emit(mut m, 148, b.float_t, [n, sight])])
+    rise := emit(mut m, 131, b.float_t, [
+        emit(mut m, 133, b.float_t, [above, emit(mut m, 81, b.float_t, [n, 1])]),
+        emit(mut m, 81, b.float_t, [sight, 1]),
+    ])
+    steep := emit(mut m, 129, b.float_t, [l.half, emit(
+        mut m,
+        133,
+        b.float_t,
+        [l.sky[4], l.coat_gloss],
+    )])
+    high := emit(mut m, 12, b.float_t, [
+        glsl,
+        43,
+        emit(mut m, 129, b.float_t, [l.half, emit(mut m, 133, b.float_t, [rise, steep])]),
+        b.zero,
+        b.one,
+    ])
+    two := emit(mut m, 131, b.v3, [sky, emit(mut m, 142, b.v3, [under, emit(
+        mut m,
+        131,
+        b.float_t,
+        [b.one, high],
+    )])])
+    mut way := emit(mut m, 131, b.v3, [emit(mut m, 142, b.v3, [n, above]), sight])
+    if l.walled
+        way = walled(mut m, b, d, l, glsl, way)
+    dull := emit(mut m, 131, b.float_t, [b.one, emit(mut m, 133, b.float_t, [
+        l.coat_gloss,
+        l.cube[4],
+    ])])
+    copy := emit(mut m, 133, b.float_t, [
+        emit(mut m, 133, b.float_t, [dull, dull]),
+        emit(mut m, 12, b.float_t, [glsl, 40, last, b.zero]),
+    ])
+    shown := emit(mut m, 142, b.v4, [
+        emit(mut m, 88, b.v4, [emit(mut m, 61, l.cube[1], [l.cube[3]]), way, 2, copy]),
+        brighter,
+    ])
+    cube_rgb := decoded(mut m, b, d, l, glsl, emit(mut m, 79, b.v3, [shown, shown, 0, 1, 2]))
+    pick := emit(mut m, 169, b.float_t, [emit(mut m, 190, d.bool_t, [last, b.zero]), b.one, b.zero])
+    seen := emit(mut m, 12, b.v3, [glsl, 46, two, cube_rgb, thrice(mut m, b, pick)])
+    made := emit(mut m, 142, b.v3, [seen, l.coat_share])
+    # `walled` has blocks of its own, so the one that ends here is named.
+    tail := m.id()
+    m.op(249, [tail])
+    m.op(248, [tail])
+    end_if(mut m, b.v3, before, tail, done, made, nothing)
 
 # ---- Ambient occlusion (std.gfx3d.45) ----
 

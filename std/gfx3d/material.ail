@@ -96,6 +96,15 @@ pub struct Material
     pub soak float = 0.0
     pub darkens float = 0.0
     pub drains float = 0.0
+    ## A clear layer over it all (std.gfx3d.167), as lacquer on wood, a car's
+    ## paint or varnish: how much of it there is, 0 to 1, and how rough it is.
+    ## It is smooth where the surface has relief, and dirt and wear take it off.
+    pub clear float = 0.0
+    pub clear_rough float = 0.05
+    ## Fine lines all one way (std.gfx3d.168), as on brushed steel, turned metal
+    ## or planed wood, which draw a highlight out across them: along the
+    ## picture's u from 0, none, to 0.95, and along its v down to -0.95.
+    pub brush float = 0.0
 
 ## The most materials a renderer holds, and the steps of `Instance.seed` and
 ## `Instance.age`.
@@ -115,6 +124,8 @@ pub fn Material.varies(self) bool
         or self.soak > 0.0
         or self.darkens > 0.0
         or self.drains > 0.0
+        or self.clear > 0.0
+        or self.brush != 0.0
 
 ## Puts the material on `item`: its pictures, its numbers and how it varies take
 ## the place of the item's own. The item's color, seed and age stay.
@@ -191,6 +202,9 @@ pub struct Row
     pub soak float
     pub darkens float
     pub drains float
+    pub clear float
+    pub clear_rough float
+    pub brush float
 
 ## The floats of a material in a GPU's table: a `Row`, then zeros.
 pub ROW_FLOATS := 48
@@ -236,6 +250,9 @@ pub fn Row.floats(self) List[float]
         self.soak,
         self.darkens,
         self.drains,
+        self.clear,
+        self.clear_rough,
+        self.brush,
     ]
     while out.len() < ROW_FLOATS
         out.push(0.0)
@@ -294,6 +311,9 @@ pub fn Material.row(self) Row
         soak: whole(self.soak),
         darkens: whole(self.darkens),
         drains: whole(self.drains),
+        clear: whole(self.clear),
+        clear_rough: whole(self.clear_rough),
+        brush: self.brush.max(-0.95).min(0.95),
     )
 
 ## A pixel of an item in a material, before it is lit.
@@ -323,8 +343,8 @@ pub struct Place
     pub row Row
 
 ## What a material makes of a pixel: its color is the picture's times `mul`
-## plus `add`, then its roughness, metal, how much of the rain it drinks and
-## how much of the rain stays there.
+## plus `add`, then its roughness, metal, how much of the rain it drinks, how
+## much of the rain stays there, its clear layer and how it is brushed.
 pub struct Settled
     pub mul_r float
     pub mul_g float
@@ -336,6 +356,9 @@ pub struct Settled
     pub metal float
     pub soak float
     pub stays float
+    pub clear float
+    pub clear_rough float
+    pub brush float
 
 fn frac(v float) float
     v - v.floor()
@@ -458,6 +481,9 @@ pub fn settle(p Place) Settled
         metal: unit(between(p.metal * (1.0 - unit(dirt + damp)), k.bare_metal, off)),
         soak: k.soak * (1.0 - off),
         stays: stays,
+        clear: k.clear * kept,
+        clear_rough: k.clear_rough,
+        brush: k.brush * (1.0 - dirt) * (1.0 - damp),
     )
 
 ## What the GPUs run of `settle`, for `spirv` and `metal`: the compiler's list
@@ -467,4 +493,158 @@ pub fn settle_code() List[int]
 
 ## The numbers of a `Place` before its `row`, and of a `Settled`.
 pub PLACE_FLOATS := 16
-pub SETTLED_FLOATS := 10
+pub SETTLED_FLOATS := 13
+
+# ---- A clear layer and brushed lines in the light (std.gfx3d.167, .168) ----
+
+## A light on a surface with a clear layer or brushed lines: the cosines
+## between the normal `n`, the light `l`, the eye `v`, the direction `h` halfway
+## between those two and the lines' direction `t`, which is at right angles to
+## `n`. `c` is the normal of the layer, which the bumps under it do not turn.
+pub struct Glint
+    pub nl float
+    pub nv float
+    pub nh float
+    pub lh float
+    pub th float
+    pub tl float
+    pub tv float
+    pub cl float
+    pub cv float
+    pub ch float
+    pub rough float
+    pub clear float
+    pub clear_rough float
+    pub brush float
+
+## What such a surface mirrors of the light: the share in its own color and the
+## share as it is, as `gfx3d.material_light` gives them.
+pub struct Shares
+    pub own float
+    pub plain float
+
+## The fifth power of what is left of 1 above `v`: how much more a surface
+## mirrors seen edge on.
+fn edgewise(v float) float
+    e := 1.0 - unit(v)
+    e * e * e * e * e
+
+## The width of a highlight for a roughness, no less than `gfx3d` takes.
+fn spread(rough float) float
+    least := rough.max(0.089)
+    least * least
+
+## `gfx3d.material_light` with lines and under a clear layer. Without either it
+## is the same. The lines make the surface's width `along` them small and the
+## one over them large (Burley's anisotropic GGX with Heitz' visibility); the
+## layer is a second surface that mirrors 0.04 head on and takes what it
+## mirrors from the one below.
+pub fn glint(g Glint) Shares
+    a := spread(g.rough)
+    along := (a * (1.0 - g.brush)).max(0.0079)
+    over := (a * (1.0 + g.brush)).max(0.0079)
+    nl := g.nl.max(0.0)
+    nv := g.nv.abs().max(0.0001)
+    th := g.th * g.th
+    bh := (1.0 - g.nh * g.nh - th).max(0.0)
+    q := th * over / along + bh * along / over + g.nh * g.nh * along * over
+    tv := g.tv * g.tv
+    tl := g.tl * g.tl
+    bv := (1.0 - nv * nv - tv).max(0.0)
+    bl := (1.0 - nl * nl - tl).max(0.0)
+    by_eye := (along * along * tv + over * over * bv + nv * nv).sqrt()
+    by_light := (along * along * tl + over * over * bl + nl * nl).sqrt()
+    lit := along
+        * over
+        / (q * q).max(1.0e-12)
+        * 0.5
+        / (nl * by_eye + nv * by_light).max(1.0e-6)
+        * nl
+    edge := edgewise(g.lh)
+    # The layer.
+    c := spread(g.clear_rough)
+    cc := c * c
+    cl := g.cl.max(0.0)
+    cv := g.cv.abs().max(0.0001)
+    ch := g.ch * g.ch
+    under := 1.0 - ch + ch * cc
+    eye := (cv * cv * (1.0 - cc) + cc).sqrt()
+    light := (cl * cl * (1.0 - cc) + cc).sqrt()
+    takes := g.clear * (0.04 + 0.96 * edge)
+    shine := cc / (under * under).max(1.0e-12) * 0.5 / (cl * eye + cv * light).max(1.0e-6) * cl
+    left := 1.0 - takes
+    Shares(own: lit * (1.0 - edge) * left, plain: lit * edge * left + shine * takes)
+
+## The clear layer at the cosine `cv` between its normal and the eye.
+pub struct Layer
+    pub cv float
+    pub clear float
+    pub clear_rough float
+
+## The share of its surroundings a layer mirrors, and so takes from what is
+## under it, and the gloss (`gfx3d.material_gloss`) it mirrors them with.
+pub struct Cover
+    pub share float
+    pub gloss float
+
+pub fn cover(l Layer) Cover
+    # gfx3d.material_around for what mirrors 0.04 head on.
+    rx := 1.0 - l.clear_rough
+    seen := unit(l.cv.abs())
+    falls := (-9.28 * seen * 0.6931472).exp()
+    q := (rx * rx).min(falls) * rx + 0.0425 - 0.0275 * l.clear_rough
+    ka := -1.04 * q + 1.04 - 0.572 * l.clear_rough
+    kb := 1.04 * q - 0.04 + 0.022 * l.clear_rough
+    a := spread(l.clear_rough)
+    Cover(share: unit(l.clear * (0.04 * ka + kb)), gloss: (2.0 / (a * a) - 2.0).max(0.0).min(64.0))
+
+## A brushed surface's normal `n`, the eye `v` and its lines `t`.
+pub struct Lines
+    pub nx float
+    pub ny float
+    pub nz float
+    pub vx float
+    pub vy float
+    pub vz float
+    pub tx float
+    pub ty float
+    pub tz float
+    pub brush float
+    pub rough float
+
+pub struct Way
+    pub x float
+    pub y float
+    pub z float
+
+## The normal a brushed surface mirrors its surroundings by: turned towards the
+## eye over the lines, so that what it mirrors is drawn out as its highlights
+## are (after Revie, "Implementing Fur Using Deferred Shading", as Filament
+## has it). Not of length 1.
+pub fn bent(l Lines) Way
+    # Over the lines: t, or n x t for lines along v.
+    ax := if l.brush > 0.0 then l.tx else l.ny * l.tz - l.nz * l.ty
+    ay := if l.brush > 0.0 then l.ty else l.nz * l.tx - l.nx * l.tz
+    az := if l.brush > 0.0 then l.tz else l.nx * l.ty - l.ny * l.tx
+    # The eye with what is along the lines taken out of it.
+    d := l.vx * ax + l.vy * ay + l.vz * az
+    ex := l.vx - ax * d
+    ey := l.vy - ay * d
+    ez := l.vz - az * d
+    long := (ex * ex + ey * ey + ez * ez).sqrt().max(1.0e-4)
+    much := l.brush.abs() * unit(l.rough * 5.0)
+    Way(
+        x: between(l.nx, ex / long, much),
+        y: between(l.ny, ey / long, much),
+        z: between(l.nz, ez / long, much),
+    )
+
+## What the GPUs run of `glint`, `cover` and `bent`, as `settle_code`.
+pub fn glint_code() List[int]
+    gfx3d.gpu_code(glint)
+
+pub fn cover_code() List[int]
+    gfx3d.gpu_code(cover)
+
+pub fn bent_code() List[int]
+    gfx3d.gpu_code(bent)

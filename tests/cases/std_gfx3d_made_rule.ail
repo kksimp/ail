@@ -1,4 +1,5 @@
-# std.gfx3d.163: the code the GPUs run for `material.settle` gives what the CPU's call gives.
+# std.gfx3d.163, std.gfx3d.167, std.gfx3d.168: the code the GPUs run for the rules of a material gives
+# what the CPU's calls give.
 use std.gfx3d
 use std.gfx3d.material
 
@@ -22,6 +23,10 @@ fn step(op int, a int, b int, c int, v List[float], inputs List[float], narrow b
         held.push_u32_le(a)
         return bytes.from_list(held).f32_le(0)
 
+    if op == 11
+        return v[a].sqrt()
+    if op == 15
+        return v[a].exp()
     out := match op
         1 => inputs[a]
         2 => v[a] + v[b]
@@ -91,7 +96,21 @@ fn floats(p material.Place) List[float]
     out
 
 fn given(s material.Settled) List[float]
-    [s.mul_r, s.mul_g, s.mul_b, s.add_r, s.add_g, s.add_b, s.rough, s.metal, s.soak, s.stays]
+    [
+        s.mul_r,
+        s.mul_g,
+        s.mul_b,
+        s.add_r,
+        s.add_g,
+        s.add_b,
+        s.rough,
+        s.metal,
+        s.soak,
+        s.stays,
+        s.clear,
+        s.clear_rough,
+        s.brush,
+    ]
 
 fn worst(a List[float], b List[float]) float
     mut most := 0.0
@@ -145,6 +164,9 @@ fn main()
         soak: 0.5,
         darkens: 0.3,
         drains: 0.6,
+        clear: 0.9,
+        clear_rough: 0.1,
+        brush: 0.6,
     )
     code := material.settle_code()
     print("gives: {code.len() - 1 - 4 * code[0] == material.SETTLED_FLOATS}")
@@ -162,9 +184,73 @@ fn main()
     print("the same as the function: {wide < 1.0e-6}")
     print("the same in 32 bits: {narrow < 2.0e-3}")
     print("it does something: {moved > 100}")
+    lights()
     # A material of no more than numbers changes nothing.
     plain := given(material.settle(place(5, material.Material().row())))
     print("plain: {plain}")
+
+## A light `k` of many on a coat, the layer's cover there and the way it mirrors.
+fn lights()
+    mut wide := 0.0
+    for k in 0..300
+        n := gfx3d.v3(0.0, 0.0, 1.0)
+        c := gfx3d.v3(0.1, 0.0, 1.0).unit()
+        t := gfx3d.v3(1.0, 0.0, 0.0)
+        l := gfx3d.v3((k % 7).to_float() * 0.3 - 0.9, (k % 5).to_float() * 0.3 - 0.6, 0.7).unit()
+        v := gfx3d.v3((k % 11).to_float() * 0.2 - 1.0, (k % 3).to_float() * 0.3, 0.9).unit()
+        h := l.plus(v).unit()
+        rough := (k % 10).to_float() / 9.0
+        clear := (k % 4).to_float() / 3.0
+        brush := (k % 5).to_float() * 0.4 - 0.8
+        g := material.Glint(
+            nl: n.dot(l),
+            nv: n.dot(v),
+            nh: n.dot(h),
+            lh: l.dot(h),
+            th: t.dot(h),
+            tl: t.dot(l),
+            tv: t.dot(v),
+            cl: c.dot(l),
+            cv: c.dot(v),
+            ch: c.dot(h),
+            rough: rough,
+            clear: clear,
+            clear_rough: 0.3,
+            brush: brush,
+        )
+        both := material.glint(g)
+        got := run(
+            material.glint_code(),
+            [g.nl, g.nv, g.nh, g.lh, g.th, g.tl, g.tv, g.cl, g.cv, g.ch, rough, clear, 0.3, brush],
+            false,
+        )
+        wide = wide.max(worst([both.own, both.plain], got))
+        over := material.cover(material.Layer(cv: g.cv, clear: clear, clear_rough: rough))
+        wide = wide.max(worst([over.share, over.gloss], run(
+            material.cover_code(),
+            [g.cv, clear, rough],
+            false,
+        )))
+        way := material.bent(material.Lines(
+            nx: n.x,
+            ny: n.y,
+            nz: n.z,
+            vx: v.x,
+            vy: v.y,
+            vz: v.z,
+            tx: t.x,
+            ty: t.y,
+            tz: t.z,
+            brush: brush,
+            rough: rough,
+        ))
+        by := run(
+            material.bent_code(),
+            [n.x, n.y, n.z, v.x, v.y, v.z, t.x, t.y, t.z, brush, rough],
+            false,
+        )
+        wide = wide.max(worst([way.x, way.y, way.z], by))
+    print("light on coats the same: {wide < 1.0e-6}")
 
 fn yes(x bool) float
     if x then 1.0 else 0.0

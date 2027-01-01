@@ -5,7 +5,7 @@
 ## tested against.
 
 use std.gfx3d
-use std.gfx3d.material
+use std.gfx3d.material as matter
 use std.gfx3d.probes
 use std.image
 
@@ -448,6 +448,27 @@ fn pane_of(scene gfx3d.Scene, textures List[gfx3d.Texture])(gfx3d.Mirror, gfx3d.
     picture := picture_of(textures, mirror.picture) else return none
     (mirror, picture)
 
+## The normal the surroundings are mirrored by: `unit`, or the one that brushed
+## lines draw them out with (std.gfx3d.168, `material.bent`).
+fn lined(coat Coat?, unit gfx3d.Vec3, sight gfx3d.Vec3, rough float) gfx3d.Vec3
+    on := coat else return unit
+    if on.brush == 0.0
+        return unit
+    way := matter.bent(matter.Lines(
+        nx: unit.x,
+        ny: unit.y,
+        nz: unit.z,
+        vx: sight.x,
+        vy: sight.y,
+        vz: sight.z,
+        tx: on.lines.x,
+        ty: on.lines.y,
+        tz: on.lines.z,
+        brush: on.brush,
+        rough: rough,
+    ))
+    gfx3d.v3(way.x, way.y, way.z).unit()
+
 ## The color of a surface with normal `n` (std.gfx3d.4) at `s` of the shadow
 ## map, which is empty when there are no shadows; `tint` is the texture there.
 ## What the lamps add to a surface at `p` with unit normal `n`, seen from the
@@ -469,6 +490,7 @@ fn lamps(
     sheen (float, float, float) = (0.0, 0.0, 0.0),
     nap float = 0.0,
     hair Strands? = none,
+    coat Coat? = none,
 )(gfx3d.Vec3, gfx3d.Vec3, gfx3d.Vec3)
     # Skin (std.gfx3d.92): how far past the edge of a lamp's shadow its
     # light still falls.
@@ -555,7 +577,7 @@ fn lamps(
             mirrored = mirrored.plus(color.times(white))
             lit = lit.plus(color.times(own))
         if gloss < 0.0
-            own, plain := material_highlight(n, l, sight, -1.0 - gloss)
+            own, plain := material_highlight(n, l, sight, -1.0 - gloss, coat: coat)
             tinted = tinted.plus(color.times(own))
             mirrored = mirrored.plus(color.times(plain))
         elif shine > 0.0
@@ -608,10 +630,63 @@ fn highlight(n gfx3d.Vec3, l gfx3d.Vec3, sight gfx3d.Vec3, gloss float) float
         return 0.0
     facing.pow(gloss)
 
+## A clear layer over a surface and its brushed lines (std.gfx3d.167, .168):
+## the layer's normal, which the bumps do not turn, and which way the lines
+## run, at right angles to the surface's own, or 0 where its picture does not
+## spread.
+struct Coat
+    flat gfx3d.Vec3
+    lines gfx3d.Vec3
+    clear float
+    clear_rough float
+    brush float
+
+## The coat of a place with the unit normals `flat` of the mesh and `n` with its
+## bumps, by what its material made of it: none without layer and lines.
+fn coat_of(maps Maps, flat gfx3d.Vec3, n gfx3d.Vec3, made matter.Settled?, snow float) Coat?
+    settled := made else return none
+    if settled.clear <= 0.0 and settled.brush == 0.0
+        return none
+    t := maps.across.minus(n.times(n.dot(maps.across)))
+    long := t.length()
+    runs := long > 1.0e-20
+    Coat(
+        flat: flat,
+        lines: if runs then t.times(1.0 / long) else gfx3d.v3(0.0, 0.0, 0.0),
+        clear: settled.clear * (1.0 - snow),
+        clear_rough: settled.clear_rough,
+        brush: if runs then settled.brush * (1.0 - snow) else 0.0,
+    )
+
 ## The two shares of a light from `l` that a material that rough mirrors
 ## towards `sight` (std.gfx3d.81, `gfx3d.material_light`).
-fn material_highlight(n gfx3d.Vec3, l gfx3d.Vec3, sight gfx3d.Vec3, rough float)(float, float)
+fn material_highlight(
+    n gfx3d.Vec3,
+    l gfx3d.Vec3,
+    sight gfx3d.Vec3,
+    rough float,
+    coat Coat? = none,
+)(float, float)
     h := l.plus(sight).unit()
+    if on := coat
+        # A clear layer or brushed lines (std.gfx3d.167, .168).
+        both := matter.glint(matter.Glint(
+            nl: n.dot(l),
+            nv: n.dot(sight),
+            nh: n.dot(h),
+            lh: l.dot(h),
+            th: on.lines.dot(h),
+            tl: on.lines.dot(l),
+            tv: on.lines.dot(sight),
+            cl: on.flat.dot(l),
+            cv: on.flat.dot(sight),
+            ch: on.flat.dot(h),
+            rough: rough,
+            clear: on.clear,
+            clear_rough: on.clear_rough,
+            brush: on.brush,
+        ))
+        return (both.own, both.plain)
     gfx3d.material_light(rough, n.dot(l), n.dot(sight), n.dot(h), l.dot(h))
 
 ## The share of the sun that the clouds `block` (`Scene.cloud_block`) of the
@@ -670,6 +745,7 @@ fn shade(
     snow float = 0.0,
     beaded float = 0.0,
     bead_rough float = 1.0,
+    coat Coat? = none,
 )(u8, u8, u8)
     facing := 0.0 - n.unit().dot(light.dir)
     # Light on the far side comes through by the item's `through` (std.gfx3d.55).
@@ -830,6 +906,13 @@ fn shade(
     head_r := 0.04 + (r - 0.04) * metal
     head_g := 0.04 + (g - 0.04) * metal
     head_b := 0.04 + (b - 0.04) * metal
+    # A clear layer (std.gfx3d.167) takes what it mirrors from all under it.
+    layer := if on := coat then matter.cover(matter.Layer(
+        cv: on.flat.dot(sight),
+        clear: on.clear,
+        clear_rough: on.clear_rough,
+    )) else matter.Cover(share: 0.0, gloss: 0.0)
+    left = left * (1.0 - layer.share)
     r = r * left * (1.0 - metal)
     g = g * left * (1.0 - metal)
     b = b * left * (1.0 - metal)
@@ -850,6 +933,7 @@ fn shade(
         sheen: sheen,
         nap: nap,
         hair: hair,
+        coat: coat,
     )
     if material or (light.mirror > 0.0 and glint > 0.0)
         # The sky's light, mirrored (std.gfx3d.48). A material mirrors it
@@ -864,7 +948,8 @@ fn shade(
         if cube := around
             # The surroundings stand in for the sky's two colors
             # (std.gfx3d.50), in linear light under a grade.
-            back := unit.times(2.0 * unit.dot(sight)).minus(sight)
+            by := lined(coat, unit, sight, rough)
+            back := by.times(2.0 * by.dot(sight)).minus(sight)
             toward := if walls := cube.walls then walls.towards(at, back) else back
             seen = surroundings(
                 cube,
@@ -939,18 +1024,36 @@ fn shade(
         if material
             much := if light.mirror > 0.0 then light.mirror else 1.0
             ka, kb := gfx3d.material_around(rough, unit.dot(sight))
+            below := much * (1.0 - layer.share)
             mirrored = mirrored.plus(gfx3d.v3(
-                seen.x * much * gfx3d.material_share(head_r, ka, kb),
-                seen.y * much * gfx3d.material_share(head_g, ka, kb),
-                seen.z * much * gfx3d.material_share(head_b, ka, kb),
+                seen.x * below * gfx3d.material_share(head_r, ka, kb),
+                seen.y * below * gfx3d.material_share(head_g, ka, kb),
+                seen.z * below * gfx3d.material_share(head_b, ka, kb),
             ))
+            if layer.share > 0.0
+                if on := coat
+                    # What the layer mirrors, by its own normal and gloss.
+                    above := on.flat.dot(sight)
+                    _, sky_high := gfx3d.sky_mirror(above, on.flat.y, sight.y, layer.gloss)
+                    mut shown := gfx3d.v3(
+                        light.ambient * sky.x - under.x * (1.0 - sky_high),
+                        light.ambient * sky.y - under.y * (1.0 - sky_high),
+                        light.ambient * sky.z - under.z * (1.0 - sky_high),
+                    )
+                    if cube := around
+                        back := on.flat.times(2.0 * above).minus(sight)
+                        toward := if walls := cube.walls then walls.towards(at, back) else back
+                        shown = surroundings(cube, toward, layer.gloss)
+                        if grade != none
+                            shown = gfx3d.v3(shown.x.pow(2.2), shown.y.pow(2.2), shown.z.pow(2.2))
+                    mirrored = mirrored.plus(shown.times(much * layer.share))
         else
             mirrored = mirrored.plus(seen.times(light.mirror * glint * share))
     if material and lambert > 0.0 and facing > 0.0
         # The sun's highlight is as shadowed as its light. `material_light`
         # holds the cosine already.
         toward := gfx3d.v3(0.0 - light.dir.x, 0.0 - light.dir.y, 0.0 - light.dir.z)
-        own, plain := material_highlight(unit, toward, sight, rough)
+        own, plain := material_highlight(unit, toward, sight, rough, coat: coat)
         tinted = tinted.plus(sun.times(lambert / facing * own))
         mirrored = mirrored.plus(sun.times(lambert / facing * plain))
     elif glint > 0.0 and lambert > 0.0 and facing > 0.0
@@ -1573,7 +1676,7 @@ fn fill_triangle(
     cloudy gfx3d.Texture? = none,
     solid List[u8] = [],
     view List[float] = [],
-    made material.Row? = none,
+    made matter.Row? = none,
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -1902,7 +2005,7 @@ fn fill_triangle(
                 if eye := camera.eye()
                     far = at_world.minus(eye).length().max(gfx3d.DETAIL_NEAREST)
                 _, seed, age := gfx3d.made_of(item.made_code())
-                settled := material.settle(material.Place(
+                settled := matter.settle(matter.Place(
                     u: u,
                     v: v,
                     x: at_world.x,
@@ -2146,6 +2249,7 @@ fn fill_triangle(
                 snow: snow,
                 beaded: beaded,
                 bead_rough: bead_rough,
+                coat: coat_of(maps, flat_normal, normal.unit(), made_so, snow),
             )
             # A graded frame has added what the surface gives off already.
             if grade == none
@@ -2886,7 +2990,7 @@ pub fn draw(
     probed List[probes.Probes] = [],
     grounds List[gfx3d.Ground] = [],
     roof Roof? = none,
-    rows List[material.Row] = [],
+    rows List[matter.Row] = [],
 ) List[u8]
     requires w > 0 and h > 0
     px, _ := draw_deep(
@@ -3163,7 +3267,7 @@ pub fn draw_deep(
     probed List[probes.Probes] = [],
     grounds List[gfx3d.Ground] = [],
     roof Roof? = none,
-    rows List[material.Row] = [],
+    rows List[matter.Row] = [],
 )(List[u8], List[float])
     requires w > 0 and h > 0
     # The camera's matrix, shaken in frame `count` of smoothing (std.gfx3d.70).
@@ -3435,7 +3539,7 @@ fn in_sight(
     scene.camera.sees(item.model(), low, high)
 
 ## The numbers of the item's material, if it is in one that `rows` holds.
-fn row_of(rows List[material.Row], item gfx3d.Instance) material.Row?
+fn row_of(rows List[matter.Row], item gfx3d.Instance) matter.Row?
     if not item.settled()
         return none
     at := item.made_of else return none
@@ -3444,7 +3548,7 @@ fn row_of(rows List[material.Row], item gfx3d.Instance) material.Row?
     rows[at]
 
 ## The color of a pixel whose picture and vertices give `tint`, by its material.
-fn settled_color(item gfx3d.Instance, tint gfx3d.Vec3, settled material.Settled) gfx3d.Color
+fn settled_color(item gfx3d.Instance, tint gfx3d.Vec3, settled matter.Settled) gfx3d.Color
     gfx3d.Color(
         r: (item.color / 65536 % 256).to_float() / 255.0 * tint.x * settled.mul_r + settled.add_r,
         g: (item.color / 256 % 256).to_float() / 255.0 * tint.y * settled.mul_g + settled.add_g,

@@ -1663,3 +1663,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1940](1940-gfx3d-material-places.md) | A material differs by piece, patch, shape and age, with noise every renderer agrees on (std.gfx3d.164) *(delegated)* | Accepted | 2027-01-01 |
 | [1941](1941-gfx3d-patterns.md) | `std.gfx3d.pattern`: color, heights and roughness of brick, boards, asphalt and flaking paint from one description, with no seam (std.gfx3d.165) *(delegated)* | Accepted | 2027-01-01 |
 | [1942](1942-gfx3d-steadied.md) | `gfx3d.steadied`: the smaller sizes of a roughness picture hold what the bumps would do (std.gfx3d.166) *(delegated)* | Accepted | 2027-01-01 |
+| [1943](1943-gfx3d-clear-layer-lines.md) | `Material.clear` and `Material.brush`: lacquer over a surface and highlights drawn out across brushed lines, by rules every renderer shares (std.gfx3d.167, .168) *(delegated)* | Accepted | 2027-01-01 |

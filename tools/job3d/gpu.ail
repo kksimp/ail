@@ -6092,6 +6092,108 @@ fn in_materials(mut gpu render.Renderer, mut cpu render.Renderer) ! render.Rende
                     plain += 1
         say("materials {name}: {apart} of 65536 pixels differ from the processor's {apart < 1500}, {plain} without, {changed} changed by it {changed > 20000}")
 
+## Materials with a clear layer and with brushed lines (std.gfx3d.167,
+## std.gfx3d.168), the card against the CPU: a brushed plate, a lacquered ball
+## with bumps, a ball brushed the other way and one with both, under two lamps
+## and the sun, with and without surroundings.
+fn in_coats(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    mut faces := List[image.Image]()
+    for side in 0..6
+        mut pixels := List[u8]()
+        for y in 0..64
+            for x in 0..64
+                bright := (x / 16 + y / 16) % 2 == 0
+                pixels.extend([
+                    if bright then 230 else 60,
+                    (if bright then 210 else 70 + side * 20).to_u8(),
+                    120,
+                    255,
+                ])
+        faces.push(image.Image(width: 64, height: 64, pixels: bytes.from_list(pixels)))
+    around := gpu.add_environment(faces)
+    _ := cpu.add_environment(faces)
+    mut px := List[u8]()
+    for y in 0..32
+        for x in 0..32
+            a := x.to_float() * 0.19635
+            b := y.to_float() * 0.19635
+            px.extend([
+                (127.5 + 40.0 * a.sin()).to_int().to_u8(),
+                (127.5 + 40.0 * b.sin()).to_int().to_u8(),
+                235,
+                255,
+            ])
+    bumps := image.Image(width: 32, height: 32, pixels: bytes.from_list(px))
+    hills := gpu.add_texture(bumps)
+    _ := cpu.add_texture(bumps)
+    ball := gpu.add_mesh(round_ball())
+    _ := cpu.add_mesh(round_ball())
+    slab := gpu.add_mesh(gfx3d.box(5.0, 3.0, 0.3))
+    _ := cpu.add_mesh(gfx3d.box(5.0, 3.0, 0.3))
+    steel := material.Material(rough: 0.35, metal: 1.0, brush: 0.85)
+    lacquer := material.Material(rough: 0.7, normals: hills, clear: 1.0, clear_rough: 0.08)
+    mut across := steel
+    across.brush = -0.85
+    mut each := lacquer
+    each.metal = 0.6
+    each.brush = 0.7
+    each.clear = 0.6
+    each.clear_rough = 0.3
+    kinds := [steel, lacquer, across, each]
+    mut worn := List[material.Material]()
+    for kind in kinds
+        worn.push(gpu.add_material(kind)?)
+        _ := cpu.add_material(kind)?
+    for name, seen, snow, hdr in [
+        ("under lamps", false, 0.0, false),
+        ("in surroundings", true, 0.0, false),
+        ("in surroundings, graded", true, 0.0, true),
+        ("under snow", true, 0.6, false),
+    ]
+        mut scene := gfx3d.scene(
+            gfx3d.camera(gfx3d.v3(0.6, 1.4, 5.5), gfx3d.v3(0.0, 0.4, 0.0), 50.0, 1.0),
+            [
+                worn[0].item(slab, gfx3d.v3(0.0, 1.0, -1.2), color: 0xb0b4b8),
+                worn[1].item(ball, gfx3d.v3(-1.5, 0.0, 0.8), color: 0x902018),
+                worn[2].item(ball, gfx3d.v3(0.5, 0.0, 1.0), color: 0xc0a060),
+                worn[3].item(ball, gfx3d.v3(2.3, 0.0, 0.3), color: 0x3060a0),
+            ],
+            0x203040,
+        )
+        scene.light = gfx3d.Light(
+            dir: gfx3d.v3(-0.5, -0.7, -0.5).unit(),
+            ambient: 0.35,
+            diffuse: 0.7,
+        )
+        scene.light.points = [
+            gfx3d.PointLight(at: gfx3d.v3(-1.0, 2.0, 2.5), color: 0xffe0b0, reach: 9.0),
+            gfx3d.PointLight(at: gfx3d.v3(2.5, 1.0, 2.5), color: 0x80b0ff, reach: 7.0),
+        ]
+        if seen
+            scene.environment = around
+        scene.snow_cover = snow
+        if hdr
+            scene.grade = gfx3d.Grade()
+        a := gpu.render(scene, 256, 256)?
+        b := cpu.render(scene, 256, 256)?
+        for made in worn
+            mut bare := made
+            bare.clear = 0.0
+            bare.brush = 0.0
+            gpu.set_material(bare)?
+        plain := gpu.render(scene, 256, 256)?
+        for made in worn
+            gpu.set_material(made)?
+        mut apart := 0
+        mut changed := 0
+        for y in 0..256
+            for x in 0..256
+                if not alike(a.pixel(x, y), b.pixel(x, y))
+                    apart += 1
+                if a.pixel(x, y) != plain.pixel(x, y)
+                    changed += 1
+        say("coats {name}: {apart} of 65536 pixels differ from the processor's {apart < 1500}, {changed} changed by them {changed > 20000}")
+
 ## A fine relief that repeats (std.gfx3d.135), the card against the CPU: a ball
 ## with that alone, one with two finishes parted by a picture, a mirrored one
 ## with its own normals and a cut-out, dry and wet, close by and far away.
@@ -6856,6 +6958,7 @@ fn main() ! render.RenderError
     beads(mut gpu, mut cpu)?
     fine_relief(mut gpu, mut cpu)?
     in_materials(mut gpu, mut cpu)?
+    in_coats(mut gpu, mut cpu)?
     textured(mut gpu, mut cpu)?
     patched(mut gpu, mut cpu)?
     veiled(mut gpu, mut cpu)?
