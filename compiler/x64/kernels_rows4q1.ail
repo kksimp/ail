@@ -1,0 +1,167 @@
+## `rt.vec_rows4q_1` and `rt.vec_rows4q_1s` with their AVX2 forms (`_1a`, `_1sa`): the one-plane Q4_K kernel of
+## `rows_q4_k` and `rows_q4_k_s` for one token, four rows side by side (the block's words and the sums are those of
+## `rows4q3p_kernel`, compiler/x64/kernels_rows4q.ail, which keeps the three-plane forms). One plane leaves registers free,
+## and this layout spends them on what the three-plane layout reads from the stack or makes for each row (kksimp/ail#2370:
+## without VNNI, one thread was bound by its two vector loads a cycle and by the micro-operations around the products):
+## the nibble mask stays in ymm11; a register holds rows `pr` and `pr + 2`, one a half, so their scales are stored by two
+## whole registers (each a doubleword of two equal words, for `vpbroadcastd`) and their mins, never stored, meet the
+## activation sums at once in one `vpmaddwd` (`summs`' halves in ymm6 and ymm7 until the fold); and the four pairs of
+## halves come in as doublewords from memory. Every sum is an exact integer and the fold is the same operations in the
+## same order, so the floats are the same bits.
+## rdi = blk, rsi = the super-block of row 0 (row `r` at `+ r * rb`: r8, r9, r10), rcx the super-block's activations, rbx its
+## activation sums, r12 the super-blocks left, r13 its `sx`, rax scratch. ymm0 to ymm3 the rows' accumulators, ymm4 and ymm5
+## two sub-blocks' activations, ymm8 and ymm9 the `vpshufb` controls of the scales, ymm10 the four rows' sums, ymm12 a row's
+## 32 weight bytes and then its high nibbles, ymm13 the low nibbles, ymm14 a product, ymm15 the sub-block's scale.
+use codegen
+
+## The stack past the constants of `q4r_consts`: the scales of the four rows (rows 0 and 2, sub-blocks 0 to 3; 4 to 7; rows
+## 1 and 3 the same) and the `vpshufb` control that puts four `d` before four `dmin`.
+Q4O_TBL := 352
+Q4O_HALVES := 480
+Q4O_SHUF := 512
+Q4O_FRAME := 576
+
+## `vpinsrd xmm, a, [m], imm`.
+fn Asm.q4o_vpinsrd_m(mut self, dst int, a int, m Mem, imm int)
+    self.vex_rm(1, 3, 0, 34, dst, a, m, 1)
+    self.byte(imm)
+
+## The scale of sub-block `j` of row `r` (two equal words).
+fn q4o_scale(r int, j int) Mem
+    at(RSP, Q4O_TBL + 64 * (r % 2) + 32 * (j / 4) + 16 * (r / 2) + 4 * (j % 4))
+
+## The scales of the four rows' super-blocks to `q4o_scale`, and the mins against the activation sums at rbx: four
+## doublewords a row, rows 0 and 2 in ymm6, 1 and 3 in ymm7. The bits are taken as in `q4r_unpack`.
+fn q4o_unpack(mut a Asm)
+    a.vbroadcasti128_m(15, at(RBX, 0))
+    a.vpxor(1, 14, 14, 14)
+    for pr in 0..2
+        a.vmovdqu_rm(0, 0, q4r_row(pr, 4))
+        a.vinserti128_m(0, 0, q4r_row(pr + 2, 4), 1)
+        a.vpshufb_m(1, 1, 0, at(RSP, Q4R_SHA))
+        a.vpshufb_m(1, 2, 0, at(RSP, Q4R_SHB))
+        a.vpand_m(1, 0, 1, at(RSP, Q4R_M1))
+        a.vpsrlw_ri(1, 1, 1, 4)
+        a.vpand_m(1, 1, 1, at(RSP, Q4R_M2))
+        a.vpsrlw_ri(1, 2, 2, 2)
+        a.vpand_m(1, 2, 2, at(RSP, Q4R_M30))
+        a.vpor(1, 0, 0, 1)
+        a.vpor(1, 0, 0, 2)
+        a.vpshufb(1, 1, 0, 8)
+        a.vpshufb(1, 2, 0, 9)
+        a.vmovdqu_mr(1, at(RSP, Q4O_TBL + 64 * pr), 1)
+        a.vmovdqu_mr(1, at(RSP, Q4O_TBL + 64 * pr + 32), 2)
+        a.vpunpckhbw(1, 0, 0, 14)
+        a.vpmaddwd(1, 6 + pr, 0, 15)
+
+## `d` of the four rows' super-blocks as singles in xmm2, `dmin` in xmm3.
+fn q4o_halves(mut a Asm)
+    a.vmovss_rm(2, q4r_row(0, 0))
+    for r in 1..4
+        a.q4o_vpinsrd_m(2, 2, q4r_row(r, 0), r)
+    a.vpshufb_m(0, 2, 2, at(RSP, Q4O_HALVES))
+    a.vcvtph2ps_y(2, 2)
+    a.vextracti128_hi(3, 2)
+
+## `sf` (type.bytes.98): the fold in singles, `acc` four singles in xmm10, widened at the end.
+fn rows4q1_kernel(mut a Asm, vnni bool, sf bool)
+    for r in [RBX, F12, F13]
+        a.push(r)
+    a.alu_ri("sub", RSP, Q4O_FRAME)
+    q4r_consts(mut a)
+    q4r_const2(mut a, 940136352262127872, 1084816697938281218, Q4O_HALVES)
+    # bytes 0 to 3, then 4 to 7, each as two equal words
+    q4r_const2(mut a, -71495735022911744, -70932776479424766, Q4O_SHUF)
+    q4r_const2(mut a, -70369817935937788, -69806859392450810, Q4O_SHUF + 32)
+    q4r_xsums(mut a, 1)
+    a.vmovdqu_rm(1, 8, at(RSP, Q4O_SHUF))
+    a.vmovdqu_rm(1, 9, at(RSP, Q4O_SHUF + 32))
+    a.vmovdqu_rm(1, 11, at(RSP, Q4R_MASK))
+    a.mov_rm(R8, at(RDI, 56))
+    a.mov_rr(R9, R8)
+    a.alu_rr("add", R9, R8)
+    a.mov_rr(R10, R9)
+    a.alu_rr("add", R10, R8)
+    a.mov_rm(RSI, at(RDI, 0))
+    quad := a.label()
+    sb := a.label()
+    a.bind(quad)
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(RBX, at(RDI, 64))
+    a.mov_rm(F13, at(RDI, 32))
+    a.mov_rm(F12, at(RDI, 24))
+    a.vpxor(1, 10, 10, 10)
+    a.bind(sb)
+    mut pf := List[Mem]()
+    for r in 0..4
+        for k in 0..3
+            pf.push(q4r_row(r, Q4R_PF + 64 * k))
+    pf_lines(mut a, at(RDI, 72), pf)
+    q4o_unpack(mut a)
+    for r in 0..4
+        a.vpxor(1, r, r, r)
+    for c in 0..4
+        a.vmovdqu_rm(1, 4, at(RCX, 64 * c))
+        a.vmovdqu_rm(1, 5, at(RCX, 64 * c + 32))
+        for r in 0..4
+            a.vmovdqu_rm(1, 12, q4r_row(r, 16 + 32 * c))
+            a.vpand(1, 13, 12, 11)
+            a.vpsrlw_ri(1, 12, 12, 4)
+            a.vpand(1, 12, 12, 11)
+            for h in 0..2
+                a.vpbroadcastd_m(1, 15, q4o_scale(r, 2 * c + h))
+                a.vpmaddubsw(1, 14, 13 - h, 4 + h)
+                if vnni
+                    a.vpdpwssd(1, r, 14, 15)
+                else
+                    a.vpmaddwd(1, 14, 14, 15)
+                    a.vpaddd(1, r, r, 14)
+    # sumi in xmm0 and summs in xmm1, lane `r` row `r`.
+    a.vphaddd(1, 0, 0, 1)
+    a.vphaddd(1, 2, 2, 3)
+    a.vphaddd(1, 0, 0, 2)
+    a.vextracti128_hi(1, 0)
+    a.vpaddd(0, 0, 0, 1)
+    a.vphaddd(1, 6, 6, 7)
+    a.vextracti128_hi(7, 6)
+    a.vphaddd(0, 1, 6, 7)
+    q4o_halves(mut a)
+    if sf
+        # t = fma(d, f32(sumi), -f32(dmin * summs)); acc = fma(sx, t, acc)
+        a.rqf_cvtdq2ps(0, 0, 0)
+        a.rqf_cvtdq2ps(0, 1, 1)
+        a.vps128_rrr("fmul", 1, 3, 1)
+        a.rqf_fmsub213ps_rr(0, 0, 2, 1)
+        a.vbroadcastsd_m(1, at(F13, 0))
+        a.vcvtpd2ps(1, 1)
+        a.rqf_fmadd231ps_rr(0, 10, 1, 0)
+    else
+        a.vcvtdq2pd_y(0, 0)
+        a.vcvtdq2pd_y(1, 1)
+        a.vcvtps2pd(2, 2)
+        a.vcvtps2pd(3, 3)
+        a.vpd256_rrr("fmul", 0, 2, 0)
+        a.vpd256_rrr("fmul", 1, 3, 1)
+        a.vpd256_rrr("fsub", 0, 0, 1)
+        a.vbroadcastsd_m(1, at(F13, 0))
+        a.vpd256_rrr("fmul", 0, 1, 0)
+        a.vpd256_rrr("fadd", 10, 10, 0)
+    a.alu_ri("add", F13, 8)
+    a.alu_ri("add", RSI, 144)
+    a.alu_ri("add", RCX, 256)
+    a.alu_ri("add", RBX, 16)
+    a.alu_ri("sub", F12, 1)
+    a.jcc(CC_NE, sb)
+    if sf
+        a.vcvtps2pd(10, 10)
+    a.mov_rm(RAX, at(RDI, 40))
+    a.vmovupd_mr(at(RAX, 0), 10)
+    a.alu_mi("add", at(RDI, 40), 32)
+    a.alu_rr("add", RSI, R10)
+    a.alu_mi("sub", at(RDI, 16), 1)
+    a.jcc(CC_NE, quad)
+    a.vzeroupper()
+    a.alu_ri("add", RSP, Q4O_FRAME)
+    for r in [F13, F12, RBX]
+        a.pop(r)
+    a.ret()

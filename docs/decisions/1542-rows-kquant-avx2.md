@@ -40,3 +40,11 @@ from memory (the VNNI kernel: 322). ail-llm on Qwen2.5-Coder-1.5B Q4_K_M (its K-
 - **Turning on `bytes.rows_fused()` for AVX2 hosts.** It also gates the `rows_u4i8` kernels and `block_i8_lanes`, which use
   `vpdpbusd` on full bytes and every vector register; their AVX2 forms are a separate, larger change.
 - **Replacing the VNNI kernels by the AVX2 ones everywhere.** One more instruction a product on hosts that have VNNI.
+
+## Amendment (2026-12-22, kksimp/ail#2370)
+
+The one-plane Q4_K kernels (`rt.vec_rows4q_1`, `_1s` and their `a` forms) have a layout of their own,
+compiler/x64/kernels_rows4q1.ail. A Zen 3 scheduling model (`llvm-mca`) had the AVX2 form bound by its two vector loads a
+cycle and by the instructions around the products. With one plane, registers are free for the nibble mask, the scales are
+stored by whole registers, and the mins meet the activation sums without going through the stack: 79.0 to 67.7 modelled
+cycles for four rows' super-blocks. The bits are the same. Three planes keep the old layout.
