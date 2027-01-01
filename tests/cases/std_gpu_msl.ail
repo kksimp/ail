@@ -70,6 +70,20 @@ fn source() str
     ]
     lines.join("\n")
 
+## Metal's `round` takes a half away from zero (GLSL leaves it to the driver), and a `float` made a `half` and back is
+## rounded to half precision on the way.
+fn rounding_source() str
+    lines := [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "kernel void halves(device const float *x [[buffer(0)]], device float *o [[buffer(1)]], uint i [[thread_position_in_grid]]) \{",
+        "    o[3 * i] = round(x[i]);",
+        "    o[3 * i + 1] = float(half(x[i] / 7.0f));",
+        "    o[3 * i + 2] = float(round(half(x[i])));",
+        "}",
+    ]
+    lines.join("\n")
+
 ## `precise::divide` and `precise::sqrt` are correctly rounded in f32 on every host (Metal promises it; the translation
 ## makes them so on Vulkan, std.gpu.61).
 fn exact_source() str
@@ -210,6 +224,23 @@ fn main() ! gpu.GpuError
                     want += ((((r * 8 + k) * 5) % 9).to_float() - 4.0) * bv[c * 8 + k]
                 if cv[r * 8 + c] != 2.0 * want
                     bad += 1
+    rv := [0.5, 1.5, 2.5, -0.5, -1.5, -2.5, -100.5, 0.25, -0.75, 63.5, 7.0, 1000.5]
+    away := [1.0, 2.0, 3.0, -1.0, -2.0, -3.0, -101.0, 0.0, -1.0, 64.0, 7.0, 1001.0]
+    rb := dev.buffer(4 * rv.len())?
+    rb.write_f32(rv)
+    ro := dev.buffer(12 * rv.len())?
+    dev.run_all([gpu.Job(
+        p: dev.pipeline(rounding_source(), "halves")?,
+        bufs: [rb, ro],
+        consts: [],
+        n: rv.len(),
+    )])?
+    got_r := ro.read_f32(3 * rv.len())
+    for i in 0..rv.len()
+        mut h := List[u8]()
+        h.push_f16_le((rv[i].to_f32() / 7.0.to_f32()).to_float())
+        if got_r[3 * i] != away[i] or got_r[3 * i + 1] != bytes.from_list(h).f16_le(0) or got_r[3 * i + 2] != away[i]
+            bad += 1
     # correctly rounded `precise::divide` and `precise::sqrt`: f64 results rounded once more to f32 are the f32 ones. The
     # second half of the operands have exponents from -116 to 125 with a normal quotient (a SwiGLU gate of -87 divides by 6e37).
     ne := 8192

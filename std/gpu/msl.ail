@@ -1943,7 +1943,7 @@ fn Lw.convert(mut self, v Val, to int) Val
         zero := self.zero(to)
         return Val(id: self.r(169, to, [v.id, one, zero]), ty: to)
     if ts.k == TY_FLOAT and fs.k == TY_FLOAT
-        return Val(id: self.r(115, to, [v.id]), ty: to)
+        return Val(id: self.fconvert(to, v.id), ty: to)
     if ts.k == TY_FLOAT
         return Val(id: self.r(if fs.sgn then 111 else 112, to, [v.id]), ty: to)
     if fs.k == TY_FLOAT
@@ -2985,7 +2985,7 @@ fn Lw.convert_vec(mut self, v Val, t int) Val
     if v.ty == t
         return v
     if fs.k == TY_FLOAT and ts.k == TY_FLOAT
-        return Val(id: self.r(115, t, [v.id]), ty: t)
+        return Val(id: self.fconvert(t, v.id), ty: t)
     if ts.k == TY_FLOAT
         return Val(id: self.r(if fs.sgn then 111 else 112, t, [v.id]), ty: t)
     if fs.k == TY_FLOAT
@@ -3501,6 +3501,11 @@ fn Lw.exact_lanes(mut self, t int, a int, b int, div bool) int
             if div then self.fdiv_exact(el, x, self.r(81, el, [b, k])) else self.fsqrt_exact(el, x),
         )
     self.r(80, t, parts)
+
+## A float converted to another width. Marked exact, so that `float(half(x))` rounds to half as on Metal: a driver may
+## otherwise take the pair for `x` and drop the rounding (lavapipe does, std.gpu.61).
+fn Lw.fconvert(mut self, t int, v int) int
+    self.nc(115, t, [v])
 
 ## A float operation that the driver must not fuse with another (`NoContraction`).
 fn Lw.nc(mut self, op int, t int, args List[int]) int
