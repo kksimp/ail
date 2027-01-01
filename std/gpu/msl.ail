@@ -3631,6 +3631,16 @@ fn Lw.glsl1(mut self, inst int, args List[int]) Val
         ids.push(v.id)
     Val(id: self.ext(vs[0].ty, inst, ids), ty: vs[0].ty)
 
+## `round`: to the nearest whole number, halves away from zero as in Metal. SPIR-V's `Round` leaves a half to the device.
+## The fraction doubled and truncated is -1, 0 or 1; the minimum with 1 takes the NaN of infinity's fraction away.
+fn Lw.round_away(mut self, x Val) Val
+    t := x.ty
+    whole := self.ext(t, 3, [x.id])
+    frac := self.fop(131, t, [x.id, whole])
+    step := self.ext(t, 3, [self.fop(129, t, [frac, frac])])
+    one := Val(id: self.cfloat_bits(self.f32(), 1065353216), ty: self.f32())
+    Val(id: self.fop(129, t, [whole, self.ext(t, 79, [step, self.convert(one, t).id])]), ty: t)
+
 fn Lw.builtin(mut self, full str, args List[int]) Val
     # `precise::divide` and `precise::sqrt`: correctly rounded in f32, as on Metal; other `precise::` names as plain ones
     if full == "precise_divide" or full == "precise_sqrt"
@@ -3723,7 +3733,6 @@ fn Lw.builtin(mut self, full str, args List[int]) Val
         "powr" => 26
         "floor" => 8
         "ceil" => 9
-        "round" => 1
         "rint" => 2
         "trunc" => 3
         "fract" => 10
@@ -3741,6 +3750,8 @@ fn Lw.builtin(mut self, full str, args List[int]) Val
             return Val(id: self.fsqrt_exact(x.ty, x.id), ty: x.ty)
     if gl != 0
         return self.glsl1(gl, args)
+    if name == "round"
+        return self.round_away(self.float_args(args)[0])
     if name == "abs" or name == "min" or name == "max" or name == "clamp" or name == "sign"
         vs := self.same_args(args)
         t := vs[0].ty

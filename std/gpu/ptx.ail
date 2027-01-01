@@ -474,10 +474,11 @@ fn hex(v int, digits int) str
         s = "{s}{HEX_DIGITS.slice(d, d + 1)}"
     s
 
-## The PTX literal of the constant bits `v` of scalar type `ty`.
+## The PTX literal of the constant bits `v` of scalar type `ty`. PTX has no half float literal: a half is its 16 bits,
+## moved as an integer.
 fn Tx.lit(self, ty int, v int) str
     t := self.types.get(ty) else Ty(kind: TK_OTHER)
-    if t.kind == TK_FLOAT
+    if t.kind == TK_FLOAT and t.w > 16
         return if t.w == 64 then "0d{hex(v, 16)}" else "0f{hex(v, 8)}"
     if t.w == 64
         return "0x{hex(v, 16)}"
@@ -1173,9 +1174,6 @@ fn Tx.scalar(mut self, at int, op int, k int, d str, a str, b str)
     aw := self.aw
     fty := fname(w)
     afty := fname(aw)
-    if op == 136 and w == 16
-        self.fail("a half-float division")
-        return
     if op == 128
         self.emit("add.s{w} {d}, {a}, {b};")
     elif op == 130
@@ -1199,7 +1197,7 @@ fn Tx.scalar(mut self, at int, op int, k int, d str, a str, b str)
     elif op == 133
         self.emit("mul.rn.{fty} {d}, {a}, {b};")
     elif op == 136
-        self.emit("div.rn.{fty} {d}, {a}, {b};")
+        self.float2("div.rn", d, w, a, b)
     elif op == 127
         self.emit("neg.{fty} {d}, {a};")
     elif op == 110 or op == 109
@@ -1444,7 +1442,7 @@ fn Tx.ext(mut self, at int, k int, d str)
     elif inst == 37 or inst == 40 or inst == 79 or inst == 80
         y := self.ext_arg(at, 1, k)
         mm := if inst == 37 or inst == 79 then "min" else "max"
-        self.emit("{mm}.{fty} {d}, {x}, {y};")
+        self.float2(mm, d, w, x, y)
     elif inst == 38 or inst == 39 or inst == 41 or inst == 42
         y := self.ext_arg(at, 1, k)
         mm := if inst == 38 or inst == 39 then "min" else "max"
@@ -1453,8 +1451,8 @@ fn Tx.ext(mut self, at int, k int, d str)
     elif inst == 43 or inst == 81
         lo := self.ext_arg(at, 1, k)
         hi := self.ext_arg(at, 2, k)
-        self.emit("max.{fty} {d}, {x}, {lo};")
-        self.emit("min.{fty} {d}, {d}, {hi};")
+        self.float2("max", d, w, x, lo)
+        self.float2("min", d, w, d, hi)
     elif inst == 44 or inst == 45
         lo := self.ext_arg(at, 1, k)
         hi := self.ext_arg(at, 2, k)
@@ -1544,6 +1542,17 @@ fn Tx.to_f32(mut self, x str, w int) str
     t := self.tmp("f")
     self.emit("cvt.f32.f{w} {t}, {x};")
     t
+
+## `d = x ins y` of floats of width `w`, `ins` a division, a minimum or a maximum. PTX has no half float division, and
+## half minimum and maximum only from sm_80: a half goes through `f32`, whose result rounds to the exact half.
+fn Tx.float2(mut self, ins str, d str, w int, x str, y str)
+    if w != 16
+        self.emit("{ins}.{fname(w)} {d}, {x}, {y};")
+        return
+    a := self.to_f32(x, w)
+    b := self.to_f32(y, w)
+    self.emit("{ins}.f32 {a}, {a}, {b};")
+    self.from_f32(d, w, a)
 
 ## Writes the `f32` register `t` to `d` of width `w`.
 fn Tx.from_f32(mut self, d str, w int, t str)
@@ -1663,7 +1672,10 @@ fn Tx.group1(mut self, at int, op int, ty int, d str, k int)
         while off >= 1
             t := self.tmp(self.cls(ty))
             self.shfl("bfly", t, d, "{off}", w)
-            self.emit("{ins} {d}, {d}, {t};")
+            if w == 16 and (op == 355 or op == 358)
+                self.float2(if op == 355 then "min" else "max", d, w, d, t)
+            else
+                self.emit("{ins} {d}, {d}, {t};")
             off /= 2
         return
     x := self.comp(self.arg(at, 3), k)

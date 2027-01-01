@@ -1368,7 +1368,7 @@ SIMD-group sums, maxima, minima, shuffles and broadcasts over 32 lanes, and 8 x 
 `simdgroup_half8x8` matrices (`simdgroup_load`, `simdgroup_store`, `simdgroup_multiply`, `simdgroup_multiply_accumulate`,
 `make_filled_simdgroup_matrix`), made with shuffles, two elements a lane. An expression has the type and the value it
 has in Metal, also when it is known while translating: `uchar(511)` is 255, `c ? 1.5f : f(x)` is a `float`, and `uchar4 -
-uchar4` stays `uchar4`. Anything else is a `GpuError` starting
+uchar4` stays `uchar4`; `round` takes halves away from zero on every device. Anything else is a `GpuError` starting
 `std.gpu.61` that names the construct and kernel; `pipeline` reports it. Device pointers are buffer device addresses
 (`bufferDeviceAddress`), so the device needs Vulkan 1.2 with that feature, and `shaderFloat16`, `shaderInt8` and 8- and
 16-bit storage where a kernel uses them. A kernel with SIMD-group operations needs subgroups of 32 or 64 lanes, required
