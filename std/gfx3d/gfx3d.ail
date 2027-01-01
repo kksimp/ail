@@ -6630,8 +6630,7 @@ pub fn Scene.plan_kept_into(
                 held.known[n] = 1
     plan.records.clear()
     plan.looks.clear()
-    if plan.look_at.len() != count
-        plan.look_at = [0 for _ in 0..count]
+    sized(mut plan.look_at, count, 0)
     plan.joints.clear()
     plan.map.clear()
     plan.main.clear()
@@ -7837,6 +7836,19 @@ pub struct Places
     ## (std.gfx3d.104), which the renderer keeps and a program does not set.
     pub sun Vec3? = none
     pub fresh bool = false
+    ## When the last `Scene.place` had items added, taken out or put in another
+    ## order, where each item was in the list before: its number then, or -1
+    ## for one that was not in it. Empty when the list stood as it was, and
+    ## after `fresh`. What a renderer keeps by an item's number follows it.
+    pub came List[int] = []
+    ## How many items that list had.
+    pub had int = 0
+    ## The items taken out then that may have cast a shadow, four numbers each:
+    ## the middle of the box and how far it reached from there.
+    pub lost List[float] = []
+    ## Room those lists are put in order in, kept for the next time.
+    pub spare List[float] = []
+    pub spare_ints List[int] = []
     ## The items in cells of a grid on the ground, for the questions that are
     ## asked again each frame (`seen_into`): the cell of each item,
     ## by the middle of its box; for each cell a box around its items' boxes,
@@ -7901,6 +7913,192 @@ pub fn Places.eyed_into(self, mut seen List[int])
             kept += 1
     while seen.len() > kept
         _ := seen.pop()
+
+## Makes `xs` `count` long: by `fill` at its end, or without what is past it.
+fn sized[T](mut xs List[T], count int, fill T)
+    while xs.len() > count
+        _ := xs.pop()
+    while xs.len() < count
+        xs.push(fill)
+
+## Brings the rows of `xs`, `wide` numbers each, to where `came` has them, with
+## `fill` for a row that came from nowhere. `from` is the first row that changes
+## its number, and `spare` is room to put them in order. What lay side by side
+## is copied in one go, and no list is made anew: these are megabytes in a large
+## scene.
+fn rows_moved[T](mut xs List[T], mut spare List[T], wide int, came List[int], from int, fill T)
+    # To empty a list is one step, to take off its end one for each number.
+    few := (xs.len() / wide - from) * 8 < came.len()
+    spare.clear()
+    if not few
+        spare.extend(xs[0..from * wide])
+    mut n := from
+    while n < came.len()
+        first := came[n]
+        mut last := n + 1
+        if first < 0
+            for _ in 0..wide
+                spare.push(fill)
+        else
+            while last < came.len() and came[last] == first + last - n
+                last += 1
+            spare.extend(xs[first * wide..(first + last - n) * wide])
+        n = last
+    if few
+        sized(mut xs, from * wide, fill)
+    else
+        xs.clear()
+    xs.extend(spare)
+
+## Where `Places.follow` looks for an item that is there, of `slots` (a power of
+## 2) places.
+fn place_slot(mesh float, x float, y float, z float, slots int) int
+    sum := x * 64.0 + z * 4099.0 + y * 1009.0 + mesh * 257.0
+    # Also no for what is not a number.
+    if not (sum.abs() < 1.0e15)
+        return 0
+    n := sum.to_int()
+    (n ^ (n >> 17) ^ (n >> 31)) & (slots - 1)
+
+## How many places with other items `Places.follow` looks at before it takes an
+## item for a new one: many copies in one place would take it ever longer.
+PLACE_TRIES := 24
+
+## How many of the next items of the list before it looks at first.
+PLACE_NEXT := 4
+
+## Whether `item` is the one the numbers from `f` on were worked out from.
+fn Places.is_of(self, f int, item Instance) bool
+    if self.from[f] != item.mesh.to_float()
+        or self.from[f + 1] != item.at.x
+        or self.from[f + 2] != item.at.y
+        or self.from[f + 3] != item.at.z
+        or self.from[f + 7] != item.turn
+        or self.from[f + 8] != item.pitch
+        or self.from[f + 9] != item.roll
+        return false
+    sc := item.size()
+    self.from[f + 4] == sc.x and self.from[f + 5] == sc.y and self.from[f + 6] == sc.z
+
+## Whether the items may have been put in another order since: of some of
+## them, whether one is neither the mesh nor the place its number had.
+fn Places.reordered(self, items List[Instance]) bool
+    count := items.len()
+    for k in 0..16.min(count)
+        n := count - 1 - k * count / 16
+        f := n * PLACE_KEYS
+        if self.from[f] > -1.0e30
+            and self.from[f] != items[n].mesh.to_float()
+            and (self.from[f + 1] != items[n].at.x or self.from[f + 3] != items[n].at.z)
+            return true
+    false
+
+## Brings what is kept for each item to the items' new numbers, after some were
+## added, taken out or moved in the list: an item that stands where one of its
+## mesh stood takes over what is known of it. One added is placed by
+## `Scene.place` as one that moved there from nowhere; `lost` has those gone.
+fn Places.follow(mut self, items List[Instance])
+    count := items.len()
+    was := self.from.len() / PLACE_KEYS
+    self.had = was
+    sized(mut self.came, count, -1)
+    mut taken := [false for _ in 0..was]
+    mut open := List[int]()
+    mut left := was
+    # Most follow the one they followed before, a few past those taken out.
+    mut next := 0
+    for n in 0..count
+        mut from := -1
+        for k in 0..PLACE_NEXT + 2
+            o := if k < PLACE_NEXT then next + k elif k == PLACE_NEXT then n else next + was - count
+            if o >= 0 and o < was and not taken[o] and self.is_of(o * PLACE_KEYS, items[n])
+                from = o
+                break
+        if from < 0
+            open.push(n)
+            continue
+        self.came[n] = from
+        taken[from] = true
+        left -= 1
+        next = from + 1
+    if open.len() > 0
+        # The items before that nobody has taken over yet, by where they were.
+        mut slots := 64
+        while slots < left * 2
+            slots *= 2
+        mut table := [-1 for _ in 0..slots]
+        for o in 0..was
+            f := o * PLACE_KEYS
+            if taken[o] or self.from[f] <= -1.0e30
+                continue
+            mut at := place_slot(
+                self.from[f],
+                self.from[f + 1],
+                self.from[f + 2],
+                self.from[f + 3],
+                slots,
+            )
+            for _ in 0..PLACE_TRIES
+                if table[at] < 0
+                    table[at] = o
+                    break
+                at = (at + 1) & (slots - 1)
+        for n in open
+            at3 := items[n].at
+            mut at := place_slot(items[n].mesh.to_float(), at3.x, at3.y, at3.z, slots)
+            for _ in 0..PLACE_TRIES
+                o := table[at]
+                if o < 0
+                    break
+                if not taken[o] and self.is_of(o * PLACE_KEYS, items[n])
+                    self.came[n] = o
+                    taken[o] = true
+                    break
+                at = (at + 1) & (slots - 1)
+        # One that is found nowhere and whose number nobody had: it moved.
+        for n in open
+            if self.came[n] < 0 and n < was and not taken[n]
+                self.came[n] = n
+                taken[n] = true
+    for o in 0..was
+        if taken[o] or not self.casting[o]
+            continue
+        b := o * PLACE_FLOATS + 9
+        self.lost.extend([self.at[b], self.at[b + 1], self.at[b + 2], self.reach_of(o)])
+    mut from := 0
+    while from < count and self.came[from] == from
+        from += 1
+    reached := self.reach.len() == was * 6
+    words := TURNED_BYTES / 8
+    turned := self.known.len() == was and self.turned.len() == was * words
+    celled := self.cell_of.len() == was
+    rows_moved(mut self.at, mut self.spare, PLACE_FLOATS, self.came, from, 0.0)
+    rows_moved(mut self.from, mut self.spare, PLACE_KEYS, self.came, from, 0.0)
+    mut flags := List[bool]()
+    rows_moved(mut self.stale, mut flags, 1, self.came, from, true)
+    rows_moved(mut self.casting, mut flags, 1, self.came, from, false)
+    if reached
+        rows_moved(mut self.reach, mut self.spare, 6, self.came, from, 0.0)
+    if turned
+        rows_moved(mut self.known, mut self.spare_ints, 1, self.came, from, 0)
+        rows_moved(mut self.turned, mut self.spare_ints, words, self.came, from, 0)
+    if celled
+        rows_moved(mut self.cell_of, mut self.spare_ints, 1, self.came, from, 0)
+    for n in 0..count
+        if self.came[n] >= 0
+            continue
+        # From nowhere: farther than any light or lamp reaches.
+        self.from[n * PLACE_KEYS] = -1.0e30
+        self.casting[n] = false
+        for k in n * PLACE_FLOATS + 9..(n + 1) * PLACE_FLOATS
+            self.at[k] = if k < n * PLACE_FLOATS + 12 then 1.0e30 else 0.0
+
+## How far item `n`'s box reaches from its middle, at most.
+fn Places.reach_of(self, n int) float
+    b := n * PLACE_FLOATS + 9
+    v3(self.at[b + 3], self.at[b + 4], self.at[b + 5]).length()
+        + v3(self.at[b + 6], self.at[b + 7], self.at[b + 8]).length()
+        + v3(self.at[b + 9], self.at[b + 10], self.at[b + 11]).length()
 
 ## How many items it places.
 pub fn Places.len(self) int
@@ -8348,8 +8546,13 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
     out.moved = 0
     out.moved_from.clear()
     out.fresh = false
-    if out.at.len() != count * PLACE_FLOATS
-        or out.from.len() != count * PLACE_KEYS
+    out.came.clear()
+    out.lost.clear()
+    was := out.from.len() / PLACE_KEYS
+    if was == 0
+        or out.at.len() != was * PLACE_FLOATS
+        or out.stale.len() != was
+        or out.casting.len() != was
         or out.meshes > boxes.len()
         out.fresh = true
         out.at.clear()
@@ -8366,6 +8569,8 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
         out.stale.clear()
     elif out.meshes != boxes.len() or out.renewed.len() > 0
         out.forget_changed(boxes.len())
+    if not out.fresh and (was != count or out.reordered(self.items))
+        out.follow(self.items)
     if out.stale.len() != count
         out.stale.clear()
         out.stale.reserve(count)
@@ -8378,8 +8583,7 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
             out.casting.push(false)
         for n in 0..count
             out.stale[n] = true
-    if out.marks.len() != count
-        out.marks = [0 for _ in 0..count]
+    sized(mut out.marks, count, 0)
     mut uses := 0
     mut next := 0
     for item in self.items
@@ -8417,7 +8621,7 @@ pub fn Scene.place(self, mut out Places, boxes List[(Vec3, Vec3)], bent List[boo
             out.moved_from.push(out.at[b])
             out.moved_from.push(out.at[b + 1])
             out.moved_from.push(out.at[b + 2])
-            out.moved_from.push((out.at[b + 3] * out.at[b + 3] + out.at[b + 4] * out.at[b + 4] + out.at[b + 5] * out.at[b + 5]).sqrt() + (out.at[b + 6] * out.at[b + 6] + out.at[b + 7] * out.at[b + 7] + out.at[b + 8] * out.at[b + 8]).sqrt() + (out.at[b + 9] * out.at[b + 9] + out.at[b + 10] * out.at[b + 10] + out.at[b + 11] * out.at[b + 11]).sqrt())
+            out.moved_from.push(out.reach_of(next - 1))
         if next <= out.known.len()
             out.known[next - 1] = 0
         out.from[f] = if moving then -1.0e30 else item.mesh.to_float()
@@ -9076,9 +9280,9 @@ pub fn Scene.far_waits(
 ## drawing this frame read as they were drawn, and in `keep.draw` which are to
 ## be drawn. The nearest is drawn every frame and each other one when its turn
 ## comes; all of them when the sun's held direction, the number of squares,
-## lamps, meshes or items changed; one when the camera has gone an eighth of
+## lamps or meshes changed; one when the camera has gone an eighth of
 ## its half width from its middle; and one but the farthest when a caster over
-## it moved or bends. `casters` is `Scene.casters`, `meshes` the number of
+## it moved, came, went or bends. `casters` is `Scene.casters`, `meshes` the number of
 ## loaded meshes.
 pub fn Scene.turn_squares(
     self,
@@ -9104,7 +9308,6 @@ pub fn Scene.turn_squares(
         if self.covered() then 1.0 else 0.0,
         self.light.shadow_soft,
         meshes.to_float(),
-        self.items.len().to_float(),
     ]
     fresh := keep.drawn.len() != count or key != keep.key or placed.fresh
     keep.key = key
@@ -9203,6 +9406,7 @@ fn Scene.stirred(self, k int, rects List[float], placed Places, casters List[int
                 now.mid.z,
                 now.hx.length() + now.hy.length() + now.hz.length(),
             ])
+    balls.extend(placed.lost)
     for n in casters
         if self.items[n].is_posed() and n < placed.len()
             now := placed.box(n)
@@ -10271,14 +10475,23 @@ pub fn Scene.held_lamps(
         first = "other meshes"
     elif keep.key[1] != key[1] or keep.slots.len() != casting * 4
         first = "another number of lamps"
+    elif placed.came.len() == count and count > 0 and keep.flags.len() == placed.had
+        # By the numbers the items have now.
+        for n in 0..keep.spare.len()
+            keep.spare[n] = -1
+        sized(mut keep.spare, count, -1)
+        for n in 0..count
+            if placed.came[n] >= 0 and placed.came[n] < keep.flags.len()
+                keep.spare[n] = keep.flags[placed.came[n]]
+        was := keep.flags
+        keep.flags = keep.spare
+        keep.spare = was
     elif keep.key[2] != key[2] or keep.flags.len() != count
         first = "another number of items"
     keep.key = key
-    if keep.spare.len() != count
-        keep.spare = [-1 for _ in 0..count]
-    else
-        for n in 0..count
-            keep.spare[n] = -1
+    sized(mut keep.spare, count, -1)
+    for n in 0..count
+        keep.spare[n] = -1
     if placed.marks.len() == count
         for n in drawable
             keep.spare[n] = (placed.marks[n] >> 3) - 1
@@ -10302,6 +10515,10 @@ pub fn Scene.held_lamps(
         for n in 0..count
             if keep.spare[n] != keep.flags[n] and n < placed.len()
                 ball_of(placed, n, 0.0, mut balls)
+        for i in 0..placed.lost.len() / 4
+            balls.push(-1.0)
+            balls.extend(placed.lost[i * 4..i * 4 + 4])
+            balls.push(1.0)
     now := keep.spare
     keep.spare = keep.flags
     keep.flags = now
@@ -10323,7 +10540,9 @@ pub fn Scene.held_lamps(
                 dz := balls[i * 6 + 3] - lamp.at.z
                 far := lamp.reach + balls[i * 6 + 4]
                 if dx * dx + dy * dy + dz * dz <= far * far
-                    if why == ""
+                    if why == "" and balls[i * 6] < 0.0
+                        why = "an item was taken out"
+                    elif why == ""
                         what := if balls[i * 6 + 5] > 0.5 then "moved" else "casts otherwise"
                         why = "item {balls[i * 6].to_int()} {what}"
                     sides = sides | lamp_sides(dx, dy, dz, balls[i * 6 + 4])

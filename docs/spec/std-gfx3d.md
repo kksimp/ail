@@ -759,11 +759,14 @@ without the effects it does not use.
 A renderer may keep a lamp's squares from the frame before instead of drawing
 them again, which gives the same picture. `scene.held_lamps(mut keep, placed,
 drawable, lamps, meshes)` says for each casting lamp whether it may: the map
-was drawn with as many meshes, items and casting lamps, the lamp is in the same
+was drawn with as many meshes and casting lamps, the lamp is in the same
 place of `lamps` with the same reach, and no item that casts or did cast was
-placed anew by `Scene.place` (`Places.moved_from` has where each was), or
-changed whether it casts, is see-through or has holes, within the lamp's reach,
-where it was or where it is; `keep.why` names what had a lamp drawn again.
+placed anew by `Scene.place` (`Places.moved_from` has where each was), was
+taken out (`Places.lost`), or changed whether it casts, is see-through or has
+holes, within the lamp's reach, where it was or where it is. Items added, taken
+out or listed in another order change nothing for the others: `Scene.place`
+finds each again by its mesh, place, size and turns (`Places.came`), and places
+only those it does not find *(ADR 1933)*; `keep.why` names what had a lamp drawn again.
 Of a lamp drawn again only for such items, `keep.faces` has the sides to draw,
 a bit each: the ones a changed item's ball reaches into (`lamp_sides`); the
 other squares are kept.
@@ -3619,9 +3622,10 @@ steps (std.gfx3d.43) has a GPU draw the nearest square of the shadow map
 every frame and each other one every second frame, or third with 3 or more.
 A square held from before is read as it was drawn, so shadows stay where they
 were in the world as the camera moves. All squares are drawn when the number
-of squares, the reach, the casting lamps, the meshes, pictures or number of
-items change; one when the camera has gone an eighth of its half width from
-its middle; and one but the farthest when a caster over it moved or bends.
+of squares, the reach, the casting lamps, the meshes or pictures change; one
+when the camera has gone an eighth of its half width from its middle; and one
+but the farthest when a caster over it moved, bends, was added or was taken
+out *(ADR 1933)*.
 The map is drawn along one direction of the sun until the sun has turned so
 far that the end of a shadow cast by a thing 10 high would move a texel of the
 nearest square (less the lower the sun stands: in the square of the sine of its
