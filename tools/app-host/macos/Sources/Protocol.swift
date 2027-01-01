@@ -325,6 +325,8 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
             }
             if kind != "view" { return true }
             Hover.enabled = flag(obj, "hover")
+            let pads = flag(obj, "pads") // std.app.59
+            DispatchQueue.main.async { Pads.ask(pads) }
             Edge.wanted = flag(obj, "edge")
             if first {
                 first = false

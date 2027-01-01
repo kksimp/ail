@@ -1933,6 +1933,7 @@ static GHashTable *surfs;       /* id -> Surf* */
 static GHashTable *surf_texts;  /* id -> JVal* (an array of {x, y, s, size, color}) */
 
 static void pads_poll(void);
+static void pads_asked(gboolean on);
 static void pad_rumble(int i, double low, double high, int ms);
 
 static void surface_draw(cairo_t *cr, GtkWidget *wd) {
@@ -2440,6 +2441,8 @@ typedef struct {
 } Pad;
 static Pad pads[MAX_PADS];
 static gboolean pads_ready = FALSE;
+static gboolean pads_denied = FALSE; /* some /dev/input device could not be opened */
+static guint pads_timer = 0;         /* std.app.59 */
 static gint64 pads_scanned = 0;
 
 #define BITS_LONG (8 * sizeof(unsigned long))
@@ -2525,7 +2528,7 @@ static gboolean pad_open(const char *path, int slot) {
     gboolean writes = TRUE;
     int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) { writes = FALSE; fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); }
-    if (fd < 0) return FALSE;
+    if (fd < 0) { if (errno == EACCES) pads_denied = TRUE; return FALSE; }
     unsigned long ev[EV_MAX / BITS_LONG + 1] = { 0 }, key[KEY_MAX / BITS_LONG + 1] = { 0 }, abs_[ABS_MAX / BITS_LONG + 1] = { 0 };
     if (ioctl(fd, EVIOCGBIT(0, sizeof ev), ev) < 0 || !test_bit(ev, EV_KEY) || !test_bit(ev, EV_ABS) ||
         ioctl(fd, EVIOCGBIT(EV_KEY, sizeof key), key) < 0 || !test_bit(key, BTN_SOUTH) ||
@@ -2577,6 +2580,14 @@ static void pads_scan(void) {
         pad_open(path, free_slot);
     }
     closedir(d);
+    static gboolean said = FALSE;
+    gboolean any = FALSE;
+    for (int i = 0; i < MAX_PADS; i++) any = any || pads[i].fd >= 0;
+    /* Keyboards and mice are refused too, so this is said only while the app asks for pads. */
+    if (!said && !any && pads_denied && pads_timer) {
+        said = TRUE;
+        fprintf(stderr, "AIL App Host: cannot read /dev/input, so a gamepad would not be seen; add yourself to the `input` group and sign in again\n");
+    }
 }
 
 static double axis_unit(const Pad *p, int a, gboolean signed_) {
@@ -2585,6 +2596,14 @@ static double axis_unit(const Pad *p, int a, gboolean signed_) {
     if (!signed_) return CLAMP(u, 0.0, 1.0);
     double v = CLAMP(u * 2 - 1, -1.0, 1.0);
     return fabs(v) < 0.08 ? 0 : v; /* a small dead zone: sticks rarely rest at exactly zero */
+}
+
+/* std.app.59: while the app asks, pads are read 60 times a second, surface or not. */
+static gboolean pads_tick(gpointer d) { (void)d; pads_poll(); return G_SOURCE_CONTINUE; }
+
+static void pads_asked(gboolean on) {
+    if (on && !pads_timer) pads_timer = g_timeout_add(16, pads_tick, NULL);
+    else if (!on && pads_timer) { g_source_remove(pads_timer); pads_timer = 0; }
 }
 
 static void pads_poll(void) {
@@ -3145,6 +3164,7 @@ static void handle_line(const char *line) {
         }
         JVal *title = jget(obj, "title");
         hover_on = jflag(obj, "hover");
+        pads_asked(jflag(obj, "pads")); /* std.app.59 */
         set_drops(jflag(obj, "drops"));
         if (!size_seen) { /* the app's requested size, first view only; AIL_APP_SIZE wins */
             size_seen = TRUE;

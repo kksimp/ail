@@ -53,6 +53,20 @@ enum Pads {
         }
     }
 
+    private static var timer: Timer?
+
+    // std.app.59: read 60 times a second while the app asks, surface or not. Main thread only.
+    static func ask(_ on: Bool) {
+        if on && timer == nil {
+            let t = Timer(timeInterval: 1.0 / 60, repeats: true) { _ in poll() }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+        } else if !on {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+
     static func poll() {
         let pads = GCController.controllers().compactMap { $0.extendedGamepad }
         for (i, g) in pads.enumerated() {

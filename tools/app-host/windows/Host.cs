@@ -2017,6 +2017,24 @@ static class Pads
 
     static double Trigger(byte t) { return t < 30 ? 0 : (t - 30) / 225.0; }
 
+    static System.Windows.Forms.Timer timer;
+
+    /// std.app.59: read 60 times a second while the app asks, surface or not. On the window's thread.
+    public static void Ask(bool on)
+    {
+        if (on && timer == null)
+        {
+            timer = new System.Windows.Forms.Timer { Interval = 16 };
+            timer.Tick += delegate { Poll(); };
+            timer.Start();
+        }
+        else if (!on && timer != null)
+        {
+            timer.Dispose();
+            timer = null;
+        }
+    }
+
     public static void Poll()
     {
         var now = new List<string>();
@@ -2306,7 +2324,7 @@ static class Views
     public sealed class Job
     {
         public string Title, Focus;
-        public bool Hover, Edge, Drops;
+        public bool Hover, Edge, Drops, Pads;
         public List<object> Menus; // a `menus` line from before the first view
         public int W, H, LeastW, LeastH;
         public bool Full;
@@ -2398,6 +2416,7 @@ static class Views
         if (job.Menus != null) form.ShowMenus(job.Menus);
         Backdrop.Set(job.Back);
         form.ApplySize(job.W, job.H);
+        Pads.Ask(job.Pads); // std.app.59
         form.ShowView(job.Title.Length > 0 ? job.Title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", job.Focus, job.Tree, job.Hover, job.Edge, job.Drops);
         form.SetLeast(job.LeastW, job.LeastH); form.SetFullScreen(job.Full);
         // std.app.40: paint what changed now, then tell the app which view line is on screen.
@@ -3486,6 +3505,7 @@ static class Program
                 viewSeq++;
                 var job = new Views.Job();
                 job.Title = title; job.Focus = focus; job.Hover = hover; job.Edge = edge; job.Drops = drops;
+                job.Pads = Json.Flag(Json.Get(obj, "pads"));
                 job.Menus = early; job.W = zw; job.H = zh; job.Tree = tree; job.Seq = viewSeq;
                 job.LeastW = lw; job.LeastH = lh; job.Full = full;
                 object back = Json.Get(obj, "background");

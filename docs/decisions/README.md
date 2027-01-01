@@ -1644,6 +1644,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1909](1909-time-limit-for-each-test.md) | `ail test --timeout MS` sets the time limit for each test (test.time.1) *(delegated)* | Accepted | 2027-01-01 |
 | [1910](1910-long-paths-on-windows.md) | Long paths work in `std.fs` on Windows (std.fs.62) *(delegated)* | Accepted | 2027-01-01 |
 | [1911](1911-gamepad-kind-and-rumble.md) | A gamepad says its kind and can rumble (std.gfx.17) *(delegated)* | Accepted | 2027-01-01 |
+| [1924](1924-gamepads-in-app-windows.md) | App windows read gamepads with no surface (std.app.59) *(delegated)* | Accepted | 2027-01-01 |
 | [1913](1913-token-decoder-grows-and-file-order.md) | `std.gpu.token`: caches that grow (`Decoder.grow`, `Prefiller.grow`), q and k rows in a GGUF file's order (`TokenCfg.pairs`), a smaller prefill scratch, `Decoder.only`, `Buffer.discard` (std.gpu.3, std.gpu.46, std.gpu.51) *(delegated)* | Accepted | 2027-01-01 |
 | [1914](1914-gfx3d-lamp-sides.md) | A lamp's shadow squares draw only what reaches them, and Vulkan keeps those where nothing changed (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
 | [1915](1915-gfx3d-lamp-shadow-edges.md) | The edge of a lamp's shadow runs evenly: texels count by how much of them is covered (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
