@@ -5,6 +5,7 @@
 ## tested against.
 
 use std.gfx3d
+use std.gfx3d.material
 use std.gfx3d.probes
 use std.image
 
@@ -1572,6 +1573,7 @@ fn fill_triangle(
     cloudy gfx3d.Texture? = none,
     solid List[u8] = [],
     view List[float] = [],
+    made material.Row? = none,
 )
     area := edge(a, b, c.x, c.y)
     if area == 0.0 or area.is_nan()
@@ -1778,6 +1780,7 @@ fn fill_triangle(
                 gloss = 1.0 + (item.gloss - 1.0) * smooth
             mut at_world := gfx3d.v3(0.0, 0.0, 0.0)
             painting := if _ := painter then true else false
+            settling := if _ := made then true else false
             clouded := if _ := cloudy then true else false
             if light.points.len() > 0
                 or clouded
@@ -1786,6 +1789,7 @@ fn fill_triangle(
                 or fog != none
                 or grade != none
                 or painting
+                or settling
                 or wetness > 0.0
                 or snowfall > 0.0
                 or item.through > 0.0
@@ -1883,6 +1887,43 @@ fn fill_triangle(
                         u, v, level := placed(picture, a, b, c, area, cx, cy, lay: lay)
                         alpha = sample_alpha(picture, u, v, level)
                 open = open * item.rain_taken(alpha)
+            # What the item's material makes of the place (std.gfx3d.163).
+            mut made_so := none
+            if row := made
+                u, v := mapped(a, b, c, area, cx, cy, lay: lay)
+                mut high := 1.0
+                if heights := maps.normals
+                    hu, hv, level := placed(heights, a, b, c, area, cx, cy, lay: lay)
+                    high = sample_alpha(heights, hu, hv, level)
+                    if covers > 0.0
+                        cu, cv, at_crest := placed(heights, a, b, c, area, cx, cy, lay: crest)
+                        high += (sample_alpha(heights, cu, cv, at_crest) - high) * covers
+                mut far := gfx3d.DETAIL_NEAREST
+                if eye := camera.eye()
+                    far = at_world.minus(eye).length().max(gfx3d.DETAIL_NEAREST)
+                _, seed, age := gfx3d.made_of(item.made_code())
+                settled := material.settle(material.Place(
+                    u: u,
+                    v: v,
+                    x: at_world.x,
+                    y: at_world.y,
+                    z: at_world.z,
+                    nx: flat_normal.x,
+                    ny: flat_normal.y,
+                    nz: flat_normal.z,
+                    high: high,
+                    rough: -1.0 - gloss,
+                    metal: shine,
+                    wet: wetness * open,
+                    pixels: detail / far,
+                    seed: seed.to_float(),
+                    age: age,
+                    base: item.base_step().to_float() / 32.0 - 1024.0,
+                    row: row,
+                ))
+                made_so = settled
+                gloss = -1.0 - settled.rough
+                shine = settled.metal
             # Lying snow (std.gfx3d.130): where it lies it wins over water,
             # soak, gloss and the finishes' shine.
             mut snow := 0.0
@@ -1924,6 +1965,8 @@ fn fill_triangle(
                     sheen = (sheen.0 * left, sheen.1 * left, sheen.2 * left)
                     wrap = (wrap.0 * left, wrap.1 * left, wrap.2 * left)
                     combed *= left
+            if settled := made_so
+                open *= settled.stays
             if pools.0 > 0.0 and veil == none
                 puddle = gfx3d.puddle_share(pools.0, pools.1, at_world.x, at_world.z, lies) * open
                 # No puddle stands on a cut-out (std.gfx3d.123).
@@ -1980,8 +2023,9 @@ fn fill_triangle(
             # What the item drinks of the rain (std.gfx3d.126): wet fibres
             # lie flat, so cloth loses its shine.
             mut soak := 0.0
-            if wetness > 0.0 and veil == none and drinks.0 + drinks.1 > 0.0
-                soak = gfx3d.soak_at(drinks, red) * (1.0 - snow)
+            drunk := if settled := made_so then settled.soak else gfx3d.soak_at(drinks, red)
+            if wetness > 0.0 and veil == none and drunk > 0.0
+                soak = drunk * (1.0 - snow)
                 dry := 1.0 - soak * gfx3d.soak_share(wetness * open, normal.unit().y, soak)
                 sheen = (sheen.0 * dry, sheen.1 * dry, sheen.2 * dry)
             # The shine of strands (std.gfx3d.119).
@@ -2032,18 +2076,21 @@ fn fill_triangle(
                         b: (item.color % 256).to_float() / 255.0 * tint.z * (1.0 - foam) + white,
                     )
                     shine = shine * (1.0 - foam)
+            if settled := made_so
+                painted = settled_color(item, tint, settled)
             if shading := painter
                 u, v := mapped(a, b, c, area, cx, cy, lay: lay)
                 kept := (item.color / 65536 % 256).to_float() / 255.0 * tint.x
                 green := (item.color / 256 % 256).to_float() / 255.0 * tint.y
                 blue := (item.color % 256).to_float() / 255.0 * tint.z
+                plain := gfx3d.Color(r: kept, g: green, b: blue)
                 run := shading.run
                 painted = run(gfx3d.Surface(
                     u: u,
                     v: v,
                     at: at_world,
                     normal: normal.unit(),
-                    color: gfx3d.Color(r: kept, g: green, b: blue),
+                    color: painted else plain,
                     time: knobs[0],
                     p0: knobs[1],
                     p1: knobs[2],
@@ -2839,6 +2886,7 @@ pub fn draw(
     probed List[probes.Probes] = [],
     grounds List[gfx3d.Ground] = [],
     roof Roof? = none,
+    rows List[material.Row] = [],
 ) List[u8]
     requires w > 0 and h > 0
     px, _ := draw_deep(
@@ -2852,6 +2900,7 @@ pub fn draw(
         probed: probed,
         grounds: grounds,
         roof: roof,
+        rows: rows,
     )
     px
 
@@ -3114,6 +3163,7 @@ pub fn draw_deep(
     probed List[probes.Probes] = [],
     grounds List[gfx3d.Ground] = [],
     roof Roof? = none,
+    rows List[material.Row] = [],
 )(List[u8], List[float])
     requires w > 0 and h > 0
     # The camera's matrix, shaken in frame `count` of smoothing (std.gfx3d.70).
@@ -3262,6 +3312,7 @@ pub fn draw_deep(
         stands := item.stands(item.is_posed() and meshes[item.mesh].skinned())
         normals := picture_of(textures, item.normals)
         roughness := picture_of(textures, item.roughness)
+        made := row_of(rows, item)
         for t in 0..mesh.indices.len() / 3
             tri := [
                 corner(mvp, nm, lmm, model, mesh, mesh.indices[t * 3]),
@@ -3327,7 +3378,7 @@ pub fn draw_deep(
                     finishes: scene.finishes,
                     drinks: scene.soaks(item),
                     snowfall: scene.snow_cover,
-                    detail: (if scene.finishes.len() > 0 then scene.detail_scale(h.to_float()) else 0.0),
+                    detail: (if scene.finishes.len() > 0 or item.settled() then scene.detail_scale(h.to_float()) else 0.0),
                     sink: gfx3d.sunk_scale(lm),
                     fringe: fringe,
                     water: water,
@@ -3336,6 +3387,7 @@ pub fn draw_deep(
                     cloudy: cloudy,
                     solid: solid,
                     view: seen.m,
+                    made: made,
                 )
     if grassy
         grass(mut px, mut depth, scene, grounds, w, h, seen, eye, map, slots, lm, cover)
@@ -3381,6 +3433,23 @@ fn in_sight(
         stemmed: meshes[item.mesh].stemmed(),
     )
     scene.camera.sees(item.model(), low, high)
+
+## The numbers of the item's material, if it is in one that `rows` holds.
+fn row_of(rows List[material.Row], item gfx3d.Instance) material.Row?
+    if not item.settled()
+        return none
+    at := item.made_of else return none
+    if at >= rows.len()
+        return none
+    rows[at]
+
+## The color of a pixel whose picture and vertices give `tint`, by its material.
+fn settled_color(item gfx3d.Instance, tint gfx3d.Vec3, settled material.Settled) gfx3d.Color
+    gfx3d.Color(
+        r: (item.color / 65536 % 256).to_float() / 255.0 * tint.x * settled.mul_r + settled.add_r,
+        g: (item.color / 256 % 256).to_float() / 255.0 * tint.y * settled.mul_g + settled.add_g,
+        b: (item.color % 256).to_float() / 255.0 * tint.z * settled.mul_b + settled.add_b,
+    )
 
 fn shader_of(shaders List[gfx3d.Shader], handle int?) gfx3d.Shader?
     at := handle else return none

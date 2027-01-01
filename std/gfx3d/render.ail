@@ -8,6 +8,7 @@
 
 use std.env
 use std.gfx3d
+use std.gfx3d.material
 use std.gfx3d.metal
 use std.gfx3d.probes
 use std.gfx3d.soft
@@ -35,6 +36,8 @@ struct Stage
     meshes List[gfx3d.Mesh]
     textures List[gfx3d.Texture]
     shaders List[gfx3d.Shader] = []
+    ## The numbers of each material (std.gfx3d.163).
+    rows List[material.Row] = []
     ## The texture handles removed: items that name one are drawn without it.
     gone Map[int, bool]
     gpu metal.Metal?
@@ -389,6 +392,39 @@ fn Stage.add_shader(mut self, shader gfx3d.Shader) int ! RenderError
     self.shaders.push(shader)
     self.shaders.len() - 1
 
+fn Stage.add_material(mut self, given material.Material) material.Material ! RenderError
+    at := self.rows.len()
+    if at >= material.MOST
+        return RenderError(why: "std.gfx3d.163: a renderer holds {material.MOST} materials")
+    self.rows.push(given.row())
+    self.card_material(at, false)?
+    mut kept := given
+    kept.number = at
+    kept
+
+fn Stage.set_material(mut self, given material.Material) ! RenderError
+    if given.number < 0 or given.number >= self.rows.len()
+        return RenderError(why: "std.gfx3d.163: no material has the number {given.number}")
+    self.rows[given.number] = given.row()
+    self.card_material(given.number, true)?
+
+## Hands the GPU the numbers of material `at`.
+fn Stage.card_material(mut self, at int, anew bool) ! RenderError
+    row := self.rows[at].floats()
+    mut why := ""
+    if gpu := self.gpu
+        mut device := gpu
+        device.set_material(at, row, anew: anew) else err
+            why = err.why
+        self.gpu = device
+    if found := self.vk
+        mut other := found
+        other.set_material(at, row, anew: anew) else err
+            why = err.why
+        self.vk = other
+    if why != ""
+        return RenderError(why: why)
+
 fn Stage.add_texture(mut self, img image.Image, anisotropy int = 1) int
     self.textures.push(gfx3d.texture(img, anisotropy: anisotropy))
     self.textures.len() - 1
@@ -736,6 +772,7 @@ LATE_NAMES := [
     "cards seen edge-on",
     "soft shadows",
     "a flat mirror",
+    "a material that varies",
 ]
 
 ## What of `scene` needs pipelines of its own, in words.
@@ -896,6 +933,7 @@ fn Stage.refresh_mirror(mut self, scene gfx3d.Scene, leave_out List[int] = []) b
             height,
             textures: self.textures,
             shaders: self.shaders,
+            rows: self.rows,
         )
         picture := image.Image(width: width, height: height, pixels: bytes.from_list(px))
         self.put_texture(mirror.picture, gfx3d.texture(picture))?
@@ -1211,6 +1249,7 @@ fn Stage.draw_side(mut self, seen gfx3d.Scene, size int) image.Image
         size,
         textures: self.textures,
         shaders: self.shaders,
+        rows: self.rows,
     )
     turned(image.Image(width: size, height: size, pixels: bytes.from_list(px)))
 
@@ -1592,7 +1631,7 @@ fn Stage.changes(mut self, scene gfx3d.Scene) bool
     # own layers or shader can be wrong.
     if self.gone.len() == 0 and not self.textures.any(|t| t.more.len() > 0)
         for i in 0..scene.items.len()
-            if (scene.items[i].layers != none or scene.items[i].shader != none or scene.items[i].dye_row != none)
+            if (scene.items[i].layers != none or scene.items[i].shader != none or scene.items[i].dye_row != none or scene.items[i].made_of != none)
                 and self.misfit(scene.items[i])
                 return true
         return false
@@ -1623,6 +1662,9 @@ fn Stage.misfit(self, item gfx3d.Instance) bool
             return true
     if at := item.shader
         if at < 0 or at >= self.shaders.len()
+            return true
+    if at := item.made_of
+        if at < 0 or at >= self.rows.len()
             return true
     if t := item.texture
         if self.unfit(t)
@@ -1686,7 +1728,8 @@ fn Stage.clean(self, mut shown gfx3d.Scene)
     layering := shown.items.any(|i| i.layers != none) or self.textures.any(|t| t.more.len() > 0)
     shading := shown.items.any(|i| i.shader != none)
     dyeing := shown.items.any(|i| i.dye_row != none)
-    if self.gone.len() == 0 and not layering and not shading and not dyeing
+    making := shown.items.any(|i| i.made_of != none)
+    if self.gone.len() == 0 and not layering and not shading and not dyeing and not making
         return
     for i in 0..shown.particles.len()
         mut group := shown.particles[i]
@@ -1703,6 +1746,11 @@ fn Stage.clean(self, mut shown gfx3d.Scene)
         if at := item.shader
             if at < 0 or at >= self.shaders.len() or item.layers != none
                 item.shader = none
+                changed = true
+        # Nor one in a material no renderer gave.
+        if at := item.made_of
+            if at < 0 or at >= self.rows.len()
+                item.made_of = none
                 changed = true
         if t := item.texture
             if self.gone.contains(t)
@@ -1848,6 +1896,7 @@ fn Stage.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             h,
             textures: self.textures,
             shaders: self.shaders,
+            rows: self.rows,
             eye: eye,
             probed: probed,
             grounds: self.grounds,
@@ -1867,6 +1916,7 @@ fn Stage.rasterize(mut self, scene gfx3d.Scene, w int, h int) List[u8]
             h,
             textures: self.textures,
             shaders: self.shaders,
+            rows: self.rows,
             count: self.before_count,
             eye: eye,
             glass: mirror,
@@ -2390,6 +2440,24 @@ pub fn Renderer.add_shader(mut self, shader gfx3d.Shader) int ! RenderError
     with self.core as mut c
         return c.add_shader(shader)?
     unreachable("the block above returns")
+
+## Keeps the numbers of a material and returns it with its `number`, to put on
+## items with its `item` or `dress` (std.gfx3d.163). Its pictures are handles
+## of this renderer. Add materials while a game loads: the first one waits for
+## the frame under way.
+##
+##     wall := r.add_material(material.Material(texture: bricks, rough: 0.9, light: 0.15))?
+pub fn Renderer.add_material(mut self, given material.Material) material.Material ! RenderError
+    with self.core as mut c
+        return c.add_material(given)?
+    unreachable("the block above returns")
+
+## Puts other numbers in the place of those of a material of `add_material`, for
+## every item in it from the next frame on. An item's own fields, as its
+## pictures, `rough` and `metal`, change when it is dressed again.
+pub fn Renderer.set_material(mut self, given material.Material) ! RenderError
+    with self.core as mut c
+        c.set_material(given)?
 
 ## Keeps `img` and returns the handle an `Instance.texture` names it by
 ## (std.gfx3d.17). It is uploaded to the GPU once. Its smaller sizes are made in

@@ -13,6 +13,7 @@
 ## Input 15 is the vertex's color.
 
 use std.gfx3d
+use std.gfx3d.material
 
 ## A module being written: the words and the next free id.
 struct Module
@@ -161,7 +162,7 @@ pub fn shadow_vertex_words(bends bool = false) List[int]
 ## The vertex shader of a frame with lamps (std.gfx3d.21, .22): as with shadows,
 ## and it also gives the place in the world. With `drinks` it reads what the
 ## items' finishes drink of the rain (std.gfx3d.126), which only a wet scene
-## with a finish has.
+## with a finish has, or how high an item in a material stands (std.gfx3d.163).
 pub fn lit_vertex_words(bends bool = false, drinks bool = false) List[int]
     mesh_vertex(true, true, bends, drinks: drinks)
 
@@ -934,7 +935,15 @@ fn mesh_fragment(
         lamps.finish_at = lamps.cones_at + (if lamps.cones then 1 else 0)
         # Clouds that take the sun (std.gfx3d.124), after the finishes.
         lamps.cloudy = (extras & gfx3d.EXTRA_CLOUDS) != 0
-        lamps.cloud_at = lamps.finish_at + (if lamps.finishes then 1 else 0)
+        # Materials (std.gfx3d.163), which read how many pixels a metre covers
+        # from the finishes' part of the block.
+        lamps.made = lamps.material
+            and (extras & gfx3d.EXTRA_MADE) != 0
+            and not veiled
+            and not layered
+            and not dyed
+        lamps.fined = lamps.finishes or lamps.made
+        lamps.cloud_at = lamps.finish_at + (if lamps.fined then 1 else 0)
         # What lies under water (std.gfx3d.137), after the clouds.
         lamps.bend_at = lamps.cloud_at + (if lamps.cloudy then 1 else 0)
         # Lying snow's (std.gfx3d.130), after those.
@@ -1102,7 +1111,11 @@ fn mesh_fragment(
         # A vector for each lamp: `gfx3d.cone_block`.
         m.op(71, [lamps.cones_t, 6, 16])
         m.op(72, [lamps.frame_t, cones_member(lamps, veiled), 35, 1824])
-    if lamps.finishes
+    if lamps.made
+        # The materials' table at set 1, binding 16: `material.Row.floats`.
+        m.op(71, [lamps.made_rows, 34, 1])
+        m.op(71, [lamps.made_rows, 33, 16])
+    if lamps.fined
         # Thirty-one vectors of the block: `Scene.finish_block`, one with
         # what gives the pixels a metre covers and `gfx3d.sunk_scale`, the
         # two of `Scene.bead_block` and the four of `Scene.fine_block`.
@@ -1177,6 +1190,8 @@ fn mesh_fragment(
     if probing
         declare_probed(mut m, b, probed)
     painter := declare_paint(mut m, b, d, code)
+    rule := if lamps.made then material.settle_code() else []
+    rule_fixed := declare_fixed(mut m, b, d, rule)
     m.op(32, [out_v4_t, 3, b.v4])
     # OpTypeImage 25 (2D, sampled), OpTypeSampledImage 27. Storage class
     # UniformConstant is 0.
@@ -1212,7 +1227,7 @@ fn mesh_fragment(
     m.op(59, [in_v3, in_n, 1])
     takes := lit and mirrors and not veiled and (extras & gfx3d.EXTRA_WET) != 0
     # Only a finish drinks the rain (std.gfx3d.126).
-    soaks := takes and lamps.finishes
+    soaks := takes and lamps.fined
     # 64, 32, 31 and 1 / 31 as bits, for the item's rain_code.
     take_k := [m.id() for _ in 0..4]
     # For what it drinks: 1 / 256, 256, 1 / 255, 1 / 0.4765, 0.5235, and how
@@ -1344,8 +1359,14 @@ fn mesh_fragment(
     mut carved := 0
     # The place of a stone that covers a part of the pixel.
     mut front_uv := 0
+    # The item's material (std.gfx3d.163) and what it made of the pixel.
+    mut worn := Worn()
+    mut settled := List[int]()
     if lit
         mat = emit(mut m, 61, b.v4, [lamps.in_mat])
+        if lamps.made
+            worn = worn_of(mut m, b, d, lamps, glsl, mat)
+            mat = worn.mat
         if lamps.relief
             # OpDPdx 207, OpDPdy 208.
             ways = [emit(mut m, 207, v2, [uv]), emit(mut m, 208, v2, [uv])]
@@ -1439,7 +1460,7 @@ fn mesh_fragment(
         way := emit(mut m, 169, b.float_t, [flip, lamps.minus, b.one])
         unit = emit(mut m, 142, b.v3, [unit, way])
         shine = emit(mut m, 81, b.float_t, [mat, 0])
-        if lamps.finishes
+        if lamps.fined
             # With finishes mat.x is the shine, or a material's metal,
             # + 16 * (finish + 1) + 256 * (finish_over + 1)
             # (gfx3d.finish_code). Floor is 8.
@@ -1478,18 +1499,8 @@ fn mesh_fragment(
             ])
         level := emit(mut m, 81, b.float_t, [unit, 1])
         flat_unit = unit
-        unit = bumped(
-            mut m,
-            b,
-            d,
-            lamps,
-            glsl,
-            unit,
-            mat,
-            flat_uv,
-            read_edge(mut m, b, d, lamps, glsl, sampled_t, bumps, uv, ways, carved, front_uv),
-            v2,
-        )
+        turn := read_edge(mut m, b, d, lamps, glsl, sampled_t, bumps, uv, ways, carved, front_uv)
+        unit = bumped(mut m, b, d, lamps, glsl, unit, mat, flat_uv, turn, v2)
         # smooth = 1 - green of the roughness map, when the item names one.
         texel := read_at(mut m, b, sampled_t, rough, uv, ways, carved)
         green := emit(mut m, 81, b.float_t, [texel, 1])
@@ -1689,6 +1700,8 @@ fn mesh_fragment(
             # drinks it, drops, and snow over a normal map.
             # OpFOrdGreaterThan 186, OpLogicalOr 166, OpLogicalAnd 167.
             mut need := emit(mut m, 186, d.bool_t, [emit(mut m, 81, b.float_t, [unit, 1]), b.zero])
+            if lamps.made
+                need = emit(mut m, 166, d.bool_t, [need, worn.on])
             if lamps.puddles
                 mut pooled := emit(mut m, 186, d.bool_t, [level, lamps.pudc[6]])
                 if not layered and not veiled
@@ -1732,6 +1745,40 @@ fn mesh_fragment(
             lamps.open = end_if(mut m, b.float_t, before, work, met, read, b.one)
             if takes
                 lamps.open = emit(mut m, 133, b.float_t, [lamps.open, taken])
+        if lamps.made
+            # What the item's material makes of the place (std.gfx3d.163). How
+            # wet: the block's flags.w where the rain reaches.
+            mut rained := b.zero
+            if takes
+                flags := emit(mut m, 61, b.v4, [emit(mut m, 65, lamps.u_v4, [lamps.frame, b.c1])])
+                rained = emit(mut m, 133, b.float_t, [
+                    emit(mut m, 81, b.float_t, [flags, 3]),
+                    if lamps.cover then lamps.open else taken,
+                ])
+            settled = settled_by(
+                mut m,
+                b,
+                d,
+                lamps,
+                glsl,
+                worn,
+                rule,
+                rule_fixed,
+                uv,
+                flat_unit,
+                emit(mut m, 169, b.float_t, [
+                    has_map(mut m, b, d, lamps, mat, 1),
+                    emit(mut m, 81, b.float_t, [turn, 3]),
+                    b.one,
+                ]),
+                rained,
+                emit(mut m, 61, b.v4, [in_color]),
+                if takes then soak else b.zero,
+            )
+            lamps.mat_rough = settled[6]
+            lamps.mat_metal = settled[7]
+            if takes
+                soak = settled[8]
         if lamps.snowy
             # Lying snow (std.gfx3d.130, gfx3d.snow_share): where it lies it
             # wins over water, soak, gloss and the finishes' shine.
@@ -1973,6 +2020,11 @@ fn mesh_fragment(
                 lamps.wrap = emit(mut m, 133, b.v3, [lamps.wrap, gone])
                 if lamps.strands
                     lamps.combed = emit(mut m, 133, b.float_t, [lamps.combed, clear_of])
+        if lamps.made and takes
+            if lamps.cover
+                lamps.open = emit(mut m, 133, b.float_t, [lamps.open, settled[9]])
+            else
+                taken = emit(mut m, 133, b.float_t, [taken, settled[9]])
         if lamps.puddles
             # A puddle's water lies level (std.gfx3d.82, gfx3d.puddle_share),
             # by the surface's own normal. GLSL.std.450 SmoothStep is 49.
@@ -2166,7 +2218,7 @@ fn mesh_fragment(
                 [b.one, up],
             )])])
         wet = emit(mut m, 133, b.float_t, [wetness, spread])
-        if soaks
+        if soaks and lamps.finishes
             # Wet fibres lie flat: cloth loses its shine.
             lamps.sheen = emit(mut m, 142, b.v3, [lamps.sheen, emit(mut m, 131, b.float_t, [
                 b.one,
@@ -2908,7 +2960,16 @@ fn mesh_fragment(
             thrice(mut m, b, b.one),
             emit(mut m, 80, b.v3, [runs, runs, runs]),
         ])
-    rgb := emit(mut m, 133, b.v3, [emit(mut m, 133, b.v3, [plain, seen]), own])
+    mut rgb := emit(mut m, 133, b.v3, [emit(mut m, 133, b.v3, [plain, seen]), own])
+    if settled.len() > 0
+        rgb = emit(mut m, 129, b.v3, [
+            emit(mut m, 133, b.v3, [rgb, emit(mut m, 80, b.v3, [
+                settled[0],
+                settled[1],
+                settled[2],
+            ])]),
+            emit(mut m, 80, b.v3, [settled[3], settled[4], settled[5]]),
+        ])
     if lit and lamps.strands
         # gfx3d.strand_kept, by the brightest channel. GLSL.std.450 FMax 40,
         # FClamp 43.
@@ -4408,6 +4469,14 @@ struct Lamps
     ## at the fragment (std.gfx3d.92), a vector, and 1.0 where it does at
     ## all, else 0.0; and 0.4765, 0.5235, 0.1, 0.9, a sixteenth and 16.
     finishes bool = false
+    ## Materials (std.gfx3d.163): whether the shader settles them, whether it
+    ## has the finishes' part of the block for either, their table, and what
+    ## an item in one has in place of its numbers.
+    made bool = false
+    fined bool = false
+    made_rows int = 0
+    madec List[int] = []
+    madei List[int] = []
     finish_t int = 0
     finish_at int = 0
     wrap int = 0
@@ -4662,6 +4731,9 @@ fn lamp_ids(mut m Module) Lamps
         cones_t: m.id(),
         many_t: m.id(),
         finish_t: m.id(),
+        made_rows: m.id(),
+        madec: [m.id() for _ in 0..MADE_FLOATS.len()],
+        madei: [m.id() for _ in 0..material.ROW_FLOATS + 1],
         finc: [m.id() for _ in 0..15],
         strandc: [m.id() for _ in 0..8],
         way_off: m.id(),
@@ -5217,7 +5289,7 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         # After those: at 1824, a vector for each lamp.
         m.op(28, [l.cones_t, b.v4, l.count])
         members.push(l.cones_t)
-    if l.finishes
+    if l.fined
         # After those: at 2336, three vectors for each finish and seven more.
         m.op(43, [b.int_t, l.fini[0], 24])
         m.op(43, [b.int_t, l.fini[1], 25])
@@ -5328,6 +5400,12 @@ fn declare_lamps(mut m Module, b Base, d Depth, l Lamps, veils int = 0)
         m.op(43, [b.int_t, l.manyc[2], gfx3d.MANY_GRID - 1])
         m.op(43, [b.float_t, l.manyc[3], float_bits32(gfx3d.MANY_GRID.to_float())])
         m.op(43, [b.int_t, l.manyc[4], gfx3d.MANY_GRID])
+    if l.made
+        m.op(59, [d.buffer_ptr, l.made_rows, 2])
+        for k, v in MADE_FLOATS.enumerate()
+            m.op(43, [b.float_t, l.madec[k], float_bits32(v)])
+        for k in 0..material.ROW_FLOATS + 1
+            m.op(43, [b.int_t, l.madei[k], k])
     if l.lawn
         m.op(59, [d.buffer_ptr, l.lawn_floats, 2])
         m.op(29, [l.lawn_ints_t, b.int_t])
@@ -10031,6 +10109,17 @@ struct Paint
 fn declare_paint(mut m Module, b Base, d Depth, code List[int]) Paint
     if code.len() == 0
         return Paint(fixed: [], five: 0, six: 0)
+    fixed := declare_fixed(mut m, b, d, code)
+    five := m.id()
+    m.op(43, [b.int_t, five, 5])
+    six := m.id()
+    m.op(43, [b.int_t, six, 6])
+    Paint(fixed: fixed, five: five, six: six)
+
+## The constants of the operations of `code`, 0 for one that is not.
+fn declare_fixed(mut m Module, b Base, d Depth, code List[int]) List[int]
+    if code.len() == 0
+        return []
     mut fixed := List[int]()
     for n in 0..code[0]
         op := code[1 + n * 4]
@@ -10045,11 +10134,7 @@ fn declare_paint(mut m Module, b Base, d Depth, code List[int]) Paint
             id = m.id()
             m.op(if a == 1 then 41 else 42, [d.bool_t, id])
         fixed.push(id)
-    five := m.id()
-    m.op(43, [b.int_t, five, 5])
-    six := m.id()
-    m.op(43, [b.int_t, six, 6])
-    Paint(fixed: fixed, five: five, six: six)
+    fixed
 
 ## Where each shader operation is in GLSL.std.450, and in SPIR-V itself.
 EXTENDED := {
@@ -10094,6 +10179,22 @@ fn painted(
     for from, parts in [(uv, 2), (world, 3), (unit, 3), (rgb, 3), (first, 4), (second, 1)]
         for k in 0..parts
             inputs.push(emit(mut m, 81, b.float_t, [from, k]))
+    given := run_code(mut m, b, d, p.fixed, code, glsl, inputs)
+    out := emit(mut m, 80, b.v3, [given[0], given[1], given[2]])
+    zero := thrice(mut m, b, b.zero)
+    emit(mut m, 12, b.v3, [glsl, 40, out, zero])
+
+## What the operations of `code` give for the floats `inputs`: `fixed` from
+## `declare_fixed`.
+fn run_code(
+    mut m Module,
+    b Base,
+    d Depth,
+    fixed List[int],
+    code List[int],
+    glsl int,
+    inputs List[int],
+) List[int]
     mut ids := List[int]()
     for n in 0..code[0]
         op := code[1 + n * 4]
@@ -10102,7 +10203,7 @@ fn painted(
         y := code[4 + n * 4]
         mut id := 0
         if op == 0 or op == 30
-            id = p.fixed[n]
+            id = fixed[n]
         elif op == 1
             id = inputs[a]
         elif ext := EXTENDED.get(op)
@@ -10128,10 +10229,132 @@ fn painted(
             kind := if op == 28 then b.float_t else d.bool_t
             id = emit(mut m, 169, kind, [ids[a], ids[x], ids[y]])
         ids.push(id)
-    at := 1 + code[0] * 4
-    out := emit(mut m, 80, b.v3, [ids[code[at]], ids[code[at + 1]], ids[code[at + 2]]])
-    zero := thrice(mut m, b, b.zero)
-    emit(mut m, 12, b.v3, [glsl, 40, out, zero])
+    [ids[code[at]] for at in 1 + code[0] * 4..code.len()]
+
+# ---- Materials (std.gfx3d.163) ----
+
+## The numbers that take an item's record apart (`gfx3d.Instance.made_code`,
+## `gfx3d.Instance.base_step`).
+MADE_FLOATS := [
+    1.0 / 1048576.0,
+    1048576.0,
+    1.0 / 1024.0,
+    1024.0,
+    1.0 / 15.0,
+    1.0 / 32.0,
+    65536.0,
+    gfx3d.DETAIL_NEAREST,
+]
+
+## An item's material as the record holds it: whether there is one, where its
+## row of the table begins, the item's seed and age, and its numbers with the
+## material's finishes in their place.
+struct Worn
+    on int = 0
+    at int = 0
+    seed int = 0
+    age int = 0
+    mat int = 0
+
+fn worn_of(mut m Module, b Base, d Depth, l Lamps, glsl int, mat int) Worn
+    # OpFNegate 127, OpFSub 131, OpFMul 133, OpFOrdLessThan 184, OpSelect 169,
+    # OpIMul 132, OpConvertFToS 110, OpCompositeInsert 82, OpCompositeExtract
+    # 81; GLSL.std.450 Floor 8, FMax 40.
+    held := emit(mut m, 81, b.float_t, [mat, 0])
+    on := emit(mut m, 184, d.bool_t, [held, b.zero])
+    under := emit(mut m, 131, b.float_t, [emit(mut m, 127, b.float_t, [held]), b.one])
+    whole := emit(mut m, 12, b.float_t, [glsl, 40, under, b.zero])
+    steps := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 133, b.float_t, [whole, l.madec[0]])])
+    rest := emit(mut m, 131, b.float_t, [whole, emit(mut m, 133, b.float_t, [steps, l.madec[1]])])
+    seed := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 133, b.float_t, [rest, l.madec[2]])])
+    number := emit(mut m, 131, b.float_t, [rest, emit(mut m, 133, b.float_t, [seed, l.madec[3]])])
+    at := emit(mut m, 132, b.int_t, [
+        emit(mut m, 110, b.int_t, [number]),
+        l.madei[material.ROW_FLOATS],
+    ])
+    code := emit(mut m, 61, b.float_t, [emit(mut m, 65, d.float_ptr, [l.made_rows, b.c0, at])])
+    Worn(
+        on: on,
+        at: at,
+        seed: seed,
+        age: emit(mut m, 133, b.float_t, [steps, l.madec[4]]),
+        mat: emit(mut m, 82, b.v4, [emit(mut m, 169, b.float_t, [on, code, held]), mat, 0]),
+    )
+
+## `material.settle` at the fragment, in the order of `material.Settled`: for an
+## item in no material the numbers that change nothing. `soak` is what such an
+## item drinks.
+fn settled_by(
+    mut m Module,
+    b Base,
+    d Depth,
+    l Lamps,
+    glsl int,
+    worn Worn,
+    rule List[int],
+    fixed List[int],
+    uv int,
+    unit int,
+    high int,
+    wet int,
+    color int,
+    soak int,
+) List[int]
+    before, work, done := begin_if(mut m, worn.on)
+    at := emit(mut m, 61, b.v3, [l.in_world])
+    mut inputs := List[int]()
+    for from, parts in [(uv, 2), (at, 3), (unit, 3)]
+        for k in 0..parts
+            inputs.push(emit(mut m, 81, b.float_t, [from, k]))
+    inputs.extend([high, l.mat_rough, l.mat_metal, wet])
+    # How many pixels a metre covers here. GLSL.std.450 Length is 66.
+    eye := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [l.frame, b.c0])])
+    away := emit(mut m, 133, b.float_t, [
+        emit(mut m, 12, b.float_t, [glsl, 66, emit(mut m, 131, b.v3, [
+            emit(mut m, 79, b.v3, [eye, eye, 0, 1, 2]),
+            at,
+        ])]),
+        emit(mut m, 81, b.float_t, [eye, 3]),
+    ])
+    scale := emit(mut m, 61, b.v4, [emit(mut m, 65, l.u_v4, [
+        l.frame,
+        l.nth[l.finish_at],
+        l.fini[0],
+    ])])
+    inputs.push(emit(mut m, 136, b.float_t, [emit(mut m, 81, b.float_t, [scale, 0]), emit(
+        mut m,
+        12,
+        b.float_t,
+        [glsl, 40, away, l.madec[7]],
+    )]))
+    inputs.extend([worn.seed, worn.age])
+    # How high the item stands (gfx3d.Instance.base_step): an item with `shade`
+    # off has 65536 less.
+    held := emit(mut m, 12, b.float_t, [glsl, 8, emit(mut m, 81, b.float_t, [color, 3])])
+    less := emit(mut m, 184, d.bool_t, [held, b.zero])
+    steps := emit(mut m, 129, b.float_t, [held, emit(mut m, 169, b.float_t, [
+        less,
+        l.madec[6],
+        b.zero,
+    ])])
+    inputs.push(emit(mut m, 131, b.float_t, [
+        emit(mut m, 133, b.float_t, [steps, l.madec[5]]),
+        l.madec[3],
+    ]))
+    # OpIAdd is 128.
+    for k in 0..material.ROW_FLOATS
+        place := emit(mut m, 128, b.int_t, [worn.at, l.madei[k]])
+        inputs.push(emit(mut m, 61, b.float_t, [emit(mut m, 65, d.float_ptr, [
+            l.made_rows,
+            b.c0,
+            place,
+        ])]))
+    made := run_code(mut m, b, d, fixed, rule, glsl, inputs)
+    m.op(249, [done])
+    m.op(248, [done])
+    same := [b.one, b.one, b.one, b.zero, b.zero, b.zero, l.mat_rough, l.mat_metal, soak, b.one]
+    # OpPhi is 245, and the phis stand first in their block.
+    [emit(mut m, 245, b.float_t, [made[k], work, same[k], before]) for k in 0..made.len()]
 
 # ---- Ambient occlusion (std.gfx3d.45) ----
 
