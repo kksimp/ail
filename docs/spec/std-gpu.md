@@ -1384,7 +1384,8 @@ modules use: the preprocessor (`#define` with parameters and `##`, `#if`, `#ifde
 statements, `static inline` functions (every call is inlined), structs, `typedef`, one-level templates, default
 parameters, scalar and vector types to 4 lanes (`half`, `packed_*`), `as_type`, pointer casts between buffer views,
 `threadgroup` arrays (also through a pointer cast to another element type; a 16- or 8-bit store through one rewrites its
-32-bit word, so threads must not store into the same word at once), barriers, the `metal_stdlib` math the modules call,
+32-bit word, so threads must not store into the same word at once), barriers (`simdgroup_barrier` waits for its
+own SIMD group alone: `bar.warp.sync` on CUDA), the `metal_stdlib` math the modules call,
 SIMD-group sums, maxima, minima, shuffles and broadcasts over 32 lanes, and 8 x 8 `simdgroup_float8x8` and
 `simdgroup_half8x8` matrices (`simdgroup_load`, `simdgroup_store`, `simdgroup_multiply`, `simdgroup_multiply_accumulate`,
 `make_filled_simdgroup_matrix`), made with shuffles, two elements a lane. An expression has the type and the value it
