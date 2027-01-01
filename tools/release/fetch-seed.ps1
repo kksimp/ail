@@ -8,6 +8,11 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $onWindows = -not ($IsLinux -or $IsMacOS)
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+# Not Get-FileHash: Windows PowerShell 5.1 started from inside PowerShell 7 inherits its module path and can't load that command.
+function Sha256([string]$path) {
+    $in = [System.IO.File]::OpenRead($path)
+    try { ([BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($in)) -replace '-', '').ToLower() } finally { $in.Dispose() }
+}
 # curl (part of Windows since 10) stops a download that gets no byte for 60 s and goes on from there; three tries in all.
 # Invoke-WebRequest, used without curl, can only limit the whole download.
 function Get-Url([string]$uri, [string]$out, [string[]]$options = @()) {
@@ -54,7 +59,7 @@ try {
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
             Get-Url "$mirror/ail/$Tag/$asset" $file
             # A mirror copy that fails the pinned hash is discarded and the release is tried.
-            if ((Get-FileHash -Algorithm SHA256 $file).Hash.ToLower() -eq $want) { $plain = $true } else {
+            if ((Sha256 $file) -eq $want) { $plain = $true } else {
                 Remove-Item -Force $file
                 # Usually a TAG other than this checkout's pin (tools\release\SEED_TAG): seeds.sha256 holds the pin's hashes only.
                 Write-Host "fetch-seed: $mirror/ail/$Tag/$asset doesn't match the hash in tools\release\seeds.sha256 (is $Tag this checkout's pin?); trying the release"
@@ -70,7 +75,8 @@ try {
     } catch { Remove-Item -Force $file -ErrorAction SilentlyContinue } }
     $gh = $null
     if (-not $plain) { $gh = Get-Command gh -ErrorAction SilentlyContinue }
-    if ($gh) { & gh auth status *> $null }
+    # Under 'Stop', 5.1 turns a redirected error line of `gh` (not signed in) into an exception.
+    if ($gh) { $ErrorActionPreference = 'Continue'; & gh auth status *> $null; $ErrorActionPreference = 'Stop' }
     if ($plain) {
         # Downloaded without a login; the SHA-256 check below still applies.
     } elseif ($gh -and $LASTEXITCODE -eq 0) {
@@ -90,7 +96,7 @@ try {
     } else {
         Fail "can't download $asset from release $Tag (for a private copy, sign in with gh or set GITHUB_TOKEN)"
     }
-    $got = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower()
+    $got = (Sha256 $file)
     if ($got -ne $want) { Fail "SHA-256 mismatch for $asset (got $got, want $want); not installing" }
     $dest = Join-Path $root '.native'
     New-Item -ItemType Directory -Force -Path $dest | Out-Null

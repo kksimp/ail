@@ -4,7 +4,6 @@ entry: main in main.ail
 ## (root)
 ```
 fn main() ! [clock env fail fs io net proc random]
-    fails with JsonError | fs.IoError
 STANDALONE_HELP := ...
 fn standalone_root() str [env fs io]
 fn standalone(List[str]) [env fs io proc]
@@ -12,10 +11,6 @@ fn lanes_command(List[str]) int [clock env fs io proc random]
 fn prove_lanes_command(List[str]) int [clock env fs io proc random]
 PERF_USAGE := "usage: ail perf FILE [ARGS...] | ail perf --explain FN FILE"
 struct PerfLine
-    path str
-    line int
-    kind str
-    text str
 fn perf_command(List[str]) int [clock env fs io proc random]
 fn perf_par(check.ParRow) str
 BUILD_USAGE := ...
@@ -31,9 +26,7 @@ fn cached_copy(str, str, str) bool [fs io]
 fn compile_fresh(str, str, str, str, str, bool, str) [clock env fs io proc random]
 fn lower_fresh(str, str, str, bool, str, str) mir.Module [clock env fs io proc random]
 fn lower_given(str, str, str, str, str) !mir.Module [clock env fail fs io proc random]
-    fails with fs.IoError
 fn build_hex(str, ast.Program?, str, str) !str [clock env fail fs io proc random]
-    fails with fs.IoError
 IMAGE_NOTE := "image\tdump"
 fn image_on(str) bool [env io proc]
 fn image_link(mut mir.Module, str, str) List[u8] [clock env fs io mutates proc random]
@@ -44,29 +37,20 @@ fn image_list(bytes) List[u8] [env io]
 fn finish_build(mut mir.Module, str, str, str) [clock env fs io mutates]
 fn write_exe(bytes, str, str) [fs io]
 fn check_dump(str, bool) ! [env fail fs io]
-    fails with JsonError | fs.IoError
 fn runtime(str, str) !ast.Program [clock env fail fs io proc]
-    fails with fs.IoError
 fn runtime_with(str, str, str, str) !ast.Program [clock env fail fs io proc]
-    fails with fs.IoError
 fn runtime_gc(str, str, str, str, str) !ast.Program [clock env fail fs io proc]
-    fails with fs.IoError
 fn source_text(str) !str [fail fs io]
-    fails with fs.IoError
 fn imported_text(str, str, str) str [env fs io]
 fn executable_hex(mut mir.Module, str, str) str [clock env io mutates]
 fn executable_bytes(mut mir.Module, str, str) bytes [clock env io mutates]
 fn executable_list(mut mir.Module, str, str) List[u8] [clock env io mutates]
 fn runtime_syntax(str, str) [io]
 fn lower_file(str, ast.Program?, str) !mir.Module [clock env fail fs io proc random]
-    fails with fs.IoError
 fn lower_file_with(str, ast.Program?, str, str) !mir.Module [clock env fail fs io proc random]
-    fails with fs.IoError
 fn lower_file_mode(str, ast.Program?, str, str, str) !mir.Module [clock env fail fs io proc random]
-    fails with fs.IoError
 fn finish_lowering(mut mir.Module, bool) [clock env io mutates]
 fn lower_file_sources(str, ast.Program?, str, str, str) !mir.Module [clock env fail fs io proc random]
-    fails with fs.IoError
 PROOF_MAX_BYTES := 1500000
 fn par_keys(str, str, int) Set[str] [clock env fs io proc]
 fn parallel_on() bool [env]
@@ -86,24 +70,20 @@ fn uses_regex(ast.Program) bool
 fn uses_ui(ast.Program) bool
 fn mentions_ui(str) bool
 fn parse_source(str, str) !mir.Source [fail fs io]
-    fails with fs.IoError
 fn parse_module(str, List[str]) !List[mir.Source] [fail fs io]
-    fails with fs.IoError
 fn prelude_generic_names() Set[str]
 fn parse_text(str, str, str) mir.Source [io]
 PRELUDE_GENERIC := ...
 fn parse_with(str, str, str, Set[str]) mir.Source [io]
 fn parse_aliased(str, str, str, Set[str], Set[str]) mir.Source [io]
 CACHE_KEEP := 64
+CACHE_BYTES := 1073741824
+CACHE_FRESH_MS := 3600000
+CACHE_TMP_MS := 86400000
 fn cache_dir() str [env]
 STAMP_FILES := 4000
 STAMP_BYTES := 33554432
 struct Stamp
-    lines List[str]
-    files int
-    bytes int
-    capped bool
-    over bool
 fn tree_stamp(str, str, bool) str? [fs io]
 fn stamp_tree(mut Stamp, str, str, int) [fs io mutates]
 fn sched_points() bool [env]
@@ -125,4 +105,4 @@ fn api_syntax(List[str]) [clock env fs io proc]
 fn api_cmd(List[str]) [clock env fs io proc random]
 ```
 
-trimmed to fit 2000 tokens (~1970); dropped: private items, doc comments, parameter names
+trimmed to fit 2000 tokens (~1859); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names

@@ -1534,6 +1534,12 @@ fn parse_aliased(module str, path str, text str, names Set[str], aliases Set[str
 
 ## Entries the cache keeps; the least recently used go first (native.build.5).
 CACHE_KEEP := 64
+## Bytes the cache keeps, in the same order (native.build.5, ADR 1901): a build of a compiler is about 40 MB.
+CACHE_BYTES := 1073741824
+## An entry used in the last hour doesn't go for its size: a parallel `ail` may be about to start it.
+CACHE_FRESH_MS := 3600000
+## A temporary file this old belongs to a build that was killed.
+CACHE_TMP_MS := 86400000
 
 ## The build cache directory: `AIL_CACHE_DIR`, `$XDG_CACHE_HOME/ail/build`,
 ## `%LOCALAPPDATA%\ail\build` or `~/.cache/ail/build`.
@@ -1674,26 +1680,40 @@ fn cache_touch(exe str) bool
         return false
     true
 
-## Keep the newest `CACHE_KEEP` executables of `dir` (newest by modification time; ADR 1059 replaced `ls -t`), and
-## always `kept`, the one just stored: a clock that stepped back dates it before all the others (#3197).
+## Keep the newest `CACHE_KEEP` executables of `dir` (newest by modification time; ADR 1059 replaced `ls -t`) up to
+## `CACHE_BYTES` in all, and always `kept`, the one just stored: a clock that stepped back dates it before all the
+## others (#3197). Temporary files of killed builds go too (native.build.5).
 fn cache_trim(dir str, kept str)
     names := fs.list_dir(dir) else return
     now := time.now_ms()
-    # "AGE NAME" lines, where AGE counts down from 10^14 so that byte order is newest first.
+    # "AGE SIZE NAME" lines, where AGE counts down from 10^14 so that byte order is newest first.
     mut keyed := List[str]()
     for name in names
+        file := path.join(dir, name)
+        meta := fs.metadata(file) else continue
+        # A temporary name is the 64-digit key and more (`cache_store`).
+        if name.len() > 64 and name.ends_with(".tmp")
+            if now - meta.modified_ms > CACHE_TMP_MS
+                fs.remove(file) else continue
+            continue
         # An entry is the 64-digit key, with `.exe` on Windows.
         if not (name.len() == 64 or (name.len() == 68 and name.ends_with(".exe")))
             continue
-        meta := fs.metadata(path.join(dir, name)) else continue
         # A time that hasn't come yet counts as now.
-        keyed.push("{100000000000000 - meta.modified_ms.min(now)} {name}")
+        keyed.push("{100000000000000 - meta.modified_ms.min(now)} {meta.size} {name}")
     mut n := 0
+    mut total := 0
     for line in keyed.sorted()
+        parts := line.split(" ")
+        size := parts[1].to_int() else 0
+        name := parts[2]
         n += 1
-        name := line.split(" ")[1]
-        if n > CACHE_KEEP and name != kept
+        used := 100000000000000 - (parts[0].to_int() else 0)
+        over := total + size > CACHE_BYTES and now - used > CACHE_FRESH_MS
+        if (n > CACHE_KEEP or over) and name != kept
             fs.remove(path.join(dir, name)) else continue
+            continue
+        total += size
 
 ## The cached executable of `file` for the host, built first when missing.
 fn cli_prepare(file str) str

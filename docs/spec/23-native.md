@@ -216,10 +216,11 @@ removes an existing regular file there before it checks, so a script that runs
 OUT after a failed build cannot run stale code. `--no-cache` or `AIL_NO_CACHE` reads and
 writes nothing. The cache is in `$AIL_CACHE_DIR`, else
 `$XDG_CACHE_HOME/ail/build`, else `%LOCALAPPDATA%\ail\build` or `~/.cache/ail/build`, and keeps the 64 most
-recently used entries. A cached and an uncached build are the same bytes.
+recently used entries, up to 1 GiB in all; an entry used in the last hour is not dropped for its size. Storing an entry also
+removes temporary files over a day old, which a killed build left. A cached and an uncached build are the same bytes.
 `ail` processes that build the same program at once each build into a file
 of their own; the first to store the entry wins and the others use it.
-*(ADR 0655)*
+*(ADR 0655, ADR 1901)*
 
 Note: `AIL_BUILD_STATS=1` makes the compiler print a line on standard error after each phase of a build: the live
 bytes after a collection and the collections so far. It changes neither the
