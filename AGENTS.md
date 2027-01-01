@@ -41,14 +41,15 @@ Per [ADR 0028](docs/decisions/0028-git-workflow.md):
   (`build`), runs the suites as N shards in N cloud containers (`shard I`), and `merge` gives the verdict. Same suites as `mac-gate.sh`.
 - **Seeds:** `tools/release/seed.sh TAG --voltare` on the Mac cuts a seed from `main`
   (fixed point checked) and uploads it to `seeds.voltare.us/ail/TAG/` (a Cloudflare R2
-  bucket, credentials in the Mac Keychain only). Pins in `tools/release/seeds.sha256` and
+  bucket, credentials in the Mac Keychain only). TAG is the release's (`v0.3.1`); a dated seed is for between
+  releases ([ADR 1904](docs/decisions/1904-a-release-is-its-own-seed.md)). Pins in `tools/release/seeds.sha256` and
   `SEED_TAG` change only through a pin commit via the integrator. `fetch-seed` tries the
   mirror, then the GitHub release, and always checks the pinned hash. The designer's
   standing approval covers seeds from `main` after green batches that add language
   features; tagged releases and GitHub releases still need his OK.
 - **Windows release rule ([ADR 0925](docs/decisions/0925-windows-release-gate.md)):**
   before every release (published seed or tag) the full gate must be green on
-  ail-win: `tools\gate\win-gate.ps1` runs the suites of `tools/gate/suites.txt`,
+  ail-win or Evas-PC: `tools\gate\win-gate.ps1` runs the suites of `tools/gate/suites.txt`,
   the same list as the Mac and Linux gate, built with the tree's own stage-2
   compiler, and `tools\self-host\run.ps1` must reach the fixed point.
 - **Merging ([ADR 0109](docs/decisions/0109-merge-via-pull-requests.md)):** when
