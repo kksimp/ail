@@ -2981,19 +2981,20 @@ fn decoder_bench(pos int, layers int, planes int) !
                 print("  token {k}: step {s}, batch {got[k]}, pass of {k + 1} {one}; step's top two {a[s] - second} apart, step scores {s} over {t} by {a[s] - a[t]}, the pass by {b[s] - b[t]}")
         print("  largest difference of a logit, as a part of the step's largest: {worst}")
         print("  first token off by more than 1%: {first_off}")
-        # the steps again with every input moved by one part in a million, about the size of another order of sums: how far
-        # this model on this device carries an error that small, with no second kernel involved
-        mut carried := 0.0
-        for k in 0..32
-            _ := dc.step(nudged(ys[k]), k)?
-            n := dc.read_logits()?
-            mut diff := 0.0
-            mut top := 0.0
-            for v in 0..n.len()
-                diff = diff.max((n[v] - steps[k][v]).abs())
-                top = top.max(steps[k][v].abs())
-            carried = carried.max(diff / top)
-        print("  steps with inputs moved by 1e-6 are off the steps by: {carried}")
+        # the steps again with every input moved: how far this model on this device carries a difference of a known size, with
+        # no second kernel involved. A part in a million is mostly rounded away by half activations; a part in a thousand is not
+        for by in [0.000001, 0.0001, 0.001]
+            mut carried := 0.0
+            for k in 0..32
+                _ := dc.step(nudged(ys[k], by), k)?
+                n := dc.read_logits()?
+                mut diff := 0.0
+                mut top := 0.0
+                for v in 0..n.len()
+                    diff = diff.max((n[v] - steps[k][v]).abs())
+                    top = top.max(steps[k][v].abs())
+                carried = carried.max(diff / top)
+            print("  steps with inputs moved by {by} are off the steps by: {carried}")
         if kq
             print("  largest difference from the CPU: step {step_off}, pass {pass_off}")
 
@@ -3077,9 +3078,9 @@ fn halve_layer(l CpuLayer) CpuLayer
         ln2: l.ln2,
     )
 
-## Each number moved by -1, 0 or 1 part in a million in turn (a plain scale would be undone by the first norm).
-fn nudged(v List[float]) List[float]
-    [v[i] * (1.0 + 0.000001 * (i % 3 - 1).to_float()) for i in 0..v.len()]
+## Each number moved by -1, 0 or 1 times `by` of itself in turn (a plain scale would be undone by the first norm).
+fn nudged(v List[float], by float) List[float]
+    [v[i] * (1.0 + by * (i % 3 - 1).to_float()) for i in 0..v.len()]
 
 fn main() !
     args := env.args()
