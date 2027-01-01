@@ -6289,6 +6289,14 @@ pub struct Run
     pub near0 int = -1
     pub near1 int = -1
     pub near2 int = -1
+    ## Of a draw for a lamp's squares, the sides that draw it, bit `face` for
+    ## side `face`: its items reach into no other (std.gfx3d.58).
+    pub faces int = 63
+
+## Whether `part`, a square of the shadow map, leaves the draw out: a lamp's
+## side that is not one of its `faces`.
+pub fn Run.beside(self, part MapPart) bool
+    part.face >= 0 and ((self.faces >> part.face) & 1) == 0
 
 ## How many of the draw's records, from `first`, square `step` of the shadow
 ## map draws: all of them for the farthest square and for `step` -1.
@@ -6341,7 +6349,9 @@ fn Plan.rain_from(mut self, run Run, items List[int], held Places, matrix Mat4)
 ## anything else of it is read.
 ##
 ## With `veils` an item with a veil casts as any other does, as `plan_kept`
-## has it. A lamp in `skip` gets no items.
+## has it. A lamp in `skip` gets no items, and one of whose sides only some are
+## drawn, `faces` as `LampKeep.faces` has them, no item that reaches into none
+## of those.
 fn Scene.near_lamps(
     self,
     order List[int],
@@ -6349,6 +6359,7 @@ fn Scene.near_lamps(
     placed Places?,
     veils bool = false,
     skip List[bool] = [],
+    faces List[int] = [],
 ) List[List[int]]
     count := self.lamp_shadows()
     mut out := [List[int]() for _ in 0..count]
@@ -6383,6 +6394,7 @@ fn Scene.near_lamps(
                     if (wanted & (1 << slot)) != 0
                         and dx * dx + dy * dy + dz * dz <= far * far
                         and places.near(n, lamp.at, lamp.reach)
+                        and (slot >= faces.len() or faces[slot] == 63 or (places.lamp_faces(n, lamp.at) & faces[slot]) != 0)
                         hits = hits | (1 << slot)
                 if hits == 0
                     continue
@@ -6452,6 +6464,8 @@ pub fn Scene.plan_kept(
     casters List[int],
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
+    faces List[int] = [],
+    split bool = true,
     rects List[float] = [],
     cuts List[Cut] = [],
 ) Plan
@@ -6465,6 +6479,8 @@ pub fn Scene.plan_kept(
         casters,
         ordered: ordered,
         lamps_held: lamps_held,
+        faces: faces,
+        split: split,
         rects: rects,
         cuts: cuts,
     )
@@ -6473,6 +6489,11 @@ pub fn Scene.plan_kept(
 ## `plan_kept` into `plan`, whose lists a renderer keeps from frame to frame
 ## too: the records of a large scene are megabytes, and a new list for them
 ## every frame is what the collector then has to clear away.
+##
+## With `faces`, the sides to draw of each lamp that casts shadows as
+## `LampKeep.faces` has them, each lamp's draws say which of those draw them
+## (`Run.faces`), and a side draws only the items whose box may reach into it;
+## without `split` all of them draw every item that reaches into any.
 pub fn Scene.plan_kept_into(
     self,
     mut plan Plan,
@@ -6483,6 +6504,8 @@ pub fn Scene.plan_kept_into(
     casters List[int],
     ordered List[PointLight]? = none,
     lamps_held List[bool] = [],
+    faces List[int] = [],
+    split bool = true,
     rects List[float] = [],
     cuts List[Cut] = [],
 )
@@ -6555,7 +6578,14 @@ pub fn Scene.plan_kept_into(
         # frame in which the same things stood around it: it gets no draws.
         if self.lamp_shadows() > 0
             points := ordered else self.lamps_in_order()
-            nears := self.near_lamps(order, points, held, veils: true, skip: lamps_held)
+            nears := self.near_lamps(
+                order,
+                points,
+                held,
+                veils: true,
+                skip: lamps_held,
+                faces: faces,
+            )
             for slot in 0..self.lamp_shadows()
                 if slot < lamps_held.len() and lamps_held[slot]
                     plan.lamps.push([])
@@ -6563,14 +6593,33 @@ pub fn Scene.plan_kept_into(
                 near := nears[slot]
                 mut runs := List[Run]()
                 for batch in self.batches(near, joints: joints, map: true)
-                    runs.push(self.run_kept(
-                        batch,
-                        joints,
-                        mut plan.records,
-                        mut plan.joints,
-                        mut starts,
-                        mut held,
-                    ))
+                    # What each side draws of it, or all of it goes to `all`.
+                    mut all := 63
+                    mut parts := List[(Batch, int)]()
+                    if split and slot < faces.len()
+                        all = held.by_side(batch, points[slot].at, faces[slot], mut parts)
+                    if parts.len() == 0
+                        mut run := self.run_kept(
+                            batch,
+                            joints,
+                            mut plan.records,
+                            mut plan.joints,
+                            mut starts,
+                            mut held,
+                        )
+                        run.faces = all
+                        runs.push(run)
+                    for k in 0..parts.len()
+                        mut run := self.run_kept(
+                            parts[k].0,
+                            joints,
+                            mut plan.records,
+                            mut plan.joints,
+                            mut starts,
+                            mut held,
+                        )
+                        run.faces = parts[k].1
+                        runs.push(run)
                 plan.lamps.push(runs)
     else
         plan.records.reserve(seen.len() * INSTANCE_BYTES)
@@ -6717,6 +6766,29 @@ pub fn Scene.square_tally(self, plan Plan, squares int, indices List[int]) str
             if mesh >= 0 and mesh < indices.len()
                 triangles += many * (indices[mesh] / 3)
         out = "{out}, {k}: {casters} casters {triangles} triangles"
+    out
+
+## For a renderer's clocks: how many draws and triangles each lamp's squares of
+## the shadow map are made of in `plan`, over the sides of it that are drawn,
+## `faces` as `LampKeep.faces` has them. `indices` is as for `square_tally`.
+pub fn Scene.lamp_tally(self, plan Plan, faces List[int], indices List[int]) str
+    mut out := "lamp squares"
+    for slot in 0..plan.lamps.len()
+        mut draws := 0
+        mut triangles := 0
+        mut sides := 0
+        for face in 0..6
+            if slot < faces.len() and ((faces[slot] >> face) & 1) == 0
+                continue
+            sides += 1
+            for q in 0..plan.lamps[slot].len()
+                run := plan.lamps[slot][q]
+                mesh := self.cast_mesh(run.item)
+                if ((run.faces >> face) & 1) == 0 or mesh < 0 or mesh >= indices.len()
+                    continue
+                draws += 1
+                triangles += run.count * (indices[mesh] / 3)
+        out = "{out}, {slot}: {sides} sides {draws} draws {triangles} triangles"
     out
 
 ## The number of the mesh the shadow map draws for item `n` (std.gfx3d.103).
@@ -7688,6 +7760,78 @@ fn Places.near(self, n int, p Vec3, reach float) bool
         + (self.at[k + 6] * self.at[k + 6] + self.at[k + 7] * self.at[k + 7] + self.at[k + 8] * self.at[k + 8]).sqrt()
         + (self.at[k + 9] * self.at[k + 9] + self.at[k + 10] * self.at[k + 10] + self.at[k + 11] * self.at[k + 11]).sqrt()
     d2.sqrt() <= reach + spare
+
+## The sides of a lamp at `lamp`, as bits, that item `n`'s box may reach into,
+## as `lamp_sides` says for a ball: side +x holds what has x >= |y| and
+## x >= |z| from the lamp, and so on. Never fewer than the box touches, and
+## fewer than the ball around it for what is long, flat or near.
+pub fn Places.lamp_faces(self, n int, lamp Vec3) int
+    k := n * PLACE_FLOATS + 9
+    x := self.at[k] - lamp.x
+    y := self.at[k + 1] - lamp.y
+    z := self.at[k + 2] - lamp.z
+    # How far the box reaches from its middle along x - y, x + y and the like.
+    # A GPU works in 32 bits, so a little more.
+    slack := 0.001 + 0.000001 * (lamp.x.abs() + lamp.y.abs() + lamp.z.abs())
+    mut xy := slack
+    mut xy2 := slack
+    mut xz := slack
+    mut xz2 := slack
+    mut yz := slack
+    mut yz2 := slack
+    for j in 1..4
+        a := self.at[k + j * 3]
+        b := self.at[k + j * 3 + 1]
+        c := self.at[k + j * 3 + 2]
+        xy += (a - b).abs()
+        xy2 += (a + b).abs()
+        xz += (a - c).abs()
+        xz2 += (a + c).abs()
+        yz += (b - c).abs()
+        yz2 += (b + c).abs()
+    # Whether some place of it has x >= y, y >= x, x >= -y, -x >= y, ...
+    x_y := x - y + xy >= 0.0
+    y_x := y - x + xy >= 0.0
+    xy_up := x + y + xy2 >= 0.0
+    xy_down := xy2 - x - y >= 0.0
+    x_z := x - z + xz >= 0.0
+    z_x := z - x + xz >= 0.0
+    xz_up := x + z + xz2 >= 0.0
+    xz_down := xz2 - x - z >= 0.0
+    y_z := y - z + yz >= 0.0
+    z_y := z - y + yz >= 0.0
+    yz_up := y + z + yz2 >= 0.0
+    yz_down := yz2 - y - z >= 0.0
+    (if x_y and xy_up and x_z and xz_up then 1 else 0)
+        + (if y_x and xy_down and z_x and xz_down then 2 else 0)
+        + (if y_x and xy_up and y_z and yz_up then 4 else 0)
+        + (if x_y and xy_down and z_y and yz_down then 8 else 0)
+        + (if z_x and xz_up and z_y and yz_up then 16 else 0)
+        + (if x_z and xz_down and y_z and yz_down then 32 else 0)
+
+## The sides of `wanted`, as bits, that draw `batch`, which casts for the lamp
+## at `lamp`, when all its items reach into the same of them, as one item alone
+## does. Otherwise `parts` gets a batch for each side with what reaches into
+## it. Many alike things around a lamp, such as a market's lanterns, are one
+## batch, of which a side needs a part.
+fn Places.by_side(self, batch Batch, lamp Vec3, wanted int, mut parts List[(Batch, int)]) int
+    mut reaches := List[int]()
+    mut alike := true
+    for w in 0..batch.items.len()
+        reaches.push(self.lamp_faces(batch.items[w], lamp) & wanted)
+        if reaches[w] != reaches[0]
+            alike = false
+    if alike
+        return reaches[0]
+    for face in 0..6
+        mut items := List[int]()
+        for w in 0..reaches.len()
+            if ((reaches[w] >> face) & 1) != 0
+                items.push(batch.items[w])
+        if items.len() > 0
+            first := items[0]
+            parts.push((Batch(item: first, items: items, bends: batch.bends), 1 << face))
+    wanted
 
 ## The least and the most of `d.dot(p)` over the points `p` of item `n`'s box,
 ## as `Span.along` gives.

@@ -449,10 +449,10 @@ fn lamps(
             mirrored = mirrored.plus(color.times(shine * highlight(n, l, sight, gloss)))
     (lit, mirrored, tinted)
 
-## The share of lamp `slot`'s light that reaches `p` (std.gfx3d.58): of the 9
-## texels around its place in the lamp's square of the map that faces it, those
-## that hold nothing nearer the lamp. `facing` is the cosine between the
-## surface's normal and the way to the lamp.
+## The share of lamp `slot`'s light that reaches `p` (std.gfx3d.58): of a square
+## of two texels around its place in the lamp's square of the map that faces
+## it, the part whose texels hold nothing nearer the lamp. `facing` is the
+## cosine between the surface's normal and the way to the lamp.
 fn lamp_seen(
     map List[float],
     casting int,
@@ -470,16 +470,22 @@ fn lamp_seen(
     left, top := gfx3d.lamp_face_at(casting, slot, face)
     x := (s * side.to_float()).to_int()
     y := (t * side.to_float()).to_int()
+    # How far the place is into its texel: of the texel before, that much less
+    # is covered, and of the one after, that much.
+    past_x := s * side.to_float() - x.to_float()
+    past_y := t * side.to_float() - y.to_float()
     near := gfx3d.lamp_depth(far - gfx3d.lamp_bias(far, facing, side), lamp.reach)
     n := gfx3d.SHADOW_SIZE
-    mut seen := 0
+    mut seen := 0.0
     for j in -1..2
+        down := if j < 0 then 1.0 - past_y else (if j > 0 then past_y else 1.0)
         for i in -1..2
+            over := if i < 0 then 1.0 - past_x else (if i > 0 then past_x else 1.0)
             row := top + (y + j).max(0).min(side - 1)
             col := left + (x + i).max(0).min(side - 1)
             if near <= map[row * n + col]
-                seen += 1
-    seen.to_float() / 9.0
+                seen += over * down
+    seen / 4.0
 
 ## The share of a light from `l` that a surface of that `gloss` mirrors towards
 ## `sight` (Blinn's halfway vector).

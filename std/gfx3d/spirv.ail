@@ -866,7 +866,6 @@ fn mesh_fragment(
         far: m.id(),
         side: m.id(),
         half: m.id(),
-        ninth: m.id(),
         quarter: m.id(),
         base: m.id(),
         slope: m.id(),
@@ -5537,6 +5536,9 @@ fn lamps_seen(mut m Module, b Base, d Depth, l Lamps, glsl int, world int, unit 
         )])
         tu := emit(mut m, 169, b.float_t, [is_y, emit(mut m, 169, b.float_t, [py, vz, nz]), ny])
         mut at := List[int]()
+        # How much of each of the three texels across, and of the three down, a
+        # square of two texels around the place covers, halved.
+        mut covers := List[List[int]]()
         for part in [su, tu]
             # (0.5 + 0.5 * part / far) * side, truncated.
             share := emit(mut m, 129, b.float_t, [l.half, emit(mut m, 133, b.float_t, [l.half, emit(
@@ -5545,12 +5547,16 @@ fn lamps_seen(mut m Module, b Base, d Depth, l Lamps, glsl int, world int, unit 
                 b.float_t,
                 [part, safe],
             )])])
-            at.push(emit(mut m, 12, b.float_t, [glsl, 8, emit(
+            spot_at := emit(mut m, 133, b.float_t, [share, side])
+            first := emit(mut m, 12, b.float_t, [glsl, 8, spot_at])
+            at.push(first)
+            past := emit(mut m, 133, b.float_t, [l.half, emit(
                 mut m,
-                133,
+                131,
                 b.float_t,
-                [share, side],
-            )]))
+                [spot_at, first],
+            )])
+            covers.push([emit(mut m, 131, b.float_t, [l.half, past]), l.half, past])
         # The square's first texel: 1024 + (n % across) * side each way.
         n := emit(mut m, 129, b.float_t, [
             emit(mut m, 133, b.float_t, [slots[slot], l.lampc[3]]),
@@ -5636,7 +5642,7 @@ fn lamps_seen(mut m Module, b Base, d Depth, l Lamps, glsl int, world int, unit 
         )])
         mut sum := b.zero
         offsets := [l.minus, b.zero, b.one]
-        for j in offsets
+        for down, j in offsets.enumerate()
             y := emit(mut m, 129, b.float_t, [top, emit(mut m, 12, b.float_t, [
                 glsl,
                 43,
@@ -5645,7 +5651,7 @@ fn lamps_seen(mut m Module, b Base, d Depth, l Lamps, glsl int, world int, unit 
                 last,
             ])])
             start := emit(mut m, 132, b.int_t, [emit(mut m, 110, b.int_t, [y]), d.side])
-            for i in offsets
+            for along, i in offsets.enumerate()
                 x := emit(mut m, 129, b.float_t, [left, emit(mut m, 12, b.float_t, [
                     glsl,
                     43,
@@ -5659,20 +5665,14 @@ fn lamps_seen(mut m Module, b Base, d Depth, l Lamps, glsl int, world int, unit 
                 ])])
                 held := emit(mut m, 61, b.float_t, [cell])
                 yes := emit(mut m, 188, d.bool_t, [edge, held])
-                sum = emit(mut m, 129, b.float_t, [sum, emit(
-                    mut m,
-                    169,
-                    b.float_t,
-                    [yes, b.one, b.zero],
-                )])
+                sum = emit(mut m, 129, b.float_t, [sum, emit(mut m, 169, b.float_t, [
+                    yes,
+                    emit(mut m, 133, b.float_t, [covers[0][along], covers[1][down]]),
+                    b.zero,
+                ])])
         # Nearer the lamp than anything casts, all of its light arrives.
         close := emit(mut m, 188, d.bool_t, [far, near_k])
-        m.op(62, [l.cast[slot], emit(mut m, 169, b.float_t, [close, b.one, emit(
-            mut m,
-            133,
-            b.float_t,
-            [sum, d.ninth],
-        )])])
+        m.op(62, [l.cast[slot], emit(mut m, 169, b.float_t, [close, b.one, sum])])
         m.op(249, [done])
         m.op(248, [done])
 
@@ -8980,7 +8980,6 @@ struct Depth
     far int
     side int
     half int
-    ninth int
     quarter int
     base int
     slope int
@@ -9000,9 +8999,8 @@ fn declare_depth(mut m Module, b Base, d Depth)
     m.op(43, [b.int_t, d.near, 0xFFFFFFFF])
     m.op(43, [b.int_t, d.far, 1])
     m.op(43, [b.int_t, d.side, 2048])
-    # 1024.0, 1 / 9, 0.0015 + 0.006 and 0.006 as bits.
+    # 1024.0, 1 / 4, 0.0015 + 0.006 and 0.006 as bits.
     m.op(43, [b.float_t, d.half, 0x44800000])
-    m.op(43, [b.float_t, d.ninth, 0x3DE38E39])
     m.op(43, [b.float_t, d.quarter, 0x3E800000])
     m.op(43, [b.float_t, d.base, 0x3BF5C28F])
     m.op(43, [b.float_t, d.slope, 0x3BC49BA6])
@@ -10946,7 +10944,6 @@ fn air_fragment_words(halos bool, marched bool = false) List[int]
         far: c.c1,
         side: crease_int(mut m, c, 2048),
         half: crease_float(mut m, c, 0x44800000),
-        ninth: crease_float(mut m, c, 0x3DE38E39),
         quarter: crease_float(mut m, c, 0x3E800000),
         base: crease_float(mut m, c, 0x3BF5C28F),
         slope: crease_float(mut m, c, 0x3BC49BA6),
