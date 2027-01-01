@@ -50,7 +50,7 @@ tests: 16 (`ail test` lists them)
 
 ## pkg (79 items)
 
-## ptx (81 items)
+## ptx (82 items)
 
 ## scaffold (22 items)
 

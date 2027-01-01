@@ -1,0 +1,26 @@
+## A cover that comes after grass has been drawn with a sun's shadow: the shadow map grows, and the grass binds the new
+## buffer though it may have the old handle (kksimp/ail#3733). Software Vulkan read freed memory and crashed.
+use std.gfx3d
+use std.gfx3d.render
+
+fn main() ! render.RenderError
+    mut gpu := render.open_gpu() else
+        print("rain on grass after dry: drawn")
+        return
+    floor := gpu.add_mesh(gfx3d.box(64.0, 0.2, 64.0))
+    land := gpu.add_ground(gfx3d.ground([0.1 for _ in 0..81], 9, 64.0))
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(gfx3d.v3(32.0, 7.0, 22.0), gfx3d.v3(32.0, 0.0, 32.4), 40.0, 1.0),
+        items: [gfx3d.Instance(mesh: floor, at: gfx3d.v3(32.0, 0.0, 32.0), color: 0x806040)],
+        light: gfx3d.default_light(),
+        background: 0x203040,
+    )
+    scene.light.shadows = true
+    scene.grass = [gfx3d.Grass(ground: land, at: gfx3d.v3(0.0, 0.0, 0.0), reach: 12.0)]
+    scene.rain = 0.5
+    for _ in 0..6
+        _ := gpu.render(scene, 256, 256)?
+    scene.rain_cover = gfx3d.RainCover(size: 24.0, late: false)
+    for _ in 0..6
+        _ := gpu.render(scene, 256, 256)?
+    print("rain on grass after dry: drawn")

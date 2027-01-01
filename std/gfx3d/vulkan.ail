@@ -1917,12 +1917,26 @@ struct Flakes
     add int
     records Block?
     size int
+    ## For particles that fade where they meet a surface (std.gfx3d.156), made
+    ## when first needed: their pipelines, and the layout with the set of depths.
+    soft_over int = 0
+    soft_add int = 0
+    soft_layout int = 0
 
 ## The pipeline of particles: a record an instance, tested against the depth and
 ## not writing it, blending by the alpha over (or added to) what is behind.
-fn make_particle_pipeline(device int, layout int, render_pass int, add bool) int ! VulkanError
+fn make_particle_pipeline(
+    device int,
+    layout int,
+    render_pass int,
+    add bool,
+    soft bool = false,
+) int ! VulkanError
     vs := shader(device, spirv.particle_vertex_words())?
-    fs_module := shader(device, spirv.particle_fragment_words())?
+    fs_module := shader(
+        device,
+        if soft then spirv.particle_soft_fragment_words() else spirv.particle_fragment_words(),
+    )?
     name := c_text("main")
     stages := rec(2 * 48)
     for i, code in [vs, fs_module].enumerate()
@@ -2027,6 +2041,45 @@ fn Vulkan.sparks_ready(mut self) Flakes ! VulkanError
     )
     self.flakes = made
     made
+
+## The soft particles' pipelines, made when first needed: set 0 the picture,
+## set 1 the depths, and the particles' push constants.
+fn Vulkan.soft_ready(mut self) ! VulkanError
+    mut made := self.sparks_ready()?
+    if made.soft_over != 0
+        return
+    push_range := rec(12)
+    u32_at(push_range, 0, 0x11)
+    u32_at(push_range, 8, 128)
+    layouts := rec(16)
+    i64_at(layouts, 0, self.texture_layout)
+    i64_at(layouts, 8, self.texture_layout)
+    a := info(30, 48)
+    u32_at(a, 20, 2)
+    i64_at(a, 24, layouts)
+    u32_at(a, 32, 1)
+    i64_at(a, 40, push_range)
+    cell := rec(8)
+    unsafe
+        check(vkCreatePipelineLayout(self.device, a, 0, cell), "vkCreatePipelineLayout")?
+    made.soft_layout = take(cell)
+    for r in [push_range, layouts, a]
+        release(r)
+    made.soft_over = make_particle_pipeline(
+        self.device,
+        made.soft_layout,
+        self.render_pass,
+        false,
+        soft: true,
+    )?
+    made.soft_add = make_particle_pipeline(
+        self.device,
+        made.soft_layout,
+        self.render_pass,
+        true,
+        soft: true,
+    )?
+    self.flakes = made
 
 ## What rain is drawn with (std.gfx3d.116): a pipeline with a layout of its
 ## own, whose one set holds the block of floats and the sun's
@@ -2255,6 +2308,8 @@ fn Vulkan.hold_sparks(mut self, scene gfx3d.Scene) ! VulkanError
     size := self.swarm.records.len()
     if size == 0
         return
+    if scene.soft_particles()
+        self.soft_ready()?
     mut flakes := self.sparks_ready()?
     if size > flakes.size
         if old := flakes.records
@@ -5216,6 +5271,16 @@ fn Vulkan.turn_roof(mut self, scene gfx3d.Scene) ! VulkanError
         shade.texel_bytes = room
         self.bind_storage(shade.set, 1, texels, room)
         self.shade = shade
+        # The new buffer can have the handle of the one just freed: grass and rain bind it
+        # whatever it is (kksimp/ail#3733).
+        if lawn := self.lawn
+            mut anew := lawn
+            anew.shaded = 0
+            self.lawn = anew
+        if made := self.shower
+            mut anew := made
+            anew.shaded = 0
+            self.shower = anew
     self.roof = square.laid_at(self.cover_keep.read * size / 2, size)
 
 ## Makes what shadows and lamps need, and unless `prepare` said which effects
@@ -6436,6 +6501,8 @@ fn Vulkan.scene_ready(mut self, mut lacks Lacks, scene gfx3d.Scene, target Targe
     self.passes_ready(scene, target)?
     if scene.particles.len() > 0
         _ := self.sparks_ready()?
+    if scene.soft_particles()
+        self.soft_ready()?
     if scene.fallen() > 0 and self.shower == none
         self.shower = self.make_shower()?
     if scene.grass.len() > 0
@@ -7274,6 +7341,7 @@ fn Vulkan.record(
                         if shade == none then 0 else sets,
                         instances,
                         lamps,
+                        deep: (if made := creases then made.sets[1] else 0),
                     )
                     draws += drew
                     indices += points
@@ -7531,6 +7599,7 @@ fn Vulkan.record(
                 if shade == none then 0 else sets,
                 instances,
                 lamps,
+                deep: (if made := creases then made.sets[1] else 0),
             )
             draws += drew
             indices += points
@@ -7555,6 +7624,7 @@ fn Vulkan.record(
                 if shade == none then 0 else sets,
                 instances,
                 lamps,
+                deep: (if made := creases then made.sets[1] else 0),
             )
             draws += drew
             indices += points
@@ -8418,7 +8488,8 @@ fn Vulkan.record_creases(
 ## Draws soft edges (std.gfx3d.113) and stretches of particles (std.gfx3d.40)
 ## in the order given, in the render pass at hand (std.gfx3d.152): how many
 ## draws, and their indices. `push` holds the matrices the items are drawn
-## with, and `sets` their set 1, 0 for none. The caller binds its own again.
+## with, and `sets` their set 1, 0 for none; `deep` is the set that reads the
+## solid items' depths, 0 without them. The caller binds its own again.
 fn Vulkan.record_parts(
     self,
     scene gfx3d.Scene,
@@ -8429,6 +8500,7 @@ fn Vulkan.record_parts(
     sets int,
     instances int,
     lamps bool,
+    deep int = 0,
 )(int, int)
     cb := self.command
     mut draws := 0
@@ -8437,7 +8509,8 @@ fn Vulkan.record_parts(
     buffers := rec(48)
     offsets := rec(48)
     picture := rec(8)
-    placed := rec(96)
+    shown := rec(8)
+    placed := rec(112)
     for i in 0..16
         f32_at(placed, i * 4, to_clip[i])
     right, up := scene.camera.axes()
@@ -8458,13 +8531,25 @@ fn Vulkan.record_parts(
                     i64_at(offsets, 0, 0)
                     vkCmdBindVertexBuffers(cb, 0, 1, buffers, offsets)
                 group := self.swarm.groups[part.group]
-                vkCmdBindPipeline(cb, 0, if group.add then flakes.add else flakes.over)
+                # std.gfx3d.156: their depths are written out before any part.
+                soft := group.soft > 0.0 and deep != 0 and flakes.soft_over != 0
+                mut pipeline := if group.add then flakes.add else flakes.over
+                if soft
+                    pipeline = if group.add then flakes.soft_add else flakes.soft_over
+                vkCmdBindPipeline(cb, 0, pipeline)
                 mut wanted := 0
                 if t := group.texture
                     if t >= 0 and t + 1 < self.textures.len()
                         wanted = t + 1
                 i64_at(picture, 0, self.textures[wanted])
                 vkCmdBindDescriptorSets(cb, 0, self.layout, 0, 1, picture, 0, 0)
+                if soft
+                    curve := scene.camera.depth_curve()
+                    for i, x in [group.soft, curve.0, curve.1, 0.0].enumerate()
+                        f32_at(placed, 96 + i * 4, x)
+                    vkCmdPushConstants(cb, self.layout, 0x11, 0, 112, placed)
+                    i64_at(shown, 0, deep)
+                    vkCmdBindDescriptorSets(cb, 0, flakes.soft_layout, 1, 1, shown, 0, 0)
                 vkCmdDraw(cb, 6, part.count, 0, part.first)
                 draws += 1
                 indices += 6 * part.count
@@ -8515,7 +8600,7 @@ fn Vulkan.record_parts(
             vkCmdDrawIndexed(cb, self.loaded[mesh].count, part.count, 0, 0, part.first)
             draws += 1
             indices += self.loaded[mesh].count * part.count
-    for r in [buffers, offsets, picture, placed]
+    for r in [buffers, offsets, picture, shown, placed]
         release(r)
     (draws, indices)
 
@@ -10592,6 +10677,7 @@ fn Vulkan.post(mut self, scene gfx3d.Scene, target Target) Post? ! VulkanError
         or hazy
         or clouded
         or scene.veils_meet()
+        or scene.soft_particles()
         or scene.smoothing != none
         or scene.mirror_frame != none
         or scene.light.contact_walk() > 0.0

@@ -3359,6 +3359,9 @@ fn sparkle(
     m := seen.m
     group := swarm.groups[part.group]
     tex := picture_of(textures, group.texture)
+    # std.gfx3d.156; a camera with no curve leaves them hard.
+    curve := scene.camera.depth_curve()
+    soft := if curve.0 != 0.0 then group.soft else 0.0
     for n in part.first..part.first + part.count
         values := [swarm.records.f32_le(n * gfx3d.PARTICLE_BYTES + k * 4) for k in 0..12]
         half := values[3] * 0.5
@@ -3395,6 +3398,8 @@ fn sparkle(
                 if picture := tex
                     texel = sample(picture, u, v, level)
                     alpha *= sample_alpha(picture, u, v, level)
+                if soft > 0.0
+                    alpha *= gfx3d.soft_share(curve, depth[at], z, soft)
                 keep := values[11]
                 shown := [
                     byte_of(texel.x * values[4] * keep + values[8]),
