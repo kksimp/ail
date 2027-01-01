@@ -2,7 +2,7 @@
 
 **AI-First Language**, by Voltare. Pronounced "ale".
 
-AIL is a native, memory-safe systems language for people **and** AI agents. It compiles straight to
+AIL is a native, memory-safe systems language for AI agents **and** people. It compiles straight to
 machine code for Linux, macOS and Windows, with a garbage collector and no lifetimes to annotate.
 
 ```ail
@@ -175,7 +175,7 @@ Python, no package manager. To remove AIL, delete the clone and the cache.
 
 ## Documentation
 
-Documents are written for people and AI agents, in the usual order:
+Documents are written for AI agents and people, in the usual order:
 
 1. **Getting started:** [Install](#install), [AIL on Windows](docs/windows.md), [tutorial](docs/tutorial.md)
 2. **Tour:** [How-to](docs/how-to.md), [quick reference](docs/quick-reference.md)
