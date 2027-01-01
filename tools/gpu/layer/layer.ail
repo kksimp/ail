@@ -2730,12 +2730,38 @@ fn decoder_bench(pos int, layers int, planes int) !
     # The tokens of one batch against a step a token over the same inputs (std.gpu.55: in the float modes both are float
     # products, in their own orders).
     ys := [r.floats(c.dim, 2.0) for _k in 0..32]
+    # `AIL_BENCH_GAP=1`: how far apart the logits are. A batch of `all` holds no logits, so the batch's logits of token `k` are
+    # those of a pass of the first `k + 1` tokens (whose head is the one-token product).
+    gap := (env.get("AIL_BENCH_GAP") else "") == "1"
     mut want := List[int]()
+    mut steps := List[List[float]]()
     for k in 0..32
         want.push(dc.step(ys[k], k)?)
+        if gap
+            steps.push(dc.read_logits()?)
     got := pf.run(ys, 0, true)?
     same := [k for k in 0..32 if got[k] == want[k]].len()
     print("  batch of 32 against 32 steps: {same} of 32 tokens the same")
+    if gap
+        mut worst := 0.0
+        for k in 0..32
+            one := pf.run([ys[i] for i in 0..k + 1], 0, false)?[0]
+            a := steps[k]
+            b := pf.read_logits()?
+            mut diff := 0.0
+            mut top := 0.0
+            mut second := -1.0e30
+            for v in 0..a.len()
+                diff = diff.max((a[v] - b[v]).abs())
+                top = top.max(a[v].abs())
+                if v != want[k]
+                    second = second.max(a[v])
+            worst = worst.max(diff / top)
+            if got[k] != want[k] or one != want[k]
+                s := want[k]
+                t := if got[k] != s then got[k] else one
+                print("  token {k}: step {s}, batch {got[k]}, pass of {k + 1} {one}; step's top two {a[s] - second} apart, step scores {s} over {t} by {a[s] - a[t]}, the pass by {b[s] - b[t]}")
+        print("  largest difference of a logit, as a part of the step's largest: {worst}")
 
 fn main() !
     args := env.args()
