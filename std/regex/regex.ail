@@ -1391,8 +1391,32 @@ pub fn compile(pattern str) Regex ! RegexError
         rcode: [],
         rtab: [],
         rclo: [],
-        fwd: Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [], rep: -1),
-        rev: Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [], rep: -1),
+        fwd: Dfa(
+            k: 0,
+            cmap: [],
+            trans: [],
+            hit0: 0,
+            skip: [],
+            skip2: [],
+            rep: -1,
+            need: [],
+            before: [],
+            pairs: [],
+            none: [],
+        ),
+        rev: Dfa(
+            k: 0,
+            cmap: [],
+            trans: [],
+            hit0: 0,
+            skip: [],
+            skip2: [],
+            rep: -1,
+            need: [],
+            before: [],
+            pairs: [],
+            none: [],
+        ),
         prefix: [],
         pre: "",
         one: OnePass(sid: [], next: [], mask: [], fin: []),
@@ -1417,14 +1441,34 @@ pub fn compile(pattern str) Regex ! RegexError
             re.fwd = build_dfa(re, re.code, re.tab, re.clo, true)
             re.rev = build_dfa(re, re.rcode, re.rtab, re.rclo, false)
             if re.rev.k == 0
-                re.fwd = Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [], rep: -1)
+                re.fwd = Dfa(
+                    k: 0,
+                    cmap: [],
+                    trans: [],
+                    hit0: 0,
+                    skip: [],
+                    skip2: [],
+                    rep: -1,
+                    need: [],
+                    before: [],
+                    pairs: [],
+                    none: [],
+                )
             if re.fwd.k > 0
                 re.fwd.skip = skip_ranges(re.fwd, re.start)
                 r := free_char(re, re.code)
                 re.fwd.rep = r
                 re.rev.rep = r
                 if re.fwd.skip.len() > 0
-                    re.fwd.skip2 = ranges_of(second_set(re))
+                    re.fwd.skip2 = ranges_of(second_set(re, -1))
+                    if re.fwd.skip2.len() > 0
+                        re.fwd.pairs = pair_words(re)
+                if r >= 0 and common_start(re.start)
+                    req := required_set(re)
+                    if req.len() > 0
+                        re.fwd.need = ranges_of(req[0])
+                        if re.fwd.need.len() > 0
+                            re.fwd.before = req[1]
             if re.fwd.k > 0 and re.groups > 1
                 re.one = build_one(re)
     re.single = single_flags(re)
@@ -1462,6 +1506,17 @@ struct Dfa
     ## more steps as when no instruction takes a character outside ASCII
     ## (see `free_char`); -1 when such a byte hands the search to the VM.
     rep int
+    ## The word constants of a set every match holds a character of (see
+    ## `required_set`), and 128 flags for the characters a match can hold
+    ## before it; both empty when the search doesn't use one.
+    need List[int]
+    before List[int]
+    ## For a start of at most three characters, four word constants each:
+    ## the character as a range, then the one range of what follows it (see
+    ## `pair_words`); empty when not used.
+    pairs List[int]
+    ## Always empty: the second set of a search with no pair filter.
+    none List[int]
 
 ## The states being built: the instructions of each, in priority order.
 struct B
@@ -1535,7 +1590,19 @@ MAX_DFA_PROG := 1500
 ## reached reading the text in reverse from a match end.
 fn build_dfa(re Regex, code List[int], tab List[int], clo List[int], forward bool) Dfa
     n := code.len() / 4
-    empty := Dfa(k: 0, cmap: [], trans: [], hit0: 0, skip: [], skip2: [], rep: -1)
+    empty := Dfa(
+        k: 0,
+        cmap: [],
+        trans: [],
+        hit0: 0,
+        skip: [],
+        skip2: [],
+        rep: -1,
+        need: [],
+        before: [],
+        pairs: [],
+        none: [],
+    )
     if clo.len() == 0 or n > MAX_DFA_PROG
         return empty
     # Split the characters into classes no instruction tells apart: each
@@ -1641,7 +1708,19 @@ fn build_dfa(re Regex, code List[int], tab List[int], clo List[int], forward boo
             full.push(b.trans[st * kc + cmap[ch]])
             ch += 1
         st += 1
-    Dfa(k: kc, cmap: cmap, trans: full, hit0: b.flags[0].bit_and(2), skip: [], skip2: [], rep: -1)
+    Dfa(
+        k: kc,
+        cmap: cmap,
+        trans: full,
+        hit0: b.flags[0].bit_and(2),
+        skip: [],
+        skip2: [],
+        rep: -1,
+        need: [],
+        before: [],
+        pairs: [],
+        none: [],
+    )
 
 ## Where the leftmost-first match from `start` ends: -1 for none, -2 when the
 ## text has a character outside ASCII (the VM takes over). With `earliest`,
@@ -1658,13 +1737,37 @@ fn dfa_forward(d Dfa, text bytes, start int, earliest bool) int
     end := text.len()
     tr := d.trans
     skips := d.skip.len() > 0
+    needs := d.need.len() > 0
+    jumps := skips or needs
+    exact := d.pairs.len() > 0
+    before := d.before
+    # Where the search last found a character of `d.need`: up to there the
+    # text is already known to be worth the steps.
+    mut lit := -1
     # Bytes before `slow` go one at a time: the word that holds them met a flag.
     mut slow := 0
     while pos < end
-        if s == 0 and skips
-            pos = skip_to(d.skip, d.skip2, text, pos)
-            if pos >= end
-                break
+        # A byte that leaves the start state goes straight to the steps: the
+        # search for the next one costs more than the steps it saves.
+        if s == 0 and jumps
+            if not needs
+                if tr[text.u8(pos).bit_and(127)] == 0
+                    pos = if exact then skip_pairs(d.pairs, text, pos) else skip_to(
+                        d.skip,
+                        d.skip2,
+                        text,
+                        pos,
+                    )
+                    if pos >= end
+                        break
+            elif pos > lit
+                lit = skip_to(d.need, d.none, text, pos)
+                if lit >= end
+                    break
+                mut from := lit
+                while from > pos and text.u8(from - 1) < 128 and before[text.u8(from - 1)] == 1
+                    from -= 1
+                pos = from
         # Eight ASCII characters at a time while no step meets a flag; a word
         # with a flag or a byte of 128 or more goes one byte at a time.
         if pos >= slow and pos + 8 <= end
@@ -1813,8 +1916,9 @@ fn ranges_of(flags List[int]) List[int]
 ## The ASCII characters that can follow the first character of a match:
 ## those the instructions reached after one consuming instruction of the
 ## start take. Empty when a match can end after one character (or none),
-## or when most characters can follow (the filter would not skip).
-fn second_set(re Regex) List[int]
+## or when most characters can follow (the filter would not skip). With
+## `first` 0 or more, only after that first character.
+fn second_set(re Regex, first int) List[int]
     code := re.code
     clo := re.clo
     n := code.len() / 4
@@ -1825,6 +1929,9 @@ fn second_set(re Regex) List[int]
         pc := clo[off0 + j]
         if code[pc * 4] == I_MATCH
             return []
+        if first >= 0 and not takes(re, code, re.tab, pc, first)
+            j += 1
+            continue
         off := clo[pc]
         mut k := 1
         while k <= clo[off]
@@ -1844,6 +1951,177 @@ fn second_set(re Regex) List[int]
     if count > 64
         return []
     flags
+
+## Whether a lower-case letter or a space is among the 128 flags `set` (or
+## `set` is empty: any character). Such characters fill ordinary text, so a
+## search for them stops every few bytes.
+fn common_start(set List[int]) bool
+    if set.len() == 0
+        return true
+    if set[32] == 1
+        return true
+    mut c := 97
+    while c <= 122
+        if set[c] == 1
+            return true
+        c += 1
+    false
+
+## For a pattern whose matches start with one of at most three ASCII
+## characters, each followed by a character of one range: twelve word
+## constants, four a start character (the character as a range, then the
+## range that follows it; zeros for an unused place, which is never in
+## range). Empty otherwise. `skip_pairs` tests the pairs exactly, where the
+## two sets of `skip_to` also pass the first character of one alternative
+## before the second of another.
+fn pair_words(re Regex) List[int]
+    ones := 72340172838076673
+    mut out := List[int]()
+    mut c := 1
+    while c < 128
+        if re.start[c] == 1
+            if out.len() == 12
+                return []
+            after := ranges_of(second_set(re, c))
+            if after.len() != 2
+                return []
+            out.push((128 - c) * ones)
+            out.push((127 - c) * ones)
+            out.push(after[0])
+            out.push(after[1])
+        c += 1
+    if re.start[0] == 1 or out.len() == 0
+        return []
+    while out.len() < 12
+        out.push(0)
+    out
+
+## `skip_to` for the pairs of `pair_words`: the first byte at or after `pos0`
+## that is a start character followed by a byte of its range, or is followed
+## by a byte of 128 or more, or is itself one; else `text.len()`.
+fn skip_pairs(pr List[int], text bytes, pos0 int) int
+    a0 := pr[0]
+    b0 := pr[1]
+    c0 := pr[2]
+    d0 := pr[3]
+    a1 := pr[4]
+    b1 := pr[5]
+    c1 := pr[6]
+    d1 := pr[7]
+    a2 := pr[8]
+    b2 := pr[9]
+    c2 := pr[10]
+    d2 := pr[11]
+    mut pos := pos0
+    end := text.len()
+    while pos + 9 <= end
+        w := text.i64_le(pos)
+        w1 := text.i64_le(pos + 1)
+        f0 := w.wrapping_add(a0).bit_and(w.wrapping_add(b0).bit_not())
+        f1 := w.wrapping_add(a1).bit_and(w.wrapping_add(b1).bit_not())
+        f2 := w.wrapping_add(a2).bit_and(w.wrapping_add(b2).bit_not())
+        if w.bit_or(w1).bit_and(HIGH_BITS) != 0
+            # A byte outside ASCII: every start character before the first
+            # such byte is a candidate, and so is that byte.
+            m := f0.bit_or(f1).bit_or(f2).bit_or(w).bit_and(HIGH_BITS)
+            if m != 0
+                return pos + m.trailing_zeros().shr(3)
+            pos += 8
+            continue
+        g0 := w1.wrapping_add(c0).bit_and(w1.wrapping_add(d0).bit_not())
+        g1 := w1.wrapping_add(c1).bit_and(w1.wrapping_add(d1).bit_not())
+        g2 := w1.wrapping_add(c2).bit_and(w1.wrapping_add(d2).bit_not())
+        m := f0.bit_and(g0).bit_or(f1.bit_and(g1)).bit_or(f2.bit_and(g2)).bit_and(HIGH_BITS)
+        if m != 0
+            return pos + m.trailing_zeros().shr(3)
+        pos += 8
+    while pos < end
+        c := text.u8(pos)
+        if c >= 128 or in_ranges1(c, pr)
+            return pos
+        pos += 1
+    end
+
+## Whether a digit is among the 128 flags `set`.
+fn has_digit(set List[int]) bool
+    mut c := 48
+    while c <= 57
+        if set[c] == 1
+            return true
+        c += 1
+    false
+
+## A set of ASCII characters that every match holds one of, with the set of
+## the characters a match can hold before its first one: `[need, before]`,
+## each 128 flags, or `[]` for none. `need` is the set of one consuming
+## instruction that every path from the start to `Match` passes, and
+## `before` the union of the sets of the instructions reached without
+## passing it; the two share no character, and `need` has no lower-case
+## letter, digit or space (text is full of those). So in the text, a match that holds the first `need`
+## character at or after some place starts no earlier than the run of
+## `before` characters that ends there. Among such instructions the one
+## with the fewest characters wins. Only for a pattern no instruction of
+## which takes a character outside ASCII (`free_char`).
+fn required_set(re Regex) List[List[int]]
+    code := re.code
+    n := code.len() / 4
+    mut best_count := 129
+    mut best_need := List[int]()
+    mut best_before := List[int]()
+    mut d := 0
+    while d < n
+        op := code[d * 4]
+        if op != I_CHAR and op != I_FOLD and op != I_CLASS
+            d += 1
+            continue
+        mut need := [0 for k0 in 0..128]
+        mut count := 0
+        mut c := 0
+        while c < 128
+            if takes(re, code, re.tab, d, c)
+                need[c] = 1
+                count += 1
+            c += 1
+        if count == 0 or count >= best_count or common_start(need) or has_digit(need)
+            d += 1
+            continue
+        mut before := [0 for k1 in 0..128]
+        mut seen := [0 for k2 in 0..n]
+        mut stack := [0]
+        mut ok := true
+        while ok and stack.len() > 0
+            pc := stack[stack.len() - 1]
+            stack.pop()
+            if pc == d or seen[pc] == 1
+                continue
+            seen[pc] = 1
+            o := code[pc * 4]
+            if o == I_MATCH or o == I_ANY or o == I_ANYNL
+                ok = false
+            elif o == I_JMP
+                stack.push(code[pc * 4 + 1])
+            elif o == I_SPLIT
+                stack.push(code[pc * 4 + 1])
+                stack.push(code[pc * 4 + 2])
+            elif o == I_SAVE or o == I_ASSERT
+                stack.push(pc + 1)
+            else
+                c = 0
+                while c < 128
+                    if takes(re, code, re.tab, pc, c)
+                        before[c] = 1
+                        if need[c] == 1
+                            ok = false
+                    c += 1
+                stack.push(pc + 1)
+        if ok
+            best_count = count
+            best_need = need
+            best_before = before
+        d += 1
+    if best_count == 129
+        return []
+    [best_need, best_before]
 
 ## The top bit of each byte of `w` (ASCII bytes) in one of three ranges,
 ## given by their constants (an unused range is 0, 0: never in it).
@@ -1875,35 +2153,62 @@ fn in_ranges1(c int, sk List[int]) bool
 ## more in a word see no carry from it, so the lowest mark is exact; a word of
 ## next bytes with such a byte is tested on its first bytes alone.
 fn skip_to(sk List[int], sk2 List[int], text bytes, pos0 int) int
-    a0 := word_at(sk, 0)
-    b0 := word_at(sk, 1)
-    a1 := word_at(sk, 2)
-    b1 := word_at(sk, 3)
-    a2 := word_at(sk, 4)
-    b2 := word_at(sk, 5)
+    a0 := sk[0]
+    b0 := sk[1]
     pair := sk2.len() > 0
-    c0 := word_at(sk2, 0)
-    d0 := word_at(sk2, 1)
-    c1 := word_at(sk2, 2)
-    d1 := word_at(sk2, 3)
-    c2 := word_at(sk2, 4)
-    d2 := word_at(sk2, 5)
     mut pos := pos0
     end := text.len()
-    while pos + 9 <= end
-        w := text.i64_le(pos)
-        hi := w.bit_and(HIGH_BITS)
-        if hi != 0
-            m := in3(w, a0, b0, a1, b1, a2, b2).bit_or(hi)
-            return pos + m.trailing_zeros().shr(3)
-        mut m := in3(w, a0, b0, a1, b1, a2, b2)
-        if pair and m != 0
-            w1 := text.i64_le(pos + 1)
-            if w1.bit_and(HIGH_BITS) == 0
-                m = m.bit_and(in3(w1, c0, d0, c1, d1, c2, d2))
-        if m != 0
-            return pos + m.trailing_zeros().shr(3)
-        pos += 8
+    if sk.len() == 2
+        # One range (the common case): its two constants alone, and those of
+        # the next byte only at a candidate.
+        while pos + 9 <= end
+            w := text.i64_le(pos)
+            mut m := w
+                .wrapping_add(a0)
+                .bit_and(w.wrapping_add(b0).bit_not())
+                .bit_or(w)
+                .bit_and(HIGH_BITS)
+            if m != 0
+                if pair and w.bit_and(HIGH_BITS) == 0
+                    w1 := text.i64_le(pos + 1)
+                    if w1.bit_and(HIGH_BITS) == 0
+                        m = m.bit_and(in3(
+                            w1,
+                            sk2[0],
+                            sk2[1],
+                            word_at(sk2, 2),
+                            word_at(sk2, 3),
+                            word_at(sk2, 4),
+                            word_at(sk2, 5),
+                        ))
+                if m != 0
+                    return pos + m.trailing_zeros().shr(3)
+            pos += 8
+    else
+        a1 := sk[2]
+        b1 := sk[3]
+        a2 := word_at(sk, 4)
+        b2 := word_at(sk, 5)
+        c0 := word_at(sk2, 0)
+        d0 := word_at(sk2, 1)
+        c1 := word_at(sk2, 2)
+        d1 := word_at(sk2, 3)
+        c2 := word_at(sk2, 4)
+        d2 := word_at(sk2, 5)
+        while pos + 9 <= end
+            w := text.i64_le(pos)
+            hi := w.bit_and(HIGH_BITS)
+            if hi != 0
+                m := in3(w, a0, b0, a1, b1, a2, b2).bit_or(hi)
+                return pos + m.trailing_zeros().shr(3)
+            mut m := in3(w, a0, b0, a1, b1, a2, b2)
+            if pair and m != 0
+                w1 := text.i64_le(pos + 1)
+                if w1.bit_and(HIGH_BITS) == 0
+                    m = m.bit_and(in3(w1, c0, d0, c1, d1, c2, d2))
+            if m != 0
+                return pos + m.trailing_zeros().shr(3)
+            pos += 8
     while pos < end
         c := text.u8(pos)
         if c >= 128
@@ -2611,6 +2916,39 @@ fn m_find_all(re Regex, text str) List[Match]
         i += 2
     out
 
+## `captures_all` (std.regex.31): `spans` with every group, then one
+## `Captures` per match. The character offsets walk forward once.
+fn m_captures_all(re Regex, text str) List[Captures]
+    t := text_of(text)
+    stride := 2 * re.groups
+    mut vm := new_vm(re, stride)
+    sp := spans(re, t, 1073741824, mut vm)
+    mut at := Chars(at: 0, n: 0)
+    mut out := List[Captures]()
+    out.reserve(sp.len() / stride)
+    mut i := 0
+    while i < sp.len()
+        mut groups := List[str?]()
+        groups.reserve(re.groups)
+        for g in 0..re.groups
+            if sp[i + 2 * g] >= 0
+                groups.push(cut(t, sp[i + 2 * g], sp[i + 2 * g + 1]))
+            else
+                groups.push(none)
+        mut named := Map[str, str]()
+        for k in 0..re.names.len()
+            if g := groups[re.name_ix[k]]
+                named[re.names[k]] = g
+        s := at.of(t, sp[i])
+        out.push(Captures(
+            start: s,
+            end: at.of(t, sp[i + 1]),
+            groups: move groups,
+            named: move named,
+        ))
+        i += stride
+    out
+
 fn m_group_all(re Regex, text str, group int) List[str]
     if group < 0 or group >= re.groups
         _ := no_group(
@@ -2821,6 +3159,11 @@ pub fn captures(re Regex, text str) Captures?
         return m_captures(built(re), text)
     m_captures(re, text)
 
+pub fn captures_all(re Regex, text str) List[Captures]
+    if re.code.len() == 0
+        return m_captures_all(built(re), text)
+    m_captures_all(re, text)
+
 pub fn group_all(re Regex, text str, group int) List[str]
     if re.code.len() == 0
         return m_group_all(built(re), text, group)
@@ -2860,6 +3203,11 @@ pub fn Regex.find_all(self, text str) List[Match]
     if self.code.len() == 0
         return m_find_all(built(self), text)
     m_find_all(self, text)
+
+pub fn Regex.captures_all(self, text str) List[Captures]
+    if self.code.len() == 0
+        return m_captures_all(built(self), text)
+    m_captures_all(self, text)
 
 pub fn Regex.group_all(self, text str, group int) List[str]
     if self.code.len() == 0
