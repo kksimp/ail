@@ -23,6 +23,18 @@ install >>"$t/log" 2>&1 || { cat "$t/log" >&2; fail "the second install"; }
 [ "$(use ail --version | cut -d' ' -f1-3)" = "ail ${tag#v} ($tag" ] || fail "ail --version says $(use ail --version)"
 use ail new hello >/dev/null || fail "ail new hello"
 [ "$(use ail run hello 2>&1)" = "Hello, world!" ] || fail "ail run hello"
+use ail new --app demo >/dev/null || fail "ail new --app demo"
+use ail test demo >/dev/null 2>&1 || fail "ail test demo"
+# The macOS archive brings std.app's window host (ADR 1898); elsewhere the message says how to build it from here.
+if [ "$(uname -s)" = Darwin ]; then
+    v="$t/home/.ail/versions/$tag/tools"
+    # Both start with no window and no sound.
+    [ "$("$v/app-host/macos/build/AIL App Host.app/Contents/MacOS/AILAppHost" --check)" = ready ] || fail "the macOS archive's app host does not start"
+    [ "$("$v/audio-host/macos/build/ail-audio-host" --null </dev/null)" = ready ] || fail "the macOS archive's audio host does not start"
+else
+    said="$(use ail run demo 2>&1 || true)"
+    case "$said" in *"bash \"$t/home/.ail/"*"/tools/app-host/linux/run.sh\""*) ;; *) fail "ail run of an app with no host says: $said" ;; esac
+fi
 # The PATH advice names the installer's bin, which an upgrade keeps, not the version's own folder.
 use ail doctor --path | grep -q '/\.ail/bin:' || fail "ail doctor --path says $(use ail doctor --path)"
 use ail doctor | grep -q '^ok    path:' || fail "ail doctor doesn't take the installed ail for its own"

@@ -60,6 +60,15 @@ try {
     Move-Item (Join-Path $new $name) $target
     Remove-Item -Recurse -Force $new
 
+    # The hosts of std.app and std.audio are built here with the C# compiler that is part of Windows, so a first app
+    # starts (ADR 1898). AIL works without them; `ail doctor` shows the commands to build them later.
+    $ErrorActionPreference = 'Continue'
+    foreach ($h in 'app-host', 'audio-host') {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $target "tools\$h\windows\run.ps1")
+        if ($LASTEXITCODE -ne 0) { Write-Host "install: the $h was not built (see ail doctor); everything else works" }
+    }
+    $ErrorActionPreference = 'Stop'
+
     # Only a .cmd goes on PATH: PowerShell would pick an ail.ps1 first, and the execution policy may refuse it.
     $shim = "@`"%~dp0..\versions\$version\ail.cmd`" %*`r`n"
     [IO.File]::WriteAllText((Join-Path $bin 'ail.cmd'), $shim, [Text.Encoding]::Default)

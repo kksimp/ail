@@ -161,6 +161,8 @@ struct HostApp: App {
     @StateObject private var model = Model.shared
 
     init() {
+        // A check that the program starts at all (a signed one, tools/release/package.sh): before any window exists.
+        if CommandLine.arguments.contains("--check") { print("ready"); exit(0) }
         AppName.relaunchIfNeeded() // AIL_APP_NAME: run again from a bundle of that name (kksimp/ail#2334)
     }
 
