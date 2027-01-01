@@ -2948,6 +2948,7 @@ fn decoder_bench(pos int, layers int, planes int) !
         ) else []
         mut step_off := 0.0
         mut pass_off := 0.0
+        mut first_off := -1
         for k in 0..32
             one := pf.run([ys[i] for i in 0..k + 1], 0, false)?[0]
             a := steps[k]
@@ -2961,6 +2962,10 @@ fn decoder_bench(pos int, layers int, planes int) !
                 if v != want[k]
                     second = second.max(a[v])
             worst = worst.max(diff / top)
+            if k == 0
+                print("  token 0 (no history): the pass off the step by {diff / top}")
+            if first_off < 0 and diff / top > 0.01
+                first_off = k
             if kq
                 sd := off_by(a, reference[k])
                 pd := off_by(b, reference[k])
@@ -2975,6 +2980,20 @@ fn decoder_bench(pos int, layers int, planes int) !
                 t := if got[k] != s then got[k] else one
                 print("  token {k}: step {s}, batch {got[k]}, pass of {k + 1} {one}; step's top two {a[s] - second} apart, step scores {s} over {t} by {a[s] - a[t]}, the pass by {b[s] - b[t]}")
         print("  largest difference of a logit, as a part of the step's largest: {worst}")
+        print("  first token off by more than 1%: {first_off}")
+        # the steps again with every input moved by one part in a million, about the size of another order of sums: how far
+        # this model on this device carries an error that small, with no second kernel involved
+        mut carried := 0.0
+        for k in 0..32
+            _ := dc.step([v * 1.000001 for v in ys[k]], k)?
+            n := dc.read_logits()?
+            mut diff := 0.0
+            mut top := 0.0
+            for v in 0..n.len()
+                diff = diff.max((n[v] - steps[k][v]).abs())
+                top = top.max(steps[k][v].abs())
+            carried = carried.max(diff / top)
+        print("  steps with inputs moved by 1e-6 are off the steps by: {carried}")
         if kq
             print("  largest difference from the CPU: step {step_off}, pass {pass_off}")
 
