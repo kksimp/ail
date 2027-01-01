@@ -136,6 +136,7 @@ Seeds keep their dated tags (`seed-YYYY.MM.DD[a-z]`) and are not releases.
 - `std.file` handles hold a descriptor: a file renamed or removed while a handle is open is still the file the handle reads and writes, and a read after `close` fails with `fs.IoError` ([ADR 1341](docs/decisions/1341-descriptor-file-handles.md)).
 
 **Known limits.**
+- **On Windows `ail run` fails when it is typed in PowerShell 7**, with "New-TemporaryFile ... is not recognized". `ail new`, `check`, `test` and `build` work there. Use the built-in Windows PowerShell or a `cmd` window, or type `$env:PSModulePath = ''` in the PowerShell 7 window first. The repair comes with the next version.
 - No debug info yet (`ail build -g`, DWARF and PDB): no debugger can step an AIL program. Profile-guided optimisation is not included either.
 - GPU offload of `par` loops is off unless `--accel` is given. `Device.pipeline` with MSL source is Metal only, and `std.neural` runs models on macOS only.
 - On Windows, waiting tasks still hold a thread each (`AIL_PARK=1` turns parking on), `proc.run` finds a program by its path only when the name has an extension ([#3664](https://github.com/kksimp/ail/issues/3664)), and paths over about 260 characters can't be opened ([#3681](https://github.com/kksimp/ail/issues/3681)).
