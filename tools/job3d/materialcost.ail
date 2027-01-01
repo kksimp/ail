@@ -1,0 +1,136 @@
+## What a material costs a frame (std.gfx3d.163, ADR 1939): a still street of
+## brick walls that fills the picture, drawn off screen with the same pictures
+## and numbers on the items themselves, in a material with patches only and in
+## one that does everything, dry and in rain, in turns.
+##
+##     ./ail run tools/job3d/materialcost.ail [ROUNDS] [WIDTH] [HEIGHT]
+##
+## Prints the middle GPU and processor time of a frame for each way, and how
+## long the first frame took, which makes the shaders, in ms.
+use std.env
+use std.gfx3d
+use std.gfx3d.material
+use std.gfx3d.render
+use std.image
+use std.time
+
+## Frames drawn of one way before the next has its turn, and how many of them are not counted.
+TURN := 30
+SETTLE := 10
+ITEMS := 400
+
+fn middle(given List[float]) float
+    mut list := given
+    list.sort()
+    if list.len() == 0 then 0.0 else list[list.len() / 2]
+
+## The colors, heights and roughness of 16 rows of 8 bricks.
+fn pictures(mut r render.Renderer) List[int]
+    mut made := [List[u8](), List[u8](), List[u8]()]
+    for y in 0..512
+        for x in 0..512
+            into := (x + y / 32 % 2 * 32) % 64
+            stone := into >= 4 and y % 32 >= 4
+            grain := (x * 7 + y * 13) % 50
+            made[0].extend([
+                (if stone then 150 + grain else 110).to_u8(),
+                if stone then 90 else 105,
+                if stone then 70 else 100,
+                255,
+            ])
+            made[1].extend([128, 128, 255, (if stone then 190 + grain else 20).to_u8()])
+            made[2].extend([0, if stone then 200 else 255, 255, 255])
+    [
+        r.add_texture(image.Image(width: 512, height: 512, pixels: bytes.from_list(px)))
+        for px in made
+    ]
+
+fn main() ! render.RenderError
+    args := env.args()
+    rounds := if args.len() > 0 then (args[0].to_int() else 8) else 8
+    w := if args.len() > 1 then (args[1].to_int() else 1920) else 1920
+    h := if args.len() > 2 then (args[2].to_int() else 1080) else 1080
+    names := ["on the items", "patches", "everything"]
+    mut renderers := List[render.Renderer]()
+    mut scenes := List[gfx3d.Scene]()
+    mut first := List[float]()
+    for way in 0..names.len() * 2
+        mut r := render.open_gpu()?
+        wall := r.add_mesh(gfx3d.box(4.0, 4.0, 0.3))
+        ids := pictures(mut r)
+        mut look := material.Material(
+            texture: ids[0],
+            normals: ids[1],
+            roughness: ids[2],
+            rough: 0.95,
+        )
+        if way / 2 > 0
+            look.patch = 0.2
+        if way / 2 > 1
+            look.cells = material.Cells(
+                across: 8.0,
+                down: 16.0,
+                slide: 0.5,
+                joint_across: 0.06,
+                joint_down: 0.12,
+                size: 0.25,
+            )
+            look.light = 0.3
+            look.uneven = 0.2
+            look.odd = 0.1
+            look.odd_color = 0x705060
+            look.drift = 0.1
+            look.grime = 0.8
+            look.foot = 0.9
+            look.wear = 0.5
+            look.soak = 0.5
+            look.darkens = 0.2
+            look.drains = 0.5
+        look = r.add_material(look)?
+        mut items := List[gfx3d.Instance]()
+        for k in 0..ITEMS
+            across := (k % 20).to_float() - 9.5
+            up := (k / 20 % 5).to_float()
+            deep := (k / 100).to_float()
+            items.push(look.item(
+                wall,
+                gfx3d.v3(across * 4.0, up * 4.0 - 8.0, 0.0 - deep * 4.0),
+                seed: k,
+                age: 0.6,
+            ))
+        mut scene := gfx3d.scene(
+            gfx3d.camera(
+                gfx3d.v3(3.0, 0.0, 9.0),
+                gfx3d.v3(0.0, 0.0, 0.0),
+                60.0,
+                w.to_float() / h.to_float(),
+            ),
+            items,
+            0x203040,
+        )
+        scene.light = gfx3d.Light(
+            dir: gfx3d.v3(-0.5, -0.7, -0.5).unit(),
+            ambient: 0.35,
+            diffuse: 0.7,
+            shadows: true,
+        )
+        scene.wetness = if way % 2 == 1 then 0.8 else 0.0
+        from := time.mono_ns()
+        _ := r.render(scene, w, h)?
+        first.push((time.mono_ns() - from).to_float() / 1000000.0)
+        if way == 0
+            print("materialcost: {r.backend()}, {w}x{h}, {ITEMS} walls")
+        scenes.push(scene)
+        renderers.push(r)
+    mut cards := [List[float]() for _ in scenes]
+    mut hosts := [List[float]() for _ in scenes]
+    for _ in 0..rounds
+        for way in 0..scenes.len()
+            for f in 0..TURN
+                _ := renderers[way].render(scenes[way], w, h)?
+                if f >= SETTLE
+                    if t := renderers[way].timings()
+                        cards[way].push(t.gpu_ms else 0.0)
+                        hosts[way].push(t.cpu_ms)
+    for way in 0..scenes.len()
+        print("materialcost, {names[way / 2]}{if way % 2 == 1 then ", in rain" else ""}: GPU {middle(cards[way]):.3} ms, processor {middle(hosts[way]):.3} ms, first frame {first[way]:.0} ms")

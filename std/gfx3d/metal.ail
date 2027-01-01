@@ -6,6 +6,7 @@
 
 use std.env
 use std.gfx3d
+use std.gfx3d.material
 use std.image
 use std.io
 use std.mem
@@ -149,6 +150,8 @@ SHADERS := """
     constant bool dyed = dyes_worn != 0;
     // Whether it has a flat mirror's picture (gfx3d.EXTRA_PANE).
     constant bool paned = (fx_more & 2) != 0;
+    // Materials (std.gfx3d.163).
+    constant bool settles = (fx_more & 4) != 0;
     // Whether it reads what keeps the rain off (gfx3d.EXTRA_COVER).
     constant bool covers = (fx_set & 16384) != 0;
     static float3 rgb_of(float packed) \{
@@ -1044,6 +1047,14 @@ SHADERS := """
         return mix(near, far, copy);
     }
     /*SHADE*/
+    // `material.settle` (std.gfx3d.163): `held` is the height, the roughness,
+    // the metal and how wet it is, `more` the pixels a metre covers, the item's
+    // seed, its age and how high it stands. The body is the compiler's.
+    struct Made \{
+        float v[10];
+    };
+    static Made settle(float2 uv, float3 at, float3 n, float4 held, float4 more, constant float* row);
+    /*SETTLE*/
     fragment float4 mesh_f(V in [[stage_in]], bool front [[front_facing]],
                            constant Frame& f [[buffer(0)]],
                            depth2d<float> map [[texture(0)]],
@@ -1053,6 +1064,7 @@ SHADERS := """
                            constant float4* probed [[buffer(3)]],
                            constant float* lawn [[buffer(4)]],
                            device const uint* land [[buffer(5)]],
+                           constant float* rows [[buffer(6), function_constant(settles)]],
                            texture2d<float> bumps [[texture(2)]],
                            texture2d<float> rough [[texture(3)]],
                            texture2d<float> glows [[texture(4)]],
@@ -1183,11 +1195,11 @@ SHADERS := """
         if ((cut > 0.0 || veil > 0) && !front && in.mat.y >= -2.25) n = -n;
         float lies = n.y;
         float3 flat_n = n;
-        float3 bump = (carved ? bumps.sample(smooth_bumps, in.uv, gradient2d(tx, ty))
-                              : bumps.sample(smooth_bumps, in.uv)).rgb;
+        float4 bumped = carved ? bumps.sample(smooth_bumps, in.uv, gradient2d(tx, ty))
+                               : bumps.sample(smooth_bumps, in.uv);
         if (carved && crest.z > 0.0)
-            bump += (bumps.sample(smooth_bumps, crest.xy, gradient2d(tx, ty)).rgb - bump) * crest.z;
-        bump = bump * 2.0 - 1.0;
+            bumped += (bumps.sample(smooth_bumps, crest.xy, gradient2d(tx, ty)) - bumped) * crest.z;
+        float3 bump = bumped.rgb * 2.0 - 1.0;
         // No blue at all is a map in BC5 (std.gfx3d.110).
         if (bump.z <= -0.999) bump.z = sqrt(max(1.0 - dot(bump.xy, bump.xy), 0.0));
         float4 rough_held = carved ? rough.sample(smooth_rough, in.uv, gradient2d(tx, ty))
@@ -1266,6 +1278,24 @@ SHADERS := """
         // what bends has pipelines without this.
         if ((fx_set & 4194304) != 0 && veil == 0 && !leaf) under_grass = lawn_kept(in.world, lawn, land);
         float leafy = leaf ? 1.0 : under_grass.share;
+        // An item in a material (std.gfx3d.163, gfx3d.Instance.made_code): its
+        // row of the table, whose first number stands in for mat.x.
+        bool made = settles && in.mat.x < 0.0;
+        int made_row = 0;
+        float made_seed = 0.0;
+        float made_age = 0.0;
+        Made look;
+        if (made) \{
+            float code = max(-1.0 - in.mat.x, 0.0);
+            float steps = floor(code / 1048576.0);
+            code -= steps * 1048576.0;
+            made_seed = floor(code / 1024.0);
+            made_row = int(code - made_seed * 1024.0) * 48;
+            made_age = steps / 15.0;
+            in.mat.x = rows[made_row];
+            // Without the finishes' code nothing takes them off.
+            if ((fx_set & 131072) == 0) in.mat.x -= 16.0 * floor(in.mat.x / 16.0);
+        }
         // How much of the wetness the item takes (gfx3d.rain_taken).
         float soak = 0.0;
         float snow = 0.0;
@@ -1325,7 +1355,7 @@ SHADERS := """
             || ((fx_set & 537002496) == 537002496 && in.mat.x >= 16.0)
             || ((fx_set & 1073741824) != 0 && f.shaft[2].w > 0.0 && lies > 0.35);
         if ((fx_set & 16896) == 16896 && veil == 0 && f.rain[2].w > 0.0
-            && soaks > 0.0 && (n.y > 0.0 || pooled)) \{
+            && soaks > 0.0 && (n.y > 0.0 || pooled || made)) \{
             float rx = in.world.x * f.rain[0].x + f.rain[0].z;
             float rz = in.world.z * f.rain[0].y + f.rain[0].w;
             if (rx >= f.rain[1].x + 6.0 && rx <= f.rain[1].z - 5.0
@@ -1360,6 +1390,23 @@ SHADERS := """
             }
         }
         open *= soaks;
+        if (made) \{
+            // What its material makes of the place.
+            float worn_rough = (in.mat.y < -2.25 ? -2.5 : -1.0) - in.mat.y;
+            float worn_metal = in.mat.x - 16.0 * floor(in.mat.x / 16.0);
+            if ((maps & 2) != 0) \{
+                worn_rough *= roughness;
+                worn_metal = saturate(worn_metal * rough_held.b);
+            }
+            float stands_at = floor(in.color.w);
+            if (stands_at < 0.0) stands_at += 65536.0;
+            float away = f.eye.w > 0.0 ? max(length(f.eye.xyz - in.world), 0.1) : 0.1;
+            look = settle(in.uv, in.world, flat_n,
+                          float4((maps & 1) != 0 ? bumped.a : 1.0, worn_rough, worn_metal,
+                                 (fx_set & 512) != 0 ? f.sky.y * open : 0.0),
+                          float4(f.lots.y / away, made_seed, made_age, stands_at / 32.0 - 1024.0), rows + made_row);
+            soak = (fx_set & 512) != 0 ? look.v[8] : 0.0;
+        }
         // Lying snow (std.gfx3d.130, gfx3d.snow_share): shaft[2].w is
         // Scene.snow_cover. Where it lies it wins over water, soak and shine.
         if ((fx_set & 1073741824) != 0 && veil == 0 && f.shaft[2].w > 0.0) \{
@@ -1383,6 +1430,7 @@ SHADERS := """
             under_grass.own += (1.0 - under_grass.own) * snow;
             under_grass.laid *= 1.0 - snow;
         }
+        if (made) open *= look.v[9];
         // With puddles, water stands only in them.
         if ((fx_set & 2560) == 2560 && veil == 0 && f.extra.y > 0.0) pool = 0.0;
         if ((fx_set & 2560) == 2560 && veil == 0 && !leaf && lies > 0.95 && open > 0.0 && leafy < 1.0) \{
@@ -1762,6 +1810,10 @@ SHADERS := """
             shine *= 1.0 - roughness;
             gloss = 1.0 + (gloss - 1.0) * (1.0 - roughness);
         }
+        if (made) \{
+            metal = look.v[7];
+            coarse = look.v[6];
+        }
         shine *= 1.0 - foam;
         metal *= 1.0 - foam;
         // Snow is matte (std.gfx3d.130).
@@ -2029,6 +2081,8 @@ SHADERS := """
         }
         float3 base = in.color.rgb * sampled.rgb;
         if ((fx_set & 131072) == 0 || in.tint.x <= 8.0) base *= in.tint;
+        if (made)
+            base = base * float3(look.v[0], look.v[1], look.v[2]) + float3(look.v[3], look.v[4], look.v[5]);
         base = mix(base, float3(0.85), foam);
         if (!hole) \{ /*PAINT*/ }
         base = mix(base, float3(0.80, 0.83, 0.88), snow);
@@ -4441,9 +4495,13 @@ struct Coming
 FX_FULL := gfx3d.EXTRA_ALL
 FX_TOLD := FX_FULL - gfx3d.EXTRA_CUTOUTS
 
-## The effects only an item with a finish of its own shows (std.gfx3d.117,
-## `gfx3d.Scene.finished`): what wears none draws by the set without them.
-FX_WORN := gfx3d.EXTRA_FINISH + gfx3d.EXTRA_STRAND + gfx3d.EXTRA_FINE + gfx3d.EXTRA_BEADS
+## The effects only an item with a finish or a material shows (std.gfx3d.117,
+## `gfx3d.Scene.worn`): what wears none draws by the set without them.
+FX_WORN := gfx3d.EXTRA_FINISH
+    + gfx3d.EXTRA_STRAND
+    + gfx3d.EXTRA_FINE
+    + gfx3d.EXTRA_BEADS
+    + gfx3d.EXTRA_MADE
 
 ## Added to a place in a `LitSet`: that place in the set without `FX_WORN`.
 BARE := 0x100000
@@ -4876,6 +4934,9 @@ pub struct Metal
     lawn_blades int = 0
     ## A depth texture of one texel, for what may read a cover in a frame without.
     lawn_blank int = 0
+    ## The materials' table (std.gfx3d.163), made with the first of them.
+    made_rows int = 0
+    made_bytes List[u8] = []
     ## Buffers of one word each, 0 and 1, for `Metal.width_of`.
     wide_word int = 0
     narrow_word int = 0
@@ -5188,7 +5249,22 @@ fn error_text(err int) str
 pub fn library_source() str
     to := SHADERS.find("/*SHADED*/") else 0
     assert(to > 0)
-    SHADERS.slice(0, to)
+    SHADERS.slice(0, to).replace("/*SETTLE*/", settle_source())
+
+## The body of the shaders' `settle`, from `material.settle_code`.
+fn settle_source() str
+    mut inputs := ["uv.x", "uv.y", "at.x", "at.y", "at.z", "n.x", "n.y", "n.z"]
+    inputs.extend(["held.x", "held.y", "held.z", "held.w", "more.x", "more.y", "more.z", "more.w"])
+    for k in 0..material.ROW_FLOATS
+        inputs.push("row[{k}]")
+    code := material.settle_code()
+    mut lines := operations(code, inputs)
+    lines.push("Made out;")
+    for k in 0..material.SETTLED_FLOATS
+        lines.push("out.v[{k}] = v{code[1 + code[0] * 4 + k]};")
+    lines.push("return out;")
+    head := "static Made settle(float2 uv, float3 at, float3 n, float4 held, float4 more, constant float* row)"
+    "{head} \{ {lines.join(" ")} }"
 
 ## The same part with a mesh shader that throws no pixel away, for the solid
 ## items with no cut-off (std.gfx3d.25): one that may do so makes a GPU shade a
@@ -7442,6 +7518,32 @@ fn Metal.hold_records(mut self, records List[u8]) ! MetalError
         return
     copy_bytes(msg0(self.instances, "contents"), records)
 
+## The bytes of the materials' table (std.gfx3d.163).
+ROWS_BYTES := gfx3d.MADE_MOST * material.ROW_FLOATS * 4
+
+## Writes the numbers of material `n` to the GPU's table (std.gfx3d.163). With
+## `anew` frames under way may read it: they keep the table they have.
+pub fn Metal.set_material(mut self, n int, row List[float], anew bool = false) ! MetalError
+    mut packed := List[u8]()
+    packed.push_f32s_le([v.to_f32() for v in row])
+    at := n * packed.len()
+    while self.made_bytes.len() < at + packed.len()
+        self.made_bytes.push(0)
+    for k in 0..packed.len()
+        self.made_bytes[at + k] = packed[k]
+    if self.made_rows != 0 and not anew
+        copy_bytes(msg0(self.made_rows, "contents") + at, packed)
+        return
+    # MTLResourceStorageModeShared is 0.
+    made := msg2(self.device, "newBufferWithLength:options:", ROWS_BYTES, 0)
+    if made == 0
+        return MetalError(why: "std.gfx3d.163: cannot make the materials' buffer")
+    copy_bytes(msg0(made, "contents"), self.made_bytes)
+    if self.made_rows != 0
+        # A frame under way holds on to what it reads.
+        msg0(self.made_rows, "release")
+    self.made_rows = made
+
 ## Keeps the shader with `code` (std.gfx3d.41). `prepare` or the next frame
 ## compiles all that were added since, at once.
 pub fn Metal.add_shader(mut self, code List[int])
@@ -7741,7 +7843,7 @@ fn Metal.scene_ready(mut self, mut wanted List[(int, int)], scene gfx3d.Scene) !
             # A solid item of a scene with cut-outs may fade later.
             if lawned and slot == 0 and not slots.contains(FADE_SLOT)
                 slots.push(FADE_SLOT)
-        if scene.finished(scene.items[k]) and not worn.contains(slot)
+        if scene.worn(scene.items[k]) and not worn.contains(slot)
             worn.push(slot)
         edge := fringe_slot(scene.items[k].is_posed())
         if scene.fringe_of(k) > 0.0 and not slots.contains(edge)
@@ -7810,6 +7912,13 @@ fn shader_body(code List[int]) str
         "knobs.w",
         "more.x",
     ]
+    mut lines := operations(code, inputs)
+    at := 1 + code[0] * 4
+    lines.push("return float3(v{code[at]}, v{code[at + 1]}, v{code[at + 2]});")
+    lines.join(" ")
+
+## A statement for each operation of `code`, which takes `inputs`: `v0` and on.
+fn operations(code List[int], inputs List[str]) List[str]
     calls := {
         7: "min",
         8: "max",
@@ -7866,9 +7975,7 @@ fn shader_body(code List[int]) str
             name := calls[op]
             "{name}(v{a})"
         lines.push("{kind} v{n} = {value};")
-    at := 1 + code[0] * 4
-    lines.push("return float3(v{code[at]}, v{code[at + 1]}, v{code[at + 2]});")
-    lines.join(" ")
+    lines
 
 ## Makes the shadow map's pipelines for bent meshes when first needed.
 fn Metal.bent_ready(mut self) ! MetalError
@@ -8936,6 +9043,11 @@ fn Metal.start_main(self, enc int, scene gfx3d.Scene)
             msg3(enc, "setFragmentBuffer:offset:atIndex:", self.land, 0, 5)
         else
             msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), values.len() * 4, 5)
+        # The materials' table (std.gfx3d.163), which only an item in one reads.
+        if self.made_rows != 0
+            msg3(enc, "setFragmentBuffer:offset:atIndex:", self.made_rows, 0, 6)
+        else
+            msg3(enc, "setFragmentBytes:length:atIndex:", address(lamp_block), values.len() * 4, 6)
         pool_give(self.spare, lawn_block, under.len() * 4)
         pool_give(self.spare, lamp_block, values.len() * 4)
 
@@ -9766,7 +9878,7 @@ fn Metal.run(
             plan.main[q].bends,
             self.paint_libs.len(),
             lawned,
-        ) + (if scene.finished(scene.items[plan.main[q].item]) then 0 else BARE)
+        ) + (if scene.worn(scene.items[plan.main[q].item]) then 0 else BARE)
         if not kinds.contains(slot)
             kinds.push(slot)
     if scene.fringes()
@@ -10031,7 +10143,7 @@ fn Metal.run(
                     run.bends,
                     self.paint_libs.len(),
                     lawned,
-                ) + (if scene.finished(scene.items[run.item]) then 0 else BARE),
+                ) + (if scene.worn(scene.items[run.item]) then 0 else BARE),
             )
             # A veil shows both sides (std.gfx3d.68): cull none is 0.
             veiled := scene.items[run.item].veil != none

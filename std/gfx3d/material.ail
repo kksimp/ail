@@ -1,0 +1,470 @@
+## Materials of `std.gfx3d` (spec std.gfx3d.163, ADR 1939; ADR 1940): what a
+## surface is made of, said once and worn by many items. A material holds the
+## pictures, roughness, metal, relief and finish that belong together, and how
+## it differs from place to place: brick by brick, in large patches, at the
+## foot of a wall, where it is old.
+##
+##     wall := renderer.add_material(material.Material(texture: bricks, rough: 0.9, light: 0.15))
+##     scene.items.push(wall.item(house, gfx3d.v3(0.0, 0.0, 0.0), seed: 7, age: 0.6))
+##
+## The rule that settles a pixel is one AIL function, `settle`. The CPU
+## rasteriser calls it, and the GPUs run code that the compiler makes from it.
+use std.gfx3d
+
+## The pieces a picture is laid of, as bricks, boards or tiles: where one ends
+## and the next begins. The picture is `across` by `down` of them, whole
+## numbers, and repeats; 0 is a surface of one piece.
+pub struct Cells
+    pub across float = 0.0
+    pub down float = 0.0
+    ## How far each row is moved along, in pieces: 0.5 for bricks laid half over
+    ## half. Row `n` of the picture, from 0 at its top, is moved by the part of
+    ## `n * slide` after the point.
+    pub slide float = 0.0
+    ## Under 1, a piece is two: one this much of its width and one of the rest,
+    ## as a brick's long side and its end.
+    pub cut float = 1.0
+    ## How wide the joint between two of them is, as a part of a piece's width
+    ## and of its height. What differs by piece leaves the joints alone.
+    pub joint_across float = 0.0
+    pub joint_down float = 0.0
+    ## On what closes on itself, as a pillar or a ball: how many pictures go
+    ## around it, so that the piece on the seam is one. 0 elsewhere.
+    pub around float = 0.0
+    ## The shorter side of a piece in metres. Where that is under 2 pixels on
+    ## the screen the pieces look alike, from 6 each has its own look.
+    pub size float = 0.1
+
+## What a surface is made of. `Renderer.add_material` gives it back with its
+## `number`, and `item` and `dress` put it on items. Every number that is not
+## set leaves the surface as its pictures have it.
+pub struct Material
+    ## Its place among the renderer's materials, -1 before `add_material`.
+    pub number int = -1
+    ## The handles of its pictures, as the fields of `gfx3d.Instance` with the
+    ## same names.
+    pub texture int? = none
+    pub normals int? = none
+    pub roughness int? = none
+    pub emissive int? = none
+    pub fine int? = none
+    pub finish int? = none
+    pub finish_over int? = none
+    pub metal float = 0.0
+    pub rough float = 0.5
+    pub relief float = 0.0
+    pub relief_shade bool = false
+    pub relief_far float = 15.0
+    ## Variation by place (std.gfx3d.164). Each piece of `cells` is up to
+    ## `light` lighter or darker than the picture and up to `uneven` rougher or
+    ## smoother, and the share `odd` of them is tinted `odd_color`, 0xRRGGBB,
+    ## as burnt bricks are.
+    pub cells Cells? = none
+    pub light float = 0.0
+    pub uneven float = 0.0
+    pub odd float = 0.0
+    pub odd_color int = 0xffffff
+    ## How much lighter or darker one item is than another, by their seeds.
+    pub drift float = 0.0
+    ## How much lighter or darker the surface is in patches about `patch_size`
+    ## metres wide, which no repeating picture can show.
+    pub patch float = 0.0
+    pub patch_size float = 1.5
+    ## For items that move: the patches go with the pictures and not with the
+    ## place in the world, and `patch_size` is in pictures.
+    pub moves bool = false
+    ## What age does, each from 0, nothing, to 1, by the item's `age`.
+    ##
+    ## `grime` lies where the heights of `normals` are low, and in patches.
+    pub grime float = 0.0
+    pub grime_color int = 0x3a342c
+    ## `foot` is the damp, moss or splashed dirt from the item's `at` up to
+    ## about `foot_tall` metres.
+    pub foot float = 0.0
+    pub foot_color int = 0x4a4a30
+    pub foot_tall float = 0.5
+    ## `wear` takes the surface off where the heights are high, and shows what
+    ## is under it: its color, its metal and its roughness.
+    pub wear float = 0.0
+    pub bare_color int = 0x9a9a98
+    pub bare_metal float = 0.0
+    pub bare_rough float = 0.5
+    ## Rain: how much of it the surface drinks, as `gfx3d.Finish.soak`, which a
+    ## material's own finish does not add to (std.gfx3d.163), how much
+    ## darker it then is beyond that, 0 to 1, and how much less of it stays on
+    ## what stands out than in the joints.
+    pub soak float = 0.0
+    pub darkens float = 0.0
+    pub drains float = 0.0
+
+## The most materials a renderer holds, and the steps of `Instance.seed` and
+## `Instance.age`.
+pub MOST := gfx3d.MADE_MOST
+
+## Whether the material does more than name pictures and numbers that an item
+## could hold itself.
+pub fn Material.varies(self) bool
+    self.light != 0.0
+        or self.uneven != 0.0
+        or self.odd > 0.0
+        or self.drift != 0.0
+        or self.patch != 0.0
+        or self.grime > 0.0
+        or self.foot > 0.0
+        or self.wear > 0.0
+        or self.soak > 0.0
+        or self.darkens > 0.0
+        or self.drains > 0.0
+
+## Puts the material on `item`: its pictures, its numbers and how it varies take
+## the place of the item's own. The item's color, seed and age stay.
+pub fn Material.dress(self, mut item gfx3d.Instance)
+    item.texture = self.texture
+    item.normals = self.normals
+    item.roughness = self.roughness
+    item.emissive = self.emissive
+    item.fine = self.fine
+    item.finish = self.finish
+    item.finish_over = self.finish_over
+    item.metal = self.metal
+    item.rough = self.rough
+    item.relief = self.relief
+    item.relief_shade = self.relief_shade
+    item.relief_far = self.relief_far
+    item.made_of = if self.number >= 0 and self.varies() then self.number else none
+
+## An item of the mesh `mesh` at `at` in the material. `color` tints it, `seed`
+## tells it from others in the same material, 0 to 1023, and `age` is how old
+## it is, 0 new to 1.
+pub fn Material.item(
+    self,
+    mesh int,
+    at gfx3d.Vec3,
+    color int = 0xffffff,
+    seed int = 0,
+    age float = 0.0,
+    turn float = 0.0,
+) gfx3d.Instance
+    mut item := gfx3d.Instance(mesh: mesh, at: at, color: color, turn: turn, seed: seed, age: age)
+    self.dress(mut item)
+    item
+
+## A material's numbers as `settle` takes them, in the order of `Row.floats`.
+pub struct Row
+    ## `gfx3d.finish_code` of its metal and finishes.
+    pub code float
+    pub across float
+    pub down float
+    pub slide float
+    pub cut float
+    pub joint_across float
+    pub joint_down float
+    ## The pieces around what closes on itself, 0 for what does not.
+    pub around float
+    pub size float
+    pub light float
+    pub uneven float
+    pub odd float
+    pub odd_r float
+    pub odd_g float
+    pub odd_b float
+    pub drift float
+    pub patch float
+    pub per_patch float
+    ## 1 with `Material.moves`.
+    pub moves float
+    pub grime float
+    pub grime_r float
+    pub grime_g float
+    pub grime_b float
+    pub foot float
+    pub foot_r float
+    pub foot_g float
+    pub foot_b float
+    pub foot_tall float
+    pub wear float
+    pub bare_r float
+    pub bare_g float
+    pub bare_b float
+    pub bare_metal float
+    pub bare_rough float
+    pub soak float
+    pub darkens float
+    pub drains float
+
+## The floats of a material in a GPU's table: a `Row`, then zeros.
+pub ROW_FLOATS := 48
+
+## The numbers of a `Row`, in the order of its fields: the compiler numbers them
+## so for the GPUs (`gfx3d.gpu_code`).
+pub fn Row.floats(self) List[float]
+    mut out := [
+        self.code,
+        self.across,
+        self.down,
+        self.slide,
+        self.cut,
+        self.joint_across,
+        self.joint_down,
+        self.around,
+        self.size,
+        self.light,
+        self.uneven,
+        self.odd,
+        self.odd_r,
+        self.odd_g,
+        self.odd_b,
+        self.drift,
+        self.patch,
+        self.per_patch,
+        self.moves,
+        self.grime,
+        self.grime_r,
+        self.grime_g,
+        self.grime_b,
+        self.foot,
+        self.foot_r,
+        self.foot_g,
+        self.foot_b,
+        self.foot_tall,
+        self.wear,
+        self.bare_r,
+        self.bare_g,
+        self.bare_b,
+        self.bare_metal,
+        self.bare_rough,
+        self.soak,
+        self.darkens,
+        self.drains,
+    ]
+    while out.len() < ROW_FLOATS
+        out.push(0.0)
+    out
+
+fn part(color int, shift int) float
+    ((color >> shift) & 255).to_float() / 255.0
+
+## A finish as a scene can hold it.
+fn held(finish int?) int?
+    n := finish else return none
+    if n < 0 or n >= gfx3d.MAX_FINISHES then none else n
+
+fn whole(v float) float
+    v.max(0.0).min(1.0)
+
+## The material as the renderers read it, each number held to what it may be.
+pub fn Material.row(self) Row
+    cells := self.cells else Cells()
+    laid := cells.across >= 1.0 and cells.down >= 1.0
+    Row(
+        code: gfx3d.finish_code(whole(self.metal), held(self.finish), held(self.finish_over)),
+        across: if laid then cells.across.floor() else 0.0,
+        down: if laid then cells.down.floor() else 0.0,
+        slide: cells.slide.max(0.0),
+        cut: if cells.cut > 0.0 then cells.cut.min(1.0) else 1.0,
+        joint_across: whole(cells.joint_across),
+        joint_down: whole(cells.joint_down),
+        around: if laid then (cells.around.max(0.0) * cells.across.floor()).floor() else 0.0,
+        size: cells.size.max(1.0e-4),
+        light: if laid then whole(self.light) else 0.0,
+        uneven: if laid then whole(self.uneven) else 0.0,
+        odd: if laid then whole(self.odd) else 0.0,
+        odd_r: part(self.odd_color, 16),
+        odd_g: part(self.odd_color, 8),
+        odd_b: part(self.odd_color, 0),
+        drift: whole(self.drift),
+        patch: whole(self.patch),
+        per_patch: 1.0 / self.patch_size.max(1.0e-3),
+        moves: if self.moves then 1.0 else 0.0,
+        grime: whole(self.grime),
+        grime_r: part(self.grime_color, 16),
+        grime_g: part(self.grime_color, 8),
+        grime_b: part(self.grime_color, 0),
+        foot: whole(self.foot),
+        foot_r: part(self.foot_color, 16),
+        foot_g: part(self.foot_color, 8),
+        foot_b: part(self.foot_color, 0),
+        foot_tall: self.foot_tall.max(1.0e-3),
+        wear: whole(self.wear),
+        bare_r: part(self.bare_color, 16),
+        bare_g: part(self.bare_color, 8),
+        bare_b: part(self.bare_color, 0),
+        bare_metal: whole(self.bare_metal),
+        bare_rough: whole(self.bare_rough),
+        soak: whole(self.soak),
+        darkens: whole(self.darkens),
+        drains: whole(self.drains),
+    )
+
+## A pixel of an item in a material, before it is lit.
+pub struct Place
+    ## Where it is on the pictures, in the world, and which way the mesh faces
+    ## there.
+    pub u float
+    pub v float
+    pub x float
+    pub y float
+    pub z float
+    pub nx float
+    pub ny float
+    pub nz float
+    ## The height in the alpha of the item's `normals`, 1 without.
+    pub high float
+    ## Its roughness and metal by the item's numbers and picture.
+    pub rough float
+    pub metal float
+    ## How wet the rain has made it, and how many pixels a metre covers.
+    pub wet float
+    pub pixels float
+    ## The item's seed, its age from 0 to 1, and how high its `at` is.
+    pub seed float
+    pub age float
+    pub base float
+    pub row Row
+
+## What a material makes of a pixel: its color is the picture's times `mul`
+## plus `add`, then its roughness, metal, how much of the rain it drinks and
+## how much of the rain stays there.
+pub struct Settled
+    pub mul_r float
+    pub mul_g float
+    pub mul_b float
+    pub add_r float
+    pub add_g float
+    pub add_b float
+    pub rough float
+    pub metal float
+    pub soak float
+    pub stays float
+
+fn frac(v float) float
+    v - v.floor()
+
+fn unit(v float) float
+    v.max(0.0).min(1.0)
+
+fn between(a float, b float, k float) float
+    a + (b - a) * k
+
+## 0 under `low`, 1 over `high` and smooth between.
+fn rise(low float, high float, v float) float
+    t := unit((v - low) / (high - low))
+    t * t * (3.0 - 2.0 * t)
+
+## The rest of the whole number `v` by 169. The half keeps a GPU's rounding
+## from taking a multiple for the number under it.
+fn rest(v float) float
+    v - ((v + 0.5) / 169.0).floor() * 169.0
+
+## The whole numbers under 169 in another order. Every step is exact in 32
+## bits, so the CPU and every GPU agree (the permutation polynomial of Gustavson
+## and McEwan's noise).
+fn mixed(v float) float
+    r := rest(v)
+    rest((26.0 * r + 1.0) * r)
+
+## A whole number under 169 that `x`, `y` and `seed` always give, with no order
+## to be seen.
+fn lot_of(x float, y float, seed float) float
+    mixed(mixed(mixed(mixed(rest(x)) + rest(y)) + rest(seed)) + (seed / 169.0).floor())
+
+fn chance(lot float) float
+    (lot + 0.5) / 169.0
+
+## Soft random patches, 0 to 1 and a half on average, one a unit.
+fn clouded(x float, y float, seed float) float
+    ix := x.floor()
+    iy := y.floor()
+    tx := frac(x)
+    ty := frac(y)
+    sx := tx * tx * (3.0 - 2.0 * tx)
+    sy := ty * ty * (3.0 - 2.0 * ty)
+    top := between(chance(lot_of(ix, iy, seed)), chance(lot_of(ix + 1.0, iy, seed)), sx)
+    low := between(chance(lot_of(ix, iy + 1.0, seed)), chance(lot_of(ix + 1.0, iy + 1.0, seed)), sx)
+    between(top, low, sy)
+
+## The look of a pixel whose material is `p.row` (std.gfx3d.163, .164). It is
+## the one place where a material's look is decided: every renderer runs it.
+pub fn settle(p Place) Settled
+    k := p.row
+    # Which piece the pixel is on, and whether on the piece or its joint.
+    rows := k.down.max(1.0)
+    along := p.v * rows
+    row := along.floor()
+    in_picture := row - (row / rows).floor() * rows
+    moved := in_picture * k.slide
+    slid := p.u * k.across + moved - (moved + 1.0e-4).floor()
+    pair := slid.floor()
+    share := slid - pair
+    second := share >= k.cut
+    wide := if second then (1.0 - k.cut).max(1.0e-4) else k.cut
+    into := if second then share - k.cut else share
+    turns := if k.around > 0.5 then ((pair + 0.5) / k.around.max(1.0)).floor() * k.around else 0.0
+    column := (pair - turns) * 2.0 + (if second then 1.0 else 0.0)
+    off_side := into.min(wide - into)
+    off_row := (along - row).min(1.0 - along + row)
+    on := rise(
+        k.joint_across * 0.35,
+        k.joint_across * 0.65 + 1.0e-4,
+        off_side,
+    ) * rise(k.joint_down * 0.35, k.joint_down * 0.65 + 1.0e-4, off_row)
+    # Pieces too small to see take the mean of them all.
+    near := rise(2.0, 6.0, p.pixels * k.size)
+    lot := lot_of(column, row, p.seed)
+    second_lot := mixed(lot + rest(column))
+    third_lot := mixed(second_lot + rest(row))
+    lighter := 1.0 + k.light * (chance(lot) * 2.0 - 1.0) * on * near
+    tinted := between(k.odd, if chance(second_lot) < k.odd then on else 0.0, near)
+    # What the whole item, and patches of it, differ by.
+    own := 1.0 + k.drift * (chance(lot_of(p.seed, 7.0, 3.0)) * 2.0 - 1.0)
+    # By the two of the world's ways the surface runs along most. The numbers
+    # are no angle a wall is built at, where pixels would take turns.
+    level := p.ny.abs() > 0.7
+    aside := p.nx.abs() > p.nz.abs() * 1.037
+    across := if k.moves > 0.5 then p.u else if level or not aside then p.x else p.z
+    down := if k.moves > 0.5 then p.v else if level then p.z else p.y
+    stain := clouded(across * k.per_patch, down * k.per_patch, p.seed)
+    shade := lighter * own * (1.0 + k.patch * (stain * 2.0 - 1.0))
+    # Darker when wet, then what lies on it, then what has come off.
+    stays := 1.0 - k.drains * p.high
+    dark := shade * (1.0 - k.darkens * unit(p.wet * stays))
+    mr := dark * between(1.0, k.odd_r, tinted)
+    mg := dark * between(1.0, k.odd_g, tinted)
+    mb := dark * between(1.0, k.odd_b, tinted)
+    low := 1.0 - p.high
+    dirt := unit(p.age * k.grime * (0.35 + 1.3 * low) * rise(0.15, 0.75, stain + low * 0.5))
+    above := p.y - p.base
+    reach := k.foot_tall * (0.5 + stain)
+    damp := unit(p.age * k.foot * (1.0 - rise(0.0, 1.0, above / reach)) * (0.6 + 0.8 * low))
+    off := unit(
+        p.age * k.wear * rise(0.45, 0.95, p.high) * rise(
+            0.4,
+            0.7,
+            stain * 0.6 + chance(third_lot) * 0.4,
+        ) * 1.5,
+    )
+    kept := (1.0 - dirt) * (1.0 - damp) * (1.0 - off)
+    dirty := dirt * (1.0 - damp) * (1.0 - off)
+    mossy := damp * (1.0 - off)
+    uneven := p.rough + k.uneven * (chance(third_lot) * 2.0 - 1.0) * on * near
+    Settled(
+        mul_r: mr * kept,
+        mul_g: mg * kept,
+        mul_b: mb * kept,
+        add_r: k.grime_r * dirty + k.foot_r * mossy + k.bare_r * off,
+        add_g: k.grime_g * dirty + k.foot_g * mossy + k.bare_g * off,
+        add_b: k.grime_b * dirty + k.foot_b * mossy + k.bare_b * off,
+        rough: unit(between(between(uneven, 0.95, unit(dirt + damp)), k.bare_rough, off)),
+        metal: unit(between(p.metal * (1.0 - unit(dirt + damp)), k.bare_metal, off)),
+        soak: k.soak * (1.0 - off),
+        stays: stays,
+    )
+
+## What the GPUs run of `settle`, for `spirv` and `metal`: the compiler's list
+## of its operations, whose inputs are the numbers of a `Place` in order.
+pub fn settle_code() List[int]
+    gfx3d.gpu_code(settle)
+
+## The numbers of a `Place` before its `row`, and of a `Settled`.
+pub PLACE_FLOATS := 16
+pub SETTLED_FLOATS := 10
