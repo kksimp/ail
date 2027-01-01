@@ -9,6 +9,10 @@
 #include <random>
 #include <thread>
 #include <vector>
+#ifdef SHIM_FIBERS
+#include <functional>
+#include <ucontext.h>
+#endif
 typedef unsigned int uint;
 typedef unsigned short ushort;
 typedef _Float16 half;
@@ -37,6 +41,7 @@ typedef V4<uint> uint4;
 typedef V4<ushort> ushort4;
 typedef V2<half> half2;
 typedef V2<uint> uint2;
+typedef V2<int> int2;
 typedef V2<ushort> ushort2;
 typedef float2 packed_float2;
 typedef ushort2 packed_ushort2;
@@ -55,10 +60,30 @@ using std::fabs;
 using std::fma;
 using std::max;
 using std::min;
-namespace mem_flags { enum { mem_none, mem_threadgroup }; }
+namespace mem_flags { enum { mem_none = 0, mem_threadgroup = 1, mem_device = 2 }; }
 
-static std::barrier<> *tgbar;
-static std::barrier<> *sgbar[8];
+// With SHIM_FIBERS the threads of a threadgroup are fibers of one thread, which switch at a barrier: many times faster than
+// 128 system threads for kernels with many barriers.
+#ifdef SHIM_FIBERS
+static void fiber_yield();
+struct Barrier {
+    int n, count = 0, turn = 0;
+    explicit Barrier(int k) : n(k) {}
+    void arrive_and_wait() {
+        int t = turn;
+        if (++count == n) {
+            count = 0;
+            turn++;
+        } else {
+            while (turn == t) fiber_yield();
+        }
+    }
+};
+#else
+typedef std::barrier<> Barrier;
+#endif
+static Barrier *tgbar;
+static Barrier *sgbar[8];
 static float xa[4][64], xb[4][64];
 thread_local int my_sg, my_lane;
 static void threadgroup_barrier(int) { tgbar->arrive_and_wait(); }
@@ -72,6 +97,7 @@ static float lanes[8][32];
     sgbar[my_sg]->arrive_and_wait();
     return s;
 }
+[[maybe_unused]] static int simd_sum(int v) { return int(simd_sum(float(v))); } // below 2^24
 [[maybe_unused]] static float dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 static int coord_m() { int l = my_lane, q = l / 4; return (q & 4) + (l / 2) % 4; }
 static int coord_n() { int l = my_lane, q = l / 4; return (q & 2) * 2 + (l % 2) * 2; }
@@ -156,13 +182,55 @@ template <class T> [[maybe_unused]] static void coop_store(const Coop<T> &m, T *
         for (int j = 0; j < 16; j++) d.e[i][j] += float(h.e[i][j]);
 }
 
+#ifdef SHIM_FIBERS
+static ucontext_t fiber_main, fiber_ctx[256];
+static int fiber_at;
+static std::function<void(int)> *fiber_job;
+static bool fiber_done[256];
+static void fiber_yield() {
+    int me = fiber_at, sg = my_sg, lane = my_lane;
+    swapcontext(&fiber_ctx[me], &fiber_main);
+    my_sg = sg;
+    my_lane = lane;
+}
+static void fiber_start(int tid) {
+    my_sg = tid / 32;
+    my_lane = tid % 32;
+    (*fiber_job)(tid);
+    fiber_done[tid] = true;
+}
+#endif
+
 // Runs `groups` threadgroups of `nt` threads (256 at most) of `f(tg, tid, sg, lane)`.
 template <class F> [[maybe_unused]] static void run_groups(int groups, F f, int nt = 128) {
     for (int tg = 0; tg < groups; tg++) {
-        std::barrier<> tb(nt), s0(32), s1(32), s2(32), s3(32), s4(32), s5(32), s6(32), s7(32);
+        Barrier tb(nt), s0(32), s1(32), s2(32), s3(32), s4(32), s5(32), s6(32), s7(32);
         tgbar = &tb;
-        std::barrier<> *all[8] = {&s0, &s1, &s2, &s3, &s4, &s5, &s6, &s7};
+        Barrier *all[8] = {&s0, &s1, &s2, &s3, &s4, &s5, &s6, &s7};
         for (int s = 0; s < 8; s++) sgbar[s] = all[s];
+#ifdef SHIM_FIBERS
+        static std::vector<char> stacks(256 * 65536);
+        std::function<void(int)> job = [&](int tid) { f(uint(tg), uint(tid), uint(tid / 32), uint(tid % 32)); };
+        fiber_job = &job;
+        for (int tid = 0; tid < nt; tid++) {
+            fiber_done[tid] = false;
+            getcontext(&fiber_ctx[tid]);
+            fiber_ctx[tid].uc_stack.ss_sp = &stacks[size_t(tid) * 65536];
+            fiber_ctx[tid].uc_stack.ss_size = 65536;
+            fiber_ctx[tid].uc_link = &fiber_main;
+            makecontext(&fiber_ctx[tid], (void (*)())fiber_start, 1, tid);
+        }
+        for (bool left = true; left;) {
+            left = false;
+            for (int tid = 0; tid < nt; tid++) {
+                if (fiber_done[tid]) continue;
+                left = true;
+                fiber_at = tid;
+                swapcontext(&fiber_main, &fiber_ctx[tid]);
+            }
+        }
+        continue;
+#endif
         std::vector<std::thread> th;
         for (int tid = 0; tid < nt; tid++)
             th.emplace_back([&, tid] {

@@ -56,6 +56,9 @@ fn main() !
     # The CUDA translation takes every operation of it, also where there is no card (std.gpu.58).
     for cc in [75, 86]
         _ := ptx.from_spirv_for(k.words, cc)?
+    # A vector's bits as one of another length: two 16-bit numbers as four bytes and back.
+    b := (msl.compile("#include <metal_stdlib>\nusing namespace metal;\nkernel void b(device const packed_ushort2 *x [[buffer(0)]], device int *o [[buffer(1)]], uint i [[thread_position_in_grid]]) \{ char4 c = as_type<char4>(ushort2(x[i])); ushort2 u = as_type<ushort2>(c); o[i] = c.x + c.w + u.y; }")?).kernel("b")?
+    _ := ptx.from_spirv_for(b.words, 86)?
     print("cut to their type: {has_constant(k.words, 255)}, and not as written: {has_constant(k.words, 511)}")
     want := [
         [255, 4464, 65408, 1, -1, -480, 254, 254, 246, 0, -5, -6, -3, 3, -2, -3],

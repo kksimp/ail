@@ -653,8 +653,8 @@ whose last run with the same kernels and thread counts, chunk by chunk, took und
 submission of its own costs about 60 us a chunk; a first run is always split. `Device.run_chunks_with(chunks, opts)` is the same with an encoding of `opts` (bit flags, 0 that of `run_chunks`):
 `gpu.ENC_SPIN` waits for the last chunk by reading its status in a loop, the earlier ones as before; `gpu.ENC_CONCURRENT` (Metal)
 puts a barrier between the jobs of a chunk in place of the serial order, but none before a job with `Job.beside`, which may then
-run beside the job before it: the program marks only a job that reads nothing that one writes and writes nothing that one reads or
-writes (without `ENC_CONCURRENT`, and on the other devices, `beside` has no effect); `gpu.ENC_NO_BARRIER` and
+run beside the job before it and the ones that one may run beside: the program marks only a job that reads nothing they write and
+writes nothing they read or write (without `ENC_CONCURRENT`, and on the other devices, `beside` has no effect); `gpu.ENC_NO_BARRIER` and
 `gpu.ENC_UNRETAINED` are for measuring only (`ENC_NO_BARRIER` leaves the numbers undefined). `Buffer.from(at)` is the buffer from
 byte `at` (a multiple of 256) on, for a job to bind.
 `Decoder.step` (std.gpu.46) runs a token as one chunk for the first layer, then one for every nine (the last also has the head
@@ -1067,7 +1067,11 @@ of the feed-forward's output before each is added to the residual) and `swa`. Th
 All default to none. `Decoder.plain()` is whether a model has none of them and `nh * hd` is `dim`. A model that is not runs in the float modes
 with K-quant matrices only: `Decoder.step` then runs its own plan (the products with `f32` inputs, the q and k norms before
 RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the options' scores, the post norms, GeGLU),
-and `Prefiller.run` the same options over a batch with the generic attention (no tree pass, no `STEP_AHEAD`). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
+and `Prefiller.run` the same options over a batch (no tree pass). `STEP_AHEAD` works on Metal for a model whose layers all have the plain attention below and one table of rotations. On Metal the attention is the plain model's, `attn_fmx` for a batch
+and `attn_two_h` or its split form for a step, where the options leave it plain scores: at most a scale of its own (`att_scale`),
+no cap and no window; else it is the generic one (`AIL_GPU_OPT_ATTN=0` keeps that for a step). Metal also joins small steps: the scaled add before a norm
+and the RMSNorm (`add_norm_tok_f32`, the squares summed in its own order), and a batch's RoPE and cache write (`rope_kv_tok_f32`, the
+bits of std.gpu.30 and std.gpu.31); `AIL_GPU_OPT_JOIN=0` keeps them apart. `Prefiller.read_logits()` is the last token's logits after a run without `all`.
 The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR 1677)*
 
 `TokenLayer.moe` (one `TokenMoe`, or none) makes the feed-forward a mixture of experts: the router's product, then for each
@@ -1078,15 +1082,25 @@ their sum, then times `scale`), their gated products (`act` 0 SiLU, 1 GELU in it
 one part each in any format of std.gpu.53, a fused gate and up by `stride`, `goff` and `uoff`. The layer's `gu` and `down` are
 then the shared expert's, times the sigmoid of `sh_gate`'s product with the input where given, or `no_mat(dev)`; their width
 may differ from `TokenCfg.ffn`, the widest. `raw`: the router reads the layer's input. The kernels (`kquant.open_experts`,
-tools/gpu/msl/experts.h) are one thread a number with no SIMD-group operations, for a step and for a batch.
-tests/cases/std_gpu_token_moe.ail checks four such models as std_gpu_token_ln.ail does. *(ADR 1677)*
+tools/gpu/msl/experts.h) are one thread a number with no SIMD-group operations, for a step and for a batch. On Metal
+`ExpertShape`'s products use SIMD groups instead (ADR 1912): a step's picked experts in the lanes of std.gpu.53
+(`tools/gpu/msl/expertss.h`), the parts of the gate's and the up product's row, or of all the picks' rows of the down product, one
+list for the 32 lanes, so none waits while a short row is made; and a batch's tokens grouped by expert. A step's RMSNorm before the experts, an f32 router's product and the picks are one job (`experts_route`; `AIL_GPU_MOE_ROUTE=0` keeps three). In a batch `experts_pick_g` picks for each token, `experts_count` and
+`experts_tiles` sort the tokens' picks by expert and cut each expert's list into tiles of 64 and of 16 tokens, and `gemm_mx` with `MX_MOE` runs one
+threadgroup a tile and output block, as many as the picks could ever need, one without picks ending at once: a weight is read once for a
+tile, not once for each token. Gate and up are made together with the activation between them; `experts_sum` adds each token's outputs in pick order. The
+tiles follow the mean picks an expert has in the batch (`Experts.tile`): from 32 an expert's picks fill tiles of 64 and what is left
+goes in tiles of 16 (more than 48 left take a 64), below it all tiles are of 16, and below 1 the kernels of a step serve the batch.
+`AIL_GPU_MOE_TILE` sets them ("64 16", one number for one size, 0 turns the grouping off). The picks and their weights are the same numbers either way; the sums are in another order, within std.gpu.53's bound.
+tools/gpu/test_experts.sh runs the grouping and every format's tiles as C++ against a double-precision product.
+tests/cases/std_gpu_token_moe.ail checks four such models as std_gpu_token_ln.ail does. *(ADR 1677, ADR 1912)*
 
 **std.gpu.63** — *(experimental)* Residual scale and missing pre-norms. `TokenCfg.res_scale` (default 1) multiplies the
 attention's and the feed-forward's outputs, after their post norms, before each is added to the residual;
 `TokenLayer.pre1` and `pre2` (default true) say whether the RMSNorm `ln1` comes before the attention and `ln2` before the
 feed-forward: where false that product reads the residual itself and the norm's buffer is not read (models that norm only
 after). A model with any of them is not `plain()` and runs as std.gpu.62's do, in `Decoder.step` and `Prefiller.run`; the
-scaled add is one job (`add_scale_f32`). tests/cases/std_gpu_token_res.ail checks the steps' logits against a
+scaled add is one job (`add_scale_f32`), or on Metal in a step part of the product before it, as is the experts' sum of std.gpu.62 (ADR 1912). tests/cases/std_gpu_token_res.ail checks the steps' logits against a
 double-precision reference and the batch's tokens against the steps'. *(ADR 1677)*
 
 **std.gpu.64** — *(experimental)* LayerNorm, parallel blocks and plain feed-forwards. With `TokenCfg.norm_ln` the norms

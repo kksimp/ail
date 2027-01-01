@@ -87,7 +87,7 @@ The first run takes a few minutes: it downloads a small seed compiler, checks it
 
 **Status:** Stage 2, native self-hosting. The Rust bootstrap is deleted
 ([ADR 0904](docs/decisions/0904-rust-bootstrap-deleted.md)); `ail` builds itself.
-See [docs/status.md](docs/status.md). Current release: v0.3.1
+See [docs/status.md](docs/status.md). Current release: v0.3.0
 ([changelog](CHANGELOG.md)).
 
 AIL is pre-1.0: the language and std still change, and spec

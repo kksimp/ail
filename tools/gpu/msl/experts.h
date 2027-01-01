@@ -1,4 +1,4 @@
-// A mixture-of-experts feed-forward (std.gpu.62), after gemmb.h in one library (its `gb_w_FMT` dequantise 32 weights). The
+// A mixture-of-experts feed-forward (std.gpu.62), after gemmb.h and exact.h in one library (its `gb_w_FMT` dequantise 32 weights). The
 // expert matrices are stacked: expert `e`'s rows follow expert `e - 1`'s, as GGUF's `ffn_*_exps` have them.
 
 // Each token's picked experts from the router's logits `lg` (`n` a token) into `ids` and their weights `wt` (`used` a token,
@@ -55,19 +55,6 @@ kernel void experts_pick(
     for (int s = 0; s < used; s++) w[s] = w[s] * k;
 }
 
-// The activation of an expert's gate `g` and up `u`: `act` 0 SiLU, 1 GELU in its tanh form, 4 ReLU, 5 the SiLU of 1.702 g with
-// g at most 7, times u between -7 and 7 plus 1.
-static inline float ex_act(int act, float g, float u) {
-    if (act == 1) return 0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g))) * u;
-    if (act == 4) return (g > 0.0f ? g : 0.0f) * u;
-    if (act == 5) {
-        float x = g > 7.0f ? 7.0f : g;
-        float y = u > 7.0f ? 7.0f : u < -7.0f ? -7.0f : u;
-        return x / (1.0f + exp(-1.702f * x)) * (y + 1.0f);
-    }
-    return g / (1.0f + exp(-g)) * u;
-}
-
 // `y = z + g * y` for each token's row of `n` numbers: the experts' sum `z` plus the shared expert's output `y`, `g` the sigmoid
 // of `gate`'s product with the token's input `x` where `has_gate`, else 1. One threadgroup of 64 a token.
 kernel void experts_shared(
@@ -99,7 +86,8 @@ kernel void experts_shared(
 // `experts_gu_FMT`: number `r` of the activation of token `t`'s expert in slot `s`, `out[(t * used + s) * ffn + r]`, from rows
 // `ids * stride + goff + r` of `wg` and `ids * stride + uoff + r` of `wu` by the token's input. One thread a number.
 // `experts_down_FMT`: `out[t * dim + r]`, row `r` of each picked expert's down by its activations, times the experts' weights,
-// summed over the slots in order. One thread a number. With `has_b` a product has its matrix's bias.
+// summed over the slots in order. One thread a number. With `has_b` a product has its matrix's bias. std/gpu/kquant.ail puts an
+// `EXPERTS(FMT)` after this file for each format of the matrices it opens.
 #define EXPERTS(FMT)                                                                                                    \
 kernel void experts_gu_##FMT(                                                                                           \
     device const uchar *wg [[buffer(0)]],                                                                               \
@@ -172,18 +160,3 @@ kernel void experts_down_##FMT(                                                 
     }                                                                                                                   \
     out[i] = y;                                                                                                         \
 }
-
-EXPERTS(f32)
-EXPERTS(f16)
-EXPERTS(bf16)
-EXPERTS(q8_0)
-EXPERTS(q4_0)
-EXPERTS(q4_1)
-EXPERTS(q5_0)
-EXPERTS(q5_1)
-EXPERTS(mxfp4)
-EXPERTS(q6_k)
-EXPERTS(q5_k)
-EXPERTS(q4_k)
-EXPERTS(q3_k)
-EXPERTS(q2_k)
