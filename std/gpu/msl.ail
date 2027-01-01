@@ -4665,7 +4665,8 @@ fn Lw.coop_fill(mut self, t int, args List[int]) Val
 
 ## `coop_load(m, src, stride, col_major)` and `coop_store(m, dst, stride, col_major)`: element (r, c) of the matrix at
 ## `src[r * stride + c]`, or with `col_major` at `src[c * stride + r]`, through a `threadgroup` pointer into an array of the
-## matrix's component type; `col_major` a constant.
+## matrix's component type; `col_major` a constant. The array's elements may also be vectors of it or of 32-bit numbers, whose
+## bytes are the matrix's elements one after the other: then `src[r * stride]` starts row r.
 fn Lw.coop_move(mut self, load bool, args List[int]) Val
     self.simd = true
     self.grouped = true
@@ -4688,15 +4689,25 @@ fn Lw.coop_move(mut self, load bool, args List[int]) Val
     if load
         li := self.lvalue(args[0])
         mt := self.lvs[li].ty
-        if not self.is_coop(mt) or self.tys[mt].el != l.ty
+        if not self.is_coop(mt) or not self.coop_cell(self.tys[mt].el, l.ty)
             return self.fail("a cooperative matrix load into a value that is not a matrix of the pointer's element type")
         self.store(li, Val(id: self.r(4457, mt, [l.id, layout, stride]), ty: mt))
     else
         m := self.expr(args[0])
-        if not self.is_coop(m.ty) or self.tys[m.ty].el != l.ty
+        if not self.is_coop(m.ty) or not self.coop_cell(self.tys[m.ty].el, l.ty)
             return self.fail("a cooperative matrix store of a value that is not a matrix of the pointer's element type")
         self.emit(4458, [l.id, m.id, layout, stride])
     Val(id: 0, ty: self.t_void())
+
+## Whether a matrix of `el` may be read from and written to an array of `t`.
+fn Lw.coop_cell(self, el int, t int) bool
+    if t == el
+        return true
+    x := self.tys[t]
+    x.k == TY_VEC
+        and x.sp == 0
+        and x.n != 3
+        and (x.el == el or self.size_of(x.el) == 4 and not self.is_bool(t))
 
 ## std.gpu.72: `coop_add(d, h)`: `d = d + float(h)` of every element, `d` a `float` accumulator and `h` a half one.
 fn Lw.coop_add(mut self, args List[int]) Val

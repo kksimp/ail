@@ -1417,7 +1417,8 @@ tests/cases/std_gpu_gemmk.ail checks the K-quant product, exact in every form (k
 On Vulkan and CUDA the subset also has 16 x 16 cooperative matrices at subgroup scope
 (`SPV_KHR_cooperative_matrix`): `coop_half16x16_a`, `coop_half16x16_b` and `coop_float16x16_acc`, `coop_float16x16_acc(v)`,
 `coop_load(m, p, stride, col_major)` and `coop_store(m, p, stride, col_major)` through a pointer into a `threadgroup` array of
-the matrix's component type (`col_major` a constant), and `coop_multiply_accumulate(d, a, b, c)`; a kernel with them is
+the matrix's component type, or of vectors of it or of 32-bit numbers, whose bytes are then the elements one after the other
+and whose vectors the stride counts (`col_major` a constant), and `coop_multiply_accumulate(d, a, b, c)`; a kernel with them is
 `Kernel.coop`, never written for Metal, and runs only where `dev.coop_matrix()` is true: a CUDA device of compute
 capability 7.5 or more (`AIL_GPU_CUDA_COOP=0` turns it off), or a Vulkan device listing
 `VK_KHR_cooperative_matrix` with its `cooperativeMatrix` feature, half numbers and subgroups of 32, where `open` enabled

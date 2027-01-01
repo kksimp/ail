@@ -2108,8 +2108,12 @@ fn Tx.coop_move(mut self, at int, load bool)
         self.fail("cooperative matrix layout {cm}")
         return
     sid := self.arg(at, if load then 4 else 3)
-    ks := self.konst(sid)
     es := self.size(mt.elem)
+    # the stride counts the array's elements, which may be vectors
+    wide := self.size(p.ty) / es
+    mut ks := self.konst(sid)
+    if s := ks
+        ks = s * wide
     regs := if load then self.def(self.arg(at, 1), mty) else self.val(self.arg(at, 1))
     self.sm = self.sm.max(75)
     self.lane_regs()
@@ -2137,6 +2141,10 @@ fn Tx.coop_move(mut self, at int, load bool)
         if rw(sr) != 32
             self.fail("a cooperative matrix stride that is not 32-bit")
             return
+        if wide > 1
+            s1 := self.tmp("r")
+            self.emit("mul.lo.u32 {s1}, {sr}, {wide};")
+            sr = s1
     even := (ks else 1) % 2 == 0
     pair := along and p.al >= 2 * es and even
     for q in 0..4
