@@ -282,7 +282,12 @@ fn Lower.hoist_touching_args(
     p := full_path(recv)?
     if p.len() < 2 or in_slice(recv)
         return none
-    cell := self.in_cell(recv) and self.changes_recv(recv, name)
+    # Named arguments run in the order of the parameters (expr.call.3).
+    if args.any(|a| a.label != none)
+        ordered := self.label_ordered_method(self.own_key(recv, name)?, args)?
+        return self.hoist_touching_args(recv, name, ordered)
+    changes := self.changes_recv(recv, name)
+    cell := self.in_cell(recv) and (changes or self.own_method(recv, name) != none)
     # A function literal given as it is runs only once the method has its receiver.
     mut moves := false
     for a in args
@@ -299,6 +304,8 @@ fn Lower.hoist_touching_args(
                 a.value = self.hoist_value(a.value)?
             elif self.stays_put(a.value, args, k, false)
                 a.value = self.hoist_place(a.value)?
+            elif cell and not changes and self.stays_named(a.value, args, k)
+                a.value = self.hoist_apart(a.value)?
             elif self.stays_put(a.value, args, k, true) and self.passed_alone(a.value, p, args)
                 a.value = self.hoist_apart(a.value)?
             else
@@ -320,6 +327,28 @@ fn Lower.stays_put(self, e ast.Expr, args List[ast.Arg], k int, reads bool) bool
         if self.moves_place(x, p, cell) and not (reads and not cell and self.only_reads(x, p))
             return false
     true
+
+## Whether argument `k`, the place `e`, is changed by no later argument that names it; one may still do so through a `ref`.
+fn Lower.stays_named(self, e ast.Expr, args List[ast.Arg], k int) bool
+    p := full_path(e) else return false
+    if not is_place(e) or in_slice(e)
+        return false
+    for j in k + 1..args.len()
+        if self.moves_place(args[j].value, p, false)
+            return false
+    true
+
+## The name of the method `recv.name(...)` of the program's own struct or enum, generic or not.
+fn Lower.own_key(self, recv ast.Expr, name str) str?
+    t := self.recv_ty(recv)?
+    "{struct_name(t) else enum_name(t)?}.{name}"
+
+## The declaration of that method.
+fn Lower.own_method(self, recv ast.Expr, name str) ast.FnDecl?
+    key := self.own_key(recv, name)?
+    if f := self.fn_decl.get(key)
+        return f
+    self.generic_fn_of(key)?.decl
 
 ## Whether every call in `e` that may reach the place `target` is a read-only method of the program's own
 ## struct or enum, given nothing `mut` that overlaps it.
@@ -373,8 +402,7 @@ fn Lower.changes_recv(self, recv ast.Expr, name str) bool
     t := self.recv_ty(recv) else Ty.Unknown
     if ELEM_MUTS.contains(name) or is_plain_value(t) and not only_reads_it(t, name)
         return true
-    s := struct_name(t) else return false
-    f := self.fn_decl.get("{s}.{name}") else return false
+    f := self.own_method(recv, name) else return false
     takes_mut_self(f)
 
 ## The type argument `k` of `recv.name(...)` is given to.

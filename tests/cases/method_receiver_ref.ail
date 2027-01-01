@@ -1,0 +1,112 @@
+## own.val.1: a method of the program's own type reaches `self` after its arguments, also when `self` lies in a `ref`
+## cell that an argument changes, and an argument read before keeps its value. A built-in method that only reads its
+## list reads it first.
+struct Box
+    xs List[int]
+    n int
+
+struct Bag[T]
+    xs List[T]
+
+fn Bag.put(mut self, x T) int
+    self.xs.push(x)
+    self.xs.len()
+
+fn Bag.size(self, k int) int
+    self.xs.len() + k
+
+struct Cell
+    box Box
+    bag Bag[int]
+    all List[Box]
+
+enum Mark
+    On(v int)
+    Off
+
+fn Mark.add(self, k int) int
+    match self
+        On(v) => v + k
+        Off => k
+
+struct Flag
+    mark Mark
+
+fn Box.total(self, k int) int
+    self.xs[0] + self.n + k
+
+fn Box.number(self, k int) int
+    self.n + k
+
+fn Box.with(self, ys List[int], k int) str
+    "{self.xs} {ys} {k}"
+
+fn Box.reset(mut self) int
+    self.xs[0] = 5
+    self.n = 7
+    0
+
+fn Box.grow(mut self, k int, step int = 1) int
+    self.xs.push(k)
+    self.n += step
+    self.xs.len()
+
+fn Box.turn(self, k int, c ref Cell) str
+    c.box.n += 1000
+    "{self.n} {k}"
+
+fn change(c ref Cell) int
+    c.box.xs[0] = 5
+    c.box.n = 7
+    c.all[0].xs[0] = 5
+    c.all[0].n = 7
+    0
+
+fn swap(c ref Cell) int
+    c.box = Box(xs: [7, 8, 9], n: 50)
+    c.bag = Bag(xs: [7, 8, 9])
+    2
+
+fn flip(f ref Flag) int
+    f.mark = On(50)
+    0
+
+fn cell() ref Cell
+    ref Cell(box: Box(xs: [1], n: 3), bag: Bag(xs: [1]), all: [Box(xs: [1], n: 3)])
+
+fn main()
+    mut b := Box(xs: [1], n: 3)
+    print("a local: {b.total(b.reset())}")
+    c := cell()
+    print("in a cell: {c.box.total(change(c))}")
+    d := cell()
+    print("a number of it: {d.box.number(change(d))}")
+    e := cell()
+    print("changed by its own method: {e.box.total(e.box.reset())}")
+    f := cell()
+    print("in a list in a cell: {f.all[0].total(change(f))}")
+    g := cell()
+    again := |k int| change(g) + k
+    print("through a literal: {g.box.total(again(0))}")
+    h := cell()
+    print("an argument read before: {h.box.with(h.box.xs, change(h))}")
+    i := cell()
+    print("the method changes the cell: {i.box.turn(change(i), i)}")
+    j := ref Flag(mark: On(3))
+    print("an enum: {j.mark.add(flip(j))}")
+    k := cell()
+    print("a built-in method: {k.box.xs.concat([change(k)])}")
+    l := cell()
+    print("a named argument: {l.box.total(k: change(l))}")
+    m := cell()
+    print("a method that changes it: {m.box.grow(swap(m))} {m.box}")
+    n := cell()
+    print("and a named argument: {n.box.grow(k: swap(n))} {n.box}")
+    o := cell()
+    print("the second one named: {o.box.grow(1, step: swap(o))} {o.box}")
+    p := cell()
+    print("a generic type: {p.bag.put(swap(p))} {p.bag.xs}")
+    q := cell()
+    print("and a named argument: {q.bag.put(x: swap(q))} {q.bag.xs}")
+    r := cell()
+    print("read only: {r.bag.size(swap(r))}")
