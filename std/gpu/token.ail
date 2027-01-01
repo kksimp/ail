@@ -730,9 +730,12 @@ pub STEP_DEC_FROM := 1024
 
 ## The flash-decoding attention of `STEP_DEC` for `c` (std.gpu.50), or none: on Metal, in the float modes, with `hd / 4` a power
 ## of two up to 64 and at most 16 query heads a KV head, unless `AIL_GPU_DEC_ATTN=0`. At most 32 parts a KV head (as many as the
-## scratch holds), at least 16 rows a row group before a further part is used, 2 SIMD groups a query head (fewer where the
-## threadgroup would pass 32 SIMD groups or 32 KiB), 4 rows loaded at a time; `AIL_GPU_DEC_SHAPE="NC NSG U MINR"` sets them,
-## for tuning; a fifth word `mat` takes the matrix form (`quant.attn_decm_pipelines`) where the heads allow it.
+## scratch holds). Where the heads allow it (`hd / 4` from 2 to 32, at most 8 query heads a KV head) the matrix form
+## (`quant.attn_decm_pipelines`), which loads each key once for all the query heads: 4 SIMD groups a threadgroup, 2 blocks of rows
+## at a time, at least 4 a part. An M2 wrote 70.9, 69.3 and 66.1 tokens a second with a 1.5B Q4_K_M at positions 1,100, 2,000 and
+## 4,000 with it, 67.7, 64.9 and 58.8 with the other form: at least 16 rows a row group before a further part is used, 2 SIMD groups
+## a query head (fewer where the threadgroup would pass 32 SIMD groups or 32 KiB), 4 rows loaded at a time.
+## `AIL_GPU_DEC_SHAPE="NC NSG U MINR"` sets that form and its numbers for tuning, with a fifth word `mat` the matrix form's.
 fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
     knob := env.get("AIL_GPU_DEC_ATTN") else ""
     from := if knob == "" then STEP_DEC_FROM else (knob.to_int() else STEP_DEC_FROM)
@@ -754,7 +757,13 @@ fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
         minr = sh[3].to_int() else minr
     nc = nc.min(dec_room(c)).min(64).max(1)
     nsg = nsg.max(1)
-    if sh.len() == 5 and sh[4] == "mat" and h4 >= 2 and h4 <= 32 and rep <= 8
+    mut mat := sh.len() == 5 and sh[4] == "mat"
+    if sh.len() < 4
+        mat = true
+        nsg = 4
+        u = 2
+        minr = 4
+    if mat and h4 >= 2 and h4 <= 32 and rep <= 8
         nsg = nsg.min(32).min(nc)
         nc = nc / nsg * nsg
         pm := quant.attn_decm_pipelines(
@@ -768,6 +777,10 @@ fn dec_attn(dev gpu.Device, c TokenCfg) List[DecAttn] ! gpu.GpuError
             c.planes < 0,
         )?
         return [DecAttn(part: pm[0], merge: pm[1], nc: nc, threads: nsg * 32, per: 32, from: from)]
+    if sh.len() < 4
+        nsg = 2
+        u = 4
+        minr = 16
     while nsg > 1 and (rep * nsg > 32 or quant.attn_dec_tg_bytes(c.hd, rep, nsg) > 32768)
         nsg -= 1
     ps := quant.attn_dec_pipelines(
@@ -2458,12 +2471,19 @@ fn Prefiller.kx_ok(self, fmt int, m QMat, ntok int) bool
     if (env.get("AIL_GPU_GEMM_KERNEL") else "") == "u4f"
         or (env.get("AIL_GPU_GEMM_KQ") else "") == "0"
         return false
-    m.cols % blk == 0 and m.cols % self.kx_shape(fmt, m, MX_TILE).bk == 0
+    m.cols % blk == 0 and m.cols % self.kx_shape(fmt, m, MX_TILE, ntok).bk == 0
 
-## The shape of the MLX-shaped product of a GGUF part with tiles of `bm` tokens: a knob's or the default (`mx_shape`), or 32 64
-## 32 where that has not 16 weights a thread.
-fn Prefiller.kx_shape(self, fmt int, m QMat, bm int) quant.GemmX
+## The shape of the MLX-shaped product of a GGUF part by a run of `n` tokens in tiles of `bm`: a knob's or the default (`mx_shape`),
+## or 32 64 32 where that has not 16 weights a thread. Q4_K and Q6_K by two whole tiles or more: 64 128 64 with 256 threads (a
+## 1.5B Q4_K_M on an M2 read 300, 800 and 2,350 tokens 4% faster than with 64 64 32, and 75, one whole tile, 5% slower).
+fn Prefiller.kx_shape(self, fmt int, m QMat, bm int, n int) quant.GemmX
     mut g := self.mx_shape(m, bm)
+    if bm == MX_TILE
+        and n >= 2 * MX_TILE
+        and (fmt == 4 or fmt == 6)
+        and m.cols % 64 == 0
+        and self.mx_free(m)
+        g = quant.GemmX(bm: bm, bn: 128, bk: 64, hmma: true, pf: false, nt: 256)
     if g.bn * g.bk != 16 * g.nt and g.bn * g.bk != 32 * g.nt
         g = quant.GemmX()
     g.fmt = fmt
@@ -2485,7 +2505,7 @@ fn Prefiller.kx_jobs(
 ) List[gpu.Job] ! gpu.GpuError
     mut jobs := List[gpu.Job]()
     for run in self.mx_runs(m, ntok)
-        g := self.kx_shape(k.fmt, m, run.bm)
+        g := self.kx_shape(k.fmt, m, run.bm, run.n)
         jobs.push(quant.gemm_x_job_k(
             self.mx_pipe(g)?,
             g,
@@ -2613,6 +2633,10 @@ fn Prefiller.mx_shape(self, m QMat, bm int) quant.GemmX
         return g
     quant.GemmX(bm: bm, hmma: true, pf: false, wm: if bm == 16 then 1 else 2)
 
+## Whether no knob sets the shape of the whole tiles of `m` (`mx_shape`).
+fn Prefiller.mx_free(self, m QMat) bool
+    self.mx_knob(m) == "" and (env.get("AIL_GPU_MX_LONG") else "") == ""
+
 ## The `gemm_mx` pipeline of `g`, made once (std.gpu.55).
 fn Prefiller.mx_pipe(mut self, g quant.GemmX) gpu.Pipeline ! gpu.GpuError
     key := "gemmx {g.name()}"
@@ -2654,7 +2678,15 @@ fn Prefiller.mx_warm_mat(mut self, m QMat, xh bool, glu bool, oh bool, res bool)
     for bm in [MX_TILE, 32, 16]
         for k in m.kparts
             if self.kx_ok(k.fmt, m, self.nmax)
-                _ := self.mx_pipe(mx_with(self.kx_shape(k.fmt, m, bm), xh, glu, oh, res))?
+                _ := self.mx_pipe(mx_with(self.kx_shape(k.fmt, m, bm, bm), xh, glu, oh, res))?
+                if bm == MX_TILE
+                    _ := self.mx_pipe(mx_with(
+                        self.kx_shape(k.fmt, m, bm, self.nmax),
+                        xh,
+                        glu,
+                        oh,
+                        res,
+                    ))?
         if m.kparts.is_empty() and self.mx_ok(m, self.nmax)
             _ := self.mx_pipe(mx_with(self.mx_shape(m, bm), xh, glu, oh, res))?
 
@@ -2736,7 +2768,7 @@ fn Prefiller.mx_epi(
     for run in self.mx_runs(m, ntok)
         if m.kparts.len() > 0
             k := m.kparts[0]
-            gk := mx_with(self.kx_shape(k.fmt, m, run.bm), xh, glu, oh, has_res)
+            gk := mx_with(self.kx_shape(k.fmt, m, run.bm, run.n), xh, glu, oh, has_res)
             up := if glu and m.kparts.len() == 1 then [
                 0,
                 rows * kquant.row_bytes(k.fmt, m.cols),
