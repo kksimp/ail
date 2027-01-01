@@ -16,6 +16,7 @@ v0.3.1 repairs faults of v0.3.0. No source has to change.
 - A window with a 3-D view that was resized quickly lost its picture: for a moment on macOS and Linux, and on Windows until the program made a new one. The old picture now stays until the next one is there ([ADR 1902](docs/decisions/1902-gfx3d-picture-stays-while-resized.md)).
 - On Windows a windowed app could fail to open when its first picture came before the window existed, seen on a busy machine ([#3698](https://github.com/kksimp/ail/pull/3698)).
 - The build cache (`~/.cache/ail/build`) kept 64 programs whatever their size, 2.6 GB on a machine that builds the compiler often. It now stays at about 1 GiB and clears what killed builds left ([ADR 1901](docs/decisions/1901-build-cache-size-limit.md)).
+- On a Mac, `ail check`, `ail test` and `ail api --diff` with `--budget` and no file stopped with "unbound variable" in place of their usage.
 - A network failure of kind `Other` names the system's error number, as in `can't connect to 10.0.0.1:80 (system error 101)`. On Windows two waits could report the wrong error.
 
 **Faster.** Prompts on an Apple GPU: 15-26% for GGUF Q4_K_M and 2-8% for MLX 4-bit weights, on an M2 with a 1.5B model.
@@ -24,6 +25,11 @@ v0.3.1 repairs faults of v0.3.0. No source has to change.
 <!-- highlights:end -->
 
 ### Changes
+
+- A resized 3-D view keeps its picture, and a windowed app on Windows starts when its first picture comes early (#3698)
+- Faster prompts on Metal: GGUF 15-26%, MLX 2-8% (#3695)
+- The starter template is licensed under 0BSD (#3703)
+- The build cache has a size limit, and a network failure of kind `Other` names the system's error number (#3704)
 
 ## v0.3.0 - 2026-12-31
 
