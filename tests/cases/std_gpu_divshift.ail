@@ -1,0 +1,94 @@
+## std.gpu.61: integer division and remainder by a constant power of two in a translated kernel. `std.gpu.ptx` makes them
+## shifts (`ptxas` would divide by reciprocal), rounding to zero for negative numbers; another divisor stays a division.
+## Checks the PTX text with no device, and the values where a translated device (CUDA or Vulkan) or Metal is there. Prints `gpu divshift ok`.
+
+use std.gpu
+use std.gpu.msl
+use std.gpu.ptx
+
+fn source() str
+    [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "kernel void ds(device const int *x [[buffer(0)]], device int *out [[buffer(1)]], uint i [[thread_position_in_grid]]) \{",
+        "    int v = x[i];",
+        "    uint u = uint(v);",
+        "    out[10 * i + 0] = v / 8;",
+        "    out[10 * i + 1] = v % 8;",
+        "    out[10 * i + 2] = v / 1;",
+        "    out[10 * i + 3] = v % 1;",
+        "    out[10 * i + 4] = int(u / 64u);",
+        "    out[10 * i + 5] = int(u % 64u);",
+        "    out[10 * i + 6] = v / 1073741824;",
+        "    out[10 * i + 7] = v % 1073741824;",
+        "    out[10 * i + 8] = int(long(v) / 4L);",
+        "    out[10 * i + 9] = int(long(v) % 4L);",
+        "}",
+        "kernel void other(device const int *x [[buffer(0)]], device int *out [[buffer(1)]], uint i [[thread_position_in_grid]]) \{",
+        "    out[i] = x[i] / 10 + x[i] % 10;",
+        "}",
+    ].join("\n")
+
+XS := [
+    0, 1, 7, 8, 9, 63, 64, 1000, 2147483647, -1, -7, -8, -9, -64, -1000, -2147483647, -2147483648,
+]
+
+## `a` divided by `b`, rounded to zero.
+fn quot(a int, b int) int
+    if a < 0 then -(-a / b) else a / b
+
+fn wrap(v int) int
+    u := v.bit_and(4294967295)
+    if u >= 2147483648 then u - 4294967296 else u
+
+fn text_of(name str) str ! msl.MslError
+    k := msl.compile(source())?.kernel(name)?
+    ptx.from_spirv_for(k.words, 86) else e
+        assert(false, "std.gpu.61: {name}: {e}")
+        ""
+
+fn main() ! gpu.GpuError
+    t := text_of("ds") else e
+        assert(false, "std.gpu.61: {e.why}")
+        return
+    assert(
+        not t.contains(" div.") and not t.contains(" rem."),
+        "std.gpu.61: a division by a power of two is left",
+    )
+    o := text_of("other") else e
+        assert(false, "std.gpu.61: {e.why}")
+        return
+    assert(
+        o.contains(" div.s32") and o.contains(" rem.s32"),
+        "std.gpu.61: the divisions by 10 are gone",
+    )
+    dev := gpu.open() else
+        print("gpu divshift ok")
+        return
+    x := dev.buffer(4 * XS.len())?
+    x.write_i32(XS)
+    out := dev.buffer(40 * XS.len())?
+    dev.run(dev.pipeline(source(), "ds")?, [x, out], [], XS.len())?
+    got := out.read_i32(10 * XS.len())
+    for i in 0..XS.len()
+        v := XS[i]
+        u := v.bit_and(4294967295)
+        q := [quot(v, 8), 0, v, 0, u / 64, u % 64, quot(v, 1073741824), 0, quot(v, 4), 0]
+        want := [
+            q[0],
+            v - 8 * q[0],
+            v,
+            0,
+            q[4],
+            q[5],
+            q[6],
+            v - 1073741824 * q[6],
+            q[8],
+            v - 4 * q[8],
+        ]
+        for k in 0..10
+            assert(
+                got[10 * i + k] == wrap(want[k]),
+                "std.gpu.61: {v}, result {k}: {got[10 * i + k]}, want {want[k]}",
+            )
+    print("gpu divshift ok")

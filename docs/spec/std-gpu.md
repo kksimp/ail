@@ -1403,6 +1403,13 @@ for A and the accumulator, lane `l` has rows `l / 4` and `+8`, columns `2 (l % 4
 rows and n for columns, swapped), loads a half matrix whose rows are 16-byte aligned with one `ldmatrix.x4` (`.trans` across
 the layout) and anything else element pairs at a time, and makes a product one `mma.sync` m16n8k16 a 8 columns from
 compute capability 8.0 (two m16n8k8 at 7.5), its half products summed in `float` in the tensor core's order.
+Where `dev.coop_half_sums()` is true (CUDA with `coop_matrix()`, and NVIDIA's Vulkan driver), a fourth type
+`coop_half16x16_acc` is an accumulator of halves (`mma.sync` with f16 sums, which the tensor cores make at twice the rate):
+each sum is rounded to half precision and is infinite beyond 65504, so a kernel sums a few steps in it and adds them to a
+`float` accumulator with `coop_add(d, h)` (`d += float(h)`). On CUDA sums, differences, products and `fma` of half vectors are
+`f16x2` instructions, two elements each with the same results, and an integer division or remainder by a constant power of
+two is made of shifts, rounding to zero (`ptxas` would divide by reciprocal). tests/cases/std_gpu_divshift.ail checks the
+shifts, tests/cases/std_gpu_gemmc.ail the half sums.
 *(ADR 1501, ADR 1494)*
 
 ```ail rules=std.gpu.61 norun

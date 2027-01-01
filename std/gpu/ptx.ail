@@ -478,6 +478,8 @@ fn hex(v int, digits int) str
 fn Tx.lit(self, ty int, v int) str
     t := self.types.get(ty) else Ty(kind: TK_OTHER)
     if t.kind == TK_FLOAT
+        if t.w == 16
+            return "0x{hex(v, 4)}"
         return if t.w == 64 then "0d{hex(v, 16)}" else "0f{hex(v, 8)}"
     if t.w == 64
         return "0x{hex(v, 16)}"
@@ -766,6 +768,9 @@ fn Tx.inst(mut self, at int, op int, n int)
         return
     if op == OP_EXT_INST
         d := self.def(id, ty)
+        if self.arg(at, 3) == 50 and d.len() > 1 and rw(d[0]) == 16
+            self.packed("fma.rn", d, [self.val(self.arg(at, 4 + m)) for m in 0..3])
+            return
         for k in 0..d.len()
             self.ext(at, k, d[k])
         return
@@ -1149,6 +1154,14 @@ fn Tx.arith(mut self, at int, op int, n int, ty int, id int)
             self.emit("fma.rn.{fty} {d[0]}, {a[k]}, {b[k]}, {d[0]};")
         return
     acs := if self.vty.contains(self.arg(at, 2)) then self.comps(self.vty[self.arg(at, 2)]) else dcs
+    if (op == 129 or op == 131 or op == 133) and d.len() > 1 and self.width(dcs[0]) == 16
+        self.packed(
+            if op == 129 then "add.rn" elif op == 131 then "sub.rn" else "mul.rn",
+            d,
+            [a, b],
+        )
+        return
+    divides := op == 134 or op == 135 or op == 137 or op == 138
     for k in 0..d.len()
         ak := a[k.min(a.len() - 1)]
         bk := b[k.min(b.len() - 1)]
@@ -1157,7 +1170,71 @@ fn Tx.arith(mut self, at int, op int, n int, ty int, id int)
         if (self.dw == 8 or self.aw == 8) and (op < 109 or op > 115) and op != 124
             self.fail("8-bit arithmetic (opcode {op}); only conversions of 8-bit values are translated")
             return
+        if divides and b.len() == 1
+            if v := self.konst(self.arg(at, 3))
+                if self.shifted(op, d[k], ak, v)
+                    continue
         self.scalar(at, op, k, d[k], ak, bk)
+
+## The integer division or remainder `op` of `a` by the constant `v`, a power of two, as shifts: false (and nothing emitted)
+## for any other divisor. `ptxas` leaves this to the compiler in front of it: it divides by reciprocal, some twenty
+## instructions, for a literal 8 too.
+fn Tx.shifted(mut self, op int, d str, a str, v int) bool
+    w := self.dw
+    if (w != 32 and w != 64) or v <= 0 or v.bit_and(v - 1) != 0 or (w == 32 and v >= 2147483648)
+        return false
+    mut k := 0
+    while 1.shl(k) < v
+        k += 1
+    low := "0x{hex(v - 1, w / 4)}"
+    if op == 134
+        self.emit("shr.u{w} {d}, {a}, {k};")
+        return true
+    if op == 137
+        self.emit("and.b{w} {d}, {a}, {low};")
+        return true
+    if k == 0
+        self.emit(if op == 135 then "mov.b{w} {d}, {a};" else "mov.b{w} {d}, 0;")
+        return true
+    # Signed: a negative dividend gets v - 1 more, so that the shift rounds to zero.
+    cls := if w == 64 then "rd" else "r"
+    t := self.tmp(cls)
+    self.emit("shr.s{w} {t}, {a}, {w - 1};")
+    self.emit("shr.u{w} {t}, {t}, {w - k};")
+    self.emit("add.s{w} {t}, {a}, {t};")
+    if op == 135
+        self.emit("shr.s{w} {d}, {t}, {k};")
+        return true
+    self.emit("and.b{w} {t}, {t}, 0x{hex((v - 1).bit_xor(-1), w / 4)};")
+    self.emit("sub.s{w} {d}, {a}, {t};")
+    true
+
+## The half-float operation `op` of the operands `xs` for every component of `d`, two at a time in one `f16x2` instruction
+## (the same results as one at a time: one rounding each, subnormal numbers kept). An odd last component goes alone.
+fn Tx.packed(mut self, op str, d List[str], xs List[List[str]])
+    mut k := 0
+    while k + 1 < d.len()
+        rs := [self.half_pair(x[k.min(x.len() - 1)], x[(k + 1).min(x.len() - 1)]) for x in xs]
+        r := self.tmp("r")
+        self.emit("{op}.f16x2 {r}, {rs.join(", ")};")
+        self.emit("mov.b32 \{{d[k]}, {d[k + 1]}}, {r};")
+        k += 2
+    if k < d.len()
+        rs := [x[k.min(x.len() - 1)] for x in xs]
+        self.emit("{op}.f16 {d[k]}, {rs.join(", ")};")
+
+## Two half registers or constants in one 32-bit register, `a` in the low half.
+fn Tx.half_pair(mut self, a str, b str) str
+    r := self.tmp("r")
+    self.emit("mov.b32 {r}, \{{self.half_reg(a)}, {self.half_reg(b)}};")
+    r
+
+fn Tx.half_reg(mut self, a str) str
+    if a.starts_with("%")
+        return a
+    h := self.tmp("rs")
+    self.emit("mov.b16 {h}, {a};")
+    h
 
 ## The PTX float type of width `w`.
 fn fname(w int) str
@@ -2015,13 +2092,33 @@ fn Tx.coop_mma(mut self, at int, ty int, id int)
     mut ok := av.len() == 8 and bv.len() == 8 and cv.len() == 8 and d.len() == 8
     for r in av.concat(bv)
         ok = ok and r.starts_with("%rs")
-    for r in cv.concat(d)
-        ok = ok and r.starts_with("%f") and not r.starts_with("%fd")
+    halves := cv.concat(d).all(|r| r.starts_with("%rs"))
+    if not halves
+        for r in cv.concat(d)
+            ok = ok and r.starts_with("%f") and not r.starts_with("%fd")
     if not ok
-        self.fail("a cooperative matrix product that is not of half matrices with `float` sums")
+        self.fail("a cooperative matrix product that is not of half matrices with `float` or half sums")
         return
     a := [self.half2([av[2 * q], av[2 * q + 1]]) for q in 0..4]
     b := [self.half2([bv[2 * q], bv[2 * q + 1]]) for q in 0..4]
+    if halves
+        # The fragments of half sums are those of the `float` ones, two elements a register.
+        c := [self.half2([cv[2 * q], cv[2 * q + 1]]) for q in 0..4]
+        for h in 0..2
+            r := [self.tmp("r"), self.tmp("r")]
+            dd := "\{{r[0]}, {r[1]}}"
+            cc := "\{{c[2 * h]}, {c[2 * h + 1]}}"
+            if self.cc >= 80
+                self.sm = self.sm.max(80)
+                aa := "\{{a[0]}, {a[1]}, {a[2]}, {a[3]}}"
+                self.emit("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {dd}, {aa}, \{{b[2 * h]}, {b[2 * h + 1]}}, {cc};")
+            else
+                self.sm = self.sm.max(75)
+                self.emit("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {dd}, \{{a[0]}, {a[1]}}, \{{b[2 * h]}}, {cc};")
+                self.emit("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {dd}, \{{a[2]}, {a[3]}}, \{{b[2 * h + 1]}}, {dd};")
+            for q in 0..2
+                self.emit("mov.b32 \{{d[4 * h + 2 * q]}, {d[4 * h + 2 * q + 1]}}, {r[q]};")
+        return
     for h in 0..2
         dd := "\{{d[4 * h]}, {d[4 * h + 1]}, {d[4 * h + 2]}, {d[4 * h + 3]}}"
         cc := "\{{cv[4 * h]}, {cv[4 * h + 1]}, {cv[4 * h + 2]}, {cv[4 * h + 3]}}"
