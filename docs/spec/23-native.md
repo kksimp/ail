@@ -1672,7 +1672,7 @@ literals (alone or with `|`), with no guard, at least five distinct literals
 and more than one byte length among them, may read the value's byte length
 first and compare it only with the literals of that length, in arm order. The
 arm that runs is that of expr.match.1-12. `AIL_OPT_OFF=matchtree` turns it
-off. *(ADR 0890)*
+off. *(ADR 1944)*
 
 ```ail rules=native.match.3
 fn keyword(s str) int

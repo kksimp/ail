@@ -1648,3 +1648,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1914](1914-gfx3d-lamp-sides.md) | A lamp's shadow squares draw only what reaches them, and Vulkan keeps those where nothing changed (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
 | [1915](1915-gfx3d-lamp-shadow-edges.md) | The edge of a lamp's shadow runs evenly: texels count by how much of them is covered (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
 | [1916](1916-cuda-half-sums-and-shifts.md) | Half sums for cooperative matrices (`coop_half16x16_acc`, `Device.coop_half_sums`), `f16x2` arithmetic, and shifts for constant divisors on CUDA (std.gpu.72) *(delegated)* | Accepted | 2027-01-01 |
+| [1944](1944-str-match-by-length.md) | A `match` over a `str` picks its arm by byte length first (native.match.3) *(delegated)* | Accepted | 2027-01-01 |
