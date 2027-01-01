@@ -22,7 +22,8 @@
 //   before a further part is used
 //   AD_OUTH 1: `attn_dec_merge` writes halves (half-precision activations), 0: `f32`
 //   AD_MAT 1: the parts by `attn_decm` in place of `attn_dec` (below): `AD_HD` a multiple of 8 up to 128, `AD_REP` at most 8;
-//   AD_NSG the SIMD groups of a threadgroup (each a part of its own), AD_U 1 or 2 (2: a block's values loaded with its keys)
+//   AD_NSG the SIMD groups of a threadgroup (each a part of its own), AD_U 1, 2 or 3 (2: a block's values loaded with its keys; 3: of two
+//   blocks a step)
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -114,51 +115,78 @@ kernel void attn_decm(
     int rs = nkv * AD_HD;
     device const half *kb = kc + kvh * AD_HD + fm;
     device const half *vb = vc + kvh * AD_HD + fn;
-    for (int t0 = 8 * c; t0 < n; t0 += 8 * ncu) {
-        simdgroup_half8x8 k[AD_HD / 8];
-        // the keys' fragments transposed: row a number of the head, column a position
-        device const half *k0 = kb + min(t0 + fn, n - 1) * rs;
-        device const half *k1 = kb + min(t0 + fn + 1, n - 1) * rs;
-        device const half *v0 = vb + min(t0 + fm, n - 1) * rs;
-        AD_UNROLL
-        for (int j = 0; j < AD_HD / 8; j++) reinterpret_cast<thread half2 &>(k[j].thread_elements()) = half2(k0[8 * j], k1[8 * j]);
-#if AD_U > 1
-        simdgroup_half8x8 v[AD_HD / 8];
-        AD_UNROLL
-        for (int j = 0; j < AD_HD / 8; j++) reinterpret_cast<thread half2 &>(v[j].thread_elements()) = half2(v0[8 * j], v0[8 * j + 1]);
+#if AD_U > 2
+    // two blocks a step: blocks `c` and `c + ncu` of every `2 * ncu`, one softmax step for both
+#define AD_B 2
+#else
+#define AD_B 1
 #endif
-        simdgroup_barrier(mem_flags::mem_none);
-        simdgroup_float8x8 sc = simdgroup_float8x8(0.0f);
+    for (int t0 = 8 * c; t0 < n; t0 += 8 * ncu * AD_B) {
+        simdgroup_half8x8 k[AD_B][AD_HD / 8];
+#if AD_U > 1
+        simdgroup_half8x8 v[AD_B][AD_HD / 8];
+#endif
         AD_UNROLL
-        for (int j = 0; j < AD_HD / 8; j++) simdgroup_multiply_accumulate(sc, q[j], k[j], sc);
-        float2 s = reinterpret_cast<thread float2 &>(sc.thread_elements());
-        if (t0 + fn >= n) s.x = -INFINITY;
-        if (t0 + fn + 1 >= n) s.y = -INFINITY;
-        float mn = max(m, max(s.x, s.y));
+        for (int b = 0; b < AD_B; b++) {
+            int tb = t0 + 8 * ncu * b;
+            // the keys' fragments transposed: row a number of the head, column a position
+            device const half *k0 = kb + min(tb + fn, n - 1) * rs;
+            device const half *k1 = kb + min(tb + fn + 1, n - 1) * rs;
+            AD_UNROLL
+            for (int j = 0; j < AD_HD / 8; j++) reinterpret_cast<thread half2 &>(k[b][j].thread_elements()) = half2(k0[8 * j], k1[8 * j]);
+#if AD_U > 1
+            device const half *v0 = vb + min(tb + fm, n - 1) * rs;
+            AD_UNROLL
+            for (int j = 0; j < AD_HD / 8; j++) reinterpret_cast<thread half2 &>(v[b][j].thread_elements()) = half2(v0[8 * j], v0[8 * j + 1]);
+#endif
+        }
+        simdgroup_barrier(mem_flags::mem_none);
+        float2 s[AD_B];
+        float mn = m;
+        AD_UNROLL
+        for (int b = 0; b < AD_B; b++) {
+            int tb = t0 + 8 * ncu * b;
+            simdgroup_float8x8 sc = simdgroup_float8x8(0.0f);
+            AD_UNROLL
+            for (int j = 0; j < AD_HD / 8; j++) simdgroup_multiply_accumulate(sc, q[j], k[b][j], sc);
+            s[b] = reinterpret_cast<thread float2 &>(sc.thread_elements());
+            if (tb + fn >= n) s[b].x = -INFINITY;
+            if (tb + fn + 1 >= n) s[b].y = -INFINITY;
+            mn = max(mn, max(s[b].x, s[b].y));
+        }
         mn = max(mn, simd_shuffle_xor(mn, ushort(1)));
         mn = max(mn, simd_shuffle_xor(mn, ushort(8)));
         float f = exp(m - mn);
-        float2 p = float2(exp(s.x - mn), exp(s.y - mn));
-        float ps = p.x + p.y;
+        float2 p[AD_B];
+        float ps = 0.0f;
+        AD_UNROLL
+        for (int b = 0; b < AD_B; b++) {
+            p[b] = float2(exp(s[b].x - mn), exp(s[b].y - mn));
+            ps += p[b].x + p[b].y;
+        }
         ps += simd_shuffle_xor(ps, ushort(1));
         ps += simd_shuffle_xor(ps, ushort(8));
         l = fma(l, f, ps);
         m = mn;
-        simdgroup_float8x8 pm;
-        reinterpret_cast<thread float2 &>(pm.thread_elements()) = p;
         AD_UNROLL
         for (int j = 0; j < AD_HD / 8; j++) {
             thread float2 &oj = reinterpret_cast<thread float2 &>(o[j].thread_elements());
             oj = oj * f;
         }
 #if AD_U <= 1
-        simdgroup_half8x8 v[AD_HD / 8];
+        simdgroup_half8x8 v[AD_B][AD_HD / 8];
+        device const half *v0 = vb + min(t0 + fm, n - 1) * rs;
         AD_UNROLL
-        for (int j = 0; j < AD_HD / 8; j++) reinterpret_cast<thread half2 &>(v[j].thread_elements()) = half2(v0[8 * j], v0[8 * j + 1]);
+        for (int j = 0; j < AD_HD / 8; j++) reinterpret_cast<thread half2 &>(v[0][j].thread_elements()) = half2(v0[8 * j], v0[8 * j + 1]);
 #endif
         simdgroup_barrier(mem_flags::mem_none);
         AD_UNROLL
-        for (int j = 0; j < AD_HD / 8; j++) simdgroup_multiply_accumulate(o[j], pm, v[j], o[j]);
+        for (int b = 0; b < AD_B; b++) {
+            simdgroup_float8x8 pm;
+            reinterpret_cast<thread float2 &>(pm.thread_elements()) = p[b];
+            AD_UNROLL
+            for (int j = 0; j < AD_HD / 8; j++) simdgroup_multiply_accumulate(o[j], pm, v[b][j], o[j]);
+        }
     }
     if (fm >= AD_REP) return;
     device float *pp = part + ulong((kvh * AD_REP + fm) * AD_NC + c) * ulong(AD_HD + 4);
