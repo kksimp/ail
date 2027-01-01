@@ -42,3 +42,17 @@ One layout for a checkout and an install keeps every command working with no new
 script because `curl` does not; a changed, cut or missing download installs nothing (`tools/release/test-install.sh`,
 `test-install.ps1`). The macOS binary is signed with a Developer ID and notarized for people who download in a browser.
 The same commit gives the same archive bytes on one host, except the signed macOS one, which carries Apple's timestamp.
+
+## The window host of std.app (2027-01-01)
+
+A first windowed app (`ail new --app demo`, `ail run demo`) failed on a fresh v0.3.1 install: the host was not built.
+
+- macOS: the archive carries the built `AIL App Host.app`, because building it needs Xcode's command line tools. It is
+  built, signed and notarized with the rest of the Mac archive, so the released Mac archive is made on a Mac.
+- Windows: `install.ps1` builds it, with the C# compiler that is part of Windows.
+- Linux: not in the archive. The run's error and `ail doctor` give the command with the installed folder in it; the
+  script installs gcc and the GTK 3 headers with `apt-get`.
+
+Rejected: a prebuilt Linux host (it would tie the archive to one glibc and needs an ARM64 GTK sysroot to cross-build; it
+can be added later) and a prebuilt Windows host in the zip (it needs a Windows machine for every release, and the
+installer gets the same result with the system's compiler).

@@ -60,6 +60,14 @@ try {
     Move-Item (Join-Path $new $name) $target
     Remove-Item -Recurse -Force $new
 
+    # The window host of std.app is built here with the C# compiler that is part of Windows, so a first app starts
+    # (ADR 1898). AIL works without it; `ail doctor` shows the command to build it later.
+    $hostBuild = Join-Path $target 'tools\app-host\windows\run.ps1'
+    $ErrorActionPreference = 'Continue'
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $hostBuild
+    if ($LASTEXITCODE -ne 0) { Write-Host 'install: the window host for apps was not built (see ail doctor); everything else works' }
+    $ErrorActionPreference = 'Stop'
+
     # Only a .cmd goes on PATH: PowerShell would pick an ail.ps1 first, and the execution policy may refuse it.
     $shim = "@`"%~dp0..\versions\$version\ail.cmd`" %*`r`n"
     [IO.File]::WriteAllText((Join-Path $bin 'ail.cmd'), $shim, [Text.Encoding]::Default)

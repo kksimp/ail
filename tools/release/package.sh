@@ -74,15 +74,34 @@ for platform in $(printf '%s' "$platforms" | tr ',' ' '); do
     mkdir -p "$d/.native"
     cp "$bin" "$d/.native/ail$exe"
     chmod 755 "$d/.native/ail$exe"
+    # The macOS package carries std.app's window host: building it needs Xcode's tools, which a user may not have
+    # (ADR 1898). Only a Mac can build it, so the released macOS archive is made on one.
+    app="$d/tools/app-host/macos/build/AIL App Host.app"
+    if [ "$platform" = macos-arm64 ]; then
+        if [ "$(uname -s)" = Darwin ]; then
+            bash "$d/tools/app-host/macos/run.sh"
+            [ -x "$app/Contents/MacOS/AILAppHost" ] || die "the app host was not built"
+        else
+            echo "package: NOT for release: the macOS archive has no app host (build it on a Mac)" >&2
+        fi
+    fi
     if [ "$platform" = macos-arm64 ] && [ -n "$sign" ]; then
         [ "$(uname -s)" = Darwin ] || die "--sign needs macOS"
         codesign --force --options runtime --timestamp --sign "$sign" "$d/.native/ail"
         codesign --verify --strict "$d/.native/ail"
+        # Inside out: the relay, then the bundle around it.
+        codesign --force --options runtime --timestamp --sign "$sign" "$app/Contents/MacOS/ail-app-relay"
+        codesign --force --options runtime --timestamp --sign "$sign" "$app"
+        codesign --verify --deep --strict "$app"
         if [ -n "${NOTARY_KEY:-}" ]; then
-            ditto -c -k "$d/.native/ail" "$work/notarize.zip"
+            mkdir -p "$work/notarize"
+            cp "$d/.native/ail" "$work/notarize/"
+            cp -R "$app" "$work/notarize/"
+            ditto -c -k "$work/notarize" "$work/notarize.zip"
             xcrun notarytool submit "$work/notarize.zip" --key "$NOTARY_KEY" --key-id "${NOTARY_KEY_ID:?}" \
                 --issuer "${NOTARY_ISSUER:?}" --wait --timeout 30m | tee "$work/notary.log"
             grep -q "status: Accepted" "$work/notary.log" || die "notarization wasn't accepted"
+            xcrun stapler staple "$app"
         fi
     fi
     echo "$tag $commit" > "$d/tools/release/RELEASE"

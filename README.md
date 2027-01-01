@@ -53,7 +53,8 @@ irm https://raw.githubusercontent.com/kksimp/ail/main/install.ps1 | iex
 ```
 
 Then `ail new hello` makes a project with a test, and `ail run hello` runs it. `ail new --tool`, `--web`
-and `--app` start from a working program.
+and `--app` start from a working program. A windowed app (`--app`) opens at once on macOS and Windows; on
+Linux, build the window host first with the command `ail doctor` prints.
 
 To build AIL from source instead (on Windows, use `.\ail.ps1` in place of `./ail`):
 

@@ -11,7 +11,7 @@ PowerShell 7.
 
 To use AIL without a checkout, run `irm https://raw.githubusercontent.com/kksimp/ail/main/install.ps1 | iex`, which
 installs the ready-built release ([ADR 1898](decisions/1898-ready-built-toolchain-and-installers.md)). The rest
-of this page is about a source checkout.
+of this page is about a source checkout. The installer also builds the window host for `ail new --app`.
 
 ## What you need
 

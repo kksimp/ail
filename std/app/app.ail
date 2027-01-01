@@ -1214,6 +1214,19 @@ pub fn host_path() str ! AppError
         )
     q
 
+## How to build the host at `cmd` (std.app.10): the command with the AIL folder
+## in it when `cmd` is where that folder keeps its host.
+fn host_help(cmd str) str
+    parts := cmd.split("/tools/app-host/")
+    if parts.len() != 2
+        return "if it isn't built yet, run the build script under tools/app-host in the AIL folder"
+    root := parts[0]
+    if parts[1].starts_with("windows/")
+        return "build it once with: powershell -ExecutionPolicy Bypass -File \"{root}/tools/app-host/windows/run.ps1\""
+    if parts[1].starts_with("macos/")
+        return "build it once with: bash \"{root}/tools/app-host/macos/run.sh\" (needs the Xcode command line tools)"
+    "build it once with: bash \"{root}/tools/app-host/linux/run.sh\" (installs gcc and the GTK 3 headers with sudo apt-get when they are missing; on another distribution install them first)"
+
 ## Runs `a` in a window (std.app.6-10): starts the host, sends the view
 ## tree whenever it changes and passes each event to `update`, until the
 ## window closes. Fails when there is no host or the host exits early.
@@ -1238,7 +1251,7 @@ pub fn run_with[T App](mut a T, cmd str, args List[str], inbox Inbox) ! AppError
     mut c := proc.start(cmd, args) else err
         return AppError(
             kind: Start,
-            message: "can't start the app host {cmd}: {err.kind}; if it isn't built yet, run tools/app-host/macos/run.sh (macOS), tools/app-host/linux/run.sh (Linux) or tools/app-host/windows/run.ps1 (Windows) in the AIL folder",
+            message: "can't start the app host {cmd}: {err.kind}; {host_help(cmd)}",
         )
     # std.app.50: the menu bar goes first, so the window opens with it.
     mut bar := a.menu_bar()
