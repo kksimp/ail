@@ -2681,13 +2681,17 @@ fn Lw.arith(mut self, op str, l Val, r Val) Val
         "-" => 130
         "*" => 132
         "/" => if sg then 135 else 134
-        "%" => if sg then 138 else 137
+        "%" => if sg then 135 else 137
         "&" => 199
         "|" => 197
         "^" => 198
         _ => 0
     if code == 0
         return self.fail("the operator `{op}`")
+    if sg and op == "%"
+        # OpSRem of a negative number is undefined in Vulkan (a driver may mask it), so the remainder is a - a / b * b.
+        q := self.r(135, t, [lv.id, rv.id])
+        return Val(id: self.r(130, t, [lv.id, self.r(132, t, [q, rv.id])]), ty: t)
     Val(id: self.r(code, t, [lv.id, rv.id]), ty: t)
 
 fn Lw.unary_neg(mut self, v Val) Val
