@@ -1,4 +1,4 @@
-# 1909. Experts and every GGUF format's one-vector product by SIMD groups on Metal
+# 1912. Experts and every GGUF format's one-vector product by SIMD groups on Metal
 
 - Status: Accepted
 - Date: 2027-01-01

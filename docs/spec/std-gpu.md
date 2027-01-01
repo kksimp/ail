@@ -806,7 +806,7 @@ On Metal one vector's product of a matrix in Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K,
 over several SIMD groups), and `q4_k_at` and `q6_k_at` take it with `f32` inputs too. The bound on the sums is the one above. F16, BF16 and F32, more than one
 vector, Vulkan and CUDA keep the one-thread kernels. `AIL_GPU_KQ_LANES=0` turns it off; `AIL_GPU_KQ_LANES="RPS Q KS NSG/RPS Q KS NSG"`
 sets rows a SIMD group, weights a step, SIMD groups a row and SIMD groups a threadgroup, for rows of up to 2,048 weights and for
-longer ones (tools/gpu/kbench/blanes.ail times them). *(ADR 1455, ADR 1461, ADR 1909)*
+longer ones (tools/gpu/kbench/blanes.ail times them). *(ADR 1455, ADR 1461, ADR 1912)*
 
 ```ail rules=std.gpu.53 norun
 use std.gpu
@@ -1056,7 +1056,7 @@ one part each in any format of std.gpu.53, a fused gate and up by `stride`, `gof
 then the shared expert's, times the sigmoid of `sh_gate`'s product with the input where given, or `no_mat(dev)`; their width
 may differ from `TokenCfg.ffn`, the widest. `raw`: the router reads the layer's input. The kernels (`kquant.open_experts`,
 tools/gpu/msl/experts.h) are one thread a number with no SIMD-group operations, for a step and for a batch. On Metal
-`ExpertShape`'s products use SIMD groups instead (ADR 1909): a step's picked experts in the lanes of std.gpu.53
+`ExpertShape`'s products use SIMD groups instead (ADR 1912): a step's picked experts in the lanes of std.gpu.53
 (`tools/gpu/msl/expertss.h`), and a batch's tokens grouped by expert. `experts_pick_g` picks for each token, `experts_count` sorts the
 tokens' picks by expert and cuts each expert's list into tiles of 16, 32 or 64 tokens, and `gemm_mx` with `MX_MOE` runs one
 threadgroup a tile and output block, as many as the picks could ever need, one without picks ending at once: a weight is read once for a
@@ -1064,14 +1064,14 @@ tile, not once for each token. Gate and up are made together with the activation
 tile follows the mean picks an expert has in a full batch: 64 from 48, 32 from 12, 16 from 4, else the one-thread kernels; `AIL_GPU_MOE_TILE` sets it (0
 turns the grouping off). The picks and their weights are the same numbers either way; the sums are in another order, within std.gpu.53's bound.
 tools/gpu/test_experts.sh runs the grouping and every format's tiles as C++ against a double-precision product.
-tests/cases/std_gpu_token_moe.ail checks four such models as std_gpu_token_ln.ail does. *(ADR 1677, ADR 1909)*
+tests/cases/std_gpu_token_moe.ail checks four such models as std_gpu_token_ln.ail does. *(ADR 1677, ADR 1912)*
 
 **std.gpu.63** — *(experimental)* Residual scale and missing pre-norms. `TokenCfg.res_scale` (default 1) multiplies the
 attention's and the feed-forward's outputs, after their post norms, before each is added to the residual;
 `TokenLayer.pre1` and `pre2` (default true) say whether the RMSNorm `ln1` comes before the attention and `ln2` before the
 feed-forward: where false that product reads the residual itself and the norm's buffer is not read (models that norm only
 after). A model with any of them is not `plain()` and runs as std.gpu.62's do, in `Decoder.step` and `Prefiller.run`; the
-scaled add is one job (`add_scale_f32`), or on Metal in a step part of the product before it, as is the experts' sum of std.gpu.62 (ADR 1909). tests/cases/std_gpu_token_res.ail checks the steps' logits against a
+scaled add is one job (`add_scale_f32`), or on Metal in a step part of the product before it, as is the experts' sum of std.gpu.62 (ADR 1912). tests/cases/std_gpu_token_res.ail checks the steps' logits against a
 double-precision reference and the batch's tokens against the steps'. *(ADR 1677)*
 
 **std.gpu.64** — *(experimental)* LayerNorm, parallel blocks and plain feed-forwards. With `TokenCfg.norm_ln` the norms
