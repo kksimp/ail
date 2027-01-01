@@ -38,8 +38,9 @@ side per edge. *(ADR 1692)*
 
 **std.gfx3d.6** — `Renderer.pick(scene, x, y, w, h)` is the number in
 `scene.items` of the nearest instance under pixel position `x`, `y` of a `w` by
-`h` view, or `none`. Triangles reaching behind the camera are ignored.
-*(ADR 1692)*
+`h` view, or `none`. A triangle that reaches behind the camera, such as the
+floor the camera stands on, counts where it lies in front of the near plane,
+as it is drawn. *(ADR 1692)*
 
 **std.gfx3d.7** — `use std.gfx3d.render`: `open()` draws on the GPU where there
 is a backend and on the CPU elsewhere (`AIL_3D=software` forces the CPU),
