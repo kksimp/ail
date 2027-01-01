@@ -3446,6 +3446,16 @@ SHADERS := """
         float mean = sum / 16.0;
         return float4(mean, mean, mean, 1.0);
     }
+    // gfx3d.kept_light of a frame whose light is kept (std.gfx3d.162); 0.99 is
+    // gfx3d.KEPT_TOP.
+    static float3 kept_light(float3 s) \{
+        float3 p = min(pow(max(s, float3(0.0)), float3(2.2)), float3(0.99));
+        return p / (float3(1.0) - p);
+    }
+    static float3 kept_value(float3 v) \{
+        float3 w = max(v, float3(0.0));
+        return pow(w / (w + float3(1.0)), float3(1.0 / 2.2));
+    }
     // Bloom (std.gfx3d.46), as std.gfx3d.soft has it in `glow`. `Glow` is
     // gfx3d.Scene.bloom_block: threshold, strength, width, height; the small
     // picture's width and height and the way a blur runs; the 13 weights.
@@ -3462,8 +3472,11 @@ SHADERS := """
             for (int i = 0; i < 8; i++) \{
                 uint2 at = uint2(clamp(left + i, 0, last_x), clamp(top + j, 0, last_y));
                 float4 p = frame.read(at);
+                // weights[3].y is 1 for a frame whose light is kept.
+                bool kept = g.weights[3].y > 0.5;
+                if (kept) p.xyz = kept_light(p.xyz);
                 float most = max(max(p.x, p.y), p.z);
-                float keep = max(most - g.how.x, 0.0) / (1.0 - g.how.x) / max(most, 0.0001);
+                float keep = max(most - g.how.x, 0.0) / (kept ? 1.0 : 1.0 - g.how.x) / max(most, 0.0001);
                 sum += p.xyz * keep;
             }
         }
@@ -3500,18 +3513,39 @@ SHADERS := """
     // contrast keeps the hue; more.x is 1
     // when the frame holds blue first, as one read back does.
     struct Look \{ float4 tint; float4 how; float4 lens; float4 shade; float4 light; float4 more; };
+    // gfx3d.kept_seen and soft.toned_last: the tone such a frame ends with,
+    // l.lens.w, a quarter more when it dithers; none when it is 0. The pixel's
+    // channels are in the frame's order.
+    static float3 toned_last(float3 s, float2 pos, float tone, bool swap) \{
+        if (tone <= 0.0) return s;
+        float3 v = kept_light(s);
+        if (swap) v = v.zyx;
+        float3 out;
+        if (tone > 3.5) \{
+            out = curved(v, floor(tone));
+        } else \{
+            float3 fit = tone < 1.5 ? v : tone < 2.5 ? v / (v + float3(1.0))
+                       : (v * (v * 2.51 + float3(0.03))) / (v * (v * 2.43 + float3(0.59)) + float3(0.14));
+            out = pow(saturate(fit), float3(1.0 / 2.2));
+        }
+        if (tone - floor(tone) > 0.1) out += float3(grain(pos));
+        return swap ? out.zyx : out;
+    }
     // `now` is the pixel itself; what stands beside it, for the lens's edge, is
     // read from `frame`.
     static float4 graded(float4 now, float2 pos, constant Look& l, texture2d<float> frame) \{
         bool swap = l.more.x > 0.5;
         float dx = pos.x / l.how.z * 2.0 - 1.0;
         float dy = pos.y / l.how.w * 2.0 - 1.0;
-        float3 seen = swap ? now.zyx : now.xyz;
+        float3 first = toned_last(now.xyz, pos, l.lens.w, swap);
+        float3 seen = swap ? first.zyx : first;
         if (l.lens.y > 0.0) \{
             float off = l.lens.y * (dx * dx + dy * dy) * 0.5;
             float2 way = float2(dx, dy) * off;
             float4 red = frame.read(uint2(pos - way * 0.5));
             float4 blue = frame.read(uint2(pos - way));
+            red.xyz = toned_last(red.xyz, pos - way * 0.5, l.lens.w, swap);
+            blue.xyz = toned_last(blue.xyz, pos - way, l.lens.w, swap);
             seen.x = swap ? red.z : red.x;
             seen.z = swap ? blue.x : blue.z;
         }
@@ -3684,16 +3718,21 @@ SHADERS := """
         int last_x = int(l.more.y) - 1;
         int last_y = int(l.more.z) - 1;
         float wide = own * l.more.x;
-        float3 sum = now.xyz;
+        // more.w is 1 for a frame whose light is kept: the blur is of light.
+        bool kept = l.more.w > 0.5;
+        float3 sum = kept ? kept_light(now.xyz) : now.xyz;
         float weight = 1.0;
         for (int k = 0; k < 16; k++) \{
             int tx = min(max(int(floor(pos.x + ring[k * 2] * wide)), 0), last_x);
             int ty = min(max(int(floor(pos.y + ring[k * 2 + 1] * wide)), 0), last_y);
             float share = lens_share(l, deep.read(uint2(tx, ty)).x);
-            sum += frame.read(uint2(tx, ty)).xyz * share;
+            float4 there = frame.read(uint2(tx, ty));
+            if (kept) there.xyz = kept_light(there.xyz);
+            sum += there.xyz * share;
             weight += share;
         }
-        return float4(sum / weight, now.w);
+        float3 mean = sum / weight;
+        return float4(kept ? kept_value(mean) : mean, now.w);
     }
     // The gaps between its places closed, as soft.filled has it: 4 is
     // gfx3d.FOCUS_FILL.
@@ -3712,18 +3751,21 @@ SHADERS := """
             for (int i = -1; i <= 1; i++) \{
                 uint2 at = uint2(min(max(x + i, 0), last_x), min(max(y + j, 0), last_y));
                 float share = lens_share(l, deep.read(at).x);
-                sum += frame.read(at).xyz * share;
+                float4 there = frame.read(at);
+                if (l.more.w > 0.5) there.xyz = kept_light(there.xyz);
+                sum += there.xyz * share;
                 weight += share;
             }
         }
-        return float4(sum / weight, now.w);
+        float3 mean = sum / weight;
+        return float4(l.more.w > 0.5 ? kept_value(mean) : mean, now.w);
     }
     // Motion blur (std.gfx3d.80), as std.gfx3d.soft has it in `streaked`: s
     // is gfx3d.Scene.motion_block, the matrix from a pixel's middle and
     // depth to its place in the frame before, then the amount, the frame's
     // width and height and the longest streak in pixels. What hardly moves
     // counts for next to nothing in the streak beside it.
-    struct Streak \{ float4x4 back; float4 how; };
+    struct Streak \{ float4x4 back; float4 how; float4 more; };
     // gfx3d.motion_step: the streak right and down, and its length.
     static float3 streak_step(constant Streak& s, texture2d<float> deep, int x, int y) \{
         float2 mid = float2(float(x) + 0.5, float(y) + 0.5);
@@ -3744,17 +3786,21 @@ SHADERS := """
         if (own.z < 1.0) return now;
         int last_x = int(s.how.y) - 1;
         int last_y = int(s.how.z) - 1;
-        float3 sum = now.xyz;
+        bool kept = s.more.x > 0.5;
+        float3 sum = kept ? kept_light(now.xyz) : now.xyz;
         float weight = 1.0;
         for (int k = 0; k < 8; k++) \{
             float along = (float(k) + 0.5) / 8.0 - 0.5;
             int tx = min(max(int(floor(float(x) + 0.5 + own.x * along)), 0), last_x);
             int ty = min(max(int(floor(float(y) + 0.5 + own.y * along)), 0), last_y);
             float share = min(streak_step(s, deep, tx, ty).z / own.z, 1.0);
-            sum += frame.read(uint2(tx, ty)).xyz * share;
+            float4 there = frame.read(uint2(tx, ty));
+            if (kept) there.xyz = kept_light(there.xyz);
+            sum += there.xyz * share;
             weight += share;
         }
-        return float4(sum / weight, now.w);
+        float3 mean = sum / weight;
+        return float4(kept ? kept_value(mean) : mean, now.w);
     }
     // Smoothing over frames (std.gfx3d.70), as std.gfx3d.soft has it in
     // `settled`: s is gfx3d.Scene.smooth_block, the matrix from a pixel's
@@ -3862,8 +3908,7 @@ SHADERS := """
     }
     // The small picture stretched smoothly, times the strength; blending adds
     // it to the frame.
-    fragment float4 glow_add_f(float4 pos [[position]], constant Glow& g [[buffer(0)]],
-                               texture2d<float> from [[texture(0)]]) \{
+    static float3 glow_at(float4 pos, constant Glow& g, texture2d<float> from) \{
         int last_x = int(g.small.x) - 1;
         int last_y = int(g.small.y) - 1;
         float u = pos.x * 0.125 - 0.5;
@@ -3879,7 +3924,23 @@ SHADERS := """
         float4 above = from.read(uint2(left, top)) * (1.0 - ax) + from.read(uint2(right, top)) * ax;
         float4 below = from.read(uint2(left, bottom)) * (1.0 - ax) + from.read(uint2(right, bottom)) * ax;
         float4 glow = (above * (1.0 - ay) + below * ay) * g.how.y;
-        return float4(glow.xyz, 0.0);
+        return glow.xyz;
+    }
+    fragment float4 glow_add_f(float4 pos [[position]], constant Glow& g [[buffer(0)]],
+                               texture2d<float> from [[texture(0)]]) \{
+        return float4(glow_at(pos, g, from), 0.0);
+    }
+    // With the light kept (std.gfx3d.162) the glow is added to the frame's
+    // light, into a picture of its own, and that is copied back.
+    fragment float4 glow_add_kept_f(float4 pos [[position]], constant Glow& g [[buffer(0)]],
+                                    texture2d<float> from [[texture(0)]],
+                                    texture2d<float> frame [[texture(1)]]) \{
+        float4 glow = float4(glow_at(pos, g, from), 0.0);
+        float4 now = frame.read(uint2(int(pos.x), int(pos.y)));
+        return float4(kept_value(kept_light(now.xyz) + glow.xyz), now.w);
+    }
+    fragment float4 glow_copy_f(float4 pos [[position]], texture2d<float> from [[texture(0)]]) \{
+        return from.read(uint2(int(pos.x), int(pos.y)));
     }
     // Shafts of light (std.gfx3d.62), as std.gfx3d.soft has them in
     // `shine_air`. `Air` is gfx3d.Scene.shaft_pass: the matrix back to the
@@ -4635,6 +4696,8 @@ pub struct Metal
     meter_how gfx3d.Adapt? = none
     meter_eye float = 1.0
     meter_swap bool = false
+    ## The tone the sampled frame ends with (`gfx3d.Scene.final_tone`).
+    meter_tone float = 0.0
     ## Colour grading (std.gfx3d.76): its pipeline and the picture the graded
     ## frame is drawn into.
     look_pso int = 0
@@ -4717,6 +4780,8 @@ pub struct Metal
     ## blur and of the adding, and the two small pictures, of the frame's size
     ## over `gfx3d.BLOOM_SHRINK`.
     glow_psos List[int] = []
+    ## With the light kept, the pipelines that add the glow and copy it back.
+    glow_kept_psos List[int] = []
     glows List[int] = []
     ## The white surroundings (std.gfx3d.50).
     sky_blank int = 0
@@ -7564,7 +7629,7 @@ fn Metal.passes_ready(mut self, scene gfx3d.Scene) ! MetalError
     if scene.adapting() != none
         self.hold_meter()?
     if scene.bloom_block(w, h) != none
-        self.hold_glow()?
+        self.hold_glow(scene.keeps_light())?
     if aired
         self.hold_air()?
     if hazy
@@ -8264,7 +8329,7 @@ fn Metal.read_meter(mut self, how gfx3d.Adapt, swap bool)
             ])
         pool_give(self.spare, mem.cast(region, 0.to_u8()), 6 * 8)
         pool_give(self.spare, got, n * n * 4)
-    self.eye = gfx3d.eye_next(how, self.meter_eye, gfx3d.metered(px, n, n))
+    self.eye = gfx3d.eye_next(how, self.meter_eye, gfx3d.metered(px, n, n, tone: self.meter_tone))
 
 ## Makes what colour grading needs and the frame does not have yet.
 fn Metal.hold_look(mut self) ! MetalError
@@ -9198,7 +9263,15 @@ fn Metal.air_over(
 # ---- Bloom (std.gfx3d.46) ----
 
 ## Makes what bloom needs and the frame does not have yet.
-fn Metal.hold_glow(mut self) ! MetalError
+fn Metal.hold_glow(mut self, kept bool) ! MetalError
+    if kept
+        # The picture the glow is added into.
+        self.hold_look()?
+        if self.glow_kept_psos.len() == 0
+            self.glow_kept_psos = [
+                flat_pipeline(self.device, self.passes, "glow_add_kept_f", PIXEL_FORMAT, 1, 0)?,
+                flat_pipeline(self.device, self.passes, "glow_copy_f", PIXEL_FORMAT, 1, 0)?,
+            ]
     if self.glow_psos.len() == 0
         # MTLPixelFormatRGBA16Float is 115: a faint glow keeps its steps.
         self.glow_psos = [
@@ -9222,6 +9295,8 @@ fn Metal.hold_glow(mut self) ! MetalError
 ## that a frame with bloom keeps none of its 4 samples in memory: the glow is a
 ## mean over 8 by 8 pixels and wants no more than each pixel's own mean.
 fn Metal.encode_glow(self, command int, block List[float], resolve int)
+    # Float 21 is 1 for a frame whose light is kept (std.gfx3d.162).
+    kept := block[21] > 0.5
     unsafe
         held := pool_take(self.spare, block.len() * 4)
         for i, pso, target, from in [
@@ -9230,6 +9305,8 @@ fn Metal.encode_glow(self, command int, block List[float], resolve int)
             (2, self.glow_psos[1], self.glows[0], self.glows[1]),
             (3, self.glow_psos[2], resolve, self.glows[0]),
         ]
+            if i == 3 and kept
+                continue
             mut values := block
             values[6] = if i == 1 then 1.0 else 0.0
             values[7] = if i == 2 then 1.0 else 0.0
@@ -9247,6 +9324,25 @@ fn Metal.encode_glow(self, command int, block List[float], resolve int)
             msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
             msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
             msg0(enc, "endEncoding")
+        if kept
+            for i, pso, target, from in [
+                (0, self.glow_kept_psos[0], self.graded, self.glows[0]),
+                (1, self.glow_kept_psos[1], resolve, self.graded),
+            ]
+                put_floats(held, block)
+                desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
+                first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
+                msg1(first, "setTexture:", target)
+                msg1(first, "setLoadAction:", 0)
+                msg1(first, "setStoreAction:", 1)
+                enc := staged_encoder(self.stages, command, desc, 6)
+                msg1(enc, "setRenderPipelineState:", pso)
+                msg2(enc, "setFragmentTexture:atIndex:", from, 0)
+                if i == 0
+                    msg2(enc, "setFragmentTexture:atIndex:", resolve, 1)
+                    msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
+                msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
+                msg0(enc, "endEncoding")
         pool_give(self.spare, held, block.len() * 4)
 
 ## Writes `scene` as `w * h` RGBA pixels, rows from the top, at `dst`.
@@ -9503,7 +9599,7 @@ fn Metal.run(
     msg1(first, "setTexture:", frame_color)
     msg1(zs, "setTexture:", frame_depth)
     if glow != none
-        self.hold_glow()?
+        self.hold_glow(scene.keeps_light())?
     if aired
         self.hold_air()?
     if hazy
@@ -9710,7 +9806,7 @@ fn Metal.run(
             zeros.offset(k).write(0)
         trio_at := address(mem.cast(trio, 0.to_u8()))
         zeros_at := address(mem.cast(zeros, 0.to_u8()))
-        put_floats(f, color4(scene.background, swap))
+        put_floats(f, color4(scene.backdrop(), swap))
         msg1(enc, "setRenderPipelineState:", self.back_pso)
         msg3(enc, "setFragmentBytes:length:atIndex:", ptr, 16, 0)
         # MTLPrimitiveTypeTriangle is 3.
@@ -10129,6 +10225,7 @@ fn Metal.run(
         self.meter_how = how
         self.meter_eye = self.eye_used
         self.meter_swap = swap
+        self.meter_tone = scene.final_tone()
     if look != none
         if not done
             self.encode_look(command, colors, shown, graded)

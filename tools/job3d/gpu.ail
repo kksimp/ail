@@ -787,6 +787,93 @@ fn bloomed(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderErro
         say("  it brightens {brighter} pixels {brighter > 2000}")
         say("  at 30,110: gpu {a.pixel(30, 110).to_hex()} cpu {b.pixel(30, 110).to_hex()}")
 
+## Light kept to the end of the frame (std.gfx3d.162): each tone, then with
+## bloom, depth of field, motion blur, a look and dithering on top. The GPU and
+## the CPU agree.
+fn kept_light(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
+    floor := gpu.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    _ := cpu.add_mesh(gfx3d.box(12.0, 0.2, 12.0))
+    block := gpu.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    _ := cpu.add_mesh(gfx3d.box(2.0, 2.0, 2.0))
+    pane := image.solid(4, 4, 0xffd080ff) else err
+        return render.RenderError(why: err.why)
+    glows := gpu.add_texture(pane)
+    _ := cpu.add_texture(pane)
+    origin := gfx3d.v3(0.0, 0.0, 0.0)
+    mut lamp := gfx3d.Instance(mesh: block, at: gfx3d.v3(1.5, 1.1, -1.0), color: 0x202020)
+    lamp.emissive = glows
+    items := [
+        gfx3d.Instance(mesh: floor, at: origin, color: 0x808080),
+        gfx3d.Instance(mesh: block, at: gfx3d.v3(-1.6, 1.1, 0.0), color: 0xffffff, turn: 0.5),
+        lamp,
+    ]
+    cam := gfx3d.camera(gfx3d.v3(0.0, 4.0, 7.0), origin, 50.0, 1.0)
+    light := gfx3d.Light(
+        dir: gfx3d.v3(-0.3, -0.8, -0.5).unit(),
+        ambient: 0.3,
+        diffuse: 2.5,
+        shadows: true,
+    )
+    aside := gfx3d.camera(gfx3d.v3(0.5, 4.0, 7.0), origin, 50.0, 1.0)
+    for kind in [
+        "Clamp",
+        "Reinhard",
+        "Filmic",
+        "AgX",
+        "Neutral",
+        "bloom",
+        "focus",
+        "motion",
+        "look",
+        "dither",
+        "all",
+        "off again",
+    ]
+        mut scene := gfx3d.Scene(camera: cam, items: items, light: light, background: 0x305080)
+        tone := match kind
+            "Clamp" => gfx3d.Tone.Clamp
+            "Reinhard" => gfx3d.Tone.Reinhard
+            "AgX" => gfx3d.Tone.AgX
+            "Neutral" => gfx3d.Tone.Neutral
+            _ => gfx3d.Tone.Filmic
+        scene.grade = gfx3d.Grade(
+            tone: tone,
+            hdr: kind != "off again",
+            dither: kind == "dither" or kind == "all",
+        )
+        if kind == "bloom" or kind == "all" or kind == "off again"
+            scene.bloom = gfx3d.Bloom()
+        if kind == "focus" or kind == "all"
+            scene.focus = gfx3d.Focus(distance: 6.0, range: 3.0, blur: 0.03)
+        if kind == "look" or kind == "all"
+            scene.look = gfx3d.Look(tint: 0xffe8d0, contrast: 1.1, fringe: 0.01)
+        if kind == "motion" or kind == "all"
+            scene.motion = gfx3d.Motion()
+            scene.camera = aside
+            _ := gpu.render(scene, 256, 256)?
+            _ := cpu.render(scene, 256, 256)?
+            scene.camera = cam
+        a := gpu.render(scene, 256, 256)?
+        if kind == "motion" or kind == "all"
+            # Both drew the frame before from the same place.
+            scene.camera = aside
+            _ := cpu.render(scene, 256, 256)?
+            scene.camera = cam
+        b := cpu.render(scene, 256, 256)?
+        mut off := 0
+        for y in 0..256
+            for x in 0..256
+                if not near(a.pixel(x, y), b.pixel(x, y))
+                    off += 1
+        # A GPU takes a blur's depths, and on Metal a glow's colors, from its
+        # smoothed edges, which the CPU does not have.
+        room := match kind
+            "focus" => 3500
+            "all" => 3500
+            "bloom" => 3000
+            _ => 1500
+        say("kept light, {kind}: {off} of 65536 pixels differ {off < room}")
+
 ## A floor with a picture of four colored quarters, seen at a slant so that both
 ## its near squares and its far, shrunken ones show.
 fn textured(mut gpu render.Renderer, mut cpu render.Renderer) ! render.RenderError
@@ -6665,6 +6752,7 @@ fn main() ! render.RenderError
     creased(mut gpu, mut cpu)?
     creased_far(mut gpu, mut cpu)?
     bloomed(mut gpu, mut cpu)?
+    kept_light(mut gpu, mut cpu)?
     mirrored(mut gpu, mut cpu)?
     surrounded(mut gpu, mut cpu)?
     leafy(mut gpu, mut cpu)?

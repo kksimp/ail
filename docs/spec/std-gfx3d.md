@@ -508,7 +508,7 @@ With no `bloom` (the default), a `strength` or `radius` of 0 or below, or a
 `threshold` of 1 or more, the frame is drawn as before.
 `scene.bloom_block(w, h)` is the 32 floats a renderer works from. The colors
 are the frame's own, after tone mapping (std.gfx3d.39), so nothing is brighter
-than white. Added means laid over: light `a` on a channel that holds `d`
+than white, unless the frame's light is kept (std.gfx3d.162). Added means laid over: light `a` on a channel that holds `d`
 (both from 0 to 1) leaves `d + (1 - d) * a`, so light on what is bright
 already does not turn it white, and what is behind still shows. The halos
 (std.gfx3d.59) and the shafts of light (std.gfx3d.62) are added the same way.
@@ -5005,3 +5005,42 @@ drew, and refuses a handle that is not from `add_live_environment` or was
 removed. It draws whenever called: the game calls it when the eye, the sun or
 the weather has changed enough. *(ADR 1935)*
 
+**std.gfx3d.162** — With `Grade.hdr`, false by default, light brighter than
+white is kept until the end of the frame, and `tone` is applied last. Without
+`hdr`, or without a `grade`, frames are drawn as before.
+
+- The frame is drawn with `Tone.Reinhard` and the grade's `exposure` (times the
+  eye with `adapt`), so a channel holds `kept_value(v) = (v / (v + 1))^(1/2.2)`
+  of its light `v`. `kept_light(s)` turns that round: `p / (1 - p)` with
+  `p = min(s^2.2, KEPT_TOP)`, `KEPT_TOP` being 0.99. The frame keeps its four
+  bytes a pixel and its alpha.
+- The background and the fog are turned into stored values that `tone` shows
+  as the colors given (`scene.backdrop()`, `scene.haze()`).
+- Bloom (std.gfx3d.46) takes `kept_light` of the frame: `threshold` is light and
+  may be 1 or more, the share is `(m - threshold) / m`, and the glow is added to
+  the light, not laid over.
+- Depth of field (std.gfx3d.79) and motion blur (std.gfx3d.80) average light.
+  The eye (std.gfx3d.77) measures what `tone` shows.
+- `tone`, with its dithering (std.gfx3d.101), comes after bloom, depth of field,
+  smoothing and motion blur, and before color grading (std.gfx3d.76), enlarging,
+  sharpening and a window's overlay. `scene.final_tone()` is the number a
+  renderer uses for it and `kept_seen(r, g, b, tone)` the color it shows.
+
+Not changed: what is see-through, fog, halos, shafts of light, clouds and
+particles are mixed in stored values, so they look somewhat different from a
+frame without `hdr`. The largest step between two stored values is under 2
+levels of 255 after `Tone.Filmic` and under 3 after `Tone.Clamp` or `Tone.AgX`;
+`dither` hides it. The renderers agree closely but not to the bit.
+*(ADR 1936)*
+
+```ail rules=std.gfx3d.162
+use std.gfx3d
+
+fn main()
+    mut scene := gfx3d.scene(gfx3d.camera(gfx3d.v3(0.0, 0.0, 5.0), gfx3d.v3(0.0, 0.0, 0.0), 60.0, 1.0), [], 0x305080)
+    scene.grade = gfx3d.Grade(tone: gfx3d.Tone.Filmic, hdr: true)
+    scene.bloom = gfx3d.Bloom(threshold: 2.0)
+    print(scene.keeps_light())                                        # true
+    print(scene.bloom_block(640, 360) != none)                        # true
+    print((gfx3d.kept_light(gfx3d.kept_value(8.0)) - 8.0).abs() < 0.001)  # true
+```

@@ -1889,7 +1889,7 @@ pub fn Scene.live_side(self, items List[Instance], at Vec3, side int, near float
         camera: live_camera(at, side, near, reach),
         items: items,
         light: self.light,
-        background: self.background,
+        background: self.backdrop(),
         fog: self.fog,
         veils: self.veils,
         wetness: self.wetness,
@@ -1916,7 +1916,7 @@ pub fn Scene.live_side(self, items List[Instance], at Vec3, side int, near float
     if self.grade != none
         out.grade = Grade(exposure: 1.0 / LIVE_RANGE, tone: Tone.Clamp)
         # What is added as it stands (std.gfx3d.38, .39, .59).
-        out.background = dimmed(self.background)
+        out.background = dimmed(self.backdrop())
         if air := self.fog
             mut thin := air
             thin.color = dimmed(air.color)
@@ -2266,6 +2266,12 @@ pub struct Grade
     ## as in fog, a dark sky or a wall far from its lamp: the last rounding
     ## goes up or down by a fine pattern (std.gfx3d.101).
     pub dither bool = false
+    ## Light brighter than white is kept until the end of the frame: the
+    ## tone is applied last, after bloom, smoothing and the blurs. So bloom
+    ## tells a lamp from a white wall (`Bloom.threshold` counts light, and
+    ## may be over 1), and a mirrored or blurred lamp stays bright
+    ## (std.gfx3d.162). Off, pictures are as before.
+    pub hdr bool = false
 
 ## Eye adapting (std.gfx3d.77): a renderer measures each frame it draws
 ## (`metered`) and multiplies the exposure of the next by its `eye`, which
@@ -2291,7 +2297,9 @@ pub METER := 16
 ## value decoded by a gamma of 2.2. The pixel for place `i`, `j` is `((i +
 ## 0.5) * w / METER, (j + 0.5) * h / METER)` rounded down. `px` is the frame's
 ## bytes, four a pixel.
-pub fn metered(px List[u8], w int, h int) float
+## With `tone` above 0 the frame is one whose light is kept, and each pixel is
+## taken as `kept_seen` shows it (std.gfx3d.162).
+pub fn metered(px List[u8], w int, h int, tone float = 0.0) float
     requires px.len() >= w * h * 4
     mut sum := 0.0
     for j in 0..METER
@@ -2299,9 +2307,15 @@ pub fn metered(px List[u8], w int, h int) float
         for i in 0..METER
             x := (((i.to_float() + 0.5) * w.to_float() / METER.to_float()).to_int()).min(w - 1)
             at := (y * w + x) * 4
-            sum += 0.2126 * (px[at].to_int().to_float() / 255.0).pow(2.2)
-                + 0.7152 * (px[at + 1].to_int().to_float() / 255.0).pow(2.2)
-                + 0.0722 * (px[at + 2].to_int().to_float() / 255.0).pow(2.2)
+            mut r := px[at].to_int().to_float() / 255.0
+            mut g := px[at + 1].to_int().to_float() / 255.0
+            mut b := px[at + 2].to_int().to_float() / 255.0
+            if tone > 0.0
+                seen_r, seen_g, seen_b := kept_seen(r, g, b, tone)
+                r = seen_r
+                g = seen_g
+                b = seen_b
+            sum += 0.2126 * r.pow(2.2) + 0.7152 * g.pow(2.2) + 0.0722 * b.pow(2.2)
     sum / (METER * METER).to_float()
 
 ## The eye for the next frame (std.gfx3d.77), from the `eye` the last frame
@@ -2322,9 +2336,17 @@ pub fn Scene.adapting(self) Adapt?
 ## (std.gfx3d.77): the exposure times `eye` when the grade adapts.
 pub fn Scene.eyed(self, eye float) Grade?
     g := self.grade else return none
-    if g.adapt == none
+    if g.adapt == none and not g.hdr
         return g
-    Grade(exposure: g.exposure * eye, tone: g.tone, adapt: g.adapt, dither: g.dither)
+    Grade(
+        exposure: if g.adapt == none then g.exposure else g.exposure * eye,
+        # With `hdr` the frame is drawn with the one tone that can be turned
+        # round up to very bright light; `tone` comes last (std.gfx3d.162).
+        tone: if g.hdr then Tone.Reinhard else g.tone,
+        adapt: g.adapt,
+        dither: g.dither,
+        hdr: g.hdr,
+    )
 
 ## `exposure` and the number of `tone`, as a GPU's frame block takes them: the
 ## number is 0 for no grade, and a quarter more when the grade dithers
@@ -2332,13 +2354,86 @@ pub fn Scene.eyed(self, eye float) Grade?
 ## (std.gfx3d.77).
 pub fn Scene.graded(self, eye float = 1.0)(float, float)
     g := self.eyed(eye) else return (1.0, 0.0)
-    number := match g.tone
+    (g.exposure, if g.dither then tone_number(g.tone) + 0.25 else tone_number(g.tone))
+
+fn tone_number(tone Tone) float
+    match tone
         Tone.Clamp => 1.0
         Tone.Reinhard => 2.0
         Tone.Filmic => 3.0
         Tone.AgX => 4.0
         Tone.Neutral => 5.0
-    (g.exposure, if g.dither then number + 0.25 else number)
+
+## Whether the scene's grade keeps light brighter than white to the end of the
+## frame (`Grade.hdr`, std.gfx3d.162).
+pub fn Scene.keeps_light(self) bool
+    g := self.grade else return false
+    g.hdr
+
+## The number of the tone that ends a frame whose light is kept
+## (std.gfx3d.162), as `graded` counts them, a quarter more when the grade
+## dithers; 0 when the frame is drawn with its tone from the start.
+pub fn Scene.final_tone(self) float
+    g := self.grade else return 0.0
+    if not g.hdr
+        return 0.0
+    if g.dither then tone_number(g.tone) + 0.25 else tone_number(g.tone)
+
+## The most of a kept value that is turned back into light: 99 times white.
+pub KEPT_TOP := 0.99
+
+## The light that one channel `s`, 0 to 1, of a frame whose light is kept
+## stands for (std.gfx3d.162): `v / (1 - v)` with `v = s^2.2`, at most
+## `KEPT_TOP`.
+pub fn kept_light(s float) float
+    v := s.max(0.0).pow(2.2).min(KEPT_TOP)
+    v / (1.0 - v)
+
+## How a frame whose light is kept holds the light `v`: `kept_light` turned
+## round.
+pub fn kept_value(v float) float
+    (v.max(0.0) / (v.max(0.0) + 1.0)).pow(1.0 / 2.2)
+
+## The screen color of a kept one, each channel 0 to 1, with `tone` from
+## `Scene.final_tone` (std.gfx3d.162): the light it stands for through the
+## tone's curve.
+pub fn kept_seen(r float, g float, b float, tone float)(float, float, float)
+    light := v3(kept_light(r), kept_light(g), kept_light(b))
+    if tone > 3.5
+        out := curved(light, 1.0, tone.floor())
+        return (out.x, out.y, out.z)
+    (fitted(light.x, tone), fitted(light.y, tone), fitted(light.z, tone))
+
+## One channel through `Tone.Clamp`, `Reinhard` or `Filmic`, to a screen value.
+fn fitted(e float, tone float) float
+    v := if tone < 1.5 then e elif tone < 2.5 then e
+        / (e + 1.0) else (e * (e * 2.51 + 0.03))
+        / (e * (e * 2.43 + 0.59) + 0.14)
+    v.max(0.0).min(1.0).pow(1.0 / 2.2)
+
+## The color a frame is filled or hazed with, from the screen color `c`: `c`
+## itself, and for a frame whose light is kept what the tone at its end turns
+## into `c` (std.gfx3d.162).
+fn Scene.kept_color(self, c int) int
+    tone := self.final_tone().floor()
+    if tone < 0.5
+        return c
+    light := untoned_color(
+        v3(
+            ((c >> 16) & 255).to_float() / 255.0,
+            ((c >> 8) & 255).to_float() / 255.0,
+            (c & 255).to_float() / 255.0,
+        ),
+        1.0,
+        tone,
+    )
+    (kept_value(light.x) * 255.0 + 0.5).to_int() * 65536
+        + (kept_value(light.y) * 255.0 + 0.5).to_int() * 256
+        + (kept_value(light.z) * 255.0 + 0.5).to_int()
+
+## The background as a renderer fills the frame with it.
+pub fn Scene.backdrop(self) int
+    self.kept_color(self.background)
 
 ## What is added to a color of 0 to 255 at the pixel `x`, `y` before it is cut
 ## to a whole number, from 0 to 1 (std.gfx3d.101): interleaved gradient noise,
@@ -9648,8 +9743,16 @@ pub SNOW_HAZE_FROM := 8.0
 
 ## The fog the frame is drawn with: `fog`, thickened while snow falls to a
 ## haze that by `snow` squared hides what is far, and in the snow's own color
-## without a `fog` (std.gfx3d.129).
+## without a `fog` (std.gfx3d.129). In the color a renderer mixes in.
 pub fn Scene.haze(self) Fog?
+    given := self.haze_given() else return none
+    if not self.keeps_light()
+        return given
+    mut out := given
+    out.color = self.kept_color(given.color)
+    out
+
+fn Scene.haze_given(self) Fog?
     if not (self.snow > 0.0 and self.snow_haze > 0.0)
         return self.fog
     much := self.snow.min(1.0)
@@ -11078,7 +11181,12 @@ pub fn Scene.sharpen_now(self, enlarged bool) float
 ## then `split`, how far blue is drawn aside in pixels at a corner, 1 for
 ## `keep_hue` and a zero, then the shadows' tint and the highlights', each with a zero.
 pub fn Scene.look_block(self, w int, h int) List[float]?
-    how := self.look else return none
+    # A frame whose light is kept gets its tone here, look or none
+    # (std.gfx3d.162).
+    tone := self.final_tone()
+    if self.look == none and tone == 0.0
+        return none
+    how := self.look else Look()
     if (how.tint & 0xffffff) == 0xffffff
         and how.saturation == 1.0
         and how.contrast == 1.0
@@ -11087,6 +11195,7 @@ pub fn Scene.look_block(self, w int, h int) List[float]?
         and how.fringe == 0.0
         and (how.shadows_tint & 0xffffff) == 0xffffff
         and (how.highlights_tint & 0xffffff) == 0xffffff
+        and tone == 0.0
         return none
     [
         ((how.tint >> 16) & 255).to_float() / 255.0,
@@ -11100,7 +11209,7 @@ pub fn Scene.look_block(self, w int, h int) List[float]?
         how.split,
         how.fringe * h.to_float(),
         if how.keep_hue then 1.0 else 0.0,
-        0.0,
+        tone,
         ((how.shadows_tint >> 16) & 255).to_float() / 255.0,
         ((how.shadows_tint >> 8) & 255).to_float() / 255.0,
         (how.shadows_tint & 255).to_float() / 255.0,
@@ -11110,6 +11219,24 @@ pub fn Scene.look_block(self, w int, h int) List[float]?
         (how.highlights_tint & 255).to_float() / 255.0,
         0.0,
     ]
+
+## Whether a block of `Scene.look_block` changes a color by itself, beside the
+## tone a frame whose light is kept ends with.
+pub fn look_changes(block List[float]) bool
+    block[0] != 1.0
+        or block[1] != 1.0
+        or block[2] != 1.0
+        or block[3] != 1.0
+        or block[4] != 1.0
+        or block[5] != 0.0
+        or block[8] != 0.0
+        or block[9] != 0.0
+        or block[12] != 1.0
+        or block[13] != 1.0
+        or block[14] != 1.0
+        or block[16] != 1.0
+        or block[17] != 1.0
+        or block[18] != 1.0
 
 ## The pixel `x`, `y` graded (std.gfx3d.76): `r`, `g` and `b` are its screen
 ## values from 0 to 1 and `block` is from `Scene.look_block`.
@@ -11198,7 +11325,8 @@ pub fn Scene.focus_block(self, w int, h int) List[float]?
         (how.blur * h.to_float()).min(FOCUS_MOST),
         w.to_float(),
         h.to_float(),
-        0.0,
+        # 1 for a frame whose light is kept (std.gfx3d.162).
+        if self.keeps_light() then 1.0 else 0.0,
     ]
 
 ## How blurred the depth `z` of the frame is, 0 sharp to 1 in full, with
@@ -11240,6 +11368,8 @@ pub fn Scene.motion_block(self, before Mat4?, w int, h int) List[float]?
         return none
     mut out := self.back_to(was, w, h) else return none
     out.extend([how.amount, w.to_float(), h.to_float(), (how.most * h.to_float()).min(MOTION_MOST)])
+    # Float 20 is 1 for a frame whose light is kept (std.gfx3d.162).
+    out.extend([if self.keeps_light() then 1.0 else 0.0, 0.0, 0.0, 0.0])
     out
 
 ## The streak of the pixel with its middle at (`x`, `y`) and depth `z`, in
@@ -11434,7 +11564,8 @@ pub fn bloom_weights(sigma float) List[float]
 ## wide, held to between 0.5 and 6 texels of the small picture.
 pub fn Scene.bloom_block(self, w int, h int) List[float]?
     how := self.bloom else return none
-    if how.strength <= 0.0 or how.radius <= 0.0 or how.threshold >= 1.0
+    kept := self.keeps_light()
+    if how.strength <= 0.0 or how.radius <= 0.0 or (how.threshold >= 1.0 and not kept)
         return none
     sigma := (how.radius * h.to_float() / BLOOM_SHRINK.to_float()).max(0.5).min(6.0)
     mut out := [
@@ -11448,7 +11579,9 @@ pub fn Scene.bloom_block(self, w int, h int) List[float]?
         0.0,
     ]
     out.extend(bloom_weights(sigma))
-    out.extend([0.0 for _ in 0..11])
+    # Float 21 is 1 for a frame whose light is kept (std.gfx3d.162).
+    out.extend([if kept then 1.0 else 0.0])
+    out.extend([0.0 for _ in 0..10])
     out
 
 # ---- Items hidden behind solid boxes (std.gfx3d.78; ADR 1752) ----

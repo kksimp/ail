@@ -12522,7 +12522,7 @@ fn crease_texel(mut m Module, c Crease, many bool, x int, y int, sample int = 0)
 ## the 8 by 8 pixels of the frame it covers have above the threshold
 ## (std.gfx3d.46), as `std.gfx3d.soft` has it in `glow`. The frame's color, of
 ## four samples, is at set 0, binding 0.
-pub fn bloom_bright_fragment_words() List[int]
+pub fn bloom_bright_fragment_words(kept bool = false) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     c := crease_start(mut m, entry, true)
@@ -12538,6 +12538,7 @@ pub fn bloom_bright_fragment_words() List[int]
         c,
         float_bits32(1.0 / (gfx3d.BLOOM_SHRINK * gfx3d.BLOOM_SHRINK).to_float()),
     )
+    holds := if kept then kept_constants(mut m, c) else Kept(top: 0, power: 0, back: 0)
     m.op(54, [c.void_t, entry, 0, c.fn_t])
     m.op(248, [m.id()])
     how := crease_row(mut m, c, ints, 0)
@@ -12550,7 +12551,14 @@ pub fn bloom_bright_fragment_words() List[int]
         emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [how, 3])]),
         c.c1,
     ])
-    above := emit(mut m, 136, c.float_t, [c.one, emit(mut m, 131, c.float_t, [c.one, threshold])])
+    # Of light, which may be above white, the share above the threshold is of
+    # the light itself.
+    above := if kept then c.one else emit(mut m, 136, c.float_t, [c.one, emit(
+        mut m,
+        131,
+        c.float_t,
+        [c.one, threshold],
+    )])
     at := emit(mut m, 61, c.v4, [c.coord])
     left := emit(mut m, 132, c.int_t, [
         emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])]),
@@ -12574,16 +12582,12 @@ pub fn bloom_bright_fragment_words() List[int]
             last_y,
         ])
         for x in xs
-            mut all := crease_texel(mut m, c, true, x, y, sample: ints[0])
-            for n in 1..4
-                all = emit(mut m, 129, c.v4, [all, crease_texel(
-                    mut m,
-                    c,
-                    true,
-                    x,
-                    y,
-                    sample: ints[n],
-                )])
+            mut all := 0
+            for n in 0..4
+                mut one := crease_texel(mut m, c, true, x, y, sample: ints[n])
+                if kept
+                    one = light4(mut m, c, holds, one)
+                all = if n == 0 then one else emit(mut m, 129, c.v4, [all, one])
             mean := emit(mut m, 142, c.v4, [all, quarter])
             rgb := emit(mut m, 79, c.v3, [mean, mean, 0, 1, 2])
             most := emit(mut m, 12, c.float_t, [
@@ -12690,13 +12694,24 @@ pub fn around_fragment_words() List[int]
 ## The fragment shader that writes each pixel's glow, the small picture at set
 ## 0, binding 0 stretched smoothly, times the strength (std.gfx3d.46). The
 ## pipeline's blending adds it to the frame.
-pub fn bloom_add_fragment_words() List[int]
+pub fn bloom_add_fragment_words(kept bool = false) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
-    c := crease_start(mut m, entry, false)
+    # With the light kept the frame is read too, at set 1: the glow is added to
+    # its light (std.gfx3d.162), which no blending of a pipeline can do.
+    frame := m.id()
+    c := crease_start(
+        mut m,
+        entry,
+        false,
+        marks: (if kept then [[71, frame, 34, 1], [71, frame, 33, 0]] else List[List[int]]()),
+    )
+    if kept
+        m.op(59, [c.sampled_ptr, frame, 0])
     ints := [c.c0, c.c1]
     half := crease_float(mut m, c, 0x3F000000)
     shrink := crease_float(mut m, c, float_bits32(1.0 / gfx3d.BLOOM_SHRINK.to_float()))
+    holds := if kept then kept_constants(mut m, c) else Kept(top: 0, power: 0, back: 0)
     m.op(54, [c.void_t, entry, 0, c.fn_t])
     m.op(248, [m.id()])
     how := crease_row(mut m, c, ints, 0)
@@ -12740,8 +12755,27 @@ pub fn bloom_add_fragment_words() List[int]
         emit(mut m, 142, c.v4, [lines[1], along[1]]),
     ])
     glow := emit(mut m, 142, c.v4, [mixed, strength])
-    rgb := emit(mut m, 79, c.v3, [glow, glow, 0, 1, 2])
-    m.op(62, [c.out_c, emit(mut m, 80, c.v4, [rgb, c.zero])])
+    if kept
+        x := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 0])])
+        y := emit(mut m, 110, c.int_t, [emit(mut m, 81, c.float_t, [at, 1])])
+        now := emit(mut m, 95, c.v4, [
+            emit(mut m, 100, c.image_t, [emit(mut m, 61, c.sampled_t, [frame])]),
+            emit(mut m, 80, c.iv2, [x, y]),
+            0x2,
+            c.c0,
+        ])
+        # OpFAdd 129.
+        sum := emit(mut m, 129, c.v4, [light4(mut m, c, holds, now), glow])
+        made := value4(mut m, c, holds, sum)
+        m.op(62, [c.out_c, emit(mut m, 80, c.v4, [
+            emit(mut m, 81, c.float_t, [made, 0]),
+            emit(mut m, 81, c.float_t, [made, 1]),
+            emit(mut m, 81, c.float_t, [made, 2]),
+            emit(mut m, 81, c.float_t, [now, 3]),
+        ])])
+    else
+        rgb := emit(mut m, 79, c.v3, [glow, glow, 0, 1, 2])
+        m.op(62, [c.out_c, emit(mut m, 80, c.v4, [rgb, c.zero])])
     m.op(253, [])
     m.op(56, [])
     finish(m)
@@ -13244,6 +13278,72 @@ fn float_bits32(v float) int
     held.push_f32_le(v)
     bytes.from_list(held).u32_le(0)
 
+## The constants `light4` and `value4` read, made before the function opens.
+struct Kept
+    top int
+    power int
+    back int
+
+fn kept_constants(mut m Module, c Crease) Kept
+    Kept(
+        top: crease_float(mut m, c, float_bits32(gfx3d.KEPT_TOP)),
+        power: crease_float(mut m, c, float_bits32(2.2)),
+        back: crease_float(mut m, c, float_bits32(1.0 / 2.2)),
+    )
+
+## `gfx3d.kept_light` of each of the four numbers of `v` (std.gfx3d.162).
+## GLSL.std.450 Pow 26 and FMin 37.
+fn light4(mut m Module, c Crease, k Kept, v int) int
+    four := emit(mut m, 80, c.v4, [k.power, k.power, k.power, k.power])
+    tops := emit(mut m, 80, c.v4, [k.top, k.top, k.top, k.top])
+    ones := emit(mut m, 80, c.v4, [c.one, c.one, c.one, c.one])
+    raised := emit(mut m, 12, c.v4, [c.glsl, 26, v, four])
+    p := emit(mut m, 12, c.v4, [c.glsl, 37, raised, tops])
+    emit(mut m, 136, c.v4, [p, emit(mut m, 131, c.v4, [ones, p])])
+
+## `gfx3d.kept_value` of each of the four numbers of `v`, none below 0.
+fn value4(mut m Module, c Crease, k Kept, v int) int
+    four := emit(mut m, 80, c.v4, [k.back, k.back, k.back, k.back])
+    ones := emit(mut m, 80, c.v4, [c.one, c.one, c.one, c.one])
+    share := emit(mut m, 136, c.v4, [v, emit(mut m, 129, c.v4, [v, ones])])
+    emit(mut m, 12, c.v4, [c.glsl, 26, share, four])
+
+## The fragment shader that ends a frame whose light is kept (std.gfx3d.162),
+## as `soft.toned_last` has it: the texel under the pixel (set 0, binding 0)
+## back to light and through the tone, which is float 11 of the push constants
+## (`Scene.look_block`). Alpha is not changed.
+pub fn kept_fragment_words() List[int]
+    mut s := Sh(marks: [], head: [], body: [], next: 1)
+    lead, coord, out_color, push := s.heap_start(3)
+    small_t, held_t, frame_at := s.heap_picture(0, 1)
+    iv2 := s.id()
+    s.h(23, [iv2, s.int_t, 2])
+    one := s.f(1.0)
+    top := s.f(gfx3d.KEPT_TOP)
+    power := s.f(2.2)
+    p := s.heap_push(push, 3)
+    spot := s.e(61, s.v4, [coord])
+    sx := s.part(spot, 0)
+    sy := s.part(spot, 1)
+    # OpImage is 100 and OpImageFetch 95.
+    image := s.e(100, small_t, [s.e(61, held_t, [frame_at])])
+    now := s.e(95, s.v4, [image, s.e(80, iv2, [s.to_i(sx), s.to_i(sy)]), 2, s.i(0)])
+    color := s.vec3(s.part(now, 0), s.part(now, 1), s.part(now, 2))
+    # GLSL.std.450 Pow 26 and FMin 37.
+    raised := s.ext(26, s.v3, [color, s.vec3(power, power, power)])
+    held := s.ext(37, s.v3, [raised, s.vec3(top, top, top)])
+    light := s.e(136, s.v3, [held, s.vsub(s.vec3(one, one, one), held)])
+    seen := s.heap_toned(light, one, p[11], sx, sy)
+    s.b(62, [out_color, s.e(80, s.v4, [
+        s.part(seen, 0),
+        s.part(seen, 1),
+        s.part(seen, 2),
+        s.part(now, 3),
+    ])])
+    s.b(253, [])
+    s.b(56, [])
+    s.words(lead)
+
 ## The fragment shader of colour grading (std.gfx3d.76): the frame's texel
 ## under the pixel (set 0) through `gfx3d.looked`, with `Scene.look_block` as
 ## the first twenty floats of the push block. Alpha is not changed.
@@ -13418,7 +13518,7 @@ pub fn look_fragment_words() List[int]
 ## has it in `focused`: the frame at set 0 and the solid items' depths at set
 ## 1, each at binding 0, and `gfx3d.Scene.focus_block` as floats 16 to 23 of
 ## the push constants.
-pub fn focus_fragment_words() List[int]
+pub fn focus_fragment_words(kept bool = false) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     depths := m.id()
@@ -13428,6 +13528,7 @@ pub fn focus_fragment_words() List[int]
     m.op(32, [v4_fn, 7, c.v4])
     half := crease_float(mut m, c, 0x3F000000)
     ring := [crease_float(mut m, c, float_bits32(v)) for v in gfx3d.occlusion_ring()]
+    holds := if kept then kept_constants(mut m, c) else Kept(top: 0, power: 0, back: 0)
     m.op(54, [c.void_t, entry, 0, c.fn_t])
     m.op(248, [m.id()])
     result := m.id()
@@ -13459,7 +13560,7 @@ pub fn focus_fragment_words() List[int]
     m.op(250, [blurred, work, done])
     m.op(248, [work])
     wide := emit(mut m, 133, c.float_t, [own, most])
-    mut sum := now
+    mut sum := if kept then light4(mut m, c, holds, now) else now
     mut weight := c.one
     for k in 0..gfx3d.OCCLUSION_TAPS
         # GLSL.std.450 Floor 8, SClamp 45.
@@ -13485,12 +13586,14 @@ pub fn focus_fragment_words() List[int]
             last_y,
         ])
         share := focus_share(mut m, c, how, depths, tx, ty)
-        sum = emit(mut m, 129, c.v4, [sum, emit(mut m, 142, c.v4, [
-            crease_texel(mut m, c, false, tx, ty),
-            share,
-        ])])
+        mut there := crease_texel(mut m, c, false, tx, ty)
+        if kept
+            there = light4(mut m, c, holds, there)
+        sum = emit(mut m, 129, c.v4, [sum, emit(mut m, 142, c.v4, [there, share])])
         weight = emit(mut m, 129, c.float_t, [weight, share])
-    mean := emit(mut m, 142, c.v4, [sum, emit(mut m, 136, c.float_t, [c.one, weight])])
+    mut mean := emit(mut m, 142, c.v4, [sum, emit(mut m, 136, c.float_t, [c.one, weight])])
+    if kept
+        mean = value4(mut m, c, holds, mean)
     m.op(62, [result, emit(mut m, 80, c.v4, [
         emit(mut m, 81, c.float_t, [mean, 0]),
         emit(mut m, 81, c.float_t, [mean, 1]),
@@ -13507,7 +13610,7 @@ pub fn focus_fragment_words() List[int]
 ## The fragment shader of the pass after depth of field (std.gfx3d.79), as
 ## `std.gfx3d.soft` has it in `filled`, with the same sets and push constants
 ## as `focus_fragment_words`.
-pub fn focus_fill_fragment_words() List[int]
+pub fn focus_fill_fragment_words(kept bool = false) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     depths := m.id()
@@ -13518,6 +13621,7 @@ pub fn focus_fill_fragment_words() List[int]
     least := crease_float(mut m, c, float_bits32(gfx3d.FOCUS_FILL))
     # -1 as the module holds it.
     steps := [crease_int(mut m, c, 0xFFFFFFFF), c.c0, c.c1]
+    holds := if kept then kept_constants(mut m, c) else Kept(top: 0, power: 0, back: 0)
     m.op(54, [c.void_t, entry, 0, c.fn_t])
     m.op(248, [m.id()])
     result := m.id()
@@ -13566,10 +13670,15 @@ pub fn focus_fill_fragment_words() List[int]
                 last_y,
             ])
             share := focus_share(mut m, c, how, depths, tx, ty)
-            part := emit(mut m, 142, c.v4, [crease_texel(mut m, c, false, tx, ty), share])
+            mut there := crease_texel(mut m, c, false, tx, ty)
+            if kept
+                there = light4(mut m, c, holds, there)
+            part := emit(mut m, 142, c.v4, [there, share])
             sum = if sum == 0 then part else emit(mut m, 129, c.v4, [sum, part])
             weight = if weight == 0 then share else emit(mut m, 129, c.float_t, [weight, share])
-    mean := emit(mut m, 142, c.v4, [sum, emit(mut m, 136, c.float_t, [c.one, weight])])
+    mut mean := emit(mut m, 142, c.v4, [sum, emit(mut m, 136, c.float_t, [c.one, weight])])
+    if kept
+        mean = value4(mut m, c, holds, mean)
     m.op(62, [result, emit(mut m, 80, c.v4, [
         emit(mut m, 81, c.float_t, [mean, 0]),
         emit(mut m, 81, c.float_t, [mean, 1]),
@@ -13618,7 +13727,7 @@ fn focus_share(mut m Module, c Crease, how int, depths int, x int, y int) int
 ## The fragment shader of motion blur (std.gfx3d.80), as `std.gfx3d.soft` has
 ## it in `streaked`: the frame at set 0 and the solid items' depths at set 1,
 ## each at binding 0, and `gfx3d.Scene.motion_block` in the push constants.
-pub fn motion_fragment_words() List[int]
+pub fn motion_fragment_words(kept bool = false) List[int]
     mut m := Module(words: [], next: 1)
     entry := m.id()
     depths := m.id()
@@ -13633,6 +13742,7 @@ pub fn motion_fragment_words() List[int]
         crease_float(mut m, c, float_bits32((k.to_float() + 0.5) / taps.to_float() - 0.5))
         for k in 0..taps
     ]
+    holds := if kept then kept_constants(mut m, c) else Kept(top: 0, power: 0, back: 0)
     m.op(54, [c.void_t, entry, 0, c.fn_t])
     m.op(248, [m.id()])
     result := m.id()
@@ -13663,7 +13773,7 @@ pub fn motion_fragment_words() List[int]
     m.op(247, [done, 0])
     m.op(250, [moves, work, done])
     m.op(248, [work])
-    mut sum := now
+    mut sum := if kept then light4(mut m, c, holds, now) else now
     mut weight := c.one
     for k in 0..taps
         # GLSL.std.450 Floor 8, FMin 37, SClamp 45.
@@ -13690,12 +13800,14 @@ pub fn motion_fragment_words() List[int]
             emit(mut m, 136, c.float_t, [other[2], own[2]]),
             c.one,
         ])
-        sum = emit(mut m, 129, c.v4, [sum, emit(mut m, 142, c.v4, [
-            crease_texel(mut m, c, false, tx, ty),
-            share,
-        ])])
+        mut there := crease_texel(mut m, c, false, tx, ty)
+        if kept
+            there = light4(mut m, c, holds, there)
+        sum = emit(mut m, 129, c.v4, [sum, emit(mut m, 142, c.v4, [there, share])])
         weight = emit(mut m, 129, c.float_t, [weight, share])
-    mean := emit(mut m, 142, c.v4, [sum, emit(mut m, 136, c.float_t, [c.one, weight])])
+    mut mean := emit(mut m, 142, c.v4, [sum, emit(mut m, 136, c.float_t, [c.one, weight])])
+    if kept
+        mean = value4(mut m, c, holds, mean)
     m.op(62, [result, emit(mut m, 80, c.v4, [
         emit(mut m, 81, c.float_t, [mean, 0]),
         emit(mut m, 81, c.float_t, [mean, 1]),
