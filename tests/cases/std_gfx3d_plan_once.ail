@@ -1,0 +1,85 @@
+## A renderer's plan of a frame reads each item once (ADR 1927): what it writes
+## for an item that stood still, one that moved and one whose look changed is
+## what `Scene.plan` writes, and the marks of `Scene.place` say of each item
+## what the scene says.
+use std.gfx3d
+
+fn street() gfx3d.Scene
+    mut scene := gfx3d.Scene(
+        camera: gfx3d.camera(gfx3d.v3(0.0, 2.0, -6.0), gfx3d.v3(0.0, 1.0, 10.0), 60.0, 1.5),
+        light: gfx3d.Light(dir: gfx3d.v3(0.3, -1.0, 0.2), ambient: 0.3, diffuse: 0.7, shadows: true),
+        background: 0x8090a0,
+        items: [],
+        wetness: 0.4,
+    )
+    for n in 0..240
+        scene.items.push(gfx3d.Instance(
+            mesh: (n / 3) % 5,
+            at: gfx3d.v3((n % 20).to_float() - 10.0, 0.0, (n / 20).to_float()),
+            color: 0x102030 + n * 977,
+            turn: n.to_float() * 0.3,
+            glow: if n % 17 == 0 then 0.5 else 0.0,
+            alpha: if n % 11 == 0 then 0.5 elif n % 29 == 0 then 0.0 else 1.0,
+            texture: if n % 4 == 0 then none else n % 3,
+            normals: if n % 5 == 0 then 1 else none,
+            cutoff: if n % 7 == 0 then 0.5 else 0.0,
+            edge_on: if n % 14 == 0 then 0.25 else 0.0,
+            fade: if n % 13 == 0 then 0.25 elif n % 31 == 0 then 1.0 else 0.0,
+            through: if n % 9 == 0 then 0.6 else 0.0,
+            patches: if n % 6 == 0 then 0.4 else 0.0,
+            relief: if n % 10 == 0 then 0.1 else 0.0,
+            metal: if n % 8 == 0 then 0.5 else none,
+            shine: if n % 12 == 0 then 0.5 else 0.0,
+            rain_take: if n % 19 == 0 then 0.2 else 1.0,
+            casts: n % 23 != 0,
+            shade: n % 15 != 0,
+        ))
+    scene
+
+fn main()
+    boxes := [(gfx3d.v3(-0.5, 0.0, -0.5), gfx3d.v3(0.5, 2.0, 0.5)) for _ in 0..5]
+    bent := [false for _ in 0..5]
+    joints := [0 for _ in 0..5]
+    mut scene := street()
+    mut held := gfx3d.Places()
+    mut same := 0
+    mut marked := 0
+    mut alike := 0
+    mut told := 0
+    for f in 0..8
+        if f == 3
+            scene.items[40].at.x += 0.5
+            scene.items[41].turn += 0.5
+        if f == 5
+            scene.items[50].color = 0xff0000
+            scene.items[51].cutoff = 0.3
+            scene.items[52].fade = 0.5
+            scene.items[53].texture = 2
+        if f == 6
+            # Another street: fewer items.
+            scene.items = scene.items.slice(0, 200)
+        order := scene.draw_order()
+        scene.place(mut held, boxes, bent)
+        mut seen := order
+        held.eyed_into(mut seen)
+        mut want := order
+        scene.eyed_into(mut want)
+        marked += if seen == want then 1 else 0
+        alike += if held.uses == scene.item_uses() then 1 else 0
+        for n, item in scene.items.enumerate()
+            m := held.marks[n]
+            eyed := (m & gfx3d.MARK_EYED) != 0
+            clear := (m & gfx3d.MARK_CLEAR) != 0
+            gone := (m & gfx3d.MARK_GONE) != 0
+            if m == item.mark()
+                and eyed == item.eyed()
+                and clear == item.clear()
+                and gone == (item.alpha <= 0.0)
+                told += 1
+        casters := scene.casters(order, boxes, bent, placed: held)
+        whole := scene.plan(order, seen, joints: joints, casters: casters, placed: held)
+        kept := scene.plan_kept(mut held, order, seen, joints, casters)
+        same += if whole.records == kept.records
+            and whole.main.len() == kept.main.len()
+            and whole.map.len() == kept.map.len() then 1 else 0
+    print("of 8 frames the records are the same in {same}, the marks in {marked}, the uses in {alike}; {told} of 1840 items marked as they are")

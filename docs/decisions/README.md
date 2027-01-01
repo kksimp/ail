@@ -1648,4 +1648,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1915](1915-gfx3d-lamp-shadow-edges.md) | The edge of a lamp's shadow runs evenly: texels count by how much of them is covered (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
 | [1916](1916-cuda-half-sums-and-shifts.md) | Half sums for cooperative matrices (`coop_half16x16_acc`, `Device.coop_half_sums`), `f16x2` arithmetic, and shifts for constant divisors on CUDA (std.gpu.72) *(delegated)* | Accepted | 2027-01-01 |
 | [1919](1919-gfx3d-steady-smoothing.md) | Smoothing over frames stays sharp in motion: read by Catmull and Rom's curve, `Smoothing.still_within` and `beyond` (std.gfx3d.70) *(delegated)* | Accepted | 2027-01-01 |
+| [1927](1927-gfx3d-plan-reads-items-once.md) | A frame's plan reads each item once: `Places.marks` and `Places.uses`, looks written while items are grouped (std.gfx3d) *(delegated)* | 2027-01-01 |
 | [1928](1928-gfx3d-contrast-keeps-hue.md) | Contrast that keeps the hue: `Look.keep_hue` pushes the three colors by one factor (std.gfx3d.76) *(delegated)* | 2027-01-01 |

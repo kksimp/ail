@@ -7219,7 +7219,7 @@ fn Metal.choose_lit(mut self, scene gfx3d.Scene, slots List[int]) ! MetalError
     # have it: a wall that goes up then finds them (std.gfx3d.153).
     if scene.probes != none and not self.open_made
         walls = gfx3d.EXTRA_WALLS
-    mask := (scene.lit_extras() & FX_TOLD) + walls
+    mask := (scene.lit_extras(uses: self.places[0].uses) & FX_TOLD) + walls
     at := self.set_of(mask)
     self.lit_now = at
     bare_mask := mask - (mask & FX_WORN)
@@ -8958,14 +8958,15 @@ fn Metal.fill_order(mut self, scene gfx3d.Scene)
     mut laid := List[int]()
     mut clear := List[int]()
     for n in 0..scene.items.len()
+        mark := self.places[0].marks[n]
         on := scene.items[n].mesh
-        if on < 0 or on >= known or scene.items[n].alpha <= 0.0
+        if on < 0 or on >= known or (mark & gfx3d.MARK_GONE) != 0
             continue
         if self.loaded[on].count <= 0
             continue
         if self.pictures_late and not scene.items[n].pictured(pictures)
             continue
-        if scene.items[n].clear()
+        if (mark & gfx3d.MARK_CLEAR) != 0
             # A mark has a veil: only here is it asked, not of every item.
             if scene.is_laid(n)
                 laid.push(n)
@@ -9167,13 +9168,13 @@ fn Metal.run(
         msg1(zs, "setStoreAction:", if owed or depths_after then 3 else 2)
     command := msg0(self.queue, "commandBuffer")
     c0 := time.mono_ns()
-    self.fill_order(scene)
     # Where the frame's items are, worked out once for its shadow map, its
     # culling and its records.
     # Kept from frame to frame: only what moved is placed again, and the
     # records of what stood still are copied (`Scene.plan_kept`).
     self.list_meshes()
     scene.place(mut self.places[0], self.boxes, self.bent)
+    self.fill_order(scene)
     shadows := scene.light.shadows
     scene.hold_sun(mut self.square_keep, mut self.places[0])
     if shadows
@@ -9181,7 +9182,7 @@ fn Metal.run(
     c1 := time.mono_ns()
     self.seen.clear()
     self.places[0].seen_into(mut self.seen, self.order, scene.camera.sight())
-    scene.eyed_into(mut self.seen)
+    self.places[0].eyed_into(mut self.seen)
     # Shadows are planned from `self.order`: a hidden item still casts one.
     self.hider[0].hide(scene, mut self.seen, self.places[0], meshes)
     # `self.places[0].reach` goes as it is: `spans := if shadows then self.places[0].reach else none`
