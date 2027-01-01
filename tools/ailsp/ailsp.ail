@@ -65,35 +65,12 @@ fn notify(method str, params Json)
         member("params", params),
     ]))
 
-## `s` cut after `n` bytes: the part inside and the rest.
-fn split_bytes(s str, n int)(str, str)
-    mut used := 0
-    mut at := 0
-    for c in s.chars()
-        w := "{c}".byte_len()
-        if used + w > n
-            break
-        used += w
-        at += 1
-    (s.slice(0, at), s.slice(at, s.len()))
-
-## Standard input has no read-exactly-N call, so a body is read as a line: it ends where its
-## byte count says, and what follows is the next header line, kept in `carry`.
-struct Frames
-    carry str
-
-fn Frames.line(mut self) str?
-    if self.carry != ""
-        l := self.carry
-        self.carry = ""
-        return l
-    io.read_line()
-
-## The next message's body, or none at the end of input.
-fn Frames.next(mut self) str?
+## The next message's body, or none at the end of input. The body has no newline after it, so it is
+## read by its byte count (std.io.7): a line read would wait for the next message (lsp.proto.1).
+fn next_frame() str?
     mut size := -1
     while true
-        l := self.line() else return none
+        l := io.read_line() else return none
         if l.trim() == ""
             if size >= 0
                 break
@@ -101,15 +78,10 @@ fn Frames.next(mut self) str?
         low := l.to_lower()
         if low.starts_with("content-length:")
             size = (l.slice(15, l.len()).trim().to_int() else -1)
-    if size < 0
+    if size < 0 or size > 1073741824
         return none
-    mut body := ""
-    while body.byte_len() < size
-        l := io.read_line() else break
-        body = if body == "" then l else "{body}\n{l}"
-    cut := split_bytes(body, size)
-    self.carry = cut.1
-    cut.0
+    body := io.read_exact(size) else return none
+    body.text()
 
 ## ---- paths and URIs
 
@@ -873,9 +845,8 @@ fn main() !
         outlines: Map[str, Json](),
         debug: debug,
     )
-    mut frames := Frames(carry: "")
     while true
-        body := frames.next() else break
+        body := next_frame() else break
         req := parse_json(body) else err
             failure(Json.Null, -32700, err.message)
             continue

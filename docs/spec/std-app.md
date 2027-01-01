@@ -113,8 +113,11 @@ file). *(ADR 0838, ADR 1068)*
 **std.app.10** — `run` finds the host with `host_path() str ! AppError`:
 the environment variable `AIL_APP_HOST`, else `AIL_ROOT/tools/app-host/
 macos/build/AIL App Host.app/Contents/MacOS/AILAppHost`, `AIL_ROOT/tools/app-host/linux/build/ail-app-host`, or `AIL_ROOT/tools/app-host/windows/build/AILAppHost.exe` when that exists,
-where the `ail` command sets `AIL_ROOT` to its own directory. The host is started with
-`proc.start` (`std.proc.4`). *(ADR 0838)*
+where the `ail` command sets `AIL_ROOT` to its own directory. `ail run` also sets
+`AIL_APP_HOST`, when it is unset, to this system's path above, so a program whose
+`caps` keep it to its own files need not look for the host. The host is started with
+`proc.start` (`std.proc.4`); a host that can't be started is `AppKind.Start`, and
+the message says how to build one. *(ADR 0838, ADR 1900)*
 
 **std.app.11** — `script(mut a T, events List[Event]) List[str]`
 passes each event to `update` in order, with no host, and returns
@@ -292,6 +295,17 @@ While it is `true`, `view` lines carry `"fullscreen":true`, and the window
 covers its whole screen, with no title bar. A host acts when the value changes,
 so a player who leaves full screen by the system's own means stays out until
 the app asks again. The app binds its own keys for it. *(ADR 1735)*
+
+**std.app.57** — `trait App` has `background(self) int?` (default `none`), a
+color `0xRRGGBB`. When it is `some(c)`, `view` lines carry `"background":c`
+(its low 24 bits), and `c` is what the window shows wherever nothing is drawn:
+before the first picture, in the room it gains while it grows or goes in or out
+of full screen, under a canvas with no `Fill`, around the controls, and in a 3-D
+view that has no picture yet. The host's controls and labels take their light or
+dark form to be read on it. A canvas's first `Fill` still covers that canvas.
+With `none` the host decides, as if the method were not there. It may change at
+any time; a host may build its controls anew then, so it is not for fading.
+*(ADR 1894)*
 
 **std.app.36** — `Op.StrSpaced(x, y, text, font, size, fg, bold, italic,
 underline, spacing)` is `Str` with `spacing` (float, points, may be negative)

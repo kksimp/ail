@@ -1,0 +1,52 @@
+## A sales report from a CSV export: each row is read into a typed `Sale`, then
+## revenue is totalled by region, product and month.
+##   ./ail run examples/sales_report
+##   ./ail run examples/sales_report my_sales.csv
+use std.csv
+
+struct Sale
+    date str
+    region str
+    product str
+    units int
+    unit_price float
+
+impl csv.CsvRow for Sale
+
+fn Sale.revenue(self) float
+    self.units.to_float() * self.unit_price
+
+## Revenue added up by the key that `by` gives, in the order the keys first appear.
+fn totals(sales List[Sale], by fn(Sale) str) Map[str, float]
+    mut out := {}
+    for sale in sales
+        out[by(sale)] += sale.revenue()
+    out
+
+fn month(date str) str
+    date.slice(0, 7)
+
+## One line per key with a bar, largest first.
+fn print_bars(title str, sums Map[str, float])
+    print("\n{title}")
+    top := sums.values().max() else 1.0
+    for key in sums.keys().sorted(by: |k| -sums[k])
+        bar := "#".repeat((sums[key] / top * 30.0).round().to_int())
+        print("  {key:<15}{sums[key]:>10.2}  {bar}")
+
+fn main() !
+    mut file := env.args().first() else path.join(path.dir(env.program()), "sales.csv")
+    file = if fs.exists(file) then file else path.join(env.program(), "sales.csv")
+    sales := csv.read_as[Sale](fs.read_text(file)?)?
+    total := [s.revenue() for s in sales].sum()
+    print("{sales.len()} sales, revenue {total:.2}")
+    print_bars("By region", totals(sales, |s| s.region))
+    print_bars("By product", totals(sales, |s| s.product))
+    print_bars("By month", totals(sales, |s| month(s.date)))
+
+@test fn adds_up_by_region()
+    sales := [
+        Sale(date: "2026-01-01", region: "North", product: "Widget", units: 2, unit_price: 1.5),
+        Sale(date: "2026-01-02", region: "North", product: "Gizmo", units: 1, unit_price: 4.0),
+    ]
+    assert_eq(totals(sales, |s| s.region), {"North": 7.0})

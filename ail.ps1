@@ -536,6 +536,8 @@ if ($route) {
                 # `env.program()` is the source path as given (std.env.4): ./ail sets argv[0], here an environment variable.
                 $env:AIL_RUN_FILE = $runFile
                 # eff.allow.1: the scoped capabilities reach the program only, not the compiler that ran before it.
+                # std.app.10: name the host, so a program limited by `caps` need not look for it outside its files.
+                if (-not $env:AIL_APP_HOST) { $env:AIL_APP_HOST = "$(Fwd $root)/tools/app-host/windows/build/AILAppHost.exe" }
                 if ($allowList) { $env:AIL_ALLOW = $allowList }
                 $progExe = [string]($prep | Select-Object -Last 1)
                 $progArgsRaw = @(if ($null -ne $replayArgs) { $replayArgs } else { $rawRest | Select-Object -Skip $runSkip })
@@ -617,11 +619,14 @@ if ($cmd -eq 'version' -or $cmd -eq '--version') {
     $ver = '0.0.0'
     if (Test-Path -LiteralPath $verFile) { $first = Get-Content -LiteralPath $verFile -TotalCount 1; if ($first) { $ver = "$first".Trim() } }
     $desc = 'unknown'
-    try {
+    # A ready-built download is no checkout: tools\release\RELEASE says what it was built from (./ail).
+    $relFile = Join-Path $root 'tools\release\RELEASE'
+    if (Test-Path -LiteralPath $relFile) { $desc = "$(Get-Content -LiteralPath $relFile -TotalCount 1)".Trim() }
+    else { try {
         $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
         $d = & git -C $root describe --tags --always --dirty 2>$null
         if ($LASTEXITCODE -eq 0 -and $d) { $desc = "$d".Trim() }
-    } catch { } finally { $ErrorActionPreference = $prevEap }
+    } catch { } finally { $ErrorActionPreference = $prevEap } }
     # Write-Output, not [Console]::Out: a caller capturing the output in-process (`$v = .\ail.ps1 --version`) sees it.
     Write-Output "ail $ver ($desc, native)"
     exit 0

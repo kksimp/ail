@@ -929,6 +929,10 @@ pub trait App
     ## Whether the window covers its whole screen (std.app.56).
     fn fullscreen(self) bool
         false
+    ## The window's own colour, `0xRRGGBB`: what shows where nothing is drawn, as while
+    ## the window grows or a 3-D view has no picture yet (std.app.57).
+    fn background(self) int?
+        none
     ## A native menu to show; the host answers with a `popup` event (std.app.18).
     fn popup(self) Popup?
         none
@@ -1107,6 +1111,7 @@ struct Screen
     size WindowSize?
     least WindowSize?
     full bool
+    back int?
     tree Node
 
 fn screen[T App](a T) Screen
@@ -1119,6 +1124,7 @@ fn screen[T App](a T) Screen
         size: a.size(),
         least: a.min_size(),
         full: a.fullscreen(),
+        back: a.background(),
         tree: a.view(),
     )
 
@@ -1139,6 +1145,8 @@ fn frame_of(s Screen) str
         size = "{size},\"min\":\{\"w\":{z.w},\"h\":{z.h}}"
     if s.full
         size = "{size},\"fullscreen\":true"
+    if c := s.back
+        size = "{size},\"background\":{c.bit_and(0xffffff)}"
     "\{\"v\":1,\"t\":\"view\",\"title\":{title},\"focus\":{focus}{hov}{edge}{drops}{size},\"tree\":{s.tree.to_json().to_text()}}"
 
 ## The line that puts `text` on the system clipboard (std.app.26), for
@@ -1228,7 +1236,10 @@ pub fn new_inbox() Inbox
 pub fn run_with[T App](mut a T, cmd str, args List[str], inbox Inbox) ! AppError
     mut clock := Ticker(every: 0, last_ns: 0, due_ns: 0, just: false)
     mut c := proc.start(cmd, args) else err
-        return AppError(kind: Start, message: "{err}")
+        return AppError(
+            kind: Start,
+            message: "can't start the app host {cmd}: {err.kind}; if it isn't built yet, run tools/app-host/macos/run.sh (macOS), tools/app-host/linux/run.sh (Linux) or tools/app-host/windows/run.ps1 (Windows) in the AIL folder",
+        )
     # std.app.50: the menu bar goes first, so the window opens with it.
     mut bar := a.menu_bar()
     if not bar.is_empty()

@@ -602,6 +602,13 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
         grep 'warning\[std.gpu.41\]' "$prep_err" >&2 || true
         rm -f "$prep_err"
         shift "$run_skip"
+        # std.app.10: name this system's host, so a program limited by `caps` need not look for it outside its files.
+        if [ -z "${AIL_APP_HOST:-}" ]; then
+            case "${OSTYPE:-}" in
+                darwin*) export AIL_APP_HOST="$root/tools/app-host/macos/build/AIL App Host.app/Contents/MacOS/AILAppHost" ;;
+                linux*) export AIL_APP_HOST="$root/tools/app-host/linux/build/ail-app-host" ;;
+            esac
+        fi
         # eff.allow.1: the scoped capabilities reach the program only, not the compiler that ran before it.
         if [ -n "$allow_list" ]; then export AIL_ALLOW="$allow_list"; fi
         # shellcheck disable=SC2086
@@ -735,7 +742,12 @@ if [ "${1:-}" = merge ]; then
     AIL_NATIVE_CLI= AIL="$root/ail" exec "$root/ail" run "$root/tools/ailmerge/ailmerge.ail" "${@:2}"
 fi
 
-if [ "${1:-}" = version ] || [ "${1:-}" = --version ]; then echo "ail $(head -n 1 "$root/tools/release/VERSION" 2>/dev/null || echo 0.0.0) ($(git -C "$root" describe --tags --always --dirty 2>/dev/null || echo unknown), native)"; exit 0; fi
+# A ready-built download (tools/release/package.sh) is no checkout: tools/release/RELEASE says what it was built from.
+if [ "${1:-}" = version ] || [ "${1:-}" = --version ]; then
+    if [ -f "$root/tools/release/RELEASE" ]; then built="$(head -n 1 "$root/tools/release/RELEASE")"
+    else built="$(git -C "$root" describe --tags --always --dirty 2>/dev/null || echo unknown)"; fi
+    echo "ail $(head -n 1 "$root/tools/release/VERSION" 2>/dev/null || echo 0.0.0) ($built, native)"; exit 0
+fi
 
 # Everything else has no native form. tool.help.4: the native `help` names the command the word most likely means.
 case "${1:-}" in "" | -*) ;; *) "$root/ail" help "$1"; exit 2 ;; esac

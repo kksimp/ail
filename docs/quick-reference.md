@@ -21,7 +21,7 @@ ail card [TOPIC]                  # the core card, `full`, or one topic (`std.fs
 ./ail context FILE f --budget 800   # what an edit to f needs, cut to 800 tokens
 ./ail edit FILE.ail [--test] < EDITS    # edit by declaration (also change_sig, extract, move)
 ./ail task start FILE GOAL...       # then: task verify | status | finish
-./ail new [--no-agent] NAME         # a package with a first program, AGENTS.md and .mcp.json
+./ail new [--tool|--web|--app] NAME  # a new package; the kind picks a tool, web service or window starter
 ./ail mcp                           # the compiler's tools as an MCP stdio server; `ail lsp` is a language server
 ```
 
