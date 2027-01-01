@@ -48,6 +48,7 @@ OP_STORE := 62
 OP_ACCESS_CHAIN := 65
 OP_DECORATE := 71
 OP_MEMBER_DECORATE := 72
+OP_VECTOR_SHUFFLE := 79
 OP_COMPOSITE_CONSTRUCT := 80
 OP_COMPOSITE_EXTRACT := 81
 OP_PHI := 245
@@ -737,6 +738,18 @@ fn Tx.inst(mut self, at int, op int, n int)
             src.extend(self.val(self.arg(at, k)))
         for k in 0..d.len()
             self.emit("mov.{btype_of(d[k])} {d[k]}, {src[k]};")
+        return
+    if op == OP_VECTOR_SHUFFLE
+        # A swizzle: components of the two vectors, counted through both (the largest number for one left undefined).
+        d := self.def(id, ty)
+        a := self.arg(at, 2)
+        b := self.arg(at, 3)
+        na := self.comps(self.type_of(a)).len()
+        for k in 0..d.len()
+            c := self.arg(at, 4 + k)
+            if c < 4294967295
+                x := if c < na then self.comp(a, c) else self.comp(b, c - na)
+                self.emit("mov.{btype_of(d[k])} {d[k]}, {x};")
         return
     if op == OP_COMPOSITE_EXTRACT
         src := self.val(self.arg(at, 2))
