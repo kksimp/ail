@@ -3491,6 +3491,29 @@ SHADERS := """
         }
         return float4(sum / weight, now.w);
     }
+    // The gaps between its places closed, as soft.filled has it: 4 is
+    // gfx3d.FOCUS_FILL.
+    fragment float4 focus_fill_f(float4 pos [[position]], constant Lens& l [[buffer(0)]],
+                                 texture2d<float> frame [[texture(0)]],
+                                 texture2d<float> deep [[texture(1)]]) \{
+        int x = int(pos.x);
+        int y = int(pos.y);
+        float4 now = frame.read(uint2(x, y));
+        if (lens_share(l, deep.read(uint2(x, y)).x) * l.more.x < 4.0) return now;
+        int last_x = int(l.more.y) - 1;
+        int last_y = int(l.more.z) - 1;
+        float3 sum = float3(0.0);
+        float weight = 0.0;
+        for (int j = -1; j <= 1; j++) \{
+            for (int i = -1; i <= 1; i++) \{
+                uint2 at = uint2(min(max(x + i, 0), last_x), min(max(y + j, 0), last_y));
+                float share = lens_share(l, deep.read(at).x);
+                sum += frame.read(at).xyz * share;
+                weight += share;
+            }
+        }
+        return float4(sum / weight, now.w);
+    }
     // Motion blur (std.gfx3d.80), as std.gfx3d.soft has it in `streaked`: s
     // is gfx3d.Scene.motion_block, the matrix from a pixel's middle and
     // depth to its place in the frame before, then the amount, the frame's
@@ -4371,6 +4394,8 @@ pub struct Metal
     ## Depth of field (std.gfx3d.79): its pipeline and the picture the frame
     ## is drawn into with what is far blurred.
     focus_pso int = 0
+    ## The pass after it that closes the gaps between its places.
+    fill_pso int = 0
     lensed int = 0
     ## Motion blur (std.gfx3d.80): its pipeline, the picture the streaked
     ## frame is drawn into and the camera matrix of the last frame drawn
@@ -7902,6 +7927,8 @@ fn Metal.encode_whole(self, command int, pso int, values List[float], from int, 
 fn Metal.hold_focus(mut self) ! MetalError
     if self.focus_pso == 0
         self.focus_pso = flat_pipeline(self.device, self.passes, "focus_f", PIXEL_FORMAT, 1, 0)?
+    if self.fill_pso == 0
+        self.fill_pso = flat_pipeline(self.device, self.passes, "focus_fill_f", PIXEL_FORMAT, 1, 0)?
     if self.lensed == 0
         self.lensed = texture(self.device, PIXEL_FORMAT, self.w, self.h, 1, read: true)
         if self.lensed == 0
@@ -7909,29 +7936,31 @@ fn Metal.hold_focus(mut self) ! MetalError
 
 ## After the frame's last encoder and bloom, before smoothing: blurs what is
 ## far in the frame (std.gfx3d.79), resolved into the Metal's own picture.
-## `block` is `Scene.focus_block`. Nothing is copied: the frame is drawn into
-## a picture like the Metal's own and the two change places, so the Metal's
-## own holds the answer.
+## `block` is `Scene.focus_block`. Nothing is copied: the blur is drawn into
+## a picture like the Metal's own, and the pass that closes its gaps draws
+## that back into the Metal's own.
 fn Metal.encode_focus(mut self, command int, block List[float])
+    self.lens_pass(command, block, self.focus_pso, self.resolved, self.lensed)
+    self.lens_pass(command, block, self.fill_pso, self.lensed, self.resolved)
+
+## One full pass that reads `from` and the depths and writes `to`.
+fn Metal.lens_pass(mut self, command int, block List[float], pso int, from int, to int)
     unsafe
         held := pool_take(self.spare, block.len() * 4)
         put_floats(held, block)
         desc := msg0(class_of("MTLRenderPassDescriptor"), "renderPassDescriptor")
         first := msg1(msg0(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0)
-        msg1(first, "setTexture:", self.lensed)
+        msg1(first, "setTexture:", to)
         msg1(first, "setLoadAction:", 0)
         msg1(first, "setStoreAction:", 1)
         enc := staged_encoder(self.stages, command, desc, 8)
-        msg1(enc, "setRenderPipelineState:", self.focus_pso)
-        msg2(enc, "setFragmentTexture:atIndex:", self.resolved, 0)
+        msg1(enc, "setRenderPipelineState:", pso)
+        msg2(enc, "setFragmentTexture:atIndex:", from, 0)
         msg2(enc, "setFragmentTexture:atIndex:", self.deep, 1)
         msg3(enc, "setFragmentBytes:length:atIndex:", address(held), block.len() * 4, 0)
         msg3(enc, "drawPrimitives:vertexStart:vertexCount:", 3, 0, 3)
         msg0(enc, "endEncoding")
         pool_give(self.spare, held, block.len() * 4)
-    drawn := self.lensed
-    self.lensed = self.resolved
-    self.resolved = drawn
 
 ## Makes what motion blur needs and the frame does not have yet.
 fn Metal.hold_motion(mut self) ! MetalError

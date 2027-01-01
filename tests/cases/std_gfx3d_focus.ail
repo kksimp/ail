@@ -82,3 +82,42 @@ fn main() ! render.RenderError
     # The GPU's shader of the same pass is a SPIR-V module.
     words := spirv.focus_fragment_words()
     print("shader {words[0] == 0x07230203} {words.len() > 200}")
+    # A wide blur leaves no woven pattern (std.gfx3d.79): of a far frame of
+    # fine noise, neighbouring pixels come out nearly alike.
+    mut far := [0.0 for _ in 0..block.len()]
+    for i in 0..block.len()
+        far[i] = block[i]
+    far[4] = 16.0
+    far[5] = 64.0
+    far[6] = 64.0
+    mut noise := List[u8]()
+    mut state := 1
+    for _ in 0..64 * 64
+        state = (state * 1103515245 + 12345) % 2147483648
+        v := (state / 65536 % 256).to_u8()
+        noise.extend([v, v, v, 255])
+    blurred := soft.focused(noise, [1.0 for _ in 0..64 * 64], far, 64, 64)
+    mut steps := 0
+    for y in 16..48
+        for x in 16..48
+            steps += (blurred[(y * 64 + x) * 4].to_int() - blurred[(y * 64 + x + 1) * 4].to_int()).abs()
+    print("no weave in noise {steps < 32 * 32 * 7}")
+    # The GPU's two passes draw the sharp post and the blurred wall as the
+    # processor does, but for edges.
+    mut g := render.open()
+    post_there := g.add_mesh(gfx3d.box(0.6, 3.0, 0.2))
+    wall_there := g.add_mesh(gfx3d.box(1.0, 6.0, 0.2))
+    mut theirs := items
+    for n in 0..theirs.len()
+        theirs[n].mesh = if n == 0 then post_there else wall_there
+    scene.focus = gfx3d.Focus(distance: 6.0, range: 4.0, blur: 0.1)
+    scene.items = items
+    mine := r.render(scene, 128, 128)?
+    scene.items = theirs
+    drawn := g.render(scene, 128, 128)?
+    mut off := 0
+    for y in 0..128
+        for x in 0..128
+            if (red(mine, x, y) - red(drawn, x, y)).abs() > 16
+                off += 1
+    print("the GPU blurs as the processor does {off < 450}")
