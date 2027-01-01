@@ -23,7 +23,7 @@ v0.3.1 repairs faults of v0.3.0. No source has to change.
 
 **Faster.** Prompts on an Apple GPU: 15-26% for GGUF Q4_K_M and 2-8% for MLX 4-bit weights, on an M2 with a 1.5B model.
 
-**Known limits.** Those of v0.3.0, but for the two about windows.
+**Known limits.** Those of v0.3.0, without the ones repaired above (the two about windows, and the `ail` command on Windows).
 <!-- highlights:end -->
 
 ### Changes
