@@ -941,7 +941,7 @@ fn Decoder.opt_attn_ok(self) bool
     c := self.cfg
     h4 := c.hd / 4
     c.planes < 0
-        and not self.dev.spirv()
+        and (not self.dev.spirv() or kquant.metal_lanes(self.dev))
         and c.att_cap == 0.0
         and c.alibi.is_empty()
         and c.hd % 4 == 0
@@ -950,7 +950,12 @@ fn Decoder.opt_attn_ok(self) bool
         and c.maxn >= 64
         and (env.get("AIL_GPU_OPT_ATTN") else "") != "0"
 
-## That attention of the token at `pos` with the scores' scale `sb`, into `out` as halves.
+## Whether a model with options can encode a token's buffer ahead (`STEP_AHEAD`): that attention in every layer.
+fn Decoder.opt_ahead_ok(self) bool
+    self.opt_attn_ok() and (self.cfg.swa == 0 or not self.layers.any(|l| l.swa))
+
+## That attention of the token at `pos` with the scores' scale `sb`, into `out` as halves; with `ahead` the position is read from
+## `posb`.
 fn Decoder.opt_attn(
     self,
     kc gpu.Buffer,
@@ -958,8 +963,35 @@ fn Decoder.opt_attn(
     out gpu.Buffer,
     pos int,
     sb int,
+    ahead bool,
 ) List[gpu.Job]
     c := self.cfg
+    if ahead
+        tail := [c.nkv, c.nh / c.nkv, c.hd, sb]
+        if pos < STEP_SPLIT_FROM
+            return [gpu.Job(
+                p: self.gemv[17],
+                bufs: [self.qkv, kc, vc, out, self.posb],
+                consts: tail,
+                n: c.nh * 512,
+                tg: 512,
+            )]
+        return [
+            gpu.Job(
+                p: self.gemv[19],
+                bufs: [self.qkv, kc, vc, self.scratch, self.posb],
+                consts: tail,
+                n: c.nh * 16 * 256,
+                tg: 256,
+            ),
+            gpu.Job(
+                p: self.gemv[20],
+                bufs: [self.scratch, out],
+                consts: [c.hd],
+                n: c.nh * 32,
+                tg: 32,
+            ),
+        ]
     if pos < STEP_SPLIT_FROM
         return [gpu.Job(
             p: self.gemv[16],
@@ -982,7 +1014,7 @@ fn Decoder.opt_attn(
 ## The jobs of one token at `pos` of a model with options (std.gpu.62), every product a K-quant one with `f32` inputs:
 ## the norms, the q and k norms, RoPE and the cache write of `Kernels32.rope_qkv`, the attention of std.gpu.32 to std.gpu.35
 ## with the options' scores, the post norms and GeGLU where the model has them, the head and the argmax.
-fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
+fn Decoder.opt_jobs(self, pos int, opts int) List[List[gpu.Job]]
     c := self.cfg
     o := self.opt[0]
     qd := c.nh * c.hd
@@ -993,6 +1025,8 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
     n := pos + 1
     swa_t := not c.freqs_swa.is_empty()
     short := self.opt_attn_ok()
+    # the position from `posb`, so that the next token's buffer can be encoded while this one runs (`STEP_AHEAD`)
+    ap := opts / STEP_AHEAD % 2 == 1 and self.opt_ahead_ok()
     mut chunks := List[List[gpu.Job]]()
     mut jobs := List[gpu.Job]()
     for li in 0..c.layers
@@ -1017,24 +1051,18 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
                     tg: 64,
                 ))
         lt := swa_t and l.swa
-        jobs.push(self.k32.rope_qkv(
-            self.qkv,
-            if lt then o.cs2 else self.cs,
-            if lt then o.sn2 else self.sn,
-            kc,
-            vc,
-            l.qkv.bias,
-            c.nh,
-            c.nkv,
-            c.hd,
-            pos,
-            l.qkv.has_bias,
-            pairs: c.pairs,
-        ))
+        jobs.push(
+            if ap then gpu.Job(
+                p: self.gemv[14],
+                bufs: [self.qkv, self.cs, self.sn, kc, vc, l.qkv.bias, self.posb],
+                consts: [c.hd, c.nh, c.nkv * c.hd, layer.rope_flags(l.qkv.has_bias, c.pairs)],
+                n: (c.nh + c.nkv) * (c.hd / 2),
+            ) else self.k32.rope_qkv(self.qkv, if lt then o.cs2 else self.cs, if lt then o.sn2 else self.sn, kc, vc, l.qkv.bias, c.nh, c.nkv, c.hd, pos, l.qkv.has_bias, pairs: c.pairs),
+        )
         # a layer whose scores are at most scaled takes the plain models' attention, in one job or split (`STEP_ATTN3`)
         one := short and (not l.swa or c.swa == 0)
         if one
-            jobs.extend(self.opt_attn(kc, vc, o.att, pos, sb))
+            jobs.extend(self.opt_attn(kc, vc, o.att, pos, sb, ap))
         rest := if one then List[gpu.Job]() else o.pf.attn(
             self.qkv,
             kc,
@@ -1152,7 +1180,7 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
                 self.x,
                 c.dim,
             ))
-        if li % BIG_CHUNK_LAYERS == BIG_CHUNK_LAYERS - 1 and li < c.layers - 1
+        if not ap and li % BIG_CHUNK_LAYERS == BIG_CHUNK_LAYERS - 1 and li < c.layers - 1
             chunks.push(jobs)
             jobs = List[gpu.Job]()
     jobs.push(self.opt_norm(self.x, self.lnf, o.lnfb, not c.lnf_b.is_empty(), o.h, 1))
@@ -1579,7 +1607,7 @@ fn Decoder.jobs(self, pos int) List[List[gpu.Job]]
 ## `STEP_STREAM`.
 fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     if self.opt.len() > 0
-        return self.opt_jobs(pos)
+        return self.opt_jobs(pos, opts)
     c := self.cfg
     dec := opts / STEP_DEC % 2 == 1 and self.dec.len() > 0
     big := opts / STEP_BIG_CHUNKS % 2 == 1
@@ -1882,6 +1910,9 @@ pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuEr
         t2s := rope_tables_of(self.cfg.freqs_swa, pos)
         self.opt[0].cs2.write_f32(t2s.0)
         self.opt[0].sn2.write_f32(t2s.1)
+    if (env.get("AIL_GPU_TOKEN_TIMING") else "") == "2" and not self.opt.is_empty()
+        self.time_opt_jobs(pos, opts)?
+        self.x.write_f32(x)
     t1 := time.mono_ns()
     mut t2 := t1
     if self.ahead_ok(pos, opts)
@@ -1924,7 +1955,7 @@ pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuEr
 ## Whether a token at `pos` with the options `opts` runs the plan of `STEP_AHEAD`.
 fn Decoder.ahead_ok(self, pos int, opts int) bool
     c := self.cfg
-    self.opt.is_empty()
+    (self.opt.is_empty() or self.opt_ahead_ok())
         and opts / STEP_AHEAD % 2 == 1
         and opts / STEP_ATTN1 % 2 == 1
         and c.planes < 0
@@ -1933,6 +1964,24 @@ fn Decoder.ahead_ok(self, pos int, opts int) bool
         and 512 % c.hd == 0
         and c.hd % 4 == 0
         and not self.dev.spirv()
+
+## `AIL_GPU_TOKEN_TIMING=2`: prints what each job of the first layer and of the last one with the head costs for a model with
+## options, in microseconds a run among 24 in one command buffer, in the plan's order. The token that follows is right: it
+## writes again what they wrote.
+fn Decoder.time_opt_jobs(self, pos int, opts int) ! gpu.GpuError
+    mut jobs := List[gpu.Job]()
+    for c in self.opt_jobs(pos, opts)
+        jobs.extend(c)
+    tail := 2 + product_jobs(self.head)
+    per := (jobs.len() - tail) / self.cfg.layers
+    last := jobs.len() - tail - per
+    mut line := ""
+    for i in 0..per
+        line = "{line} {self.time_job(jobs[i], 24)?:.1}"
+    line = "{line} |"
+    for i in last..jobs.len()
+        line = "{line} {self.time_job(jobs[i], 24)?:.1}"
+    io.eprint("gpu token {pos}: {jobs.len()} jobs, {per} a layer, us each:{line}")
 
 fn ms(ns int) str
     "{ns.to_float() / 1000000.0:.2}"

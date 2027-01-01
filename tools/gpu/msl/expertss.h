@@ -158,8 +158,8 @@ EXPERTS_SUM(experts_sum_h, half4)
 // `experts_gu_FMT` and `experts_down_FMT` by SIMD groups, for a few tokens: `RPS` rows of one pick's gate and up products and
 // their activation, or `RPS` rows of a token's down products over all its picks, a SIMD group. `LANEFN` is a stream lane of
 // gemvk.h or gemvb.h, its blocks `BN` weights and `BB` bytes, `PB` parts a block. The activations `a` are halves, and with `XH` 1 the
-// inputs `x` (`XT` half), else f32. In the down product a pick's parts start at the lane after the last pick's, so short rows
-// keep every lane busy.
+// inputs `x` (`XT` half), else f32. The up product's parts start at the lane after the gate's last, and in the down product a
+// pick's at the lane after the last pick's, so short rows keep every lane busy.
 #define EXPERTS_S(NAME, LANEFN, BN, BB, PB, RPS, XH, XT)                                                              \
 kernel void experts_gu_##NAME(                                                                                        \
     device const uchar *wg [[buffer(0)]],                                                                             \
@@ -190,7 +190,8 @@ kernel void experts_gu_##NAME(                                                  
     device const XT *xt = x + ts / used * dim;                                                                        \
     float g[RPS], v[RPS];                                                                                             \
     LANEFN(wg + (ulong)(row + goff) * (ulong)(nb * BB), xt, XH, ffn, nb, r0, int(lane), 32, g);                       \
-    LANEFN(wu + (ulong)(row + uoff) * (ulong)(nb * BB), xt, XH, ffn, nb, r0, int(lane), 32, v);                       \
+    LANEFN(wu + (ulong)(row + uoff) * (ulong)(nb * BB), xt, XH, ffn, nb, r0,                                          \
+           (int(lane) + 32 - nb * PB % 32) % 32, 32, v);                                                              \
     for (int r = 0; r < RPS; r++) {                                                                                   \
         float a = simd_sum(g[r]), b = simd_sum(v[r]);                                                                 \
         if (lane != 0u || r0 + r >= ffn) continue;                                                                    \
