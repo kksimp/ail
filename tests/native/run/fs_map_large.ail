@@ -1,0 +1,27 @@
+## A view of a file of 4 MiB or more starts on a 2 MiB boundary (std.fs.36, mem.tune.1): the same bytes as
+## `fs.read_bytes`, the pages are given back, and a second view of the file works. Also of two files in one view.
+use std.env
+use std.fs
+
+fn main()
+    base := env.get("AIL_TEST_DIR") else return
+    root := "{base}/maplarge"
+    fs.make_dir(root) else return
+    f := "{root}/a.bin"
+    g := "{root}/b.bin"
+    fs.write_text(f, "abcdefg".repeat(700001)) else return
+    fs.write_text(g, "xyz".repeat(1500000)) else return
+    for _ in 0..3
+        b := fs.map(f) else err
+            print("failed {err.kind}")
+            return
+        r := fs.read_bytes(f) else return
+        print("one {b.len()} {b == r} {b[4900006]}")
+        fs.unmap(b)
+    v := fs.map_all([f, g]) else err
+        print("failed {err.kind}")
+        return
+    print("all {v.len()} {v[0]} {v[4900006]} {v[4900007]} {v[v.len() - 1]}")
+    fs.remove(f) else return
+    fs.remove(g) else return
+    fs.remove(root) else return
