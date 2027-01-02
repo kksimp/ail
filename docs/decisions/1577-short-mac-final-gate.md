@@ -1,6 +1,6 @@
 # 1577. A short final gate on the Mac after the full gates on Linux and Windows
 
-- **Status:** Accepted (amended by [1658](1658-mac-gate-short-by-default.md): the default on macOS, and the Mac's limits)
+- **Status:** Accepted (amended by [1658](1658-mac-gate-short-by-default.md): the default on macOS, and the Mac's limits; by [1959](1959-a-release-is-compared-with-the-one-before.md): what a tag needs)
 - **Date:** 2026-12-13
 - **Decided by:** Designer (2026-12-13: "yes do the 2nd", "go ahead and apply it to this current gate", "favor eva's pc when possible", "use the linux vm on my network for what eva's pc can't cover if it's small stuff")
 - **Topic:** Tools; Gate
@@ -24,7 +24,9 @@ answer is the same on every host that built the same sources ([ADR 1097](1097-fa
   `ffi_abi`, `native_matrix`, `parity`, ...) and the `selfhost1` build. Every shard of a sharded suite is listed, so the
   shard-cover check still runs. The verdict reads `GATE GREEN (FINAL: ...)`.
 - A chain merges when all three are green on the same head. The integrator records the three verdicts in the chain PR.
-- A tagged release (0.3 and later) and a GitHub release still run the full gate on the Mac. Seeds from `main` follow
+- A tagged release (0.3 and later) and a GitHub release still run the full gate on the Mac, and the comparison
+  with the release before it (`tools/fuzz/old-new/run.sh`, [ADR 1959](1959-a-release-is-compared-with-the-one-before.md)).
+  Seeds from `main` follow
   the chain rule; their fixed-point check (ADR 0855) is unchanged.
 - The Mac caps stay as they are.
 
