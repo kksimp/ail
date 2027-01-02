@@ -7,6 +7,8 @@
 ## magnitude, is `64 hi + lo` with `hi` a signed byte and `lo` 0 to 63. Then a super-block is four full products of 64 columns
 ## for the `lo` tile and four for the `hi` tile, and `isum` is the first's sums plus 64 times the second's, the same integer.
 ##
+## `rt.vec_rq4ot` is `rt.vec_rq4oz` (Q4_K rows with the minimum 7.5 times the scale) the same way, with `p = 2 scale n - 15 min`.
+##
 ## Sixteen rows' super-blocks go to the scratch once (`kt_row`), then each run of tokens reads them. The activations
 ## are copied to a multiple of 64 once a super-block: a tile load of rows that cross cache lines is slow. The mins and the folds are
 ## the 512-bit kernels'. Registers as theirs, zmm0 to zmm5 and zmm16 to zmm31 only; tmm0 and tmm1 the sums of `lo` and `hi`, tmm2 and
@@ -43,18 +45,21 @@ fn is_rq4kt_kernel(name str) bool
         or name == "rt.vec_rq5kt"
         or name == "rt.vec_rq6st"
         or name == "rt.vec_rqxkt"
+        or name == "rt.vec_rq4ot"
 
 fn gen_rq4kt_kernel(mut a Asm, name str)
-    # 4, 5 and 6 the K-quants, 8 IQ4_XS.
+    # 4, 5 and 6 the K-quants, 7 Q4_K with odd weights, 8 IQ4_XS.
     kind := match name
         "rt.vec_rq4kt" => 4
         "rt.vec_rq5kt" => 5
         "rt.vec_rq6st" => 6
+        "rt.vec_rq4ot" => 7
         _ => 8
     sbb := match kind
         4 => 144
         5 => 176
         6 => 210
+        7 => 144
         _ => 136
     mins := kind < 6
     # A run's bytes of the sums and of `sx`: singles, or doubles.
@@ -95,7 +100,7 @@ fn gen_rq4kt_kernel(mut a Asm, name str)
     a.mov_rm(R11, at(RBX, 40))
     a.mov_rm(R8, at(RBX, 32))
     a.bind(rowtop)
-    if mins
+    if mins or kind == 7
         a.mov_rr(RCX, R10)
         for g in 0..4
             kt_scales(mut a, 4 * g)
@@ -151,7 +156,7 @@ fn kt_consts(mut a Asm, kind int)
         a.mov_ri(RAX, e.1)
         a.mov32_mr(at(RBX, e.0), RAX)
     kt_shapes(mut a, KT_CFG)
-    for q in 0..(if kind < 6 then 4 else 2)
+    for q in 0..kt_picks(kind)
         for i in 0..8
             # Two doublewords, each the same word twice.
             w := kt_pick(kind, q, i / 2)
@@ -162,6 +167,9 @@ fn kt_consts(mut a Asm, kind int)
             s := kt_shift(kind, t, i)
             a.mov_ri(RAX, s + s.shl(32))
             a.mov_mr(at(RBX, KT_SH + 64 * t + 8 * i), RAX)
+    if kind == 7
+        a.mov_ri(RAX, 4602678819172646912)
+        a.mov_mr(at(RBX, KT_ROT), RAX)
     if kind == 8
         # What `rqxkz_scales` reads.
         for q in 0..8
@@ -188,6 +196,10 @@ fn kt_shapes(mut a Asm, cfg int)
         a.mov_ri(RAX, w)
         a.mov_mr(at(RBX, cfg + 8 * i), RAX)
     a.ldtilecfg(at(RBX, cfg))
+
+## The registers of `kt_pick`.
+fn kt_picks(kind int) int
+    if kind == 6 or kind == 8 then 2 else 4
 
 ## Which word of 16 bytes of a row's scales goes to the 16 columns of `lane`, for the 64 columns `q`. Q4_K and Q5_K: eight words in the 16
 ## bytes, two a register. Q6_K: sixteen words, the first or the last eight, four a register. IQ4_XS: eight doublewords, the
@@ -252,7 +264,7 @@ fn kt_load(mut a Asm, kind int)
         a.zbcastd_m(27, at(RBX, if kind == 5 then 20 else 16))
     elif kind == 8
         a.zbcast16_m(27, at(RBX, KT_TAB))
-    for q in 0..(if kind < 6 then 4 else 2)
+    for q in 0..kt_picks(kind)
         a.zload(26 - q, at(RBX, KT_PICK + 64 * q))
 
 ## The super-block at r10 as row `r` of the scratch: `d`, and `scale w` in two digits.
@@ -266,6 +278,12 @@ fn kt_row(mut a Asm, r int, kind int)
     if kind < 6
         a.vcvtph2ps_rm(0, at(R10, 0))
         a.vmovups_mr128(at(RBX, d), 0)
+    elif kind == 7
+        rq4oz_d(mut a, d, KT_ROT)
+        # `15 min`.
+        a.zbcast16_m(20, at(RBX, m + 16))
+        a.zpsllw_i(22, 20, 4)
+        a.zpsubw(22, 22, 20)
     elif kind == 6
         rq6kz_d(mut a, d, 208)
         a.vpmovsxbw_m(1, 0, at(R10, 192))
@@ -278,7 +296,7 @@ fn kt_row(mut a Asm, r int, kind int)
         a.zbcast32_m(22, at(R10, 16))
     # Where the nibbles start.
     first := match kind
-        4 => 16
+        4 | 7 => 16
         5 => 48
         _ => 8
     for q in 0..4
@@ -298,14 +316,19 @@ fn kt_row(mut a Asm, r int, kind int)
             elif kind == 8
                 a.zpshufb(0, 27, 0)
         # Their scales in zmm1 as words, one for each 16 bytes: the products are words too.
-        if q == 0 or kind >= 6 and q == 2
+        if q == 0 or kt_picks(kind) == 2 and q == 2
             a.zbcast16_m(21, at(RBX, m + 8 * q))
-        a.zpshufb(1, 21, if kind < 6 then 26 - q else 26 - q % 2)
+        a.zpshufb(1, 21, 26 - q % kt_picks(kind))
         a.zpunpcklbw(2, 0, 30)
         a.zpunpckhbw(3, 0, 30)
         a.zpmullw(2, 2, 1)
         a.zpmullw(3, 3, 1)
-        if kind >= 6
+        if kind == 7
+            a.zpshufb(1, 22, 26 - q)
+            for v in 2..4
+                a.zpsllw_i(v, v, 1)
+                a.zpsubw(v, v, 1)
+        elif kind >= 6
             # The weights are `n - 32` and `u - 128`.
             a.zpsllw_i(1, 1, if kind == 6 then 5 else 7)
             a.zpsubw(2, 2, 1)

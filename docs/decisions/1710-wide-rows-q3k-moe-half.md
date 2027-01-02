@@ -4,7 +4,7 @@
 - **Date:** 2026-12-23
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** 04 — Types
-- **Spec rules:** `type.bytes.98`, `type.bytes.81`, `type.bytes.77` ([04-types.md](../spec/04-types.md)); no result changes
+- **Spec rules:** `type.bytes.98`, `type.bytes.81`, `type.bytes.77`; amendment: `type.bytes.67`, `type.bytes.104` ([04-types.md](../spec/04-types.md)); no result changes
 
 ## Context
 
@@ -47,3 +47,26 @@ Without AMX the 512-bit kernels alone: Q3_K_M 171, IQ4_NL 191, MXFP4 66.
   every other CPU's.
 - **Q5_0 in the same generator.** Its 256-bit rows were already at twice llama.cpp's speed (113 against 52).
 - **Heads copied to a multiple of 64, and keys converted once for all heads**: no gain in F16 and BF16.
+
+## Amendment, 2027-01-02: Q2_K and Q4_K with odd weights
+
+`rows_q2_k` and `rows_q4_k_odd` (how ail-llm holds IQ3_S) still ran in 256-bit registers, and llama.cpp was ahead in Q2_K and IQ3_M prompts.
+
+- **Q2_K** (`rt.vec_rq2kz`, `rt.vec_rq2kt`; compiler/x64/kernels_rq2kz.ail) has Q3_K's shape. A weight times its group's scale is 0 to 45, a
+  byte with no offset, so a super-block's `sumi` is one sum of 256 products. `summs` is eight `vpdpwssd` a row.
+- **Q4_K with odd weights** (`rt.vec_rq4oz`, `rt.vec_rq4ot`) is one more form of Q4_K's kernels (kernels_rq4kz.ail, kernels_rq4kt.ail): twice
+  `sumi - 7.5 summs` is one integer, `sum((2 scale n - 15 min) x)`. In 512-bit registers the minimums go with the activation sums; on AMX
+  they go into the weights. The fold is Q6_K's, with half of `d`.
+- The switches are the same, and so are the bits of every float (`bytes_rows_zmm`, `bytes_rows_q4k_odd`).
+
+The same kind of machine, a 493-token prompt, medians of 4 (Q2_K) and 6 (IQ3_M) alternated runs (single runs spread by up to 1.3 times), the same text before and
+after:
+
+| format | threads | before | after | llama.cpp |
+|---|---|---|---|---|
+| Q2_K | 4 | 169 | 306 | 200 |
+| Q2_K | 1 | 52 | 92 | 51 |
+| IQ3_M | 4 | 204 | 280 | 270 |
+| IQ3_M | 1 | 60 | 87 | 78 |
+
+Without AMX the 512-bit kernels alone on 4 threads: Q2_K 162 to 238, IQ3_M 202 to 260 (another hour, a faster machine).

@@ -8,7 +8,8 @@
 ## gains `(d * sx) * (sumi - 7.5 * summs)` in double, super-block after super-block from 0.0; the difference is exact, so
 ## these are the bits `rows_q6_k_sb` (type.bytes.80) gives for the same weights. On x86-64 one token runs four rows at a
 ## time in `rt.vec_rows4q_1o` (compiler/x64/kernels_rows4q.ail) and tokens in lanes in `rt.vec_rq4ko`
-## (compiler/x64/kernels_rq4k.ail), more than 16 in its run mode (rows_q4kr.ail). On ARM64 one token runs in
+## (compiler/x64/kernels_rq4k.ail), more than 16 in its run mode (rows_q4kr.ail); rows in eights of 16 lanes run in `vec_rq4oz` or
+## `vec_rq4ot` on CPUs with AVX-512 or AMX. On ARM64 one token runs in
 ## `rt.vec_rows4q_1o` too (compiler/a64/kernels_rows4q.ail) and lanes are `rows_q4_k`'s sums with the fold
 ## `rt.vec_fold_q4kko` (compiler/a64/kernels_foldk.ail). The bodies here are the definitions.
 
@@ -178,12 +179,14 @@ fn q4ko_kernel(blk int)
 fn rows_q4ko_lanes(ys List[float], wp int, xt str, sx int, nb int, k int, r0 int, r1 int)
     tw := load64(str_addr(xt)) / (256 * nb)
     direct := k == tw
-    need := 64 + 8 * tw * nb + 8 * tw * RQ4K_ROWS
+    zmm := tw == 16 and r1 - r0 >= 8 and zmm_on()
+    sums := 128 + 8 * tw * nb + 8 * tw * RQ4K_ROWS
+    need := sums + (if zmm then kz_scr(RQ4KZ_SCR) else 0)
     mut base := rows_scratch(need)
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
     blk := base
-    pp := base + 64
+    pp := base + 128
     sc := pp + 8 * tw * nb
     sd := if direct then sx else pp
     if not direct
@@ -195,14 +198,23 @@ fn rows_q4ko_lanes(ys List[float], wp int, xt str, sx int, nb int, k int, r0 int
     yq := list_addr(ys)
     mut a := r0
     while a < r1
-        b := r1.min(a + RQ4K_ROWS)
+        mut b := r1.min(a + RQ4K_ROWS)
+        eights := kz_rows(b - a, zmm)
+        if eights > 0
+            b = a + eights
         yo := load64(yq + 16) + 8 * load64(yq)
         o := if direct then yo else sc
         fill(o, (b - a) * tw, 0, 8)
         store64(blk, wp + 144 * nb * a)
         store64(blk + 16, b - a)
         store64(blk + 48, o)
-        q4ko_kernel(blk)
+        if eights > 0
+            store64(blk + 64, 1)
+            store64(blk + 72, 128)
+            store64(blk + 80, (base + sums + 63) / 64 * 64)
+            rq4oz_call(blk)
+        else
+            q4ko_kernel(blk)
         if not direct
             for r in 0..b - a
                 for j in 0..k
@@ -233,3 +245,36 @@ fn vec_fold_q4kko(blk int)
         store64(blk, sums + load64(blk + 64))
         store64(blk + 40, w + load64(blk + 48))
         store64(blk + 80, out + kb)
+
+## `vec_rq4ko` for the rows `kz_rows` gave, `vec_rq6sz`'s words of `blk` (rows_q6kz.ail) with 144-byte super-blocks: assembled on x86-64 with
+## AVX-512 (compiler/x64/kernels_rq4kz.ail) and, the rows a multiple of 16, with Intel AMX (kernels_rq4kt.ail). This body is the
+## kernels' definition.
+fn vec_rq4oz(blk int)
+    w := load64(blk)
+    nb := load64(blk + 8)
+    stride := load64(blk + 72)
+    for g in 0..load64(blk + 64)
+        x := load64(blk + 24) + 4096 * nb * g
+        for b in 0..nb
+            for r in 0..load64(blk + 16)
+                bp := w + 144 * (nb * r + b)
+                o := load64(blk + 48) + stride * r + 128 * g
+                for l in 0..16
+                    mut v := 0
+                    for j in 0..8
+                        sc := 2 * bq_sm(bp, j, 0)
+                        mn := 15 * bq_sm(bp, j, 1)
+                        for i in 0..32
+                            n := load8(bp + 16 + 32 * (j / 2) + i).shr(4 * (j % 2)) & 15
+                            v = v + (sc * n - mn) * bmq_x(x, 16, l, 256 * b + 32 * j + i)
+                    s := loadf(load64(blk + 32) + stride * b + 128 * g + 8 * l)
+                    storef(o + 8 * l, loadf(o + 8 * l) + 0.5 * rows_f16(bp) * s * v.to_float())
+
+fn vec_rq4ot(blk int)
+    vec_rq4oz(blk)
+
+fn rq4oz_call(blk int)
+    if kt_rows(blk)
+        vec_rq4ot(blk)
+    else
+        vec_rq4oz(blk)
