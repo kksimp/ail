@@ -1,0 +1,36 @@
+# std.gpu.54: a copy of 2 MiB or more into a buffer runs on several cores: every byte arrives, none beside them changes, at
+# sizes around the parts of a MiB and at odd places.
+use std.gpu
+
+MIB := 1048576
+
+fn run(dev gpu.Device) ! gpu.GpuError
+    data := bytes.from_list([
+        ((i * 7 + i / 251 + i / 65536) % 256).to_u8()
+        for i in 0..5 * MIB + 64
+    ])
+    fill := bytes.from_list([0xA5.to_u8() for _ in 0..data.len()])
+    b := dev.buffer(data.len())?
+    for c in [
+        (0, 0, 2 * MIB - 1),
+        (0, 0, 2 * MIB),
+        (0, 0, 2 * MIB + 1),
+        (16, 3, 3 * MIB),
+        (48, 5, 3 * MIB - 7),
+        (0, 0, 5 * MIB + 64),
+    ]
+        b.put_range(0, fill, 0, fill.len())
+        b.put_range(c.0, data, c.1, c.2)
+        got := b.take(data.len())
+        assert(got[c.0..c.0 + c.2] == data[c.1..c.1 + c.2], "{c.2} bytes at {c.0}")
+        assert(got[..c.0] == fill[..c.0], "before {c.0}")
+        assert(got[c.0 + c.2..] == fill[c.0 + c.2..], "after {c.0 + c.2}")
+
+fn main()
+    dev := gpu.open() else
+        print("ok")
+        return
+    run(dev) else e
+        print("{e}")
+        return
+    print("ok")

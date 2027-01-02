@@ -28,6 +28,11 @@ a list did it on several cores. A source with twenty kernels was read twenty tim
 - On Vulkan and CUDA `translate` reads each source once and translates its kernels in tasks. CUDA's driver compiles and loads
   each one in its task. A Vulkan run whose pipelines are missing for its threadgroup widths has the driver compile them on
   several cores (`make_ready`) before it records.
+- Copies of 2 MiB or more into a buffer the program can reach run on several cores, a MiB a task: reading a mapped file the
+  first time and writing a new buffer the first time are page faults, which one core takes at 1 to 2 GB a second. The last part
+  is copied first, and where a disk has yet to give it the rest is copied in order. The matrices of a model of 1.5 billion
+  weights: 67 against 103 ms on the M2 (MLX file, faster in 7 of 7 pairs), 434 and 442 against 643 and 678 ms with Vulkan on an
+  RTX 3070; no change with CUDA. `AIL_GPU_AHEAD=0` turns this off too.
 - Measured on a software Vulkan device with four cores, the kernels of a language model of Ail-LLM: 166 ms to translate against
   402 ms one after the other. Not yet measured on a card.
 

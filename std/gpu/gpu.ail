@@ -154,8 +154,35 @@ fn Buffer.copy_from(self, at int, src int, n int)
             r := cu_put(self.pin, self.obj + at, src, n)
             assert(r == 0, "std.gpu.58: a copy to the device failed (CUresult {r})")
         return
+    copy_wide(self.plain(), self.base + at, src, n)
+
+## Bytes one task of `copy_wide` copies.
+COPY_PART := 1048576
+
+## `copy_in` on several cores from two parts on: the first read of a mapped file's page and the first write of a new
+## buffer's are faults, which one core takes at 1 to 2 GB a second. The last part is copied first and timed, and where a slow
+## disk has yet to give it the rest is copied in order (`AHEAD_SLOW_NS`).
+fn copy_wide(plain bool, dst int, src int, n int)
+    if n < 2 * COPY_PART or (env.get("AIL_GPU_AHEAD") else "") == "0"
+        copy_part(plain, dst, src, n)
+        return
+    last := (n - 1) / COPY_PART * COPY_PART
+    t0 := time.mono_ns()
+    copy_part(plain, dst + last, src + last, n - last)
+    if time.mono_ns() - t0 > AHEAD_SLOW_NS
+        copy_part(plain, dst, src, last)
+        return
+    g := TaskGroup[bool]()
+    for i in 0..last / COPY_PART
+        g.add(spawn copy_part(plain, dst + i * COPY_PART, src + i * COPY_PART, COPY_PART))
+    _ := g.wait_all() else
+        copy_part(plain, dst, src, last)
+        return
+
+fn copy_part(plain bool, dst int, src int, n int) bool
     unsafe
-        copy_in(self.plain(), self.base + at, src, n)
+        copy_in(plain, dst, src, n)
+    true
 
 ## True where a buffer is plain host memory the program copies with `memmove` (Vulkan and CUDA), not Metal's.
 fn Buffer.plain(self) bool
