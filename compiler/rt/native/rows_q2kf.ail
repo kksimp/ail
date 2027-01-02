@@ -66,7 +66,9 @@ fn rq2k_ok(tw int) bool
 ## is padded to `tw` when `k` is less. Nothing here allocates once `rows_scratch` is taken.
 fn rows_q2kf(ys List[float], wp int, xt str, sx int, nb int, k int, tw int, rows int)
     direct := k == tw
-    need := 64 + 8 * tw * nb + 8 * tw * RQ4K_ROWS
+    zmm := tw == 16 and rows >= 8 and zmm_on()
+    sums := 64 + 8 * tw * nb + 8 * tw * RQ4K_ROWS
+    need := sums + (if zmm then RQ2KZ_SCR else 0)
     mut base := rows_scratch(need)
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
@@ -83,7 +85,10 @@ fn rows_q2kf(ys List[float], wp int, xt str, sx int, nb int, k int, tw int, rows
     yq := list_addr(ys)
     mut a := 0
     while a < rows
-        b := rows.min(a + RQ4K_ROWS)
+        mut b := rows.min(a + RQ4K_ROWS)
+        eights := kz_rows(b - a, zmm)
+        if eights > 0
+            b = a + eights
         yo := load64(yq + 16) + 8 * load64(yq)
         o := if direct then yo else sc
         for i in 0..(b - a) * tw
@@ -91,7 +96,9 @@ fn rows_q2kf(ys List[float], wp int, xt str, sx int, nb int, k int, tw int, rows
         store64(blk, wp + 84 * nb * a)
         store64(blk + 16, b - a)
         store64(blk + 48, o)
-        if dp_z()
+        if eights > 0
+            rq2kz_call(blk, base + sums)
+        elif dp_z()
             vec_rq2k_dz(blk)
         elif dp_ok()
             vec_rq2k(blk)
