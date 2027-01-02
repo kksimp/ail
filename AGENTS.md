@@ -36,7 +36,7 @@ Per [ADR 0028](docs/decisions/0028-git-workflow.md):
 - **Short Mac gate ([ADR 1577](docs/decisions/1577-short-mac-final-gate.md)):** the full suites run first on Linux
   (Evas-PC WSL2, then `ail-linux`, cloud fan-out last) and Windows; the Mac then runs `tools/gate/mac-gate.sh --final`
   (`tools/gate/mac-final.txt`), which is its default on macOS ([ADR 1658](docs/decisions/1658-mac-gate-short-by-default.md)).
-  Tags still run the full Mac gate: `--full`.
+  Tags still run the full Mac gate: `--full`, and the comparison with the last release ([ADR 1959](docs/decisions/1959-a-release-is-compared-with-the-one-before.md)).
 - **Fan-out ([ADR 1340](docs/decisions/1340-gate-fanout.md)):** `tools/gate/fanout.sh` builds the CLI and stage-1 compiler once per head
   (`build`), runs the suites as N shards in N cloud containers (`shard I`), and `merge` gives the verdict. Same suites as `mac-gate.sh`.
 - **Seeds:** `tools/release/seed.sh TAG --voltare` on the Mac cuts a seed from `main`
@@ -206,7 +206,7 @@ tools/
   fmt/                    parity.sh: the AIL formatter (compiler/fmt/) against its frozen goldens; reformat.py: rewrites number tables after a layout change and proves the tokens are the same (ADR 1673)
   golden/                 golden.py: explain, fmt, fix, api and edit against outputs frozen from the Rust binary (tests/golden/), so they check with no Rust binary (D0)
   explain/                parity.sh: `ail explain` in AIL (compiler/explain/) against its frozen goldens
-  fuzz/                   fuzz and differential harness (ADRs 0269-0271); model/run.py: random programs against a model in Python (ADR 1768); module/run.py: one answer for a file alone and imported (ADR 1868); old-new/run.sh TAG: what ends differently since release TAG, run before every release is frozen
+  fuzz/                   fuzz and differential harness (ADRs 0269-0271); model/run.py: random programs against a model in Python (ADR 1768); module/run.py: one answer for a file alone and imported (ADR 1868); old-new/run.sh TAG: what ends differently since release TAG, run in full before every release is frozen (ADR 1959)
   native-net/             the native HTTP client against the interpreter, over a scripted local server (ADR 0830)
   native-brotli/          run.sh: `compress.unbrotli` against the reference Brotli encoder and decoder, 4,600 streams (ADR 1241)
   native-vexit/           run.sh: the compare sequences of the search-loop vector passes against a scalar count, x86-64 and ARM64, elements ending at a page end; bench.sh: their wall time on this host, on against off (ADR 1716)

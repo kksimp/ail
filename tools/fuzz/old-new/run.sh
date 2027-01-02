@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# What a release may not do: make a program end worse than it did in the last one.
+# What a release may not do: make a program end worse than it did in the last one (ADR 1959).
 #
 #   tools/fuzz/old-new/run.sh v0.3.1            # everything against that release, about two hours on four cores
 #   SAMPLE=10 tools/fuzz/old-new/run.sh v0.3.1  # every tenth program, for one look at a change
 #
 # 1. Random programs against models in Python, with the new compiler alone: flow, closures, patterns, bounds, strings.
 # 2. tests/native/run and the three tables of tables.py (handled errors, references in collections, conversions),
-#    the old compiler against the new one. What ends differently on purpose goes into expected.txt with its reason.
+#    the old compiler against the new one. What ends differently on purpose goes into expected.txt with its rule.
 # Builds the old release's compiler from its tag in a worktree of its own; the working tree is the new one.
 # JOBS (default: half the processors) programs run at a time. Exit 1 when a program is wrong or ends differently.
 set -euo pipefail
