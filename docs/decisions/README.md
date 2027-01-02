@@ -1648,3 +1648,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1915](1915-gfx3d-lamp-shadow-edges.md) | The edge of a lamp's shadow runs evenly: texels count by how much of them is covered (std.gfx3d.58) *(delegated)* | Accepted | 2027-01-01 |
 | [1916](1916-cuda-half-sums-and-shifts.md) | Half sums for cooperative matrices (`coop_half16x16_acc`, `Device.coop_half_sums`), `f16x2` arithmetic, and shifts for constant divisors on CUDA (std.gpu.72) *(delegated)* | Accepted | 2027-01-01 |
 | [1937](1937-kernels-compiled-together.md) | `std.gpu`: a program's kernels are compiled together (`Device.plan`, `Device.planned`, `Device.translate` on Metal too) (std.gpu.4) *(delegated)* | Accepted | 2027-01-01 |
+| [1948](1948-vulkan-compiled-kept.md) | `std.gpu`: a program can keep what Vulkan's driver compiled (`Device.give_compiled`, `Device.compiled`) (std.gpu.74) *(delegated)* | Accepted | 2027-01-01 |

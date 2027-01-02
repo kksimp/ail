@@ -3866,6 +3866,22 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateComputePipelines(
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipeline(dev int, p int, alloc int)
 
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreatePipelineCache(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPipelineCacheData(
+    dev int,
+    cache int,
+    size int,
+    data int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipelineCache(dev int, cache int, alloc int)
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateDescriptorPool(
     dev int,
     info int,
@@ -3997,6 +4013,8 @@ VK_ST_HEAPS := 48
 ## address, bytes from word 85).
 VK_ST_ARENA := 80
 VK_ST_RB := 85
+## The driver's pipeline cache (`Device.give_compiled`), or 0.
+VK_ST_CACHE := 89
 ## std.gpu.61: what translated kernels may use (`VK_MSL_*` bits), and the subgroup sizes: the default, smallest and largest.
 VK_ST_MSL := 41
 VK_ST_SUB := 42
@@ -4687,7 +4705,14 @@ fn Device.vk_pipeline_local(
         cpci.offset(7).write(addr_of(mem.cstr("main")))
         cpci.offset(9).write(layout)
         vk_check(
-            vkCreateComputePipelines(self.dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
+            vkCreateComputePipelines(
+                self.dev,
+                vk_st(self.vk, VK_ST_CACHE),
+                1,
+                addr_int(cpci),
+                0,
+                addr_int(cell),
+            ),
             "vkCreateComputePipelines",
         )?
         Pipeline(
@@ -4854,10 +4879,136 @@ fn vk_make_pso(dev int, vk int, msl int, width int) int ! GpuError
         cpci.offset(9).write(blk.offset(1).read())
         cell := vk_rec(1)
         vk_check(
-            vkCreateComputePipelines(dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
+            vkCreateComputePipelines(
+                dev,
+                vk_st(vk, VK_ST_CACHE),
+                1,
+                addr_int(cpci),
+                0,
+                addr_int(cell),
+            ),
             "vkCreateComputePipelines",
         )?
         cell.read()
+
+## The first words of what `compiled` gives: a mark and version, the length of the driver's data, its checksum and
+## `Device.compiled_key`.
+COMPILED_MARK := 5352437424706
+COMPILED_HEAD := 32
+
+## A kernel with the common parts of ours, to tell one version of the translation from another (`Device.compiled_key`).
+COMPILED_PROBE := "#include <metal_stdlib>\nusing namespace metal;\ninline float4 half_of(float4 v, float k) \{ return fma(v, float4(k), v) * 0.5f; }\nkernel void probe(device const float4* x [[buffer(0)]], device half4* y [[buffer(1)]], constant uint& n [[buffer(2)]], uint i [[thread_position_in_threadgroup]], uint j [[threadgroup_position_in_grid]]) \{ threadgroup float4 t[64]; float4 s = float4(0.0f); for (uint k = i; k < n; k += 64) \{ s += x[j * n + k]; if (s.x > 1e9f) break; } t[i] = s; threadgroup_barrier(mem_flags::mem_threadgroup); float4 m = simd_sum(t[i]); y[j * 64 + i] = half4(half_of(m, float(n / 3u) + exp(s.y))); }\n"
+
+fn compiled_sum(data bytes, off int) int
+    mut h := 1469598103934665603
+    words := (data.len() - off) / 8
+    for i in 0..words
+        h = h.wrapping_mul(1099511628211).bit_xor(data.i64_le(off + 8 * i))
+    for i in off + 8 * words..data.len()
+        h = h.wrapping_mul(1099511628211).bit_xor(data[i].to_int())
+    h
+
+## What kept kernels depend on besides their own code: the driver's version, what of the device the translation uses, and the
+## translation, by the code it makes of a small kernel. The driver compares a kernel's whole code before it takes a kept one, so
+## a difference this does not see costs space, never a wrong kernel. 0 where the small kernel does not translate: nothing is kept.
+fn Device.compiled_key(self) int
+    props := vk_rec(128)
+    mut h := 17
+    unsafe
+        vkGetPhysicalDeviceProperties(vk_st(self.vk, 1), addr_int(props))
+        h = vk_u32(addr_int(props), 4)
+    for w in [VK_ST_MSL, VK_ST_SUB, VK_ST_SUBMIN, VK_ST_SUBMAX]
+        h = h.wrapping_mul(1099511628211).bit_xor(vk_st(self.vk, w))
+    made := make_source(COMPILED_PROBE, ["probe"], self.msl_mma(), self.vk_split(), 0, 0)
+    if not made.any(|m| not m.kernels.is_empty())
+        return 0
+    for m in made
+        for k in m.kernels
+            for w in k.words
+                h = h.wrapping_mul(1099511628211).bit_xor(w)
+    if h == 0 then 1 else h
+
+## Has the driver take what it compiled in an earlier run from `data`, the bytes `compiled` gave then, for the pipelines made
+## from now on (std.gpu.74). True where the bytes are whole and made by this driver, on this device, with this version of std.gpu's
+## translation; else (no bytes at all, another of these, a damaged or half-written file) the driver starts anew. Only after this call does `compiled` have something to give. Vulkan only: Metal and
+## CUDA keep compiled kernels themselves, and there it does nothing and is false.
+pub fn Device.give_compiled(self, data bytes) bool
+    if self.vk == 0
+        return false
+    key := self.compiled_key()
+    whole := data.len() >= COMPILED_HEAD + 32
+        and data.i64_le(0) == COMPILED_MARK
+        and data.i64_le(8) == data.len() - COMPILED_HEAD
+        and data.i64_le(16) == compiled_sum(data, COMPILED_HEAD)
+        and key != 0
+        and data.i64_le(24) == key
+    good := whole and self.vk_cache_fits(data)
+    unsafe
+        ci := vk_rec(5)
+        ci.write(17)
+        if good
+            ci.offset(3).write(data.len() - COMPILED_HEAD)
+            ci.offset(4).write(gpu_vec_addr(data) + COMPILED_HEAD)
+        cell := vk_rec(1)
+        if vkCreatePipelineCache(self.dev, addr_int(ci), 0, addr_int(cell)).to_int() != 0
+            return false
+        old := vk_st(self.vk, VK_ST_CACHE)
+        vk_words(self.vk + 8 * VK_ST_CACHE).write(cell.read())
+        if old != 0
+            vkDestroyPipelineCache(self.dev, old, 0)
+    good
+
+## Whether the driver's data in `data` names this device: Vulkan's header of it, the vendor, the device and the cache's UUID.
+fn Device.vk_cache_fits(self, data bytes) bool
+    unsafe
+        props := vk_rec(128)
+        vkGetPhysicalDeviceProperties(vk_st(self.vk, 1), addr_int(props))
+        at := addr_int(props)
+        # VkPhysicalDeviceProperties: apiVersion, driverVersion, vendorID, deviceID, type, name[256], UUID[16]
+        h := COMPILED_HEAD
+        if data.u32_le(h + 4) != 1 or data.u32_le(h + 8) != vk_u32(at, 8)
+            return false
+        if data.u32_le(h + 12) != vk_u32(at, 12)
+            return false
+        for i in 0..4
+            if data.u32_le(h + 16 + 4 * i) != vk_u32(at, 276 + 4 * i)
+                return false
+    true
+
+## What the driver has compiled so far, for `give_compiled` of a later run (std.gpu.74): on Vulkan after `give_compiled`, some
+## megabytes; else empty.
+pub fn Device.compiled(self) bytes
+    none_yet := bytes.from_list(List[u8]())
+    if self.vk == 0 or vk_st(self.vk, VK_ST_CACHE) == 0
+        return none_yet
+    key := self.compiled_key()
+    if key == 0
+        return none_yet
+    cache := vk_st(self.vk, VK_ST_CACHE)
+    unsafe
+        size := vk_rec(1)
+        if vkGetPipelineCacheData(
+            self.dev,
+            cache,
+            addr_int(size),
+            0,
+        ).to_int() != 0 or size.read() < 32
+            return none_yet
+        n := size.read()
+        d := bytes.from_list([0.to_u8() for _ in 0..n])
+        if vkGetPipelineCacheData(
+            self.dev,
+            cache,
+            addr_int(size),
+            gpu_vec_addr(d),
+        ).to_int() != 0 or size.read() != n
+            return none_yet
+        mut head := List[u8]()
+        head.push_i64_le(COMPILED_MARK)
+        head.push_i64_le(n)
+        head.push_i64_le(compiled_sum(d, 0))
+        head.push_i64_le(key)
+        return bytes.from_list(head) + d
 
 ## A pipeline to make ready and the threadgroup width its jobs will have (`Job.tg`, 0 for the default).
 pub struct Ready

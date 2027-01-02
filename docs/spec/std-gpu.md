@@ -1477,3 +1477,14 @@ to come, 0 for the default. One that is there already is not made again. An erro
 others are kept. On Metal and CUDA a pipeline is ready as soon as it is made and the call does nothing. Results are the same
 with and without it. tests/cases/std_gpu_vk_replay.ail calls it.
 *(ADR 1916)*
+
+**std.gpu.74** — *(experimental)* What Vulkan's driver compiled, kept by the program. `dev.give_compiled(data)` hands the driver
+the `bytes` that `dev.compiled()` gave in an earlier run, for the pipelines made from then on. It is `true` where
+they are whole and come from this device, this version of its driver and this version of `std.gpu`'s translation. Else, damaged or
+half-written bytes included, it is `false`, the driver sees none of them and starts with nothing; that is no error. `dev.compiled()`
+is what the driver has compiled since, with what it was given: empty before the first `give_compiled`, which a first run calls
+with `b""`. The program stores the bytes, in a place only its user can write, and replaces the file as one step: written under a name of its
+own and renamed (`fs.rename`), so two programs that start at once each read a whole file, and the last one's is kept. On Metal and CUDA, which keep compiled kernels
+themselves, `give_compiled` is `false` and `compiled` is empty. Results are the same with and without it.
+tests/cases/std_gpu_compiled.ail checks it.
+*(ADR 1948)*
