@@ -54,6 +54,11 @@ struct LibCache
     tr List[msl.Library] = []
     ## The kernels `translate` made ahead of their pipelines.
     made List[Made] = []
+    ## Metal: the pipeline states `translate` made ahead, each kept for the device's life.
+    ready List[MetalState] = []
+    ## A device of `Device.plan`: `pipeline` and `library` compile nothing and note their kernels in `wanted`.
+    planning bool = false
+    wanted List[(str, str)] = []
     ## CUDA (std.gpu.61): the device memory of the argument blocks and its host copy, kept between commands and grown.
     arena int = 0
     arena_host int = 0
@@ -149,8 +154,35 @@ fn Buffer.copy_from(self, at int, src int, n int)
             r := cu_put(self.pin, self.obj + at, src, n)
             assert(r == 0, "std.gpu.58: a copy to the device failed (CUresult {r})")
         return
+    copy_wide(self.plain(), self.base + at, src, n)
+
+## Bytes one task of `copy_wide` copies.
+COPY_PART := 1048576
+
+## `copy_in` on several cores from two parts on: the first read of a mapped file's page and the first write of a new
+## buffer's are faults, which one core takes at 1 to 2 GB a second. The last part is copied first and timed, and where a slow
+## disk has yet to give it the rest is copied in order (`AHEAD_SLOW_NS`).
+fn copy_wide(plain bool, dst int, src int, n int)
+    if n < 2 * COPY_PART or (env.get("AIL_GPU_AHEAD") else "") == "0"
+        copy_part(plain, dst, src, n)
+        return
+    last := (n - 1) / COPY_PART * COPY_PART
+    t0 := time.mono_ns()
+    copy_part(plain, dst + last, src + last, n - last)
+    if time.mono_ns() - t0 > AHEAD_SLOW_NS
+        copy_part(plain, dst, src, last)
+        return
+    g := TaskGroup[bool]()
+    for i in 0..last / COPY_PART
+        g.add(spawn copy_part(plain, dst + i * COPY_PART, src + i * COPY_PART, COPY_PART))
+    _ := g.wait_all() else
+        copy_part(plain, dst, src, last)
+        return
+
+fn copy_part(plain bool, dst int, src int, n int) bool
     unsafe
-        copy_in(self.plain(), self.base + at, src, n)
+        copy_in(plain, dst, src, n)
+    true
 
 ## True where a buffer is plain host memory the program copies with `memmove` (Vulkan and CUDA), not Metal's.
 fn Buffer.plain(self) bool
@@ -497,53 +529,211 @@ struct Made
     kernels List[msl.Kernel]
     text str
     why str
+    ## CUDA: the kernel the driver loaded, for the first `pipeline` that asks; a later one loads `text` again.
+    loaded List[Pipeline] = []
 
-fn make_kernel(source str, entry str, mma int, cuda bool, cc int) Made
-    lib := msl.compile(source) else e
+## The kernel `entry` of `lib` translated, and on CUDA (the context `cu`, or 0) compiled and loaded by the driver.
+fn make_kernel(lib msl.Library, source str, entry str, cu int, cc int) Made
+    k := lib.kernel(entry) else e
         return Made(source: source, entry: entry, kernels: [], text: "", why: e.why)
-    k := lib.with_mma(mma).kernel(entry) else e
+    if cu == 0
+        return Made(source: source, entry: entry, kernels: [k], text: "", why: "")
+    text := cu_text(k.words, cc, false) else e
+        return Made(source: source, entry: entry, kernels: [], text: "", why: "{e}")
+    p := cu_load_in(cu, text, k.nbufs, k.nconsts, 64) else e
         return Made(source: source, entry: entry, kernels: [], text: "", why: e.why)
-    text := if cuda
-        cu_text(k.words, cc, false) else e
-            return Made(source: source, entry: entry, kernels: [], text: "", why: "{e}")
-    else
-        ""
-    Made(source: source, entry: entry, kernels: [k], text: text, why: "")
+    Made(source: source, entry: entry, kernels: [k], text: text, why: "", loaded: [p])
 
-fn listed(ks List[(str, str)], k (str, str)) bool
-    for t in ks
-        if t.0 == k.0 and t.1 == k.1
-            return true
-    false
+## `make_kernel` of the kernels `entries` of `source`, each in a task; none where the source does not parse.
+fn make_source(source str, entries List[str], mma int, split bool, cu int, cc int) List[Made]
+    lib := msl.compile(source) else
+        return List[Made]()
+    mut l := lib.with_mma(mma)
+    if split
+        l = l.with_split()
+    g := TaskGroup[Made]()
+    for e in entries
+        g.add(spawn make_kernel(l, source, e, cu, cc))
+    g.wait_all() else List[Made]()
+
+## A pipeline state compiled ahead on Metal: kernel `entry` of the library object `lib`.
+struct MetalState
+    lib int
+    entry str
+    func int
+    pso int
 
 ## Translates the kernels `(MSL source, entry)` on every core and keeps them, so `pipeline` of the same two only loads
 ## them (std.gpu.4). For a program that opens many kernels: a large one takes tens of milliseconds to translate. One that
-## does not translate is left to `pipeline`, which says why. On Metal nothing happens: the system compiles the source.
+## does not translate is left to `pipeline`, which says why. On Metal the system's compiler makes the sources' libraries and
+## then the pipeline states, as many at a time as it allows; `AIL_GPU_AHEAD=0` leaves each to `pipeline`.
 pub fn Device.translate(self, kernels List[(str, str)])
     if self.vk == 0 and self.cu == 0
+        self.metal_ahead(kernels)
         return
-    mut fresh := List[(str, str)]()
+    if (env.get("AIL_GPU_AHEAD") else "") == "0" or self.libs.planning
+        return
+    mut srcs := List[str]()
+    mut entries := List[List[str]]()
     for k in kernels
-        if not self.libs.made.any(|m| m.source == k.0 and m.entry == k.1) and not listed(fresh, k)
-            fresh.push(k)
+        if not self.libs.made.any(|m| m.source == k.0 and m.entry == k.1)
+            by_source(mut srcs, mut entries, k)
     mma := self.msl_mma()
-    cuda := self.cu != 0
-    cc := self.cc
-    for m in [make_kernel(k.0, k.1, mma, cuda, cc) par for k in fresh]
-        if m.why == ""
-            self.libs.made.push(m)
+    split := self.vk != 0 and self.vk_split()
+    g := TaskGroup[List[Made]]()
+    for i in 0..srcs.len()
+        g.add(spawn make_source(srcs[i], entries[i], mma, split, self.cu, self.cc))
+    done := g.wait_all() else
+        return
+    for some in done
+        for m in some
+            if m.why == ""
+                self.libs.made.push(m)
+
+## Adds kernel `k` to the entries of its source, each once.
+fn by_source(mut srcs List[str], mut entries List[List[str]], k (str, str))
+    mut at := srcs.len()
+    for i in 0..srcs.len()
+        if srcs[i] == k.0
+            at = i
+    if at == srcs.len()
+        srcs.push(k.0)
+        entries.push(List[str]())
+    if not entries[at].contains(k.1)
+        entries[at].push(k.1)
+
+## The pipeline of a kernel `translate` made (Vulkan, CUDA), or none.
+fn Device.take_made(self, source str, entry str) Pipeline? ! GpuError
+    for i in 0..self.libs.made.len()
+        m := self.libs.made[i]
+        if m.entry != entry or m.source != source
+            continue
+        k := m.kernels[0]
+        if self.cu == 0
+            return self.vk_msl_pipeline(k)?
+        if m.loaded.is_empty()
+            return self.cu_msl_load(k, m.text)?
+        self.libs.made[i].loaded = []
+        return self.cu_msl_flagged(k, m.loaded[0])
+    none
+
+## `translate` on Metal. What fails to compile is left out, for `pipeline` to report.
+fn Device.metal_ahead(self, kernels List[(str, str)])
+    if self.spirv() or self.libs.planning or (env.get("AIL_GPU_AHEAD") else "") == "0"
+        return
+    if msg1(
+        self.dev,
+        "respondsToSelector:",
+        sel("setShouldMaximizeConcurrentCompilation:"),
+    ).bit_and(255) != 0
+        msg1(self.dev, "setShouldMaximizeConcurrentCompilation:", 1)
+    mut srcs := List[str]()
+    mut entries := List[List[str]]()
+    for k in kernels
+        lib := self.lib_of(k.0)
+        if lib != 0 and self.libs.ready.any(|r| r.lib == lib and r.entry == k.1)
+            continue
+        by_source(mut srcs, mut entries, k)
+    g := TaskGroup[List[MetalState]]()
+    for i in 0..srcs.len()
+        g.add(spawn metal_source(self.dev, self.lib_of(srcs[i]), srcs[i], entries[i]))
+    made := g.wait_all() else
+        return
+    for i in 0..made.len()
+        if made[i].is_empty()
+            continue
+        if self.lib_of(srcs[i]) == 0
+            self.libs.srcs.push(srcs[i])
+            self.libs.libs.push(made[i][0].lib)
+        for r in made[i]
+            if r.pso != 0
+                self.libs.ready.push(r)
+
+## The pipeline states of the kernels `entries` of `source`, compiled first where its library `have` is 0; none where it does not
+## compile.
+fn metal_source(dev int, have int, source str, entries List[str]) List[MetalState]
+    lib := if have != 0 then have else metal_library(dev, source).0
+    if lib == 0
+        return List[MetalState]()
+    g := TaskGroup[MetalState]()
+    for e in entries
+        g.add(spawn metal_state(dev, lib, e))
+    g.wait_all() else [MetalState(lib: lib, entry: "", func: 0, pso: 0)]
+
+## The library object kept for `source` on Metal, or 0.
+fn Device.lib_of(self, source str) int
+    for i in 0..self.libs.srcs.len()
+        if self.libs.srcs[i] == source
+            return self.libs.libs[i]
+    0
+
+## The Metal library of `source`, or 0 and the compiler's text.
+fn metal_library(dev int, source str)(int, str)
+    unsafe
+        err := mem.alloc(1, 0)
+        opts := compile_options()
+        lib := msg3(
+            dev,
+            "newLibraryWithSource:options:error:",
+            ns_string(source),
+            opts,
+            addr_int(err),
+        )
+        if opts != 0
+            msg0(opts, "release")
+        why := if lib == 0 then error_text(err.read()) else ""
+        mem.free(err)
+        (lib, why)
+
+## The function and pipeline state of kernel `entry` of `lib`; zeros where it has none or it does not compile.
+fn metal_state(dev int, lib int, entry str) MetalState
+    unsafe
+        func := msg1(lib, "newFunctionWithName:", ns_string(entry))
+        if func == 0
+            return MetalState(lib: lib, entry: entry, func: 0, pso: 0)
+        pso := msg2(dev, "newComputePipelineStateWithFunction:error:", func, 0)
+        MetalState(lib: lib, entry: entry, func: func, pso: pso)
+
+## A device that compiles nothing: `pipeline`, `library` and `Library.pipeline` on it note the kernels asked for, and the
+## pipelines they return cannot run. `planned` lists them for `translate`, so a module that opens many kernels compiles them
+## together without a list of its own (std.gpu.4).
+pub fn Device.plan(self) Device
+    mut d := self
+    d.libs = ref LibCache(srcs: [], libs: [], planning: true)
+    d
+
+## The kernels `(MSL source, entry)` asked of a device of `plan`, in order (std.gpu.4).
+pub fn Device.planned(self) List[(str, str)]
+    self.libs.wanted
+
+fn Device.note(self, source str, entry str) Pipeline
+    self.libs.wanted.push((source, entry))
+    Pipeline(lib: 0, func: 0, pso: 0, width: 0)
+
+## The pipeline `translate` made ahead for kernel `entry` of `lib`, holding its own references; one of `pso` 0 for none.
+fn Device.ahead(self, lib int, entry str) Pipeline
+    for r in self.libs.ready
+        if r.lib == lib and r.entry == entry
+            msg0(lib, "retain")
+            msg0(r.func, "retain")
+            msg0(r.pso, "retain")
+            return Pipeline(
+                lib: lib,
+                func: r.func,
+                pso: r.pso,
+                width: msg0(r.pso, "maxTotalThreadsPerThreadgroup"),
+            )
+    Pipeline(lib: 0, func: 0, pso: 0, width: 0)
 
 ## Compiles the MSL `source` and makes a pipeline of its kernel `entry`
 ## (std.gpu.4). A compile error is a `GpuError` carrying the compiler's text. A source this device already compiled is not
 ## compiled again: its library is kept for the device's life.
 pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
+    if self.libs.planning
+        return self.note(source, entry)
     if self.vk != 0 or self.cu != 0
-        for m in self.libs.made
-            if m.source == source and m.entry == entry
-                k := m.kernels[0]
-                if self.cu != 0
-                    return self.cu_msl_load(k, m.text)
-                return self.vk_msl_pipeline(k)
+        if p := self.take_made(source, entry)?
+            return p
         for i in 0..self.libs.srcs.len()
             if self.libs.srcs[i] == source
                 return Library(lib: 0, tr: [self.libs.tr[i]]).pipeline(self, entry)
@@ -555,24 +745,19 @@ pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
     if self.spirv()
         return GpuError(why: "std.gpu.61: MSL source runs on Metal and Vulkan; the CUDA host takes a kernel's own pipeline function")
     unsafe
-        err := mem.alloc(1, 0)
-        mut lib := 0
-        for i in 0..self.libs.srcs.len()
-            if self.libs.srcs[i] == source
-                lib = self.libs.libs[i]
+        mut lib := self.lib_of(source)
         if lib == 0
-            src := ns_string(source)
-            opts := compile_options()
-            lib = msg3(self.dev, "newLibraryWithSource:options:error:", src, opts, addr_int(err))
-            if opts != 0
-                msg0(opts, "release")
+            made := metal_library(self.dev, source)
+            lib = made.0
             if lib == 0
-                text := error_text(err.read())
-                mem.free(err)
-                return GpuError(why: "std.gpu.4: {text}")
+                return GpuError(why: "std.gpu.4: {made.1}")
             # the cache's own reference; each pipeline takes one more
             self.libs.srcs.push(source)
             self.libs.libs.push(lib)
+        p := self.ahead(lib, entry)
+        if p.pso != 0
+            return p
+        err := mem.alloc(1, 0)
         msg0(lib, "retain")
         func := msg1(lib, "newFunctionWithName:", ns_string(entry))
         if func == 0
@@ -3708,6 +3893,22 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateComputePipelines(
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipeline(dev int, p int, alloc int)
 
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreatePipelineCache(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPipelineCacheData(
+    dev int,
+    cache int,
+    size int,
+    data int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipelineCache(dev int, cache int, alloc int)
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateDescriptorPool(
     dev int,
     info int,
@@ -3839,6 +4040,8 @@ VK_ST_HEAPS := 48
 ## address, bytes from word 85).
 VK_ST_ARENA := 80
 VK_ST_RB := 85
+## The driver's pipeline cache (`Device.give_compiled`), or 0.
+VK_ST_CACHE := 89
 ## std.gpu.61: what translated kernels may use (`VK_MSL_*` bits), and the subgroup sizes: the default, smallest and largest.
 VK_ST_MSL := 41
 VK_ST_SUB := 42
@@ -4529,7 +4732,14 @@ fn Device.vk_pipeline_local(
         cpci.offset(7).write(addr_of(mem.cstr("main")))
         cpci.offset(9).write(layout)
         vk_check(
-            vkCreateComputePipelines(self.dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
+            vkCreateComputePipelines(
+                self.dev,
+                vk_st(self.vk, VK_ST_CACHE),
+                1,
+                addr_int(cpci),
+                0,
+                addr_int(cell),
+            ),
             "vkCreateComputePipelines",
         )?
         Pipeline(
@@ -4696,10 +4906,136 @@ fn vk_make_pso(dev int, vk int, msl int, width int) int ! GpuError
         cpci.offset(9).write(blk.offset(1).read())
         cell := vk_rec(1)
         vk_check(
-            vkCreateComputePipelines(dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
+            vkCreateComputePipelines(
+                dev,
+                vk_st(vk, VK_ST_CACHE),
+                1,
+                addr_int(cpci),
+                0,
+                addr_int(cell),
+            ),
             "vkCreateComputePipelines",
         )?
         cell.read()
+
+## The first words of what `compiled` gives: a mark and version, the length of the driver's data, its checksum and
+## `Device.compiled_key`.
+COMPILED_MARK := 5352437424706
+COMPILED_HEAD := 32
+
+## A kernel with the common parts of ours, to tell one version of the translation from another (`Device.compiled_key`).
+COMPILED_PROBE := "#include <metal_stdlib>\nusing namespace metal;\ninline float4 half_of(float4 v, float k) \{ return fma(v, float4(k), v) * 0.5f; }\nkernel void probe(device const float4* x [[buffer(0)]], device half4* y [[buffer(1)]], constant uint& n [[buffer(2)]], uint i [[thread_position_in_threadgroup]], uint j [[threadgroup_position_in_grid]]) \{ threadgroup float4 t[64]; float4 s = float4(0.0f); for (uint k = i; k < n; k += 64) \{ s += x[j * n + k]; if (s.x > 1e9f) break; } t[i] = s; threadgroup_barrier(mem_flags::mem_threadgroup); float4 m = simd_sum(t[i]); y[j * 64 + i] = half4(half_of(m, float(n / 3u) + exp(s.y))); }\n"
+
+fn compiled_sum(data bytes, off int) int
+    mut h := 1469598103934665603
+    words := (data.len() - off) / 8
+    for i in 0..words
+        h = h.wrapping_mul(1099511628211).bit_xor(data.i64_le(off + 8 * i))
+    for i in off + 8 * words..data.len()
+        h = h.wrapping_mul(1099511628211).bit_xor(data[i].to_int())
+    h
+
+## What kept kernels depend on besides their own code: the driver's version, what of the device the translation uses, and the
+## translation, by the code it makes of a small kernel. The driver compares a kernel's whole code before it takes a kept one, so
+## a difference this does not see costs space, never a wrong kernel. 0 where the small kernel does not translate: nothing is kept.
+fn Device.compiled_key(self) int
+    props := vk_rec(128)
+    mut h := 17
+    unsafe
+        vkGetPhysicalDeviceProperties(vk_st(self.vk, 1), addr_int(props))
+        h = vk_u32(addr_int(props), 4)
+    for w in [VK_ST_MSL, VK_ST_SUB, VK_ST_SUBMIN, VK_ST_SUBMAX]
+        h = h.wrapping_mul(1099511628211).bit_xor(vk_st(self.vk, w))
+    made := make_source(COMPILED_PROBE, ["probe"], self.msl_mma(), self.vk_split(), 0, 0)
+    if not made.any(|m| not m.kernels.is_empty())
+        return 0
+    for m in made
+        for k in m.kernels
+            for w in k.words
+                h = h.wrapping_mul(1099511628211).bit_xor(w)
+    if h == 0 then 1 else h
+
+## Has the driver take what it compiled in an earlier run from `data`, the bytes `compiled` gave then, for the pipelines made
+## from now on (std.gpu.74). True where the bytes are whole and made by this driver, on this device, with this version of std.gpu's
+## translation; else (no bytes at all, another of these, a damaged or half-written file) the driver starts anew. Only after this call does `compiled` have something to give. Vulkan only: Metal and
+## CUDA keep compiled kernels themselves, and there it does nothing and is false.
+pub fn Device.give_compiled(self, data bytes) bool
+    if self.vk == 0
+        return false
+    key := self.compiled_key()
+    whole := data.len() >= COMPILED_HEAD + 32
+        and data.i64_le(0) == COMPILED_MARK
+        and data.i64_le(8) == data.len() - COMPILED_HEAD
+        and data.i64_le(16) == compiled_sum(data, COMPILED_HEAD)
+        and key != 0
+        and data.i64_le(24) == key
+    good := whole and self.vk_cache_fits(data)
+    unsafe
+        ci := vk_rec(5)
+        ci.write(17)
+        if good
+            ci.offset(3).write(data.len() - COMPILED_HEAD)
+            ci.offset(4).write(gpu_vec_addr(data) + COMPILED_HEAD)
+        cell := vk_rec(1)
+        if vkCreatePipelineCache(self.dev, addr_int(ci), 0, addr_int(cell)).to_int() != 0
+            return false
+        old := vk_st(self.vk, VK_ST_CACHE)
+        vk_words(self.vk + 8 * VK_ST_CACHE).write(cell.read())
+        if old != 0
+            vkDestroyPipelineCache(self.dev, old, 0)
+    good
+
+## Whether the driver's data in `data` names this device: Vulkan's header of it, the vendor, the device and the cache's UUID.
+fn Device.vk_cache_fits(self, data bytes) bool
+    unsafe
+        props := vk_rec(128)
+        vkGetPhysicalDeviceProperties(vk_st(self.vk, 1), addr_int(props))
+        at := addr_int(props)
+        # VkPhysicalDeviceProperties: apiVersion, driverVersion, vendorID, deviceID, type, name[256], UUID[16]
+        h := COMPILED_HEAD
+        if data.u32_le(h + 4) != 1 or data.u32_le(h + 8) != vk_u32(at, 8)
+            return false
+        if data.u32_le(h + 12) != vk_u32(at, 12)
+            return false
+        for i in 0..4
+            if data.u32_le(h + 16 + 4 * i) != vk_u32(at, 276 + 4 * i)
+                return false
+    true
+
+## What the driver has compiled so far, for `give_compiled` of a later run (std.gpu.74): on Vulkan after `give_compiled`, some
+## megabytes; else empty.
+pub fn Device.compiled(self) bytes
+    none_yet := bytes.from_list(List[u8]())
+    if self.vk == 0 or vk_st(self.vk, VK_ST_CACHE) == 0
+        return none_yet
+    key := self.compiled_key()
+    if key == 0
+        return none_yet
+    cache := vk_st(self.vk, VK_ST_CACHE)
+    unsafe
+        size := vk_rec(1)
+        if vkGetPipelineCacheData(
+            self.dev,
+            cache,
+            addr_int(size),
+            0,
+        ).to_int() != 0 or size.read() < 32
+            return none_yet
+        n := size.read()
+        d := bytes.from_list([0.to_u8() for _ in 0..n])
+        if vkGetPipelineCacheData(
+            self.dev,
+            cache,
+            addr_int(size),
+            gpu_vec_addr(d),
+        ).to_int() != 0 or size.read() != n
+            return none_yet
+        mut head := List[u8]()
+        head.push_i64_le(COMPILED_MARK)
+        head.push_i64_le(n)
+        head.push_i64_le(compiled_sum(d, 0))
+        head.push_i64_le(key)
+        return bytes.from_list(head) + d
 
 ## A pipeline to make ready and the threadgroup width its jobs will have (`Job.tg`, 0 for the default).
 pub struct Ready
@@ -4740,6 +5076,8 @@ pub fn Device.make_ready(self, rs List[Ready]) ! GpuError
         if msl == 0 or self.vk_has_pso(r.p, width) or left.any(|t| t.p.msl == msl and t.tg == width)
             continue
         left.push(Ready(p: r.p, tg: width))
+    if left.is_empty()
+        return
     ks := [(r.p.msl, r.tg) for r in left]
     next := Atomic(0)
     group := TaskGroup[List[MadePso]]()
@@ -4836,6 +5174,13 @@ fn Device.vk_run_chunks(self, chunks List[List[Job]]) ! GpuError
         unsafe
             mem.free(shadow)
     else
+        # the kernels this run is the first to take, on several cores
+        mut first := List[Ready]()
+        for c in live
+            for j in c
+                if j.p.msl != 0
+                    first.push(Ready(p: j.p, tg: j.tg))
+        self.make_ready(first)?
         mut at := 0
         for c in live
             at = self.vk_submit(c, arena_base, arena_addr, at, timing, t0)?
@@ -5307,9 +5652,13 @@ pub struct Library
     lib int
     ## Vulkan (std.gpu.61): the parsed MSL, whose kernels are translated to SPIR-V when asked for.
     tr List[msl.Library] = []
+    ## The source, on Vulkan, CUDA and a device of `Device.plan`.
+    src str = ""
 
 ## Compiles the MSL `source` once (std.gpu.4).
 pub fn Device.library(self, source str) Library ! GpuError
+    if self.libs.planning
+        return Library(lib: 0, src: source)
     if self.vk != 0 or self.cu != 0
         lib := msl.compile(source) else e
             return GpuError(why: e.why)
@@ -5317,36 +5666,33 @@ pub fn Device.library(self, source str) Library ! GpuError
         return Library(
             lib: 0,
             tr: [if self.vk != 0 and self.vk_split() then made.with_split() else made],
+            src: source,
         )
     if self.spirv()
         return GpuError(why: "std.gpu.61: MSL source runs on Metal and Vulkan; the CUDA host takes a kernel's own pipeline function")
-    unsafe
-        err := mem.alloc(1, 0)
-        opts := compile_options()
-        lib := msg3(
-            self.dev,
-            "newLibraryWithSource:options:error:",
-            ns_string(source),
-            opts,
-            addr_int(err),
-        )
-        if opts != 0
-            msg0(opts, "release")
-        if lib == 0
-            text := error_text(err.read())
-            mem.free(err)
-            return GpuError(why: "std.gpu.4: {text}")
-        mem.free(err)
-        Library(lib: lib)
+    kept := self.lib_of(source)
+    if kept != 0
+        return Library(lib: kept)
+    made := metal_library(self.dev, source)
+    if made.0 == 0
+        return GpuError(why: "std.gpu.4: {made.1}")
+    Library(lib: made.0)
 
 ## The pipeline of kernel `entry` of the library (std.gpu.4). It holds its own reference: `Pipeline.release` is safe.
 pub fn Library.pipeline(self, dev Device, entry str) Pipeline ! GpuError
+    if dev.libs.planning
+        return dev.note(self.src, entry)
     if self.tr.len() > 0
+        if p := dev.take_made(self.src, entry)?
+            return p
         k := self.tr[0].kernel(entry) else e
             return GpuError(why: e.why)
         if dev.cu != 0
             return dev.cu_msl_pipeline(k)
         return dev.vk_msl_pipeline(k)
+    p := dev.ahead(self.lib, entry)
+    if p.pso != 0
+        return p
     unsafe
         func := msg1(self.lib, "newFunctionWithName:", ns_string(entry))
         if func == 0
@@ -5893,8 +6239,12 @@ fn Device.cu_pipeline(
 
 ## The kernel of the PTX `text`, compiled and loaded by the driver.
 fn Device.cu_load(self, text str, nbufs int, nconsts int, local int) Pipeline ! GpuError
+    cu_load_in(self.cu, text, nbufs, nconsts, local)
+
+## `Device.cu_load` in the context `cu`, on any task.
+fn cu_load_in(cu int, text str, nbufs int, nconsts int, local int) Pipeline ! GpuError
     unsafe
-        cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
+        cu_check(cuCtxSetCurrent(cu), "cuCtxSetCurrent")?
         log := vk_rec(CU_LOG / 8)
         # Two `CUjit_option`s (32-bit): the error log buffer (5) and its size (6); their values are pointer-sized.
         opts := vk_rec(1)
@@ -5933,7 +6283,7 @@ fn Device.cu_load(self, text str, nbufs int, nconsts int, local int) Pipeline ! 
             nbufs: nbufs,
             nconsts: nconsts,
             dev: 0,
-            cu: self.cu,
+            cu: cu,
         )
 
 ## The PTX text of a SPIR-V kernel of `std.gpu` (std.gpu.58), as the CUDA host loads it, on any host: `u4i8`, the quant
@@ -6228,7 +6578,10 @@ fn Device.cu_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
 
 ## The same from the kernel's PTX `text`.
 fn Device.cu_msl_load(self, k msl.Kernel, text str) Pipeline ! GpuError
-    mut p := self.cu_load(text, k.nbufs, k.nconsts, 64)?
+    self.cu_msl_flagged(k, self.cu_load(text, k.nbufs, k.nconsts, 64)?)
+
+fn Device.cu_msl_flagged(self, k msl.Kernel, loaded Pipeline) Pipeline
+    mut p := loaded
     p.msl = self.cu_flags((if k.grouped then 1 else 0) + (if k.simd then 2 else 0))
     p
 

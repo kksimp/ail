@@ -1,0 +1,48 @@
+# std.gpu.74: what Vulkan's driver compiled goes through `compiled` and `give_compiled` to a later device, and damaged bytes or
+# another device's are refused. Metal and CUDA give nothing and take nothing.
+use std.gpu
+
+SOURCE := "#include <metal_stdlib>\nusing namespace metal;\nkernel void twice(device const int* x [[buffer(0)]], device int* y [[buffer(1)]], uint i [[thread_position_in_grid]]) \{ y[i] = 2 * x[i]; }\n"
+
+fn twice(dev gpu.Device) ! gpu.GpuError
+    p := dev.pipeline(SOURCE, "twice")?
+    x := dev.buffer(64)?
+    y := dev.buffer(64)?
+    x.write_i32([i for i in 0..16])
+    dev.run(p, [x, y], [], 16)?
+    assert(y.read_i32(16) == [2 * i for i in 0..16], "the kernel's numbers")
+
+fn run() ! gpu.GpuError
+    a := gpu.open()?
+    if not a.msl() or not a.spirv()
+        assert(not a.give_compiled(b"") and a.compiled().len() == 0, "nothing to keep")
+        return
+    assert(a.compiled().len() == 0, "nothing before give_compiled")
+    assert(not a.give_compiled(b""), "no bytes")
+    twice(a)?
+    kept := a.compiled()
+    assert(kept.len() >= 64, "the driver's bytes")
+    b := gpu.open()?
+    assert(b.give_compiled(kept), "the same device takes them")
+    twice(b)?
+    # the mark, the length, the sum, the key of driver and translation, the device and the driver's own bytes
+    for at in [0, 9, 17, 25, 30, 42, 50, kept.len() - 1]
+        bad := bytes.from_list([
+            (if i == at then kept[i].to_int().bit_xor(1) else kept[i].to_int()).to_u8()
+            for i in 0..kept.len()
+        ])
+        assert(not b.give_compiled(bad), "byte {at} changed")
+    for n in [1, 31, 40, kept.len() / 2, kept.len() - 8, kept.len() - 1]
+        assert(not b.give_compiled(kept[0..n]), "only {n} bytes of it")
+    # two devices at once, each with the same bytes, and what either gives is good for the other
+    c := gpu.open()?
+    assert(b.give_compiled(kept) and c.give_compiled(kept), "both take them")
+    twice(c)?
+    assert(b.give_compiled(c.compiled()), "what the other gives")
+    twice(b)?
+
+fn main()
+    run() else e
+        if not e.why.contains("no ")
+            print("{e}")
+    print("ok")

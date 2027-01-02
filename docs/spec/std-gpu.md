@@ -36,12 +36,20 @@ or a missing kernel, is a `GpuError` that starts `std.gpu.4` and carries the
 Metal compiler's text. `p.release()` frees it. A source the device already
 compiled is not compiled again: its library is kept for the device's life, so
 the pipelines of one source cost one compile. `dev.translate(kernels)`, on
-Vulkan and CUDA, translates a list of `(source, entry)` on every core and keeps
-the results, so `pipeline` of the same two only loads them; a kernel that does
-not translate is left to `pipeline`, which says why. `dense.open`, `conv.open`
+Vulkan and CUDA, translates a list of `(source, entry)` on every core, reading
+each source once, and keeps the results; on CUDA the driver also compiles and
+loads them there. A kernel that does not translate is left to `pipeline`, which
+says why. On Metal it compiles the sources' libraries together and then the
+pipelines, as many at a time as the system allows. `pipeline`, `library` and
+`Library.pipeline` take the results, and `AIL_GPU_AHEAD=0` makes `translate` do
+nothing. `dev.plan()` is a device that compiles
+nothing: `pipeline` and `library` on it note what they are asked and return
+pipelines that cannot run, and `planned()` lists them, so the functions that
+open a module's kernels also give the list for `translate`. `open_decoder` and
+`open_prefiller` of `std.gpu.token` do both. `dense.open`, `conv.open`
 and `conv.open2` do it for their own kernels, and `dense.kernels(dev, kind)` and
 `conv.kernels2(dev, kind)` give them to translate several modules' together.
-*(ADR 1319, ADR 1705)*
+*(ADR 1319, ADR 1705, ADR 1937)*
 
 **std.gpu.5** — `Device.run(p, bufs, consts, n) ! GpuError` runs `p` over `n`
 threads and waits for it to finish. `bufs` are bound to buffer indices
@@ -839,7 +847,8 @@ fn main() ! gpu.GpuError
 
 **std.gpu.54** — *(experimental)* Weights from a mapped file with no `bytes` copies. `dev.upload(data)` copies `data` into
 the new buffer with one `memmove`; a copy of more than 64 MB to a card's own memory reads each part's pages on every core
-first, so a mapped file's page faults do not hold up the bus (not a part a slow disk has yet to give: that is read in order; `AIL_GPU_AHEAD=0` leaves it all out). `dev.upload_range(data, off, n)` is a buffer holding the `n` bytes of `data` from `off`,
+first, so a mapped file's page faults do not hold up the bus (not a part a slow disk has yet to give: that is read in order; `AIL_GPU_AHEAD=0` leaves it all out). A copy of 2 MiB or more
+into a buffer the program can reach runs on several cores in the same way. `dev.upload_range(data, off, n)` is a buffer holding the `n` bytes of `data` from `off`,
 copied the same way, and `buf.put_range(at, data, off, n)` copies them into `buf` at byte `at`; a range outside `data` or a
 copy past the end of `buf` traps. `dev.map_range(view, off, n)` is a buffer over the same bytes: where `view` is a whole
 `fs.map` or `fs.map_shared` view (std.fs.36, std.fs.56), the device is Metal and `off` is a multiple of 16, it is the
@@ -1462,9 +1471,21 @@ tests/cases/std_gpu_gemmc.ail checks the half sums, tests/cases/std_gpu_divshift
 *(ADR 1916)*
 
 **std.gpu.73** — *(experimental)* Pipelines made ahead. Vulkan's driver compiles a translated kernel for each threadgroup width
-at the first run that has it, one kernel after the other, and a large kernel takes it tens of milliseconds.
+at the first run that has it, several at a time where that run has several, and a large kernel takes it tens of milliseconds
+or more.
 `dev.make_ready([gpu.Ready(p: pipeline, tg: width), ...])` compiles them now, up to 8 at once; `tg` is the `Job.tg` of the jobs
 to come, 0 for the default. One that is there already is not made again. An error is the driver's for one of them, and the
 others are kept. On Metal and CUDA a pipeline is ready as soon as it is made and the call does nothing. Results are the same
 with and without it. tests/cases/std_gpu_vk_replay.ail calls it.
 *(ADR 1916)*
+
+**std.gpu.74** — *(experimental)* What Vulkan's driver compiled, kept by the program. `dev.give_compiled(data)` hands the driver
+the `bytes` that `dev.compiled()` gave in an earlier run, for the pipelines made from then on. It is `true` where
+they are whole and come from this device, this version of its driver and this version of `std.gpu`'s translation. Else, damaged or
+half-written bytes included, it is `false`, the driver sees none of them and starts with nothing; that is no error. `dev.compiled()`
+is what the driver has compiled since, with what it was given: empty before the first `give_compiled`, which a first run calls
+with `b""`. The program stores the bytes, in a place only its user can write, and replaces the file as one step: written under a name of its
+own and renamed (`fs.rename`), so two programs that start at once each read a whole file, and the last one's is kept. On Metal and CUDA, which keep compiled kernels
+themselves, `give_compiled` is `false` and `compiled` is empty. Results are the same with and without it.
+tests/cases/std_gpu_compiled.ail checks it.
+*(ADR 1948)*

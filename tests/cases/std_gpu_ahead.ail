@@ -1,0 +1,51 @@
+# std.gpu.4: a device of `plan` notes the kernels asked of it and compiles nothing; `translate` of that list and then the
+# same calls give the kernels, each with its own reference.
+use std.gpu
+use std.gpu.layer
+
+TWICE := "kernel void twice(device const int* x [[buffer(0)]], device int* y [[buffer(1)]], uint i [[thread_position_in_grid]]) \{ y[i] = 2 * x[i]; }"
+
+THIRD := "kernel void third(device const int* x [[buffer(0)]], device int* y [[buffer(1)]], uint i [[thread_position_in_grid]]) \{ y[i] = 3 * x[i]; }"
+
+SOURCE := "#include <metal_stdlib>\nusing namespace metal;\n{TWICE}\n{THIRD}\n"
+
+fn two(dev gpu.Device) List[gpu.Pipeline] ! gpu.GpuError
+    lib := dev.library(SOURCE)?
+    [dev.pipeline(SOURCE, "twice")?, lib.pipeline(dev, "third")?, dev.pipeline(SOURCE, "twice")?]
+
+fn run(dev gpu.Device) ! gpu.GpuError
+    plan := dev.plan()
+    _ := two(plan)?
+    assert([k.1 for k in plan.planned()] == ["twice", "third", "twice"], "the kernels in order")
+    assert(plan.planned().all(|k| k.0 == SOURCE), "with their source")
+    _ := layer.open_prefill(plan)?
+    assert(plan.planned().len() == 15, "the twelve of the prompt pass")
+    assert(dev.planned().is_empty(), "nothing asked of the device itself")
+    # a kernel the source does not have is left to `pipeline`
+    dev.translate(plan.planned().concat([(SOURCE, "absent"), ("no MSL", "x")]))
+    x := dev.buffer(64)?
+    y := dev.buffer(64)?
+    x.write_i32([i for i in 0..16])
+    for round in 0..2
+        ps := two(dev)?
+        for k in 0..3
+            dev.run(ps[k], [x, y], [], 16)?
+            by := if k == 1 then 3 else 2
+            assert(y.read_i32(16) == [by * i for i in 0..16], "round {round}, kernel {k}")
+        for p in ps
+            p.release()
+    _ := dev.pipeline(SOURCE, "absent") else
+        return
+    assert(false, "a missing kernel fails")
+
+fn main()
+    dev := gpu.open() else
+        print("ok")
+        return
+    if not dev.msl()
+        print("ok")
+        return
+    run(dev) else e
+        print("{e}")
+        return
+    print("ok")
