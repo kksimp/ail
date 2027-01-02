@@ -207,8 +207,14 @@ fn s32_short_row(mut a Asm, heads List[int], kf int)
             for k in 0..12
                 a.vmovups_mr(at(RBP, 64 * k), k)
 
-## How far ahead of the position each key of `vec_s32h` is prefetched, in bytes.
+## How far ahead of the position each key of `vec_s32h` is prefetched, in bytes: a call whose keys span at least
+## `S32H_FAR` bytes, and a shorter one, whose whole span the far distance would pass (it would fetch what this call never
+## reads, and nothing of what it does).
 S32H_PF := 16384
+
+S32H_PF_NEAR := 1024
+
+S32H_FAR := 65536
 
 ## `rt.vec_s32h(blk)` (type.bytes.77): one head against `count` keys as they are, half precision, bfloat16 or `f32` (`bf` 0, 1, 2),
 ## each number a single-precision score times `scale` stored as a double. The AIL body of `s32h_def`
@@ -217,7 +223,7 @@ S32H_PF := 16384
 ## sixteen numbers of a step widened exactly as they are loaded (`vcvtph2ps`, or `vpmovzxwd` and `vpslld` 16; `f32` loaded) and
 ## fused in (`vfmadd231ps`); then the tree of `vec_s32x4`. rdi = blk, r8 the head, r12 r13 r14 r9 r10 r11 the keys, rcx
 ## the bytes from one key to the next, rdx twice `body`, r15 twice the position (a half-precision key's byte offset; the head's and an `f32` key's at
-## twice it), rax the keys left, rsi the outputs. ymm0 to ymm11 the accumulators (key `b` in ymm`2 b` and ymm`2 b + 1`),
+## twice it), rbx that plus the prefetch distance (rbp), rax the keys left, rsi the outputs. ymm0 to ymm11 the accumulators (key `b` in ymm`2 b` and ymm`2 b + 1`),
 ## ymm12 and ymm13 the head's sixteen singles, ymm14 and ymm15 a key's. The callee-saved ymm8 to ymm13 are kept at
 ## [rsp].
 pub fn gen_s32h_kernel(mut a Asm)
@@ -258,6 +264,16 @@ pub fn gen_s32h_kernel(mut a Asm)
 ## The keys of `vec_s32h`, six at a time while six are left, then one at a time; then a jump to `l_end`.
 fn s32h_keys(mut a Asm, bf int, l_end int)
     keys := [12, 13, 14, R9, R10, R11]
+    # rbp: the distance, `S32H_PF_NEAR` when the keys span less than `S32H_FAR`.
+    l_far := a.label()
+    half := if bf == 2 then 2 else 1
+    a.mov_rr(RBX, RAX)
+    a.imul_rr(RBX, RCX)
+    a.mov_ri(RBP, S32H_PF / half)
+    a.alu_ri("cmp", RBX, S32H_FAR)
+    a.jcc(CC_GE, l_far)
+    a.mov_ri(RBP, S32H_PF_NEAR / half)
+    a.bind(l_far)
     for nk in [6, 1]
         l_top := a.label()
         l_done := a.label()
@@ -269,6 +285,8 @@ fn s32h_keys(mut a Asm, bf int, l_end int)
         for k in 0..2 * nk
             a.vpd_rrr(87, k, k, k)
         a.alu_rr("xor", 15, 15)
+        # Back to the distance's start: rbx is the position plus the distance (halved for `f32`, whose index is doubled).
+        a.mov_rr(RBX, RBP)
         l_in := a.label()
         a.bind(l_in)
         a.vmovups_rm(12, at_index(R8, 15, 2, 0))
@@ -276,7 +294,7 @@ fn s32h_keys(mut a Asm, bf int, l_end int)
         for b in 0..nk
             # `f32` keys (`bf` 2) are twice the bytes: at twice the position.
             ks := if bf == 2 then 2 else 1
-            a.prefetch(at_index(keys[b], 15, ks, S32H_PF), 1)
+            a.prefetch(at_index(keys[b], RBX, ks, 0), 1)
             for h in 0..2
                 m := at_index(keys[b], 15, ks, 16 * ks * h)
                 if bf == 2
@@ -287,6 +305,7 @@ fn s32h_keys(mut a Asm, bf int, l_end int)
                 else
                     a.vex256_rm(1, 2, 19, 14 + h, 0, m)
                 fma_rrr(mut a, 2 * b + h, 12 + h, 14 + h)
+        a.alu_ri("add", RBX, 32)
         a.alu_ri("add", 15, 32)
         a.alu_rr("cmp", 15, RDX)
         a.jcc(CC_B, l_in)
