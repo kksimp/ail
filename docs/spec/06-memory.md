@@ -683,7 +683,7 @@ program prints or returns.
 | `AIL_GC_BOUND` | `1`: with threads the floor less the live bytes, and at least half of it, is the least goal (`mem.gc.5`). Off by default | `mem.gc.5`, ADR 1560 |
 | `AIL_GC_VERIFY` | `1` checks the heap at each collection; `LO,HI,STRIDE` also checks during allocation, and every allocation takes the counted, shared path | ADR 0943, ADR 0944 |
 | `AIL_GC_HELPERS=0` | A process with one thread starts no threads to help the collector mark | ADR 1761 |
-| `AIL_HUGE_PAGES=1` | On Linux, asks for transparent huge pages over the heap (`MADV_HUGEPAGE`): fewer TLB misses for random access to a large heap, possibly more resident memory. No effect on macOS and Windows | #2079 |
+| `AIL_HUGE_PAGES=1` | On Linux, asks for transparent huge pages over the heap (`MADV_HUGEPAGE`): fewer TLB misses for random access to a large heap, possibly more resident memory. A file of 4 MiB or more that `fs.map` maps while it is set (`std.fs.36`) is asked for in 2 MiB pages too. No effect on macOS and Windows | #2079, ADR 1016 |
 | `AIL_LEAK` | `1`, `json`, `all` or `all,json`: the leak report | `san.leak.3`, ADR 0969 |
 
 ```ail rules=mem.tune.1

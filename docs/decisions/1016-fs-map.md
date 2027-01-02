@@ -54,3 +54,20 @@ Rejected:
 - **A header outside the file's pages (a `bytes` that points elsewhere):** a second `bytes` layout that every `bytes` operation would have to know.
 - **Keeping the copy:** a 1 GiB file costs 1 GiB of heap and a full read before the first byte.
 
+## Amendment (2027-01-01): large views in 2 MiB pages on Linux
+
+- **Decided by:** AI (delegated, ADR 0076). **Criterion:** speed.
+
+A program that reads a mapped file of gigabytes over and over (a model's weights, once a token) pays for 4 KiB pages: one TLB miss every 64 cache lines, and no prefetch past a page. Linux can map the file's cache by 2 MiB pages, but only for a view that starts on a 2 MiB boundary and, where `transparent_hugepage/enabled` is `madvise` (the common default), only when asked. So on Linux:
+
+- A view of 4 MiB or more starts on a 2 MiB boundary (`view_slack`). It costs up to 2 MiB of reserved addresses, no memory.
+- With `AIL_HUGE_PAGES=1` (mem.tune.1) the view is also given `madvise(MADV_HUGEPAGE)` (`view_huge`). The variable is read when the file is mapped, so a program can set it for itself with `env.set` first.
+
+Measured on a 4-core cloud x86-64 host, alternating runs, a 1.5B model's writing speed: Q8_0 (1.6 GB a token) 8% faster on 1 and on 4 threads, Q4_K_M 4%, IQ4_XS no gain (bound by its arithmetic). All of a file was mapped in 2 MiB pages (`FilePmdMapped`); the numbers computed are the same.
+
+Rejected:
+
+- **Asking always:** a read of one byte of an uncached file then brings in 2 MiB, which is wrong for a program that looks up a few records in a large file.
+- **Copying the file into anonymous memory in 2 MiB pages:** the same reading speed, but the whole file as private memory and a slower start.
+
+File systems whose cache does not hold 2 MiB pages, macOS and Windows: nothing changes.
